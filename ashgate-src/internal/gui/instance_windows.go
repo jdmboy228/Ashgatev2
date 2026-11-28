@@ -3,12 +3,14 @@
 package gui
 
 import (
+	"context"
 	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"ashgate/internal/logging"
 	"golang.org/x/sys/windows"
 )
 
@@ -85,6 +87,7 @@ func (s *singleInstance) watch(ev windows.Handle, fire func()) {
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer logging.Recover(context.Background(), "gui.instance-watch")
 		watchEvent(ev, s.stop, fire)
 	}()
 }

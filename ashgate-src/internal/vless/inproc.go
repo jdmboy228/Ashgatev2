@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ashgate/internal/logging"
+
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
@@ -122,7 +124,10 @@ func DialTCP(addr, host string, port uint16) (net.Conn, error) {
 	// XHTTP may stay blocked on a blackholed socket even after ctx cancels.
 	c.mu.Lock()
 	if !c.closed {
-		c.stopAfter = context.AfterFunc(b.parentCtx(), func() { _ = c.Close() })
+		c.stopAfter = context.AfterFunc(b.parentCtx(), func() {
+			defer logging.Recover(context.Background(), "vless.conn_stop")
+			_ = c.Close()
+		})
 	}
 	c.mu.Unlock()
 	return c, nil
@@ -315,6 +320,7 @@ func (c *tcpConn) SetReadDeadline(t time.Time) error {
 		c.wakeLocked()
 	default:
 		c.rtimer = time.AfterFunc(time.Until(t), func() {
+			defer logging.Recover(context.Background(), "vless.read_deadline")
 			c.mu.Lock()
 			c.wakeLocked()
 			c.mu.Unlock()
@@ -340,6 +346,7 @@ func (c *tcpConn) SetWriteDeadline(t time.Time) error {
 		c.interruptWriteLocked()
 	default:
 		c.wtimer = time.AfterFunc(time.Until(t), func() {
+			defer logging.Recover(context.Background(), "vless.write_deadline")
 			c.mu.Lock()
 			c.interruptWriteLocked()
 			c.mu.Unlock()
@@ -415,7 +422,10 @@ func DialUDP(addr string) (*UDPSession, error) {
 	s := newUDPSession(b.inboundContext(ctx, "quic"), cancel, d)
 	s.afterMu.Lock()
 	if !s.closed {
-		s.stopAfter = context.AfterFunc(b.parentCtx(), func() { _ = s.Close() })
+		s.stopAfter = context.AfterFunc(b.parentCtx(), func() {
+			defer logging.Recover(context.Background(), "vless.udp_stop")
+			_ = s.Close()
+		})
 	}
 	s.afterMu.Unlock()
 	return s, nil
@@ -440,6 +450,7 @@ func newUDPSession(ctx context.Context, cancel context.CancelFunc, d routing.Dis
 // writeLoop is the only caller of Dispatch, which may block on Xray's pipe.
 // Close interrupts that write.
 func (s *UDPSession) writeLoop() {
+	defer logging.Recover(s.ctx, "vless.udp_write")
 	for {
 		select {
 		case <-s.done:
@@ -710,7 +721,10 @@ func (d gateDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destin
 		return nil, err
 	}
 	gc := &gatedConn{Conn: conn, g: g}
-	gc.timer = time.AfterFunc(gateHold, func() { gc.once.Do(func() { g.expired(gc) }) })
+	gc.timer = time.AfterFunc(gateHold, func() {
+		defer logging.Recover(ctx, "vless.gate_timer")
+		gc.once.Do(func() { g.expired(gc) })
+	})
 	return gc, nil
 }
 

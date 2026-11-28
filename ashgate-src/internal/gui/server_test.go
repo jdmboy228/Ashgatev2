@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -19,6 +20,7 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/probe"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
@@ -74,8 +76,12 @@ func TestUIShellServed(t *testing.T) {
 		{"/", `id="app"`},
 		{"/app.js", "Вставить ссылку"},
 		{"/app.js", "Локальный SOCKS5-порт"},
+		{"/app.js", "Экспорт логов"},
+		{"/app.js", `data-act="log-level"`},
 		{"/apps.js", "Блокировать"}, // the block route in the Apps tab
 		{"/", `src="apps.js"`},
+		{"/", `src="logbridge.js"`},
+		{"/logbridge.js", "window.ashgateLog"},
 		{"/apps.js", "Создать группу приложений"},
 		{"/app.css", "#FF7A45"},
 		{"/", `src="icons.js"`},
@@ -1312,5 +1318,265 @@ func TestEngineViewSeesCompanions(t *testing.T) {
 	b.Rules = []config.Rule{{Process: "app.exe"}}
 	if engineView(a) == engineView(b) {
 		t.Fatal("companion change counted as a window-only change")
+	}
+}
+
+// initTestLogging installs a process logger in a temp directory for the
+// duration of one test. The level controller is shared, so the cleanup puts
+// it back to the defaults.
+func initTestLogging(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := logging.Init(logging.Options{Dir: dir, FlushInterval: 5 * time.Millisecond}); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	// CI or a developer shell may export a level; these tests assert on INFO.
+	logging.Levels().SetLevel(slog.LevelInfo)
+	logging.Levels().SetComponents(nil)
+	t.Cleanup(func() {
+		logging.Levels().SetLevel(slog.LevelInfo)
+		logging.Levels().SetComponents(nil)
+		logging.Flush(5 * time.Second)
+		_ = logging.Close()
+	})
+	return dir
+}
+
+// readLogRecords flushes the logger and decodes ashgate.jsonl.
+func readLogRecords(t *testing.T, dir string) []map[string]any {
+	t.Helper()
+	logging.Flush(5 * time.Second)
+	data, err := os.ReadFile(filepath.Join(dir, "ashgate.jsonl"))
+	if err != nil {
+		t.Fatalf("read ashgate.jsonl: %v", err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line: %v: %q", err, line)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func findRecord(recs []map[string]any, event string) map[string]any {
+	for _, rec := range recs {
+		if rec["event"] == event {
+			return rec
+		}
+	}
+	return nil
+}
+
+// postWithOp is apiPost with the frontend operation header.
+func postWithOp(t *testing.T, c *controller, path, body, opID string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	req.Header.Set("Content-Type", "application/json")
+	if opID != "" {
+		req.Header.Set(opIDHeader, opID)
+	}
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	return rr.Code, rr.Body.String()
+}
+
+// A UI batch lands as structured ui.* records, keeps the page's op_id and
+// never writes the credentials the page sent.
+func TestUILogEndpointWritesSanitizedEvents(t *testing.T) {
+	dir := initTestLogging(t)
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	const body = `{"events":[{"event":"ui.button.click","level":"info","msg":"click password=hunter2",` +
+		`"op_id":"abc123def456","target":"save","meta":{"password":"hunter2","uuid":"11111111-1111-1111-1111-111111111111"}}]}`
+	code, resp := apiPost(t, c, "/api/log/ui", body)
+	if code != http.StatusOK || !strings.Contains(resp, `"ok":true`) {
+		t.Fatalf("ui log: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "ui.button.click")
+	if rec == nil {
+		t.Fatal("no ui.button.click record")
+	}
+	if got := rec["op_id"]; got != "abc123def456" {
+		t.Fatalf("op_id %v", got)
+	}
+	raw, _ := json.Marshal(rec)
+	for _, secret := range []string{"hunter2", "11111111-1111-1111-1111-111111111111"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("secret %q reached the log: %s", secret, raw)
+		}
+	}
+}
+
+// A malformed batch is still a 200: a page bug must not break the window.
+func TestUILogEndpointAcceptsGarbage(t *testing.T) {
+	initTestLogging(t)
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	code, resp := apiPost(t, c, "/api/log/ui", `{"events":`)
+	if code != http.StatusOK || !strings.Contains(resp, `"ok":true`) {
+		t.Fatalf("garbage batch: %d %s", code, resp)
+	}
+}
+
+// The X-Ashgate-Op-ID header joins the page's action with the Go operation.
+func TestOpIDHeaderCorrelatesConfigSave(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	next := cloneCfg(config.Default())
+	next.Rules = []config.Rule{{Process: "app.exe", Action: "direct"}}
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "deadbeefcafe")
+	if code != http.StatusOK {
+		t.Fatalf("config save: %d %s", code, resp)
+	}
+	recs := readLogRecords(t, dir)
+	if rec := findRecord(recs, "config.save.end"); rec == nil {
+		t.Fatal("no config.save.end record")
+	} else if rec["op_id"] != "deadbeefcafe" {
+		t.Fatalf("config.save.end op_id %v", rec["op_id"])
+	}
+	if rec := findRecord(recs, "config.diff"); rec == nil || rec["op_id"] != "deadbeefcafe" {
+		t.Fatalf("config.diff %v", rec)
+	}
+}
+
+// The level endpoint changes the live controller and persists the level.
+func TestLogLevelEndpointAppliesLiveAndPersists(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	code, resp := apiPost(t, c, "/api/log/level", `{"level":"debug","components":{"routing":"warn"}}`)
+	if code != http.StatusOK {
+		t.Fatalf("log level: %d %s", code, resp)
+	}
+	if got := logging.Levels().Global(); got != slog.LevelDebug {
+		t.Fatalf("global level %v", got)
+	}
+	if got := logging.Levels().ComponentLevel("routing"); got != slog.LevelWarn {
+		t.Fatalf("routing level %v", got)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Log.Level != "debug" || saved.Log.Components["routing"] != "warn" {
+		t.Fatalf("persisted log %+v", saved.Log)
+	}
+	// With DEBUG live, an event that defaults to DEBUG is written.
+	if code, resp := apiPost(t, c, "/api/log/ui", `{"events":[{"event":"ui.tab.switch","msg":"tabs","op_id":"feedface1234"}]}`); code != http.StatusOK {
+		t.Fatalf("ui log: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "ui.tab.switch")
+	if rec == nil || rec["op_id"] != "feedface1234" {
+		t.Fatalf("debug-level ui event %v", rec)
+	}
+	// An invalid level is refused and leaves the live level alone.
+	if code, _ := apiPost(t, c, "/api/log/level", `{"level":"verbose"}`); code == http.StatusOK {
+		t.Fatal("invalid level accepted")
+	}
+	if got := logging.Levels().Global(); got != slog.LevelDebug {
+		t.Fatalf("invalid level changed it to %v", got)
+	}
+}
+
+// Export reaches ExportLogsFunc and a cancelled save dialog is not an error.
+func TestLogsExportEndpoint(t *testing.T) {
+	initTestLogging(t)
+	old := ExportLogsFunc
+	defer func() { ExportLogsFunc = old }()
+	path := filepath.Join(t.TempDir(), "config.json")
+
+	var gotConfig, gotDest string
+	ExportLogsFunc = func(_ context.Context, configPath, destPath string) (string, error) {
+		gotConfig, gotDest = configPath, destPath
+		if err := os.WriteFile(destPath, []byte("PK"), 0o600); err != nil {
+			return "", err
+		}
+		return destPath, nil
+	}
+	c := newController(path, config.Default(), nil, hooks{})
+	dest := filepath.Join(t.TempDir(), "diag.zip")
+	body, _ := json.Marshal(map[string]any{"path": dest, "reveal": false})
+	code, resp := apiPost(t, c, "/api/logs/export", string(body))
+	if code != http.StatusOK || !strings.Contains(resp, "diag.zip") {
+		t.Fatalf("export: %d %s", code, resp)
+	}
+	if gotConfig != path || gotDest != dest {
+		t.Fatalf("ExportLogsFunc got config=%q dest=%q", gotConfig, gotDest)
+	}
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+
+	called := false
+	ExportLogsFunc = func(context.Context, string, string) (string, error) {
+		called = true
+		return "", nil
+	}
+	c2 := newController(path, config.Default(), nil, hooks{saveZip: func(string) (string, error) { return "", nil }})
+	code, resp = apiPost(t, c2, "/api/logs/export", `{"prompt":true}`)
+	if code != http.StatusOK || !strings.Contains(resp, `"cancelled":true`) {
+		t.Fatalf("cancel: %d %s", code, resp)
+	}
+	if called {
+		t.Fatal("ExportLogsFunc ran after the save dialog was cancelled")
+	}
+}
+
+// config.diff names the changes without carrying any credential.
+func TestConfigDiffRedactsSecrets(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	const (
+		oldPass = "old-secret-pass"
+		newPass = "new-secret-pass"
+		oldUUID = "11111111-1111-1111-1111-111111111111"
+		newUUID = "22222222-2222-2222-2222-222222222222"
+	)
+	oldCfg := config.Default()
+	oldCfg.Proxies = []config.Proxy{
+		{Name: "socks", Type: "socks5", Address: "203.0.113.10:1080", Username: "alice", Password: oldPass},
+		{Name: "node", Type: "vless", Address: "203.0.113.20:443", VLESS: &vless.Params{UUID: oldUUID, Network: "tcp", Security: "none"}},
+	}
+	c := newController(path, oldCfg, nil, hooks{})
+	next := cloneCfg(oldCfg)
+	next.Proxies[0].Password = newPass
+	next.Proxies[0].Address = "198.51.100.9:1080"
+	next.Proxies[1].VLESS.UUID = newUUID
+	next.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "socks"}}
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "diffop123456")
+	if code != http.StatusOK {
+		t.Fatalf("config save: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "config.diff")
+	if rec == nil {
+		t.Fatal("no config.diff record")
+	}
+	raw, _ := json.Marshal(rec)
+	for _, secret := range []string{oldPass, newPass, oldUUID, newUUID, "alice"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("secret %q reached config.diff: %s", secret, raw)
+		}
+	}
+	changes, _ := json.Marshal(rec["changes"])
+	text := string(changes)
+	for _, want := range []string{"учётные данные", "ключи VLESS", "app.exe", "198.51.*.*"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("config.diff changes missing %q: %s", want, text)
+		}
 	}
 }

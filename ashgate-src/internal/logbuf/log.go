@@ -3,6 +3,7 @@ package logbuf
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"ashgate/internal/logging"
 )
 
 const (
@@ -202,6 +205,7 @@ func (w *fileWriter) attach(f *os.File) {
 // waiting, and at least every flushEvery, then tells Flush how far it got.
 // Lines skipped while lines was full are reported once it drains.
 func (w *fileWriter) run(lines <-chan Event, skipped *atomic.Int64) {
+	defer logging.Recover(context.Background(), "logbuf.writer")
 	var done uint64
 	last := time.Now()
 	for e := range lines {

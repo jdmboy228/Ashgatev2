@@ -13,6 +13,7 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/engine"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/vless"
 )
 
@@ -24,6 +25,10 @@ type Session struct {
 	bridges *vless.Manager
 	bctx    context.Context
 	relay   config.Relay
+	// udp is the queue capture feeds; UDPQueueDrops reads its counter.
+	udp *udpQueue
+	// started is when capture came up, for the session duration.
+	started time.Time
 
 	applyMu sync.Mutex
 	mu      sync.Mutex
@@ -77,7 +82,10 @@ func (s *Session) Apply(cfg *config.Config) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		go s.eng.RefreshBypass(ctx)
+		go func() {
+			defer logging.Recover(ctx, "runtime.refresh_bypass")
+			s.eng.RefreshBypass(ctx)
+		}()
 	}
 	if syncErr != nil {
 		return syncErr
@@ -158,6 +166,15 @@ func (s *Session) Traffic() (up, down int64) {
 		return 0, 0
 	}
 	return s.eng.Traffic()
+}
+
+// UDPQueueDrops is how many captured datagrams the UDP queue discarded
+// because the workers could not keep up. It is cumulative for the session.
+func (s *Session) UDPQueueDrops() int64 {
+	if s == nil || s.udp == nil {
+		return 0
+	}
+	return s.udp.drops()
 }
 
 // Stop asks the engine to exit. It is safe to call more than once.

@@ -13,6 +13,7 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/httpproxy"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
 )
@@ -210,6 +211,9 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 			e.rememberBlock(h)
 			return Result{Action: ActionDrop}
 		}
+		e.logDNSRoute(logging.EventDNSSystemRoute, "DNS query took the system path", h, proc, "", "no system DNS proxy")
+		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "no system DNS proxy")
+		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "system DNS: no proxy")
 		e.debugDNS(h, proc, "DNS Windows: нет прокси для туннеля")
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}
@@ -223,6 +227,8 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 		}
 		// The name is not visible before the handshake: all of it goes
 		// through the tunnel. Windows uses TCP only after a truncated answer.
+		e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
+		e.logDecision(h, proc, snap, rules.Decision{Proxy: p.Name}, "proxy", "system DNS")
 		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", true)
 	}
 	if h.Frag {
@@ -230,9 +236,35 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 		return Result{Action: ActionDrop}
 	}
 	if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.bypassNames.bypass(name) {
+		e.logDNSRoute(logging.EventDNSSystemRoute, "DNS query took the system path", h, proc, "", "bypass name")
+		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "bypass name")
+		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "system DNS: bypass name")
 		return Result{Action: ActionPass}
 	}
+	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
+	e.logDecision(h, proc, snap, rules.Decision{Proxy: p.Name}, "proxy", "system DNS")
 	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", false, true)
+}
+
+// logDNSRoute records one DNS routing decision. Only metadata is logged: the
+// query payload never is. Repeats of the same (event, process, destination,
+// proxy, reason) are rate-limited; the routing summary does not cover them.
+// It is safe under e.mu, and dnsRL is safe from the UDP goroutines too.
+func (e *Engine) logDNSRoute(event, msg string, h *packet.Header, proc rules.Process, proxy, reason string) {
+	if logging.Default() == nil {
+		return
+	}
+	if e.dnsRL == nil {
+		e.dnsRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	key := event + "|" + display(proc) + "|" + strconv.FormatUint(uint64(proc.PID), 10) + "|" +
+		h.Dst.String() + "|" + proxy + "|" + reason
+	if !e.dnsRL.Record(key) {
+		return
+	}
+	logging.Debug(context.Background(), "dns", event, msg,
+		"proto", protoName(h.Proto), "dest", h.Dst.String(), "proxy", proxy,
+		"reason", reason, "process", display(proc), "process_pid", proc.PID)
 }
 
 // dohServers are public resolvers Windows can use with DNS over HTTPS
@@ -274,10 +306,14 @@ func encryptedDNS(h *packet.Header) bool {
 // next to a routed program's traffic.
 func (e *Engine) systemEncryptedDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, snap *snapshot) Result {
 	if snap.sysProxy == nil {
+		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "no system DNS proxy")
+		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "system encrypted DNS: no proxy")
 		e.rememberDirect(h, nil)
 		return Result{Action: ActionPass}
 	}
 	p := *snap.sysProxy
+	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system encrypted dns")
+	e.logDecision(h, proc, snap, rules.Decision{Proxy: p.Name}, "proxy", "system encrypted DNS")
 	if h.Proto == packet.ProtoTCP {
 		if !(h.SYN && !h.ACK) {
 			// Opened before capture: reset, Windows reconnects through the tunnel.
@@ -314,6 +350,9 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 		}
 		flow.stat.fail(err.Error(), e.now())
 		e.log(logbuf.Event{Process: display(flow.proc), PID: flow.proc.PID, Proto: "UDP", Dest: flow.orig.String(), Via: flow.proxy.Name, Status: "error", Error: err.Error()})
+		logging.Warn(ctx, "dns", logging.EventDNSQueryFailed, "DNS query failed",
+			"err", err, "proto", "UDP", "dest", flow.orig.String(),
+			"proxy", flow.proxy.Name, "process", display(flow.proc), "process_pid", flow.proc.PID)
 		e.failDNS(flow, payload)
 		return err
 	}

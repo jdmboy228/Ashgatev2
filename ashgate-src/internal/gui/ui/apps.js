@@ -5,6 +5,8 @@
 
 const AP_GROUP_PRESETS = ["Связь и звонки", "Мессенджеры", "Рабочие инструменты", "Браузеры", "Игры"];
 let apQuery = "";
+// apQueryTimer debounces the filter log so typing does not emit per keystroke.
+let apQueryTimer = null;
 let apSelected = new Set(); // rule indices chosen for grouping
 // apOpen is the open popover, keyed by a stable target so a reordered list
 // still finds its rule: "route:r:<key>", "menu:r:<key>", "route:g:<name>",
@@ -30,6 +32,11 @@ const apExpanded = new Set();
 const apDismissedHints = new Set();
 // apCompTimer refreshes the open companions dialog's candidates.
 let apCompTimer = null;
+
+// apUILog mirrors app.js's uiLog for the rule/group events of this file.
+function apUILog(event, msg, extra) {
+  try { if (window.ashgateLog) window.ashgateLog.emit(event, msg, extra); } catch (e) { /* ignore */ }
+}
 
 // fmtBytes is bytes() under the name the companion UI uses.
 function fmtBytes(n) {
@@ -164,6 +171,7 @@ function apPruneGroups() {
 // while one is in flight, so a poll cannot show an older list meanwhile.
 function apSave(message) {
   apPruneGroups();
+  if (message) apUILog("ui.rule.change", message);
   if (DEMO) { if (message) showToast(message); render(); return Promise.resolve(); }
   render();
   return saveConfig({ quiet: true })
@@ -1175,6 +1183,7 @@ function appsClick(id, act) {
       const r = rules[i];
       if (!r) return;
       r.enabled = !apOn(r.enabled);
+      apUILog("ui.sort.change", "rule tier changed", { target: apKey(r.process), meta: { reason: "toggle", enabled: r.enabled } });
       return apSave(`${apLabel(r.process)}: ${r.enabled ? "включено" : "выключено"}`);
     }
     case "ap-sub-toggle": {
@@ -1217,6 +1226,7 @@ function appsClick(id, act) {
       const g = apGroup(gname);
       if (!g) return;
       g.collapsed = !g.collapsed;
+      apUILog("ui.sort.change", "group collapsed", { target: g.name, meta: { reason: "collapse", collapsed: g.collapsed } });
       return apSave();
     }
     case "ap-children": {
@@ -1963,6 +1973,10 @@ function appsInput(e) {
   if (e.target.id === "ap-q") {
     apQuery = e.target.value;
     fillApps();
+    clearTimeout(apQueryTimer);
+    apQueryTimer = setTimeout(() => {
+      apUILog("ui.filter.change", "rule filter", { target: "rules", meta: { filter: "rules", q: apQuery.slice(0, 200) } });
+    }, 300);
     return true;
   }
   if (!modal || !AP_MODALS[modal.kind] || !e.target.closest("#modal")) return false;

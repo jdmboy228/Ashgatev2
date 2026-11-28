@@ -13,6 +13,7 @@ import (
 var (
 	comdlg32         = windows.NewLazySystemDLL("comdlg32.dll")
 	pGetOpenFileName = comdlg32.NewProc("GetOpenFileNameW")
+	pGetSaveFileName = comdlg32.NewProc("GetSaveFileNameW")
 	pCommDlgError    = comdlg32.NewProc("CommDlgExtendedError")
 )
 
@@ -43,6 +44,57 @@ func openExe(owner uintptr) (string, error) {
 		// stale here and said nothing about the dialog.
 		if code, _, _ := pCommDlgError.Call(); code != 0 {
 			return "", fmt.Errorf("окно выбора файла не открылось (код %#x)", code)
+		}
+		return "", nil
+	}
+	return windows.UTF16ToString(buf), nil
+}
+
+// saveZip asks where to save a diagnostic ZIP, seeded with defaultName. An
+// empty path means the user cancelled.
+func saveZip(owner uintptr, defaultName string) (string, error) {
+	buf := make([]uint16, 32768)
+	if defaultName != "" {
+		if seed, err := windows.UTF16FromString(defaultName); err == nil && len(seed) <= len(buf) {
+			copy(buf, seed)
+		}
+	}
+	filter := utf16Multi("Архивы ZIP (*.zip)", "*.zip", "Все файлы", "*.*")
+	title, err := windows.UTF16PtrFromString("Экспорт логов")
+	if err != nil {
+		return "", err
+	}
+	defExt, err := windows.UTF16PtrFromString("zip")
+	if err != nil {
+		return "", err
+	}
+	const (
+		ofnOverwritePrompt = 0x00000002
+		ofnPathMustExist   = 0x00000800
+		ofnNoChangeDir     = 0x00000008
+	)
+	ofn := OpenFileName{
+		StructSize:  uint32(unsafe.Sizeof(OpenFileName{})),
+		Owner:       owner,
+		Filter:      &filter[0],
+		File:        &buf[0],
+		MaxFile:     uint32(len(buf)),
+		Flags:       ofnOverwritePrompt | ofnPathMustExist | ofnNoChangeDir,
+		Title:       title,
+		DefExt:      defExt,
+		FilterIndex: 1,
+	}
+	r, _, _ := pGetSaveFileName.Call(uintptr(unsafe.Pointer(&ofn)))
+	runtime.KeepAlive(&ofn)
+	runtime.KeepAlive(filter)
+	runtime.KeepAlive(title)
+	runtime.KeepAlive(defExt)
+	runtime.KeepAlive(buf)
+	if r == 0 {
+		// Zero means the user closed the dialog unless the common dialog
+		// reported a real error.
+		if code, _, _ := pCommDlgError.Call(); code != 0 {
+			return "", fmt.Errorf("окно сохранения не открылось (код %#x)", code)
 		}
 		return "", nil
 	}

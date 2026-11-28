@@ -25,6 +25,22 @@ The app is in `ashgate-src/` (Go module `ashgate`). The installer is `installer.
   (`.claude/agents/ci-log-analyzer.md`) with the run id. Do not read raw Windows runner logs in
   the main session.
 
+## Logging
+
+- The standard is `docs/logging.md` (Schema v1: fields, event catalog, rotation, export,
+  CLI search, incident recipe).
+- Event codes are stable and live only in `ashgate-src/internal/logging/events.go` with their
+  `Catalog` entries. Add a code there and emit it through `logging.Info/Debug/Warn/Error`; never
+  hand-write an uncatalogued `event` string.
+- Schema v1 field names and meanings are frozen; new context fields are flat `snake_case`.
+  Never put secrets, UUIDs, VLESS links or subscription URLs into a message or attribute.
+  `SanitizeText`/`SanitizeValue` run at write time, but do not rely on them for a new secret shape.
+- Correlate with `logging.WithOpID`, `StartOp` and `StartSubOp`, and pass the returned context
+  into the work being logged. Every record carries `run_id`; use `conn_id` for one connection.
+- Logs go to `%LOCALAPPDATA%\Ashgate\logs` (user) or `%ProgramData%\Ashgate\logs` (service).
+  `ashgate.log` (`internal/logbuf`) stays for the «Подключения» tab and legacy E2E; all
+  diagnostics belong in the JSONL files.
+
 ## Failover (2026-11-10, PR #3, branch `failover-fast`)
 
 - No timer: the active server of a subscription is judged by real traffic. Evidence comes from

@@ -1,9 +1,11 @@
 package process
 
 import (
+	"context"
 	"sync"
 	"time"
 
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
 )
@@ -528,6 +530,7 @@ func (r *Resolver) startLoadLocked(now time.Time) chan struct{} {
 	ch := make(chan struct{})
 	r.loading, r.triedAt = ch, now
 	go func() {
+		defer logging.Recover(context.Background(), "process.helper")
 		rows, err := r.loadHelper()
 		r.mu.Lock()
 		if err == nil {

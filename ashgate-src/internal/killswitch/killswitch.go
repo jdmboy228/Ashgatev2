@@ -7,6 +7,7 @@
 package killswitch
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,6 +18,7 @@ import (
 	"sync/atomic"
 
 	"ashgate/internal/atomicfile"
+	"ashgate/internal/logging"
 )
 
 // RuleName names every firewall rule Ashgate adds.
@@ -78,6 +80,7 @@ func (f *Firewall) Blocked() []string {
 func (f *Firewall) Block(paths []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	was := len(f.cur)
 	want := map[string]string{}
 	for _, p := range paths {
 		p = normalizePath(p)
@@ -109,7 +112,23 @@ func (f *Firewall) Block(paths []string) error {
 	if err := f.saveLocked(); err != nil {
 		errs = append(errs, err)
 	}
-	return errors.Join(errs...)
+	err := errors.Join(errs...)
+	now := len(f.cur)
+	logging.Info(context.Background(), "killswitch", logging.EventKillSwitchSync,
+		"kill switch rules synchronised", "programs", now)
+	switch {
+	case now > 0 && was == 0:
+		logging.Info(context.Background(), "killswitch", logging.EventKillSwitchEnable,
+			"kill switch enabled", "programs", now)
+	case now == 0 && was > 0:
+		logging.Info(context.Background(), "killswitch", logging.EventKillSwitchDisable,
+			"kill switch disabled", "programs", was)
+	}
+	if err != nil {
+		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+			"kill switch firewall command failed", "operation", "killswitch.block", "err", err)
+	}
+	return err
 }
 
 // Unblock removes every Ashgate kill-switch rule.
@@ -118,16 +137,23 @@ func (f *Firewall) Unblock() error {
 	defer f.mu.Unlock()
 	// Deleting by name also removes rules a lost state file forgot.
 	err := f.run(`advfirewall firewall delete rule name="` + RuleName + `"`)
-	if err != nil {
-		if errors.Is(err, ErrUnsupported) {
-			return err
-		}
-		if !f.noRules(err, "") {
-			return err
-		}
+	if err != nil && !errors.Is(err, ErrUnsupported) && !f.noRules(err, "") {
+		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+			"kill switch firewall command failed", "operation", "killswitch.unblock", "err", err)
+		return err
+	}
+	if errors.Is(err, ErrUnsupported) {
+		return err
 	}
 	clear(f.cur)
-	return f.saveLocked()
+	saveErr := f.saveLocked()
+	if saveErr != nil {
+		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+			"kill switch state write failed", "operation", "killswitch.unblock", "err", saveErr)
+		return saveErr
+	}
+	logging.Info(context.Background(), "killswitch", logging.EventKillSwitchDisable, "kill switch disabled")
+	return nil
 }
 
 // noRules reports whether a failed delete means no matching firewall rule

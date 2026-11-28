@@ -2,6 +2,7 @@ package engine
 
 import (
 	"context"
+	"errors"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -10,26 +11,31 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/dialer"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
 )
 
 type udpFlow struct {
-	key    udpKey
-	app    packet.Addr
-	orig   packet.Addr
-	relay  packet.Addr
-	proxy  config.Proxy
-	proc   rules.Process
-	ifIdx  uint32
-	sub    uint32
-	last   atomic.Int64
-	up     atomic.Int64
-	down   atomic.Int64
-	live   bool
-	closed bool
-	parent string
-	stat   *ruleStat
+	key   udpKey
+	app   packet.Addr
+	orig  packet.Addr
+	relay packet.Addr
+	proxy config.Proxy
+	proc  rules.Process
+	ifIdx uint32
+	sub   uint32
+	// connID correlates every structured log record of this flow; created is
+	// when its first association was opened.
+	connID  string
+	created time.Time
+	last    atomic.Int64
+	up      atomic.Int64
+	down    atomic.Int64
+	live    bool
+	closed  bool
+	parent  string
+	stat    *ruleStat
 	// owner is the per-process share of stat's counters; nil for system DNS.
 	owner *subProcStat
 	// sys marks system DNS (see dns.go): split by name per packet, and
@@ -87,6 +93,7 @@ func (e *Engine) ForwardUDP(ctx context.Context, d UDPDatagram) error {
 			e.wg.Add(1)
 			go func() {
 				defer e.wg.Done()
+				defer logging.Recover(ctx, "engine.dns-tcp")
 				defer func() { <-e.dnsSem }()
 				_ = e.forwardDNSTCP(ctx, flow, d.Payload)
 			}()
@@ -138,6 +145,21 @@ func (e *Engine) udpSession(ctx context.Context, flow *udpFlow, payload []byte) 
 		e.failDNS(flow, payload)
 		return nil, nil
 	}
+	flow.mu.Lock()
+	if flow.connID == "" {
+		flow.connID = logging.NewID()
+		flow.created = e.now()
+	}
+	connID := flow.connID
+	flow.mu.Unlock()
+	ctx = logging.WithConnID(ctx, connID)
+	procName, procPID := display(flow.proc), flow.proc.PID
+	dest := flow.orig.String()
+	server := logging.MaskServerAddr(flow.proxy.Address)
+	logging.Debug(ctx, "tunnel", logging.EventTunnelConnectStart, "UDP flow started",
+		"proto", "UDP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
+	start := time.Now()
 	dialCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	sess, err := e.dial.DialUDP(dialCtx, flow.proxy)
 	cancel()
@@ -149,10 +171,25 @@ func (e *Engine) udpSession(ctx context.Context, flow *udpFlow, payload []byte) 
 		flow.failedAt = e.now()
 		flow.mu.Unlock()
 		flow.stat.fail(err.Error(), e.now())
-		e.log(logbuf.Event{Process: display(flow.proc), PID: flow.proc.PID, Proto: "UDP", Dest: flow.orig.String(), Via: flow.proxy.Name, Status: "error", Error: err.Error()})
+		e.log(logbuf.Event{Process: procName, PID: procPID, Proto: "UDP", Dest: dest, Via: flow.proxy.Name, Status: "error", Error: err.Error()})
+		failAttrs := []any{
+			"duration_ms", time.Since(start).Milliseconds(),
+			"result", logging.ClassifyResult(err),
+			"proto", "UDP", "proxy", flow.proxy.Name, "server", server,
+			"dest", dest, "process", procName, "process_pid", procPID,
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			logging.Warn(ctx, "tunnel", logging.EventTunnelTimeout, "UDP dial timed out", failAttrs...)
+		}
+		logging.Error(ctx, "tunnel", logging.EventTunnelConnectFailed, "UDP flow failed", err, failAttrs...)
 		e.failDNS(flow, payload)
 		return nil, err
 	}
+	logging.Debug(ctx, "tunnel", logging.EventTunnelConnectEnd, "UDP flow established",
+		"duration_ms", time.Since(start).Milliseconds(), "result", "ok",
+		"proto", "UDP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 	flow.mu.Lock()
 	if flow.closed || ctx.Err() != nil {
 		// Retired or stopped while dialing.
@@ -165,6 +202,7 @@ func (e *Engine) udpSession(ctx context.Context, flow *udpFlow, payload []byte) 
 	e.wg.Add(1)
 	go func() {
 		defer e.wg.Done()
+		defer logging.Recover(ctx, "engine.read-udp")
 		e.readUDP(flow, sess)
 	}()
 	return sess, nil
@@ -247,6 +285,23 @@ func (e *Engine) retireUDP(flow *udpFlow) {
 		BytesDown: flow.down.Load(),
 		Parent:    flow.parent,
 	})
+	flow.mu.Lock()
+	connID, created := flow.connID, flow.created
+	flow.mu.Unlock()
+	if connID == "" {
+		return
+	}
+	ctx := logging.WithConnID(context.Background(), connID)
+	duration := int64(0)
+	if !created.IsZero() {
+		duration = e.now().Sub(created).Milliseconds()
+	}
+	logging.Debug(ctx, "tunnel", logging.EventTunnelDisconnect, "UDP flow closed",
+		"duration_ms", duration,
+		"bytes_up", flow.up.Load(), "bytes_down", flow.down.Load(),
+		"result", "ok", "proto", "UDP", "proxy", flow.proxy.Name,
+		"server", logging.MaskServerAddr(flow.proxy.Address),
+		"dest", flow.orig.String(), "process", display(flow.proc), "process_pid", flow.proc.PID)
 }
 
 // Janitor closes idle UDP flows and TCP handshakes that never completed.

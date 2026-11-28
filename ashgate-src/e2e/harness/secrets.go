@@ -192,7 +192,7 @@ func (s *Secrets) Scan(roots []string, allowed func(path string, sec Secret) boo
 }
 
 var textExt = map[string]bool{
-	".log": true, ".txt": true, ".json": true, ".xml": true, ".md": true,
+	".log": true, ".jsonl": true, ".txt": true, ".json": true, ".xml": true, ".md": true,
 	".html": true, ".csv": true, ".1": true, ".2": true, ".ini": true, ".iss": true,
 }
 

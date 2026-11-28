@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"ashgate/internal/bootstrap"
+	"ashgate/internal/logging"
 )
 
 // URL is version.json on the main branch.
@@ -46,7 +47,11 @@ const (
 
 // Check fetches the manifest at src and compares it with current.
 // client may be nil.
-func Check(ctx context.Context, client *http.Client, src, current string) (Result, error) {
+func Check(ctx context.Context, client *http.Client, src, current string) (res Result, err error) {
+	ctx, op := logging.StartOp(ctx, "update", "update.check", "checking for updates")
+	defer func() {
+		op.End(err, "current", current, "latest", res.Latest, "available", res.Available)
+	}()
 	if client == nil {
 		client = defaultClient()
 	}

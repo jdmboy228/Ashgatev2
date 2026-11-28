@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ashgate/internal/logging"
 )
 
 // Inbound is the published localhost SOCKS5 and HTTP listener of a bridge,
@@ -256,6 +258,7 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 	}
 	register(b)
 	go func() {
+		defer logging.Recover(ctx, "vless.bridge_watch")
 		select {
 		case <-ctx.Done():
 			b.Close()

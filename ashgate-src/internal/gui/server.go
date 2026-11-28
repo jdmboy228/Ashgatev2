@@ -7,7 +7,9 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
@@ -15,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +27,7 @@ import (
 	"ashgate/internal/engine"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/probe"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
@@ -46,6 +50,34 @@ type hooks struct {
 	guard    func(state string) (stop func(), err error)
 	// visible reports whether the window is on screen; nil means always.
 	visible func() bool
+	// saveZip asks the user where to save the diagnostic ZIP and returns the
+	// chosen path ("" when cancelled). Nil means no save dialog is available.
+	saveZip func(defaultName string) (string, error)
+}
+
+// ExportLogsFunc builds a diagnostic ZIP at destPath (or chooses a default
+// path if destPath is empty) and returns the final zip path. Wired by
+// internal/app so internal/gui stays independent of internal/diag.
+var ExportLogsFunc func(ctx context.Context, configPath, destPath string) (string, error)
+
+// opIDHeader carries the frontend operation id on API calls. It is matched
+// with the op_id written to the structured log so one user action and the Go
+// work it caused read as one operation.
+const opIDHeader = "X-Ashgate-Op-ID"
+
+// sanitizeOpID keeps at most 32 characters of [A-Za-z0-9_-] from s. The
+// header is untrusted input that ends up in every log record of the call.
+func sanitizeOpID(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 32; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 type controller struct {
@@ -221,6 +253,7 @@ func (c *controller) shutdown() {
 	// wmQuitDone is always posted even if driver teardown stalls.
 	wgDone := make(chan struct{})
 	go func() {
+		defer logging.Recover(c.baseCtx(), "gui.shutdown-wait")
 		c.sessWg.Wait()
 		close(wgDone)
 	}()
@@ -291,6 +324,16 @@ func jsonRequest(r *http.Request) bool {
 
 func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Correlate this request with the user action that produced it. A
+	// mutating request without an id still gets one, so its Go operation can
+	// be found in the log even when the frontend did not send one.
+	opID := sanitizeOpID(r.Header.Get(opIDHeader))
+	if opID == "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		opID = logging.NewID()
+	}
+	if opID != "" {
+		r = r.WithContext(logging.WithOpID(r.Context(), opID))
+	}
 	switch r.URL.Path {
 	case "/api/state":
 		if r.Method != http.MethodGet {
@@ -306,9 +349,23 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, c.snapshotSince(since))
 	case "/api/start":
-		c.post(w, r, func() (any, error) { return nil, c.start() })
+		c.post(w, r, func() (any, error) {
+			if err := c.start(); err != nil {
+				logging.Error(r.Context(), "tunnel", logging.EventTunnelSessionStart, "capture failed to start", err)
+				return nil, err
+			}
+			logging.Info(r.Context(), "tunnel", logging.EventTunnelSessionStart, "capture started")
+			return nil, nil
+		})
 	case "/api/stop":
-		c.post(w, r, func() (any, error) { return nil, c.stop() })
+		c.post(w, r, func() (any, error) {
+			if err := c.stop(); err != nil {
+				logging.Error(r.Context(), "tunnel", logging.EventTunnelSessionStop, "capture failed to stop", err)
+				return nil, err
+			}
+			logging.Info(r.Context(), "tunnel", logging.EventTunnelSessionStop, "capture stopped")
+			return nil, nil
+		})
 	case "/api/config":
 		c.post(w, r, func() (any, error) {
 			var body struct {
@@ -318,16 +375,24 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
-			err := c.replace(&body.Config)
+			ctx, op := logging.StartOp(r.Context(), "config", "config.save", "saving config")
+			err := c.replaceCtx(ctx, &body.Config)
 			var warn *applyWarning
-			if err != nil && !errors.As(err, &warn) {
-				return nil, err
+			endErr := err
+			if err != nil && errors.As(err, &warn) {
+				endErr = nil // a warning still means the config was saved
+			}
+			if endErr != nil {
+				op.End(endErr)
+				return nil, endErr
 			}
 			if body.Autostart != nil {
-				if err := c.applyAutostart(*body.Autostart); err != nil {
-					return nil, err
+				if aerr := c.applyAutostart(*body.Autostart); aerr != nil {
+					op.End(aerr)
+					return nil, aerr
 				}
 			}
+			op.End(nil)
 			return savedAnswer(err)
 		})
 	case "/api/vless/parse":
@@ -364,23 +429,32 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
+			start := time.Now()
+			var rep probe.Report
 			if body.Proxy != nil {
 				// A draft from the proxy dialog: checked as typed, never
 				// stored, so the saved proxy keeps its own result.
 				p, err := draftForProbe(*body.Proxy)
 				if err != nil {
+					logging.Error(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe failed", err)
 					return nil, err
 				}
-				return probeCheck(r.Context(), p), nil
+				rep = probeCheck(r.Context(), p)
+			} else {
+				p, err := c.proxyForProbe(body.Name)
+				if err != nil {
+					logging.Error(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe failed", err)
+					return nil, err
+				}
+				rep = c.probeOneCtx(r.Context(), p)
 			}
-			p, err := c.proxyForProbe(body.Name)
-			if err != nil {
-				return nil, err
-			}
-			return c.probeOneCtx(r.Context(), p), nil
+			logging.Info(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe finished",
+				"duration_ms", time.Since(start).Milliseconds(), "ok", rep.OK)
+			return rep, nil
 		})
 	case "/api/probe-all":
 		c.post(w, r, func() (any, error) {
+			ctx, op := logging.StartOp(r.Context(), "probe", "failover.probe", "probing all proxies")
 			list := c.runtimeCfg().Proxies
 			out := map[string]probe.Report{}
 			var mu sync.Mutex
@@ -389,13 +463,15 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 				wg.Add(1)
 				go func(p config.Proxy) {
 					defer wg.Done()
-					rep := c.probeOne(p)
+					defer logging.Recover(ctx, "gui.probe-all")
+					rep := c.probeOneCtx(ctx, p)
 					mu.Lock()
 					out[p.Name] = rep
 					mu.Unlock()
 				}(p)
 			}
 			wg.Wait()
+			op.End(nil, "proxies", len(list))
 			return out, nil
 		})
 	case "/api/companions/candidates":
@@ -522,7 +598,9 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, apps)
 	case "/api/update/check":
 		c.post(w, r, func() (any, error) {
-			res, err := checkUpdate(r.Context(), nil, update.URL, version.Version)
+			ctx, op := logging.StartOp(r.Context(), "update", "update.check", "checking for updates")
+			res, err := checkUpdate(ctx, nil, update.URL, version.Version)
+			op.End(err)
 			if err != nil {
 				return nil, err
 			}
@@ -540,9 +618,16 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			link := c.updateURL
 			c.mu.Unlock()
 			if link == "" {
-				return nil, errors.New("сначала проверьте обновления")
+				err := errors.New("сначала проверьте обновления")
+				logging.Error(r.Context(), "update", logging.EventUpdateOpen, "update page not opened", err)
+				return nil, err
 			}
-			return nil, openInBrowser(link)
+			if err := openInBrowser(link); err != nil {
+				logging.Error(r.Context(), "update", logging.EventUpdateOpen, "update page not opened", err)
+				return nil, err
+			}
+			logging.Info(r.Context(), "update", logging.EventUpdateOpen, "update page opened")
+			return nil, nil
 		})
 	case "/api/subscription":
 		c.post(w, r, func() (any, error) {
@@ -553,7 +638,10 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
-			return savedAnswer(c.addSub(body.Name, body.URL))
+			_, op := logging.StartOp(r.Context(), "subs", "subs.fetch", "adding subscription")
+			err := c.addSub(body.Name, body.URL)
+			op.End(err)
+			return savedAnswer(err)
 		})
 	case "/api/subscription/refresh":
 		c.post(w, r, func() (any, error) {
@@ -563,7 +651,10 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
-			return nil, c.refreshSub(body.Name)
+			_, op := logging.StartOp(r.Context(), "subs", "subs.fetch", "refreshing subscription")
+			err := c.refreshSub(body.Name)
+			op.End(err)
+			return nil, err
 		})
 	case "/api/reveal":
 		c.post(w, r, func() (any, error) {
@@ -593,6 +684,20 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 				c.logs.Clear()
 			}
 			return nil, nil
+		})
+	case "/api/log/ui":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		c.logUI(w, r)
+	case "/api/log/level":
+		c.post(w, r, func() (any, error) {
+			return c.changeLogLevel(r)
+		})
+	case "/api/logs/export":
+		c.post(w, r, func() (any, error) {
+			return c.exportLogs(r)
 		})
 	case "/api/window":
 		c.post(w, r, func() (any, error) {
@@ -626,6 +731,217 @@ func (c *controller) post(w http.ResponseWriter, r *http.Request, fn func() (any
 		body = map[string]bool{"ok": true}
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// uiLogEvent is one structured event sent by the page's logbridge.js.
+type uiLogEvent struct {
+	Event    string         `json:"event"`
+	Level    string         `json:"level"`
+	Msg      string         `json:"msg"`
+	OpID     string         `json:"op_id"`
+	ParentID string         `json:"parent_id"`
+	Target   string         `json:"target"`
+	Old      any            `json:"old"`
+	New      any            `json:"new"`
+	Meta     map[string]any `json:"meta"`
+}
+
+// logUI accepts a batch of UI events on /api/log/ui. It is deliberately
+// forgiving: a malformed or oversized batch must never break the window, so
+// every answer is 200 {"ok":true} once the request itself is authorized.
+func (c *controller) logUI(w http.ResponseWriter, r *http.Request) {
+	const maxBody = 256 << 10
+	const maxEvents = 100
+	defer r.Body.Close()
+	var batch struct {
+		Events []uiLogEvent `json:"events"`
+	}
+	// A strict decoder would reject the whole batch on one unknown field;
+	// the page is allowed to evolve ahead of this build.
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&batch); err != nil {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if n := len(batch.Events); n > maxEvents {
+		batch.Events = batch.Events[:maxEvents]
+	}
+	for _, ev := range batch.Events {
+		emitUIEvent(r.Context(), ev)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// emitUIEvent sanitizes one page event and writes it through logging. The
+// log package redacts secret-looking keys and text on its own; the event name
+// and level are still validated here so a page bug cannot scatter arbitrary
+// codes through the log.
+func emitUIEvent(ctx context.Context, ev uiLogEvent) {
+	event := strings.TrimSpace(ev.Event)
+	if event == "" || !strings.HasPrefix(event, "ui.") {
+		event = logging.EventUIButtonClick
+	}
+	if len(event) > 64 {
+		event = event[:64]
+	}
+	msg := strings.TrimSpace(ev.Msg)
+	if msg == "" {
+		msg = event
+	}
+	if len(msg) > 4000 {
+		msg = msg[:4000]
+	}
+	level := logging.EventLevel(event)
+	if strings.TrimSpace(ev.Level) != "" {
+		if lvl, ok := logging.ParseLevel(ev.Level); ok {
+			level = lvl
+		}
+	}
+	evCtx := ctx
+	if id := sanitizeOpID(ev.OpID); id != "" {
+		evCtx = logging.WithOpID(evCtx, id)
+	}
+	if id := sanitizeOpID(ev.ParentID); id != "" {
+		evCtx = logging.WithParentID(evCtx, id)
+	}
+	attrs := make([]any, 0, 2*len(ev.Meta)+6)
+	if target := strings.TrimSpace(ev.Target); target != "" {
+		attrs = append(attrs, "target", target)
+	}
+	if ev.Old != nil {
+		attrs = append(attrs, "old", ev.Old)
+	}
+	if ev.New != nil {
+		attrs = append(attrs, "new", ev.New)
+	}
+	// Stable order keeps a record's attributes deterministic in tests and
+	// in a diff of two log lines.
+	keys := make([]string, 0, len(ev.Meta))
+	for k := range ev.Meta {
+		if k == "" || k == "event" || k == "component" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		attrs = append(attrs, k, ev.Meta[k])
+	}
+	logging.Event(evCtx, level, "ui", event, msg, attrs...)
+}
+
+// changeLogLevel applies a new global level and/or component overrides to
+// the running logger, persists them in config.json and lets the running
+// engine pick up the debug flag. No restart is needed.
+func (c *controller) changeLogLevel(r *http.Request) (any, error) {
+	var body struct {
+		Level      string            `json:"level"`
+		Components map[string]string `json:"components"`
+	}
+	if err := readJSONLoose(r, &body); err != nil {
+		return nil, err
+	}
+	level := strings.ToLower(strings.TrimSpace(body.Level))
+	if level != "" {
+		if _, ok := logging.ParseLevel(level); !ok {
+			return nil, errors.New("недопустимый уровень журнала")
+		}
+	}
+	components := make(map[string]string, len(body.Components))
+	for name, lvl := range body.Components {
+		name = strings.TrimSpace(name)
+		lvl = strings.ToLower(strings.TrimSpace(lvl))
+		if name == "" {
+			return nil, errors.New("пустое имя компонента журнала")
+		}
+		if _, ok := logging.ParseLevel(lvl); !ok {
+			return nil, fmt.Errorf("недопустимый уровень для %s", name)
+		}
+		components[name] = lvl
+	}
+	if level == "" && body.Components == nil {
+		global, comps := logging.Levels().Snapshot()
+		return map[string]any{"level": global, "components": comps}, nil
+	}
+	c.mu.Lock()
+	next := cloneCfg(c.cfg)
+	c.mu.Unlock()
+	if level != "" {
+		next.Log.Level = level
+	}
+	if body.Components != nil {
+		next.Log.Components = components
+	}
+	ctx, op := logging.StartOp(r.Context(), "diag", "log.level", "changing log level")
+	err := c.replaceCtx(ctx, next)
+	op.End(err)
+	if err != nil {
+		return nil, err
+	}
+	// logging.LevelController emits log.level.change itself (unfiltered), so
+	// the record survives even when the new level would hide INFO.
+	global, comps := logging.Levels().Snapshot()
+	return map[string]any{"level": global, "components": comps}, nil
+}
+
+// exportLogs builds the diagnostic ZIP on /api/logs/export. It optionally
+// asks where to save it through the window's save dialog, and can reveal the
+// result in Explorer.
+func (c *controller) exportLogs(r *http.Request) (any, error) {
+	var body struct {
+		Path   string `json:"path"`
+		Prompt *bool  `json:"prompt"`
+		Reveal *bool  `json:"reveal"`
+	}
+	if err := readJSONLoose(r, &body); err != nil {
+		return nil, err
+	}
+	if ExportLogsFunc == nil {
+		return nil, errors.New("экспорт логов недоступен")
+	}
+	ctx, op := logging.StartOp(r.Context(), "diag", "diag.export", "exporting diagnostics")
+	defaultName := fmt.Sprintf("ashgate-diag-%s.zip", time.Now().Format("20060102-150405"))
+	dest := strings.TrimSpace(body.Path)
+	prompt := body.Prompt == nil || *body.Prompt
+	usedDialog := false
+	if dest == "" && prompt && c.hooks.saveZip != nil {
+		picked, err := c.hooks.saveZip(defaultName)
+		if err != nil {
+			op.End(err)
+			return nil, err
+		}
+		if picked == "" {
+			op.End(nil)
+			return map[string]any{"cancelled": true}, nil
+		}
+		dest = picked
+		usedDialog = true
+	}
+	if dest == "" {
+		dest = filepath.Join(filepath.Dir(logging.LogDir()), "exports", defaultName)
+	} else if st, err := os.Stat(dest); err == nil && st.IsDir() {
+		dest = filepath.Join(dest, defaultName)
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		op.End(err)
+		return nil, err
+	}
+	out, err := ExportLogsFunc(ctx, c.path, dest)
+	op.End(err)
+	if err != nil {
+		return nil, err
+	}
+	if out == "" {
+		out = dest
+	}
+	reveal := !usedDialog
+	if body.Reveal != nil {
+		reveal = *body.Reveal
+	}
+	if reveal && runtime.GOOS == "windows" {
+		// Best effort: the archive exists already, Explorer is a convenience.
+		_ = startReaped(exec.Command(explorerExe(), "/select,"+out))
+	}
+	return map[string]any{"ok": true, "path": out}, nil
 }
 
 type stateView struct {
@@ -669,6 +985,11 @@ type stateView struct {
 	Generation uint64      `json:"generation"`
 	// Goroutines is for the end-to-end leak checks; the window ignores it.
 	Goroutines int `json:"goroutines"`
+	// LogLevel, LogComponents and LogDir are the live structured-logging
+	// settings and destination; they are additive fields.
+	LogLevel      string            `json:"logLevel"`
+	LogComponents map[string]string `json:"logComponents,omitempty"`
+	LogDir        string            `json:"logDir"`
 }
 
 type eventView struct {
@@ -753,38 +1074,42 @@ func (c *controller) snapshotSince(since uint64) stateView {
 	if !same {
 		events = eventViews(c.logs)
 	}
+	logLevel, logComponents := logging.Levels().Snapshot()
 	return stateView{
-		Version:     version.Version,
-		Build:       version.Build(),
-		Path:        c.path,
-		Running:     running,
-		Active:      active,
-		TCP:         tcp,
-		UDP:         udp,
-		BytesUp:     up,
-		BytesDown:   down,
-		Admin:       c.hooks.admin,
-		Driver:      running,
-		Error:       errText,
-		Notice:      notice,
-		Theme:       theme,
-		Autostart:   c.auto,
-		Config:      cfg,
-		Checks:      checks,
-		Bridges:     bridges,
-		KillSwitch:  c.ksSnapshot(killWanted(cfg)),
-		RuleStats:   c.ruleStatsLocked(now, stats),
-		Subs:        c.subViewsLocked(),
-		Alive:       c.alive,
-		RuleMasks:   ruleMasks(cfg),
-		RuleMembers: members,
-		RuleHints:   hints,
-		DirectCount: directCount,
-		Hidden:      hidden,
-		Events:      events,
-		EventsSame:  same,
-		Generation:  g,
-		Goroutines:  runtime.NumGoroutine(),
+		Version:       version.Version,
+		Build:         version.Build(),
+		Path:          c.path,
+		Running:       running,
+		Active:        active,
+		TCP:           tcp,
+		UDP:           udp,
+		BytesUp:       up,
+		BytesDown:     down,
+		Admin:         c.hooks.admin,
+		Driver:        running,
+		Error:         errText,
+		Notice:        notice,
+		Theme:         theme,
+		Autostart:     c.auto,
+		Config:        cfg,
+		Checks:        checks,
+		Bridges:       bridges,
+		KillSwitch:    c.ksSnapshot(killWanted(cfg)),
+		RuleStats:     c.ruleStatsLocked(now, stats),
+		Subs:          c.subViewsLocked(),
+		Alive:         c.alive,
+		RuleMasks:     ruleMasks(cfg),
+		RuleMembers:   members,
+		RuleHints:     hints,
+		DirectCount:   directCount,
+		Hidden:        hidden,
+		Events:        events,
+		EventsSame:    same,
+		Generation:    g,
+		Goroutines:    runtime.NumGoroutine(),
+		LogLevel:      logLevel,
+		LogComponents: logComponents,
+		LogDir:        logging.LogDir(),
 	}
 }
 
@@ -819,7 +1144,10 @@ func (c *controller) askAuto() {
 	}
 	c.mu.Unlock()
 	if run {
-		go c.readAuto()
+		go func() {
+			defer logging.Recover(c.baseCtx(), "gui.read-auto")
+			c.readAuto()
+		}()
 	}
 }
 
@@ -922,6 +1250,7 @@ func (c *controller) start() error {
 	c.sessWg.Add(1)
 	go func() {
 		defer c.sessWg.Done()
+		defer logging.Recover(c.baseCtx(), "gui.session-watch")
 		select {
 		case <-sess.Failed():
 			c.blockNow() // see killswitch.go
@@ -994,14 +1323,24 @@ func (c *controller) stopLocked() error {
 }
 
 func (c *controller) replace(next *config.Config) error {
+	return c.replaceCtx(context.Background(), next)
+}
+
+// replaceCtx is replace with the operation context of the call that caused
+// it, so the config.diff record carries the same op_id as the request.
+func (c *controller) replaceCtx(ctx context.Context, next *config.Config) error {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
-	return c.replaceLocked(next)
+	return c.replaceLockedCtx(ctx, next)
 }
 
 // replaceLocked is replace for a caller that holds saveMu: it can copy the
 // current config, change it and save it with no other save in between.
 func (c *controller) replaceLocked(next *config.Config) error {
+	return c.replaceLockedCtx(context.Background(), next)
+}
+
+func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) error {
 	c.mu.Lock()
 	old := c.cfg
 	c.mu.Unlock()
@@ -1023,6 +1362,12 @@ func (c *controller) replaceLocked(next *config.Config) error {
 	}
 	if err := config.Save(c.path, cp); err != nil {
 		return err
+	}
+	// The config was saved: apply the logging settings at once and record a
+	// redacted summary of what changed, so a support ZIP explains the state.
+	applyLogLevels(cp)
+	if changes := configDiffChanges(old, cp); len(changes) > 0 {
+		logging.Event(ctx, slog.LevelInfo, "config", logging.EventConfigDiff, "configuration changed", "changes", changes)
 	}
 	c.mu.Lock()
 	c.cfg = cp
@@ -1079,6 +1424,287 @@ func savedAnswer(err error) (any, error) {
 		return map[string]any{"ok": true, "warning": warn.msg}, nil
 	}
 	return nil, err
+}
+
+// applyLogLevels pushes a saved config's logging settings into the running
+// level controller. The controller is read on every record, so this takes
+// effect without a restart; the engine picks up its own verbose flag when the
+// config is applied to the session.
+func applyLogLevels(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	lc := logging.Levels()
+	if lvl, ok := logging.ParseLevel(cfg.Log.Level); ok {
+		lc.SetLevel(lvl)
+	}
+	lc.SetComponents(cfg.Log.Components)
+}
+
+// configDiffMax bounds the change list; a pathological config must not turn
+// one save into a giant log record.
+const configDiffMax = 40
+
+// configDiffChanges describes the difference between two configs for the
+// config.diff record. It never emits proxy passwords, usernames, links, VLESS
+// UUIDs/REALITY keys or subscription secrets: credentials are reported as a
+// change, addresses only through logging.MaskServerAddr.
+func configDiffChanges(old, next *config.Config) []string {
+	if old == nil || next == nil {
+		return nil
+	}
+	out := make([]string, 0, 16)
+	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+
+	if old.UDPUnsupported != next.UDPUnsupported {
+		add("udpUnsupported: %s → %s", old.UDPUnsupported, next.UDPUnsupported)
+	}
+	if old.BypassPrivate != next.BypassPrivate {
+		add("bypassPrivate: %t → %t", old.BypassPrivate, next.BypassPrivate)
+	}
+	if old.KillSwitch != next.KillSwitch {
+		add("killSwitch: %t → %t", old.KillSwitch, next.KillSwitch)
+	}
+	if old.DNS.Mode != next.DNS.Mode {
+		add("dns.mode: %s → %s", old.DNS.Mode, next.DNS.Mode)
+	}
+	if !sameStrings(old.DNS.Servers, next.DNS.Servers) {
+		add("dns.servers: %s → %s", strings.Join(old.DNS.Servers, ", "), strings.Join(next.DNS.Servers, ", "))
+	}
+	if old.DNS.SystemResolver != next.DNS.SystemResolver {
+		add("dns.systemResolver: %s → %s", old.DNS.SystemResolver, next.DNS.SystemResolver)
+	}
+	if old.DNS.SystemResolverProxy != next.DNS.SystemResolverProxy {
+		add("dns.systemResolverProxy: %s → %s", old.DNS.SystemResolverProxy, next.DNS.SystemResolverProxy)
+	}
+	if !strings.EqualFold(old.Log.Level, next.Log.Level) {
+		add("log.level: %s → %s", old.Log.Level, next.Log.Level)
+	}
+	if !sameStringMap(old.Log.Components, next.Log.Components) {
+		for _, name := range unionKeys(old.Log.Components, next.Log.Components) {
+			prev, had := old.Log.Components[name]
+			cur, has := next.Log.Components[name]
+			switch {
+			case !had:
+				add("log.components[%s]: добавлен (%s)", name, cur)
+			case !has:
+				add("log.components[%s]: убран", name)
+			case !strings.EqualFold(prev, cur):
+				add("log.components[%s]: %s → %s", name, prev, cur)
+			}
+		}
+	}
+	if old.UI.Theme != next.UI.Theme {
+		add("ui.theme: %s → %s", old.UI.Theme, next.UI.Theme)
+	}
+	if !sameStrings(old.DirectDomains, next.DirectDomains) {
+		add("directDomains: %d → %d", len(old.DirectDomains), len(next.DirectDomains))
+	}
+	diffProxies(old.Proxies, next.Proxies, add)
+	diffRules(old.Rules, next.Rules, add)
+	diffGroups(old.Groups, next.Groups, add)
+
+	if len(out) > configDiffMax {
+		more := len(out) - configDiffMax
+		out = append(out[:configDiffMax], fmt.Sprintf("… и ещё %d изменений", more))
+	}
+	return out
+}
+
+func diffProxies(old, next []config.Proxy, add func(string, ...any)) {
+	oldByName := make(map[string]config.Proxy, len(old))
+	for _, p := range old {
+		oldByName[p.Name] = p
+	}
+	nextByName := make(map[string]config.Proxy, len(next))
+	for _, p := range next {
+		nextByName[p.Name] = p
+	}
+	for _, name := range unionKeys(oldByName, nextByName) {
+		prev, had := oldByName[name]
+		cur, has := nextByName[name]
+		switch {
+		case !had:
+			add("прокси %q добавлен", name)
+			continue
+		case !has:
+			add("прокси %q удалён", name)
+			continue
+		}
+		if prev.Type != cur.Type {
+			add("прокси %q: тип %s → %s", name, prev.Type, cur.Type)
+		}
+		if prev.Address != cur.Address {
+			add("прокси %q: адрес %s → %s", name, logging.MaskServerAddr(prev.Address), logging.MaskServerAddr(cur.Address))
+		}
+		if prev.Username != cur.Username || prev.Password != cur.Password ||
+			prev.LocalUser != cur.LocalUser || prev.LocalPass != cur.LocalPass {
+			add("прокси %q: учётные данные изменены", name)
+		}
+		if prev.Link != cur.Link || vlessSecretsDiffer(prev.VLESS, cur.VLESS) {
+			add("прокси %q: ключи VLESS изменены", name)
+		}
+		if subscriptionDiffers(prev, cur) {
+			add("прокси %q: подписка изменена", name)
+		}
+		if prev.SOCKSPort != cur.SOCKSPort {
+			add("прокси %q: локальный порт %d → %d", name, prev.SOCKSPort, cur.SOCKSPort)
+		}
+	}
+}
+
+// vlessSecretsDiffer reports a change in the VLESS credential fields. The
+// values themselves are never formatted into a diff line.
+func vlessSecretsDiffer(a, b *vless.Params) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	return a.UUID != b.UUID || a.PublicKey != b.PublicKey || a.ShortID != b.ShortID ||
+		a.SpiderX != b.SpiderX || a.PinnedSHA256 != b.PinnedSHA256
+}
+
+func subscriptionDiffers(a, b config.Proxy) bool {
+	if a.Sub == nil || b.Sub == nil {
+		return a.Sub != b.Sub
+	}
+	return a.Sub.Sealed != b.Sub.Sealed || a.Sub.Host != b.Sub.Host
+}
+
+func diffRules(old, next []config.Rule, add func(string, ...any)) {
+	oldByKey := make(map[string]config.Rule, len(old))
+	for _, r := range old {
+		oldByKey[strings.ToLower(r.Process)] = r
+	}
+	nextByKey := make(map[string]config.Rule, len(next))
+	for _, r := range next {
+		nextByKey[strings.ToLower(r.Process)] = r
+	}
+	for _, key := range unionKeys(oldByKey, nextByKey) {
+		prev, had := oldByKey[key]
+		cur, has := nextByKey[key]
+		switch {
+		case !had:
+			add("правило %q добавлено (%s)", cur.Process, ruleRoute(cur))
+			continue
+		case !has:
+			add("правило %q удалено", prev.Process)
+			continue
+		}
+		if prev.Action != cur.Action || prev.Proxy != cur.Proxy {
+			add("правило %q: маршрут %s → %s", prev.Process, ruleRoute(prev), ruleRoute(cur))
+		}
+		if ruleEnabled(prev) != ruleEnabled(cur) {
+			add("правило %q: %s", prev.Process, map[bool]string{true: "включено", false: "выключено"}[ruleEnabled(cur)])
+		}
+		if prev.Group != cur.Group {
+			add("правило %q: группа %q → %q", prev.Process, prev.Group, cur.Group)
+		}
+		if ruleBool(prev.Children) != ruleBool(cur.Children) {
+			add("правило %q: дочерние процессы %t → %t", prev.Process, ruleBool(prev.Children), ruleBool(cur.Children))
+		}
+		if ruleBool(prev.KillSwitch) != ruleBool(cur.KillSwitch) {
+			add("правило %q: kill switch %t → %t", prev.Process, ruleBool(prev.KillSwitch), ruleBool(cur.KillSwitch))
+		}
+		if prev.TCPOnly != cur.TCPOnly {
+			add("правило %q: только TCP %t → %t", prev.Process, prev.TCPOnly, cur.TCPOnly)
+		}
+		if len(prev.Companions) != len(cur.Companions) {
+			add("правило %q: связанных процессов %d → %d", prev.Process, len(prev.Companions), len(cur.Companions))
+		}
+		if len(prev.ExcludeCompanions) != len(cur.ExcludeCompanions) {
+			add("правило %q: исключений %d → %d", prev.Process, len(prev.ExcludeCompanions), len(cur.ExcludeCompanions))
+		}
+	}
+}
+
+func ruleRoute(r config.Rule) string {
+	if r.Action == "proxy" {
+		return "proxy:" + r.Proxy
+	}
+	return r.Action
+}
+
+func ruleEnabled(r config.Rule) bool { return r.Enabled == nil || *r.Enabled }
+
+func ruleBool(v *bool) bool { return v != nil && *v }
+
+func diffGroups(old, next []config.Group, add func(string, ...any)) {
+	oldByName := make(map[string]config.Group, len(old))
+	for _, g := range old {
+		oldByName[g.Name] = g
+	}
+	nextByName := make(map[string]config.Group, len(next))
+	for _, g := range next {
+		nextByName[g.Name] = g
+	}
+	for _, name := range unionKeys(oldByName, nextByName) {
+		prev, had := oldByName[name]
+		cur, has := nextByName[name]
+		switch {
+		case !had:
+			add("группа %q добавлена", name)
+			continue
+		case !has:
+			add("группа %q удалена", name)
+			continue
+		}
+		if prev.IsEnabled() != cur.IsEnabled() {
+			add("группа %q: %s", name, map[bool]string{true: "включена", false: "выключена"}[cur.IsEnabled()])
+		}
+		if prev.Action != cur.Action || prev.Proxy != cur.Proxy {
+			add("группа %q: маршрут %s → %s", name, groupRoute(prev), groupRoute(cur))
+		}
+	}
+}
+
+func groupRoute(g config.Group) string {
+	if g.Action == "proxy" {
+		return "proxy:" + g.Proxy
+	}
+	return g.Action
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// unionKeys returns the sorted union of the keys of two maps.
+func unionKeys[V any](a, b map[string]V) []string {
+	keys := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	for k := range b {
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
 }
 
 func (c *controller) syncBridges(cfg *config.Config) error {
@@ -1284,7 +1910,10 @@ func startReaped(cmd *exec.Cmd) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	go func() {
+		defer logging.Recover(context.Background(), "gui.process-wait")
+		_ = cmd.Wait()
+	}()
 	return nil
 }
 
@@ -1344,6 +1973,17 @@ func readJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		return errors.New("не удалось прочитать запрос")
+	}
+	return nil
+}
+
+// readJSONLoose reads an optional JSON body: an empty body leaves dst at its
+// zero value and unknown fields are ignored, so an older or newer page can
+// still call the endpoint.
+func readJSONLoose(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(dst); err != nil && !errors.Is(err, io.EOF) {
 		return errors.New("не удалось прочитать запрос")
 	}
 	return nil

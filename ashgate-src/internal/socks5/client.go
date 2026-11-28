@@ -12,6 +12,7 @@ import (
 
 	"ashgate/internal/bootstrap"
 	"ashgate/internal/config"
+	"ashgate/internal/logging"
 )
 
 const (
@@ -123,6 +124,7 @@ func Associate(ctx context.Context, p config.Proxy) (*Assoc, error) {
 	}
 	a := &Assoc{tcp: conn, udp: pc, relay: bnd}
 	go func() {
+		defer logging.Recover(context.Background(), "socks5.udp-assoc")
 		_, _ = io.Copy(io.Discard, conn)
 		pc.Close()
 	}()

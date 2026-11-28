@@ -23,6 +23,8 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
+	"ashgate/internal/netmon"
 	"ashgate/internal/service"
 	"github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
@@ -30,6 +32,71 @@ import (
 )
 
 const webviewMissing = "Не найден системный WebView2 Runtime. Установите Microsoft Edge WebView2 (для всех пользователей):\nhttps://developer.microsoft.com/microsoft-edge/webview2/"
+
+// Power lifecycle messages Windows posts to the window procedure.
+const (
+	wmPowerBroadcast      = 0x0218
+	pbtApmSuspend         = 0x0004
+	pbtApmResumeAutomatic = 0x0012
+	pbtApmResumeSuspend   = 0x0007
+)
+
+// applyConfiguredLogLevels seeds the level controller from config.json.
+// Explicit ASHGATE_LOG_LEVEL / ASHGATE_LOG_COMPONENTS win, as the logging
+// package documents, so a developer or a support run can override the file.
+func applyConfiguredLogLevels(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	lc := logging.Levels()
+	if os.Getenv("ASHGATE_LOG_LEVEL") == "" {
+		if lvl, ok := logging.ParseLevel(cfg.Log.Level); ok {
+			lc.SetLevel(lvl)
+		}
+	}
+	if os.Getenv("ASHGATE_LOG_COMPONENTS") == "" {
+		lc.SetComponents(cfg.Log.Components)
+	}
+}
+
+// metricsAdapter exposes the controller counters to the perf sampler.
+type metricsAdapter struct{ ctrl *controller }
+
+func (m metricsAdapter) counts() (tcp, udp int) {
+	if m.ctrl == nil {
+		return 0, 0
+	}
+	m.ctrl.mu.Lock()
+	sess := m.ctrl.sess
+	m.ctrl.mu.Unlock()
+	if sess == nil {
+		return 0, 0
+	}
+	return sess.FlowCounts()
+}
+
+func (m metricsAdapter) ActiveTCP() int64 { tcp, _ := m.counts(); return int64(tcp) }
+func (m metricsAdapter) ActiveUDP() int64 { _, udp := m.counts(); return int64(udp) }
+
+func (m metricsAdapter) UDPQueueDrops() int64 {
+	if m.ctrl == nil {
+		return 0
+	}
+	m.ctrl.mu.Lock()
+	sess := m.ctrl.sess
+	m.ctrl.mu.Unlock()
+	if sess == nil {
+		return 0
+	}
+	return sess.UDPQueueDrops()
+}
+
+func (m metricsAdapter) LogQueueLen() int64 {
+	st := logging.Stats()
+	return int64(st.QueueLen + st.PriorityQueueLen)
+}
+
+func (m metricsAdapter) LogDropped() int64 { return logging.Stats().Dropped }
 
 // host is the single GUI process: local page, WebView2 window, tray.
 type host struct {
@@ -71,6 +138,7 @@ func Run(configPath string, startCapture bool) error {
 	defer runtime.UnlockOSThread()
 	release, already := claimInstance()
 	if already {
+		logging.Info(context.Background(), "app", logging.EventAppSingleInstance, "second instance handed off to running window")
 		return nil
 	}
 	defer release()
@@ -100,12 +168,25 @@ func Run(configPath string, startCapture bool) error {
 		admin:        isAdmin(),
 		window:       h.window,
 		browse:       h.browse,
+		saveZip:      h.saveZip,
 		autostart:    autostart.Enabled,
 		setAutostart: h.setAutostart,
 		firewall:     killswitch.New(killswitch.StatePath(configPath)),
 		guard:        killswitch.StartGuard,
 		visible:      h.onScreen,
 	})
+	// From here on, the window token must never appear in a log record or a
+	// diagnostic ZIP, even if a handler formats a request by mistake.
+	logging.RegisterRuntimeSecret(h.ctrl.token)
+	applyConfiguredLogLevels(cfg)
+	if lg := logging.Default(); lg != nil {
+		perf := logging.NewPerfSampler(lg, 60*time.Second, metricsAdapter{ctrl: h.ctrl})
+		perf.Start()
+		defer perf.Stop()
+	}
+	if nm, nmErr := netmon.Start(h.ctrl.baseCtx()); nmErr == nil && nm != nil {
+		defer nm.Stop()
+	}
 	// Registered before anything below can fail, so an early return still
 	// stops capture and the VLESS bridges and closes the log.
 	defer func() {
@@ -131,7 +212,10 @@ func Run(configPath string, startCapture bool) error {
 		ReadHeaderTimeout: 5 * time.Second,
 		WriteTimeout:      60 * time.Second,
 	}
-	go func() { _ = srv.Serve(ln) }()
+	go func() {
+		defer logging.Recover(context.Background(), "gui.http-server")
+		_ = srv.Serve(ln)
+	}()
 	defer func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
@@ -229,7 +313,10 @@ func Run(configPath string, startCapture bool) error {
 	}
 	pSetTimer.Call(hwnd, 1, 1000, 0)
 	if startCapture {
-		go func() { _ = h.ctrl.start() }()
+		go func() {
+			defer logging.Recover(context.Background(), "gui.autostart-capture")
+			_ = h.ctrl.start()
+		}()
 	}
 	w.Navigate("http://" + ln.Addr().String() + "/")
 	cmd := uintptr(swShow)
@@ -237,6 +324,7 @@ func Run(configPath string, startCapture bool) error {
 		cmd = swRestore
 	}
 	pShowWindow.Call(hwnd, cmd)
+	logging.Info(context.Background(), "ui", logging.EventUIWindowOpen, "window opened")
 	w.Run()
 	trayRemove()
 	if h.iconBig != 0 {
@@ -291,6 +379,33 @@ func (h *host) browse() (string, error) {
 	ch := make(chan result, 1)
 	h.w.Dispatch(func() {
 		p, err := openExe(h.hwnd.Load())
+		ch <- result{p, err}
+	})
+	var done <-chan struct{}
+	if h.ctrl != nil {
+		done = h.ctrl.done
+	}
+	select {
+	case res := <-ch:
+		return res.path, res.err
+	case <-done:
+		return "", errors.New("окно закрывается")
+	}
+}
+
+// saveZip asks where to save the diagnostic ZIP. It runs the dialog on the
+// UI thread, like browse, because the native dialog belongs to that thread.
+func (h *host) saveZip(defaultName string) (string, error) {
+	if h.w == nil {
+		return "", errors.New("экспорт доступен в окне Windows")
+	}
+	type result struct {
+		path string
+		err  error
+	}
+	ch := make(chan result, 1)
+	h.w.Dispatch(func() {
+		p, err := saveZip(h.hwnd.Load(), defaultName)
 		ch <- result{p, err}
 	})
 	var done <-chan struct{}
@@ -406,6 +521,7 @@ func hostProc(hwnd, msg, wp, lp uintptr) uintptr {
 			h.noteNormal()
 			h.saveWindow()
 			pShowWindow.Call(hwnd, swHide)
+			logging.Info(context.Background(), "ui", logging.EventUIWindowHide, "window hidden to tray")
 			// Hidden now: a quick re-show must wake the page again.
 			h.shown = false
 			return 0
@@ -476,6 +592,14 @@ func hostProc(hwnd, msg, wp, lp uintptr) uintptr {
 		}
 		h.wakePage()
 		return 0
+	case wmPowerBroadcast:
+		switch wp {
+		case pbtApmSuspend:
+			logging.Info(context.Background(), "diag", logging.EventSysPowerSuspend, "system suspending")
+		case pbtApmResumeAutomatic, pbtApmResumeSuspend:
+			logging.Info(context.Background(), "diag", logging.EventSysPowerResume, "system resumed", "event_code", wp)
+		}
+		// Fall through to DefWindowProc for the default handling.
 	}
 	r, _, _ := pCallWindowProc.Call(h.orig, hwnd, msg, wp, lp)
 	return r
@@ -510,6 +634,7 @@ func showMain() {
 		pShowWindow.Call(hwnd, swShow)
 	}
 	pSetForeground.Call(hwnd)
+	logging.Info(context.Background(), "ui", logging.EventUIWindowShow, "window shown")
 	h.wakePage()
 }
 
@@ -542,6 +667,7 @@ func hostQuit() {
 	h.noteNormal()
 	h.saveWindow()
 	h.quitting = true
+	logging.Info(context.Background(), "ui", logging.EventUIWindowClose, "window closing")
 	// Stopping capture can take up to 8 seconds. Do it off the UI thread so
 	// the window does not freeze; it exits only after capture stopped and
 	// the kill switch blocked proxied apps.
@@ -560,6 +686,7 @@ func hostQuit() {
 		return
 	}
 	go func() {
+		defer logging.Recover(context.Background(), "gui.quit")
 		if h.ctrl != nil {
 			h.ctrl.shutdown()
 		}

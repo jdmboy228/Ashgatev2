@@ -1,9 +1,26 @@
 const DEMO = new URLSearchParams(location.search).get("demo") === "1";
 // The window host injects this before the page loads; every API call must carry it.
 const TOKEN = window.__ashgateToken || "";
+// uiLog/uiBeginOp wrap logbridge.js so a missing bridge (an older cached page)
+// never breaks an interaction.
+function uiLog(event, msg, extra, opId) {
+  try { if (window.ashgateLog) window.ashgateLog.emit(event, msg, extra, opId); } catch (e) { /* ignore */ }
+}
+function uiBeginOp() {
+  try { return window.ashgateLog ? window.ashgateLog.beginOp() : ""; } catch (e) { return ""; }
+}
+function uiCurrentOp() {
+  try { return window.ashgateLog ? window.ashgateLog.currentOpId() : ""; } catch (e) { return ""; }
+}
 function apiFetch(path, opts) {
   opts = opts || {};
   opts.headers = Object.assign({ "X-Ashgate-Token": TOKEN }, opts.headers || {});
+  const method = String(opts.method || "GET").toUpperCase();
+  // A user action's op_id rides every request it causes; a mutating call
+  // outside a tracked action still gets one so the Go side is correlatable.
+  let op = uiCurrentOp();
+  if (!op && method !== "GET" && method !== "HEAD") op = uiBeginOp();
+  if (op) opts.headers["X-Ashgate-Op-ID"] = op;
   return fetch(path, opts);
 }
 // setHTML replaces el's markup only when it changed. Rebuilding unchanged
@@ -58,6 +75,15 @@ let probeAllBusy = false;
 // powerBusy is set while a Start or Stop request runs.
 let powerBusy = false;
 let settingsTimer = null;
+// uiModalKind is the dialog kind last reported to the log, so open and close
+// are logged once each no matter how often the dialog redraws.
+let uiModalKind = "";
+// uiDebounceTimers holds one timer per debounced UI log source.
+const uiDebounceTimers = {};
+function uiDebounced(key, fn, ms) {
+  clearTimeout(uiDebounceTimers[key]);
+  uiDebounceTimers[key] = setTimeout(fn, ms);
+}
 
 function icon(name, size) {
   size = size || 16;
@@ -251,7 +277,7 @@ function logHTML() {
   const dc = (state && state.directCount) || 0;
   const cn = logUnmatched ? " on" : "";
   return `<div class="head"><div><h1>Подключения</h1><p class="sub">Живой журнал перехваченных соединений. Также пишется в ashgate.log.</p></div>
-  <div class="head-actions"><button class="btn secondary" id="pause-btn" data-act="pause" type="button">${icon("pause")}Пауза</button><button class="btn ghost secondary" data-act="clear" type="button">${icon("trash")}${logUnmatched ? "Очистить ленту" : "Очистить экран"}</button>${headMore()}</div></div>
+  <div class="head-actions"><button class="btn secondary" data-act="export-logs" type="button">${icon("doc")}Экспорт логов</button><button class="btn secondary" id="pause-btn" data-act="pause" type="button">${icon("pause")}Пауза</button><button class="btn ghost secondary" data-act="clear" type="button">${icon("trash")}${logUnmatched ? "Очистить ленту" : "Очистить экран"}</button>${headMore()}</div></div>
   <div class="tools"><label class="field search" style="width:268px">${icon("search")}<input id="log-filter" placeholder="Процесс, адрес или прокси" value="${esc(logFilter)}"></label>
   <div class="seg" id="log-seg">${["Все", "TCP", "UDP"].map((n, i) => `<button type="button" data-act="proto" data-value="${["all", "TCP", "UDP"][i]}" class="${logProto === ["all", "TCP", "UDP"][i] ? "on" : ""}">${n}</button>`).join("")}</div>
   <span class="onlyerr">Только ошибки <button class="toggle${onlyOn}" type="button" data-act="errors-only" aria-pressed="${errorsOnly ? "true" : "false"}" aria-label="Только ошибки"><i></i></button></span>
@@ -288,6 +314,8 @@ function settingsHTML() {
   ${group("Запуск и журнал", [
     row("rocket", "Запускать с Windows", "При входе в систему открывается окно и включается перехват", toggle("auto", !!state.autostart, "Запускать с Windows")),
     row("doc", "Подробный журнал", "Уровень debug вместо info в ashgate.log", toggle("verbose", c.log && c.log.level === "debug", "Подробный журнал")),
+    row("sliders", "Уровень диагностики", "Применяется сразу, без перезапуска. DEBUG пишет больше всего", logLevelSelect()),
+    row("folder", "Экспорт логов", "Соберёт журналы и настройки в ZIP-файл для поддержки", `<button class="btn sm" type="button" data-act="export-logs">Экспорт логов</button>`),
   ])}
   ${group("О программе", [aboutRow(), updateRow()])}`;
 }
@@ -336,6 +364,22 @@ async function checkUpdate() {
   paintUpdate();
 }
 
+// exportLogs asks the server for a diagnostic ZIP. The server offers a save
+// dialog when it has one; otherwise it writes under the log folder.
+async function exportLogs() {
+  uiBeginOp();
+  uiLog("ui.button.click", "export logs", { level: "debug", target: "export-logs" });
+  if (DEMO) { showToast("Демонстрация: экспорт выключен"); return; }
+  showToast("Собираю архив журналов…");
+  try {
+    const res = await post("/api/logs/export", { prompt: true });
+    if (res && res.cancelled) { showToast("Экспорт отменён"); return; }
+    showToast(res && res.path ? "Сохранено: " + res.path : "Архив сохранён");
+  } catch (err) {
+    showToast(err.message || "Не удалось сохранить архив");
+  }
+}
+
 function buildText(b) {
   let t = b.version || "";
   if (b.commit) t += " · " + b.commit;
@@ -366,6 +410,49 @@ function select(id, names, value, disabled, auto, label) {
   let opts = names.map((n) => `<option value="${esc(n)}" ${n === value ? "selected" : ""}>${esc(n)}</option>`).join("");
   if (auto) opts = `<option value="" ${value ? "" : "selected"}>${esc(auto)}</option>` + opts;
   return `<select id="${id}"${label ? ` aria-label="${esc(label)}"` : ""} ${disabled ? "disabled" : ""}>${opts || `<option value="">нет прокси</option>`}</select>`;
+}
+// currentLogLevel is the live level reported by the server, falling back to
+// the saved config before the first state answer arrives.
+function currentLogLevel() {
+  const live = state && state.logLevel;
+  const saved = cfg() && cfg().log && cfg().log.level;
+  return String(live || saved || "info").toLowerCase();
+}
+function logLevelSelect() {
+  const cur = currentLogLevel();
+  const opts = ["debug", "info", "warn", "error"].map((v) =>
+    `<option value="${v}" ${v === cur ? "selected" : ""}>${v.toUpperCase()}</option>`).join("");
+  return `<select id="log-level" data-act="log-level" aria-label="Уровень диагностики">${opts}</select>`;
+}
+// setLogLevel applies a new level at once through the API (no restart) and
+// keeps the «Подробный журнал» toggle in step with it.
+async function setLogLevel(level) {
+  const next = String(level || "").toLowerCase();
+  if (!["debug", "info", "warn", "error"].includes(next)) return;
+  const prev = currentLogLevel();
+  uiBeginOp();
+  uiLog("ui.setting.change", "log level " + prev + " → " + next, { target: "log.level", old: prev, new: next, meta: { setting: "log.level" } });
+  if (DEMO) return;
+  try {
+    const res = await post("/api/log/level", { level: next });
+    const live = String((res && res.level) || next).toLowerCase();
+    if (state) state.logLevel = live.toUpperCase();
+    if (cfg().log) cfg().log.level = live;
+    syncVerboseToggle(live);
+    showToast("Уровень журнала: " + live.toUpperCase());
+  } catch (err) {
+    showToast(err.message || "Не удалось изменить уровень журнала");
+    if (page === "settings") fillPage();
+  }
+}
+// syncVerboseToggle mirrors the log level onto the existing checkbox without
+// a full redraw (which fillSettings defers while the select has focus).
+function syncVerboseToggle(level) {
+  const t = document.querySelector('button.toggle[data-key="verbose"]');
+  if (!t) return;
+  const on = level === "debug";
+  t.classList.toggle("on", on);
+  t.setAttribute("aria-pressed", on ? "true" : "false");
 }
 
 function fillPage() {
@@ -733,6 +820,12 @@ function renderModal() {
   const root = document.getElementById("modal");
   const appEl = document.getElementById("app");
   if (appEl) appEl.inert = !!modal;
+  const kind = modal ? String(modal.kind || "") : "";
+  if (kind !== uiModalKind) {
+    if (uiModalKind) uiLog("ui.dialog.close", "dialog " + uiModalKind, { target: uiModalKind, meta: { dialog: uiModalKind } });
+    if (kind) uiLog("ui.dialog.open", "dialog " + kind, { target: kind, meta: { dialog: kind } });
+    uiModalKind = kind;
+  }
   if (!modal) { root.innerHTML = ""; root.drawnFor = null; return; }
   // Typed text is in the model already (see the input handlers), so a
   // redraw never reads the fields back and values set by code win. A redraw
@@ -1744,6 +1837,12 @@ async function commitProxy() {
   if (m.index < 0) list.push(proxyPayload(p));
   else list[m.index] = proxyPayload(p);
   if (oldName && oldName !== p.name) renameProxyRefs(oldName, p.name);
+  // Only the name and type: the draft still holds the password, link and
+  // VLESS keys, and none of them may reach a log record.
+  uiLog("ui.proxy.change", m.index < 0 ? "proxy added" : "proxy changed", {
+    target: p.name,
+    meta: { kind: p.type, added: m.index < 0 },
+  });
   sel.proxy = m.index < 0 ? list.length - 1 : m.index;
   modal = null;
   built = "";
@@ -1787,6 +1886,8 @@ async function commitSub(m) {
     if (modal === m) modal = null;
     built = "";
     await refresh();
+    // The subscription URL is never part of the event.
+    uiLog("ui.proxy.change", "subscription added", { target: p.name, meta: { kind: "sub", added: true } });
     sel.proxy = (cfg().proxies || []).findIndex((x) => x.name === p.name);
     showToast(res && res.warning ? "Подписка добавлена. " + res.warning : "Подписка добавлена");
   } catch (e) {
@@ -1860,7 +1961,9 @@ function readSettings() {
     dd.value = s.directDomains.join("\n");
   }
   s.killSwitch = on("kill");
-  s.logLevel = on("verbose") ? "debug" : "info";
+  // The select is the source of truth; the verbose toggle only writes it.
+  const lvlSel = document.getElementById("log-level");
+  s.logLevel = lvlSel ? lvlSel.value : (on("verbose") ? "debug" : "info");
   s.auto = on("auto");
   return s;
 }
@@ -1890,8 +1993,11 @@ function onClick(e) {
   if (nav) {
     // Settings edits are saved whatever page comes next.
     if (settingsPending) flushSettings();
+    const from = page;
+    const to = nav.dataset.nav;
     apClosePopover();
-    page = nav.dataset.nav; built = ""; modal = null; closeMenu(); render(); return;
+    if (from !== to) uiLog("ui.tab.switch", "tab " + from + " → " + to, { level: "debug", target: to, meta: { from: from, to: to } });
+    page = to; built = ""; modal = null; closeMenu(); render(); return;
   }
   const act = e.target.closest("[data-act]");
   if (!act) return;
@@ -1922,12 +2028,15 @@ function onClick(e) {
   if (id === "paste-vless") { pasteVLESS(); return; }
   if (id === "ks-start") { if (!state.running) startStop(); return; }
   if (id === "errors-only") {
+    const before = errorsOnly;
     errorsOnly = !errorsOnly;
+    uiLog("ui.filter.change", "errors only " + errorsOnly, { target: "errorsOnly", old: before, new: errorsOnly, meta: { filter: "errorsOnly" } });
     built = "";
     render();
     return;
   }
   if (id === "update-check") { checkUpdate(); return; }
+  if (id === "export-logs") { exportLogs(); return; }
   if (id === "update-open") {
     if (DEMO) return;
     post("/api/update/open").catch((err) => showToast(err.message));
@@ -2002,7 +2111,9 @@ function onClick(e) {
     return;
   }
   if (id === "log-unmatched") {
+    const before = logUnmatched;
     logUnmatched = !logUnmatched;
+    uiLog("ui.filter.change", "unmatched " + logUnmatched, { target: "unmatched", old: before, new: logUnmatched, meta: { filter: "unmatched" } });
     paused = false;
     frozen = null;
     directShownSeq = ++directSeq;
@@ -2034,28 +2145,46 @@ function onClick(e) {
     return;
   }
   if (id === "proto") {
+    const before = logProto;
     logProto = act.dataset.value;
+    uiLog("ui.filter.change", "proto " + logProto, { target: "proto", old: before, new: logProto, meta: { filter: "proto" } });
     document.querySelectorAll("#log-seg button").forEach((b) => b.classList.toggle("on", b === act));
     fillLog();
     return;
   }
   if (id === "toggle") {
+    const prevOn = act.classList.contains("on");
     act.classList.toggle("on");
-    act.setAttribute("aria-pressed", act.classList.contains("on") ? "true" : "false");
-    if (act.dataset.key === "dns") {
+    const nowOn = act.classList.contains("on");
+    act.setAttribute("aria-pressed", nowOn ? "true" : "false");
+    const key = act.dataset.key || "";
+    uiLog("ui.toggle.change", "toggle " + key, { target: key, old: prevOn, new: nowOn, meta: { key: key } });
+    if (key === "verbose") {
+      uiLog("ui.setting.change", "log level " + (nowOn ? "debug" : "info"), { target: "verbose", old: prevOn ? "debug" : "info", new: nowOn ? "debug" : "info", meta: { setting: "log.level" } });
+      const lvlSel = document.getElementById("log-level");
+      if (lvlSel) lvlSel.value = nowOn ? "debug" : "info";
+    }
+    else if (page === "settings") uiLog("ui.setting.change", "setting " + key, { target: key, old: prevOn, new: nowOn, meta: { setting: key } });
+    if (key === "dns") {
       const input = document.getElementById("dns-servers");
-      if (input) input.disabled = !act.classList.contains("on");
+      if (input) input.disabled = !nowOn;
     }
-    if (act.dataset.key === "sys") {
+    if (key === "sys") {
       const s = document.getElementById("sys-proxy");
-      if (s) s.disabled = !act.classList.contains("on");
+      if (s) s.disabled = !nowOn;
     }
-    if (page === "settings") queueSettings(act.dataset.key === "auto");
+    if (page === "settings") queueSettings(key === "auto");
     return;
   }
   if (id === "seg") {
+    const key = act.dataset.key || "";
+    const before = document.querySelector(`[data-key="${key}"].on`);
+    const oldVal = before ? before.dataset.value : "";
     act.parentElement.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === act));
-    if (page === "settings") queueSettings();
+    if (page === "settings") {
+      uiLog("ui.setting.change", "setting " + key, { target: key, old: oldVal, new: act.dataset.value, meta: { setting: key } });
+      queueSettings();
+    }
     return;
   }
   if (id === "cancel") { apStopCompTimer(); modal = null; renderModal(); return; }
@@ -2292,6 +2421,19 @@ function bootChrome() {
   document.getElementById("win-min").onclick = () => win("Min");
   document.getElementById("win-max").onclick = () => win("Max");
   document.getElementById("win-close").onclick = () => win("Close");
+  // Capture phase: a fresh op_id is current before any handler issues the
+  // request the click causes, so the Go operation and the page event match.
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-act], [data-menu], [data-nav], #side-power");
+    if (!el) return;
+    uiBeginOp();
+    const action = el.dataset.act || el.dataset.menu || (el.dataset.nav ? "nav-" + el.dataset.nav : el.id || "button");
+    const label = ((el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim()).slice(0, 80);
+    uiLog("ui.button.click", "button " + action, { level: "debug", target: action, meta: { id: action, label: label } });
+    if (el.dataset.menu || el.closest("#ap-portal") || el.closest("#menu")) {
+      uiLog("ui.menu.click", "menu " + action, { level: "debug", target: action, meta: { id: action } });
+    }
+  }, true);
   document.body.addEventListener("click", (e) => {
     if (e.target.closest("#side-power")) {
       startStop();
@@ -2299,17 +2441,38 @@ function bootChrome() {
     }
     onClick(e);
   });
-  document.body.addEventListener("submit", onSubmit);
+  document.addEventListener("submit", (e) => {
+    if (!e.target.closest("#dlg")) return;
+    uiBeginOp();
+    const kind = modal ? modal.kind : "";
+    uiLog("ui.button.click", "submit " + kind, { level: "debug", target: "submit", meta: { id: "submit", dialog: kind } });
+    onSubmit(e);
+  }, true);
   document.body.addEventListener("input", (e) => {
     if (appsInput(e)) return;
     if (e.target.closest("#modal")) proxyInput(e.target);
-    if (e.target.id === "log-filter") { logFilter = e.target.value; fillLog(); }
+    if (e.target.id === "log-filter") {
+      logFilter = e.target.value;
+      fillLog();
+      // Typing must not log every keystroke; report the settled filter.
+      uiDebounced("log-filter", () => uiLog("ui.filter.change", "log filter", { target: "log", meta: { filter: "log", q: logFilter.slice(0, 200) } }), 300);
+    }
   });
   // Text and select settings save when the user finishes editing, not on
   // every keystroke: a half-typed DNS address used to pop an error.
   document.body.addEventListener("change", (e) => {
     if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target); return; }
-    if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains")) queueSettings();
+    if (e.target.id === "log-level") { setLogLevel(e.target.value); return; }
+    if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains")) {
+      const setting = e.target.id;
+      const saved = setting === "dns-servers"
+        ? ((cfg().dns && cfg().dns.servers) || []).join(", ")
+        : setting === "direct-domains"
+          ? (cfg().directDomains || []).join("\n")
+          : (cfg().dns && cfg().dns.systemResolverProxy) || "";
+      uiLog("ui.setting.change", "setting " + setting, { target: setting, old: saved, new: e.target.value.slice(0, 500), meta: { setting: setting } });
+      queueSettings();
+    }
   });
   // A file or link dropped on the window would open in it, as a page from
   // elsewhere.

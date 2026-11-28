@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -8,6 +9,7 @@ import (
 
 	"ashgate/internal/config"
 	"ashgate/internal/engine"
+	"ashgate/internal/logging"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
 )
@@ -962,6 +964,7 @@ func (c *controller) refreshHints() {
 	c.mu.Unlock()
 
 	go func() {
+		defer logging.Recover(context.Background(), "gui.refresh-hints")
 		now := time.Now()
 		autoMatches := sess.AutoMatches()
 		directProcs, _, _ := sess.DirectSnapshot()
