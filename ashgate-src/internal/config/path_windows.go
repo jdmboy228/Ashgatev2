@@ -239,6 +239,14 @@ func secureTree(dir string, owner *windows.SID, dirDACL, fileDACL *windows.ACL, 
 				}
 				continue
 			}
+			if depth == 0 && strings.EqualFold(e.Name(), "logs") {
+				// Service structured logs live in %ProgramData%\Ashgate\logs; allow
+				// the current user to read them just like ashgate.log*.
+				if err := secureTree(child, owner, dirDACL, dirDACL, depth+1); err != nil {
+					return err
+				}
+				continue
+			}
 			if err := secureTree(child, owner, dirDACL, fileDACL, depth+1); err != nil {
 				return err
 			}
