@@ -102,19 +102,22 @@ func TestRoutingDecisionLogging(t *testing.T) {
 		t.Fatal("routing limiter not started with a live logger")
 	}
 
-	dst := packet.V4(9, 9, 9, 9, 80)
-	send := func(srcPort uint16) Result {
+	dst := packet.V4(93, 184, 216, 34, 443)
+	dst2 := packet.V4(93, 184, 216, 35, 443)
+	send := func(srcPort uint16, to packet.Addr) Result {
 		t.Helper()
-		pkt, err := packet.BuildTCP(packet.V4(10, 0, 0, 9, srcPort), dst, 0x02)
+		pkt, err := packet.BuildTCP(packet.V4(10, 0, 0, 9, srcPort), to, 0x02)
 		if err != nil {
 			t.Fatal(err)
 		}
 		return e.HandlePacket(pkt, Meta{}, true)
 	}
-	if res := send(41001); res.Action != ActionPass {
+	if res := send(41001, dst); res.Action != ActionPass {
 		t.Fatalf("first packet action = %v, want pass", res.Action)
 	}
-	if res := send(41002); res.Action != ActionPass {
+	// The suppressed repeat goes elsewhere: the summary must report the latest
+	// destination of the tuple, not the first one.
+	if res := send(41002, dst2); res.Action != ActionPass {
 		t.Fatalf("second packet action = %v, want pass", res.Action)
 	}
 
@@ -155,6 +158,11 @@ func TestRoutingDecisionLogging(t *testing.T) {
 	if got := str(t, d, "rule_key"); got != RuleKey("direct.exe") {
 		t.Fatalf("rule_key = %q", got)
 	}
+	// The destination stays readable in the live log: operators need to see
+	// which site went where. Only proxy/server addresses are masked.
+	if got := str(t, d, "dest"); got != dst.String() {
+		t.Fatalf("decision dest = %q, want %q", got, dst.String())
+	}
 
 	matches := findByEvent(lines, logging.EventRoutingRuleMatch)
 	if len(matches) != 1 {
@@ -165,17 +173,43 @@ func TestRoutingDecisionLogging(t *testing.T) {
 	if len(sums) != 1 {
 		t.Fatalf("routing.decision.summary records = %d, want 1", len(sums))
 	}
-	if got := num(t, sums[0], "count"); got != 1 {
+	s := sums[0]
+	if got := num(t, s, "count"); got != 1 {
 		t.Fatalf("summary count = %v, want 1 suppressed repeat", got)
 	}
-	if got := str(t, sums[0], "key"); got == "" {
-		t.Fatal("summary key is empty")
+	// The summary carries the identity fields instead of the opaque tuple key,
+	// and the destination of the latest suppressed decision, unmasked.
+	if _, ok := s["key"]; ok {
+		t.Errorf("summary still carries the opaque key: %v", s["key"])
 	}
-	if _, ok := sums[0]["first_seen"].(string); !ok {
-		t.Fatalf("first_seen = %v", sums[0]["first_seen"])
+	if got := str(t, s, "process"); got != "direct.exe" {
+		t.Fatalf("summary process = %q", got)
 	}
-	if _, ok := sums[0]["last_seen"].(string); !ok {
-		t.Fatalf("last_seen = %v", sums[0]["last_seen"])
+	if got := num(t, s, "process_pid"); got != float64(proc.PID) {
+		t.Fatalf("summary process_pid = %v", got)
+	}
+	if got := str(t, s, "rule"); got != RuleKey("direct.exe") {
+		t.Fatalf("summary rule = %q", got)
+	}
+	if got := str(t, s, "action"); got != "direct" {
+		t.Fatalf("summary action = %q", got)
+	}
+	if _, ok := s["proxy"]; !ok {
+		t.Fatal("summary has no proxy field")
+	}
+	if got := str(t, s, "dest"); got != dst2.String() {
+		t.Fatalf("summary dest = %q, want the latest suppressed destination %q", got, dst2.String())
+	}
+	if _, ok := s["first_seen"].(string); !ok {
+		t.Fatalf("first_seen = %v", s["first_seen"])
+	}
+	if _, ok := s["last_seen"].(string); !ok {
+		t.Fatalf("last_seen = %v", s["last_seen"])
+	}
+	for name, v := range s {
+		if v == logging.Redacted {
+			t.Errorf("summary field %q is redacted", name)
+		}
 	}
 
 	discovered := findByEvent(lines, logging.EventProcessDiscover)

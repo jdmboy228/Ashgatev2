@@ -446,8 +446,15 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		// quiet SSH and IMAP sessions: 30 minutes. After one side finishes,
 		// Xray's default gives the other side 1 s of silence, which cuts a
 		// slow answer to a half-closed request: 2 s and 5 s, as V2Ray had.
+		//
+		// bufferSize is KiB per pipe. Xray's 512 KiB default holds 512 KiB in
+		// each direction of every connection, so a hundred connections pin
+		// ~100 MiB per direction. 128 KiB is still twice our 64 KiB relayBuf
+		// (so the pipe never becomes the slow side of a copy) but quarters
+		// that per-connection cost: 128 KiB per pipe, 256 KiB for both
+		// directions of one connection.
 		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
-			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5,
+			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 128,
 		}}},
 	}
 	if len(c.Routing.DNS) > 0 {

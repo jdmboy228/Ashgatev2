@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	rpprof "runtime/pprof"
 	"sort"
 	"strconv"
 	"strings"
@@ -699,6 +700,8 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 		c.post(w, r, func() (any, error) {
 			return c.exportLogs(r)
 		})
+	case "/api/debug/pprof/heap":
+		c.heapProfile(w, r)
 	case "/api/window":
 		c.post(w, r, func() (any, error) {
 			var body struct {
@@ -715,6 +718,51 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 	default:
 		http.NotFound(w, r)
 	}
+}
+
+// heapProfile serves the Go heap profile on /api/debug/pprof/heap for a
+// support run. Handler already requires the window token, a loopback Host and
+// a same-origin page for every /api/ path; on top of that the endpoint is
+// absent unless ASHGATE_PPROF=1, because a heap profile names allocation
+// sites (file paths, package internals). runtime/pprof is used directly:
+// importing net/http/pprof would register /debug/pprof/ on http.DefaultServeMux
+// process-wide.
+func (c *controller) heapProfile(w http.ResponseWriter, r *http.Request) {
+	if os.Getenv("ASHGATE_PPROF") != "1" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Query().Get("gc") == "1" {
+		// A fresh sample: otherwise the profile may describe an old heap.
+		runtime.GC()
+	}
+	debug := 0
+	if s := r.URL.Query().Get("debug"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 2 {
+			http.Error(w, "debug", http.StatusBadRequest)
+			return
+		}
+		debug = n
+	}
+	p := rpprof.Lookup("heap")
+	if p == nil {
+		http.Error(w, "heap profile unavailable", http.StatusInternalServerError)
+		return
+	}
+	if debug == 0 {
+		// The compressed protobuf form go tool pprof and `go tool pprof -top`
+		// read.
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="heap.prof"`)
+	} else {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	_ = p.WriteTo(w, debug)
 }
 
 func (c *controller) post(w http.ResponseWriter, r *http.Request, fn func() (any, error)) {

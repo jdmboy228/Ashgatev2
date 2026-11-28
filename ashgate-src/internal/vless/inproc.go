@@ -383,13 +383,15 @@ func timeout(op string) error {
 // udpQueue is how many replies may wait for Recv. When it is full, Xray's
 // reader waits as well, and the pipe behind it holds the server back,
 // instead of dropping datagrams like core.DialUDP's 16-slot cache did.
-const udpQueue = 256
+// 128 slots of up to buf.Size (8 KiB) put one flow's two queues at ~2 MiB
+// worst case, while still absorbing a QUIC or game burst losslessly.
+const udpQueue = 128
 
 // udpSendQueue is how many datagrams may wait for the writer. Dispatch
 // blocks in Xray's size-limited pipe while the server is slow or gone, so
 // Send queues instead and drops when the queue is full, as a UDP socket
 // with a full send buffer would.
-const udpSendQueue = 256
+const udpSendQueue = 128
 
 // UDPSession carries one capture flow's UDP through a bridge inside this
 // process. The bridge's SOCKS5 inbound has no UDP ASSOCIATE, so no local

@@ -162,10 +162,11 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	go readEvents(ctx, cancel, s, "сокетов", sockH, res, eng, &wg)
 	wg.Add(1)
 	go readEvents(ctx, cancel, s, "потоков", flowH, res, eng, &wg)
-	// Up to 16 batches (1024 packets) wait for consume; the driver's
-	// queue holds the rest.
-	pkts := make(chan netBatch, 16)
-	recycle := make(chan netBatch, 18)
+	// Up to 8 batches (512 packets) wait for consume; the driver's queue
+	// holds the rest. Each in-flight or recycled batch pins its buffer, so
+	// a smaller window keeps idle RAM down without stalling the reader.
+	pkts := make(chan netBatch, 8)
+	recycle := make(chan netBatch, 10)
 	wg.Add(1)
 	go recvNet(ctx, cancel, s, netH, pkts, recycle, &wg)
 	wg.Add(1)

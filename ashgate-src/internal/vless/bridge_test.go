@@ -2,6 +2,7 @@ package vless
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +10,36 @@ import (
 	"testing"
 	"time"
 )
+
+// TestBuildXrayConfigBufferSize pins the per-connection pipe size. Xray's
+// 512 KiB default holds that much in each direction of every connection; the
+// generated document must ask for 128 KiB per pipe instead.
+func TestBuildXrayConfigBufferSize(t *testing.T) {
+	raw, err := ClientJSON(ClientConfig{
+		Server: "203.0.113.10", ServerPort: 443,
+		Params: Params{UUID: sampleUUID, Network: "tcp", Security: "none"},
+		Port:   1080, User: "u", Pass: "p",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Policy struct {
+			Levels map[string]map[string]any `json:"levels"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	level := doc.Policy.Levels["0"]
+	got, ok := level["bufferSize"].(float64)
+	if !ok {
+		t.Fatalf("policy.levels[0].bufferSize missing: %v", level)
+	}
+	if int(got) != 128 {
+		t.Fatalf("bufferSize = %v, want 128", got)
+	}
+}
 
 func TestFixedPortBusy(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

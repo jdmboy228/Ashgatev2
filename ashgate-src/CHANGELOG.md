@@ -1,5 +1,14 @@
 # История изменений
 
+## 0.9.15
+
+Исправление сводок `routing.decision.summary`, маскировка `dest` при экспорте ZIP, оптимизация буферов и профилирование кучи по запросу.
+
+- **Читаемые сводки `routing.decision.summary` (`internal/engine`):** убрано поле `key`, попадавшее под правило санитайзера `"[REDACTED]"`; вместо него сводка выводит отдельные структурированные поля `process`, `process_pid`, `rule`, `action`, `proxy` и последний `dest` (публичные адреса назначения в живых логах `routing.decision`, `routing.decision.summary` и `dns.*` остаются не маскированными для отладки, а `MaskServerAddr` применяется к адресам прокси/VLESS-серверов).
+- **Маскировка `dest` при экспорте в ZIP (`internal/diag`, `internal/app`):** `ashgate logs export` и UI-экспорт по умолчанию маскируют поле `dest` в `.jsonl` и `.jsonl.gz` внутри диагностического архива через `MaskServerAddr` (loopback и RFC1918 остаются читаемыми); в CLI добавлен флаг `-redact-dest=true|false`.
+- **Оптимизация памяти без потери скорости (`internal/vless`, `internal/runtime`, `internal/app`):** размер буфера Xray `policy.levels["0"].bufferSize` снижен с 512 до 128 КиБ на сторону, очереди `udpQueue`/`udpSendQueue` снижены с 256 до 128, окна `pkts`/`recycle` в WinDivert уменьшены до 8/10 со сбросом разросшихся буферов (`> 512 КиБ`) в `consume` и `capture.flush()`, а в `app.Main()` добавлен мягкий лимит `debug.SetMemoryLimit(512 MiB)` (не переопределяет пользовательский `GOMEMLIMIT`).
+- **Профиль кучи по запросу (`internal/gui`, `docs/logging.md`):** при `ASHGATE_PPROF=1` доступен защищённый токеном `X-Ashgate-Token` эндпоинт `GET /api/debug/pprof/heap` (с параметрами `?gc=1` и `?debug=0|1|2`, реализован поверх `runtime/pprof` без глобальной регистрации `net/http/pprof`).
+
 ## 0.9.14
 
 Структурированная система диагностического логирования (JSON Lines, Schema v1), экспорт ZIP с `summary.md` и CLI-поиск.

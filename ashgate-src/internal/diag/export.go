@@ -2,8 +2,11 @@ package diag
 
 import (
 	"archive/zip"
+	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -31,6 +34,11 @@ type ExportOptions struct {
 	// IncludeServiceLogs also copies %ProgramData%\Ashgate\logs when it is a
 	// different, populated directory.
 	IncludeServiceLogs bool
+	// NoRedactDest keeps the destination address (the "dest" field of routing
+	// and DNS records) readable in the log files of the bundle. The zero value
+	// masks it with logging.MaskServerAddr, because a bundle is meant to be
+	// shared; live logs stay unmasked for troubleshooting.
+	NoRedactDest bool
 }
 
 // NetworkAdapter is one interface reported in system.json.
@@ -140,10 +148,10 @@ func export(ctx context.Context, opts ExportOptions, logDir string) (string, err
 		writeErr = addZipBytes(zw, "config.redacted.json", redactedConfig(opts.ConfigPath))
 	}
 	if writeErr == nil {
-		writeErr = addLogsToZip(zw, "logs/", logDir)
+		writeErr = addLogsToZip(zw, "logs/", logDir, !opts.NoRedactDest)
 	}
 	if writeErr == nil && serviceDir != "" {
-		writeErr = addLogsToZip(zw, "logs/service/", serviceDir)
+		writeErr = addLogsToZip(zw, "logs/service/", serviceDir, !opts.NoRedactDest)
 	}
 	if writeErr == nil {
 		writeErr = zw.Close()
@@ -174,8 +182,10 @@ func addZipBytes(zw *zip.Writer, name string, data []byte) error {
 
 // addLogsToZip copies every structured log file under dir into prefix+name.
 // A file that rotation removed between listing and reading is skipped; a file
-// that is being appended to is copied as far as it was readable.
-func addLogsToZip(zw *zip.Writer, prefix, dir string) error {
+// that is being appended to is copied as far as it was readable. With
+// redactDest, the destination address of every JSONL record is masked so the
+// bundle can be shared.
+func addLogsToZip(zw *zip.Writer, prefix, dir string, redactDest bool) error {
 	files, err := discoverLogFiles(dir)
 	if err != nil {
 		return nil // a missing log directory is not an export failure
@@ -185,11 +195,109 @@ func addLogsToZip(zw *zip.Writer, prefix, dir string) error {
 		if err != nil {
 			continue
 		}
+		if redactDest {
+			switch {
+			case strings.HasSuffix(lf.path, ".gz"):
+				data = redactDestJSONL(data, true)
+			case strings.HasSuffix(lf.path, ".jsonl"):
+				data = redactDestJSONL(data, false)
+			}
+		}
 		if err := addZipBytes(zw, prefix+filepath.Base(lf.path), data); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// redactDestJSONL masks the top-level "dest" field of every record in a JSONL
+// log (plain or gzipped) with logging.MaskServerAddr. Lines without "dest" pass
+// through byte for byte, and so do corrupt lines and a corrupt archive: a
+// single bad record must never fail the export.
+func redactDestJSONL(data []byte, gzipped bool) []byte {
+	if gzipped {
+		zr, err := gzip.NewReader(bytes.NewReader(data))
+		if err != nil {
+			return data
+		}
+		plain, err := io.ReadAll(zr)
+		_ = zr.Close()
+		if err != nil {
+			return data
+		}
+		var buf bytes.Buffer
+		zw := gzip.NewWriter(&buf)
+		if _, err := zw.Write(redactDestLines(plain)); err != nil {
+			return data
+		}
+		if err := zw.Close(); err != nil {
+			return data
+		}
+		return buf.Bytes()
+	}
+	return redactDestLines(data)
+}
+
+// redactDestLines rewrites the lines that carry a destination and copies the
+// rest unchanged.
+func redactDestLines(data []byte) []byte {
+	lines := bytes.Split(data, []byte("\n"))
+	changed := false
+	for i, line := range lines {
+		out := redactDestLine(line)
+		if !bytes.Equal(out, line) {
+			lines[i] = out
+			changed = true
+		}
+	}
+	if !changed {
+		return data
+	}
+	return bytes.Join(lines, []byte("\n"))
+}
+
+// redactDestLine masks "dest" on one record, as a top-level field or inside
+// "fields". A line that is not a JSON object is returned unchanged.
+func redactDestLine(line []byte) []byte {
+	if !bytes.Contains(line, []byte(`"dest"`)) {
+		return line
+	}
+	dec := json.NewDecoder(bytes.NewReader(line))
+	dec.UseNumber()
+	var rec map[string]any
+	if err := dec.Decode(&rec); err != nil || rec == nil {
+		return line
+	}
+	changed := redactDestField(rec)
+	if fields, ok := rec["fields"].(map[string]any); ok {
+		if redactDestField(fields) {
+			changed = true
+		}
+	}
+	if !changed {
+		return line
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(rec); err != nil {
+		return line
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+}
+
+// redactDestField masks a string "dest" field and reports whether it changed.
+func redactDestField(m map[string]any) bool {
+	s, ok := m["dest"].(string)
+	if !ok {
+		return false
+	}
+	masked := logging.MaskServerAddr(s)
+	if masked == s {
+		return false
+	}
+	m["dest"] = masked
+	return true
 }
 
 // redactedConfig returns config.json through logging.SanitizeConfigJSON. A

@@ -218,8 +218,13 @@ rg "tunnel.connect.failed" ashgate-src
 | `routing.rule.child_inherit` | `routing` | DEBUG | Дочерний процесс унаследовал правило. | `process`, `parent`, `rule` |
 | `routing.rule.companion` | `routing` | DEBUG | Компаньон направлен по правилу родителя. | `process`, `rule`, `reason` |
 | `routing.decision` | `routing` | DEBUG | Принято решение о маршруте пакета или потока. | `process`, `dst`, `action`, `proxy`, `rule` |
-| `routing.decision.summary` | `routing` | INFO | Подавленные решения по горячему ключу сведены в одну запись. | `key`, `suppressed`, `first_ts`, `last_ts` |
+| `routing.decision.summary` | `routing` | INFO | Подавленные повторные решения по одной паре (процесс, правило, действие) сведены в одну запись. | `process`, `process_pid`, `rule`, `action`, `proxy`, `dest`, `count`, `first_seen`, `last_seen` |
 | `routing.config.apply` | `routing` | INFO | Конфигурация маршрутизации применена. | `rules`, `proxies`, `groups`, `revision` |
+
+`routing.decision.summary` заменяет подавленные повторы, но сохраняет их
+контекст: `process`, `process_pid`, `rule` и `action` — идентичность пары,
+`proxy` — выбранный прокси (пусто для `direct`/`block`), `dest` — **последний**
+адрес назначения, который видело подавленное решение. Отдельного поля `key` нет.
 
 ### 2.4. Туннели, VLESS, failover и подписки
 
@@ -436,7 +441,7 @@ runtime-секрет (`RegisterRuntimeSecret`), тогда он не попад�
 ### 5.2. Экспорт из CLI
 
 ```text
-ashgate logs export [-out diag.zip] [-config path] [-dir logdir]
+ashgate logs export [-out diag.zip] [-config path] [-dir logdir] [-redact-dest=true|false]
 ```
 
 | Флаг | По умолчанию | Назначение |
@@ -444,6 +449,7 @@ ashgate logs export [-out diag.zip] [-config path] [-dir logdir]
 | `-out` | `diag-<YYYYMMDD-HHMMSS>.zip` в текущем каталоге | Куда писать архив. |
 | `-config` | стандартный путь конфигурации | Какой конфиг положить в `config.redacted.json`. |
 | `-dir` | каталог журнала текущего процесса | Откуда брать JSONL (например, логи службы). |
+| `-redact-dest` | `true` | Маскировать поле `dest` (адрес назначения) в журналах архива. `-redact-dest=false` оставляет адреса как есть — только для архива, который остаётся у вас. |
 
 Содержимое ZIP:
 
@@ -456,7 +462,9 @@ ashgate logs export [-out diag.zip] [-config path] [-dir logdir]
 | `logs/service/` | То же из `%ProgramData%\Ashgate\logs`, если каталог доступен. |
 
 ZIP не содержит ключей, UUID, паролей, токенов, VLESS-ссылок, адресов подписок и
-содержимого трафика (§7).
+содержимого трафика (§7). Адреса назначения (`dest`) в журналах архива по
+умолчанию маскируются: живой журнал их не скрывает, но архив предназначен для
+пересылки (§7.5).
 
 ### 5.3. Поиск из CLI
 
@@ -506,6 +514,24 @@ ashgate logs query --dir "C:\ProgramData\Ashgate\logs" --level WARN --since 2h -
 # Все медленные операции и зависания
 ashgate logs query --event watchdog.* --since 12h
 ```
+
+### 5.4. Профиль кучи по запросу (pprof)
+
+Если рост памяти виден по `perf.anomaly` с полями `heap_alloc_bytes` и
+`goroutines`, снять сырой профиль кучи можно без сборки с отладкой. Запустите
+приложение (или службу) с переменной окружения `ASHGATE_PPROF=1` — по
+умолчанию эндпоинт выключен. Тогда локальный API отвечает на
+
+```text
+GET /api/debug/pprof/heap      (обязателен заголовок X-Ashgate-Token)
+```
+
+Параметры: `?gc=1` запускает сборку мусора перед снимком (показывает живой
+объём, а не мусор), `?debug=0|1|2` выбирает формат — бинарный профиль для
+`go tool pprof` (`0`, по умолчанию), текстовую сводку (`1`) или подробный
+дамп (`2`). Токен — тот же эфемерный `X-Ashgate-Token`, что и у остального
+локального API; в журнал он не попадает. Эндпоинт не заменяет поиск по JSONL:
+он нужен, когда по логам уже понятно, что растёт, и нужен стек аллокаций.
 
 ## 6. Как найти баг по логам
 
@@ -632,6 +658,25 @@ rg "tunnel.connect.failed" ashgate-src
 Ограничение, о котором нужно помнить: свободный текст ошибки не маскирует
 IP-адреса (только секреты). Не склеивайте адрес сервера с текстом — передавайте
 его отдельным полем `server`.
+
+### 7.5. Адреса назначения (`dest`)
+
+`dest` — куда шёл трафик клиента (сайт, DNS-сервер, удалённый хост). Это не
+секрет: без него нельзя разобрать, почему приложение попало в `direct` или
+`block`.
+
+- **Живой журнал** (`routing.decision`, `routing.decision.summary`, `dns.*`)
+  пишет `dest` без маскировки: оператору нужен точный адрес, чтобы понять,
+  какой сайт куда ушёл.
+- **Адреса прокси и VLESS-серверов** — другое дело: они всегда проходят через
+  `MaskServerAddr` (§7.3), где бы ни появлялись (`server`, `proxy_addr`,
+  `address`, …).
+- **Экспорт в ZIP** маскирует `dest` по умолчанию (`ashgate logs export`,
+  `-redact-dest=true`), потому что архив пересылают. Loopback и частные адреса
+  остаются читаемыми — они нужны для разбора локальной маршрутизации. Для
+  архива, который не покидает вашу машину, есть `-redact-dest=false`.
+
+GUI-экспорт («Экспорт логов») всегда собирается с маскировкой `dest`.
 
 ## 8. Состояние реализации и ссылки
 
