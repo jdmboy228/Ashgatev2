@@ -706,6 +706,22 @@ Windows 10 или 11 x64 от администратора.
   через Xray на Linux покрыты тестами. Юнит-тесты гоняются без WinDivert и
   без WebView2.
 
+## Журнал и диагностика
+
+Диагностический журнал Ashgate — JSON Lines (Schema v1): по одному JSON-объекту
+на строку, с `event`, `component`, `run_id` и `op_id`. По этим полям
+восстанавливается вся цепочка от действия в окне до ошибки в туннеле. Файлы
+лежат в `%LOCALAPPDATA%\Ashgate\logs` (окно) или `%ProgramData%\Ashgate\logs`
+(служба): `ashgate.jsonl`, `errors.jsonl` (только `WARN` и `ERROR`) и
+`crash-*.jsonl` с полным стеком паники. Уровень меняется без перезапуска:
+«Настройки → Запуск и журнал → Подробный журнал», поля `log.level` и
+`log.components` в `config.json`, переменные `ASHGATE_LOG_LEVEL` и
+`ASHGATE_LOG_COMPONENTS`. Секреты, UUID, VLESS-ссылки и адреса подписок в
+журнал не попадают, адреса серверов маскируются (`203.0.*.*:443`).
+
+Полное описание схемы, каталог event-кодов, ротация, экспорт ZIP, поиск из CLI
+и рецепт разбора инцидента: [`../docs/logging.md`](../docs/logging.md).
+
 ## Лицензия
 
 MIT, см. `LICENSE`. WinDivert — LGPL-3.0 или GPL-2.0. Xray-core — MPL-2.0.

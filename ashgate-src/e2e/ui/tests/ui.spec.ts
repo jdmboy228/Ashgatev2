@@ -199,7 +199,7 @@ async function companionGone(path: string) {
 async function liveness(scope: string, label: string) {
   const skip = [
     "#side-power", "#win-min", "#win-max", "#win-close", "[data-nav]",
-    '[data-act="open-folder"]', '[data-act="update-open"]', '[data-act="ap-browse"]',
+    '[data-act="open-folder"]', '[data-act="export-logs"]', '[data-act="update-open"]', '[data-act="ap-browse"]',
     '[data-act="paste-vless"]', '[data-act="proxy-del"]', '[data-act="ap-del"]',
     // Companion controls change config or only exist inside the dialog:
     // expanding a drawer must not let a shifted index hit «Отвязать».

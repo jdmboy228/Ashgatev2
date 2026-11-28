@@ -1,10 +1,12 @@
 package gui
 
 import (
+	"context"
 	"strings"
 	"time"
 
 	"ashgate/internal/config"
+	"ashgate/internal/logging"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
 )
@@ -263,6 +265,7 @@ func (c *controller) refreshAlive() {
 		return
 	}
 	go func() {
+		defer logging.Recover(context.Background(), "gui.refresh-alive")
 		procs := snapshotProcs()
 		a, mem, run := scanRules(rs, procs)
 		now := time.Now()

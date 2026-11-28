@@ -92,10 +92,11 @@ type DNS struct {
 // SystemTunnel reports whether system lookups go through a proxy.
 func (d DNS) SystemTunnel() bool { return d.SystemResolver != "direct" }
 
-// Log selects the optional JSON-lines connection log.
+// Log selects the optional JSON-lines connection log and structured log level.
 type Log struct {
-	File  string `json:"file,omitempty"`
-	Level string `json:"level,omitempty"`
+	File       string            `json:"file,omitempty"`
+	Level      string            `json:"level,omitempty"`
+	Components map[string]string `json:"components,omitempty"`
 }
 
 // Proxy is one upstream proxy.
@@ -385,10 +386,20 @@ func (c *Config) Validate() error {
 	if err := validateLogFile(c.Log.File); err != nil {
 		return fmt.Errorf("log.file: %w", err)
 	}
-	switch c.Log.Level {
-	case "info", "debug":
+	switch strings.ToLower(c.Log.Level) {
+	case "debug", "info", "warn", "error":
 	default:
-		return fmt.Errorf("log.level must be info or debug, got %q", c.Log.Level)
+		return fmt.Errorf("log.level must be debug, info, warn or error, got %q", c.Log.Level)
+	}
+	for comp, lvl := range c.Log.Components {
+		if strings.TrimSpace(comp) == "" {
+			return errors.New("log.components: empty component name")
+		}
+		switch strings.ToLower(strings.TrimSpace(lvl)) {
+		case "debug", "info", "warn", "error":
+		default:
+			return fmt.Errorf("log.components[%q]: invalid level %q", comp, lvl)
+		}
 	}
 	switch c.UI.Theme {
 	case "", "dark", "light":
@@ -725,6 +736,12 @@ func cloneStrings(in []string) []string {
 
 func deepCopy(cfg *Config) Config {
 	cp := *cfg
+	if cfg.Log.Components != nil {
+		cp.Log.Components = make(map[string]string, len(cfg.Log.Components))
+		for k, v := range cfg.Log.Components {
+			cp.Log.Components[k] = v
+		}
+	}
 	cp.DNS.Servers = cloneStrings(cfg.DNS.Servers)
 	cp.DNS.Bootstrap = cloneStrings(cfg.DNS.Bootstrap)
 	cp.DirectDomains = cloneStrings(cfg.DirectDomains)

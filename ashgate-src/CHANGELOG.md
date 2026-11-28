@@ -1,5 +1,15 @@
 # История изменений
 
+## 0.9.14
+
+Структурированная система диагностического логирования (JSON Lines, Schema v1), экспорт ZIP с `summary.md` и CLI-поиск.
+
+- **Ядро логирования (`internal/logging`, поверх `log/slog`):** единая схема Schema v1 (`ts` UTC + `ts_local` со смещением, `level`, `event`, `component`, `msg`, `run_id`, `op_id`, `conn_id`, `parent_id`, `pid`, `goroutine`, `source`, `duration_ms`, `result`, `err`, `err_type`, `err_code`, `err_chain`, `stack`), каталог из 93 стабильных `event`-кодов (`internal/logging/events.go`), асинхронная запись без блокировки потоков туннеля и без потери `ERROR` (со счётчиком пропусков `log.buffer.dropped`), ротация 10×10 МБ с gzip-сжатием, отдельный `errors.jsonl` (WARN+) и синхронные `crash-*.jsonl`. Хранилище: `%LOCALAPPDATA%\Ashgate\logs` для GUI/пользователя и `%ProgramData%\Ashgate\logs` для службы Windows (`LocalSystem`).
+- **Единая маскировка секретов (`internal/logging/sanitize.go`):** автоматическая очистка паролей, UUID, `pbk`/`sid`/`spx`/`pcs`, ссылок `vless://`/прокси, URL подписок, DPAPI `sealed`, заголовков и runtime-токенов (`X-Ashgate-Token`) во всех записях лога и конфигах (`SanitizeConfigJSON`), частичная маскировка адресов серверов, ноль содержимого трафика в логах. Покрыто юнит-тестами, включая проверку экспортированного ZIP на отсутствие любых утечек.
+- **Сквозное покрытие подсистем:** маршрутизация и процессы с rate-limiting/агрегацией без регрессии аллокаций в горячем пути (`process.discover`, `routing.decision` + `routing.decision.summary`, `MatchAuto`, дочерние процессы, компаньоны), туннели TCP/UDP с `conn_id`, мосты VLESS, failover и подписки 3x-ui, периодическая статистика трафика, DNS/DoH bootstrap, монитор смены адаптеров и маршрутов Windows (`internal/netmon`), сон и пробуждение (`WM_POWERBROADCAST`), WinDivert/WinAPI с числовым `err_code`, `recover()` во всех горутинах, watchdog зависаний и периодические снимки производительности (60 с + аномалии).
+- **UI-мост и настройки без перезапуска:** `logbridge.js` отправляет события интерфейса (`ui.*`) в Go-логгер (`POST /api/log/ui`) и прокидывает `X-Ashgate-Op-ID` во все запросы API; добавлены живое переключение уровня (`DEBUG`/`INFO`/`WARN`/`ERROR` и per-component, env `ASHGATE_LOG_LEVEL` / `ASHGATE_LOG_COMPONENTS`, `POST /api/log/level`) и кнопка «Экспорт логов» в Настройках и «Подключениях».
+- **Диагностический пакет, CLI-поиск и документация (`internal/diag`, `docs/logging.md`):** `ashgate logs export` и UI-экспорт собирают ZIP (`summary.md`, `system.json`, `config.redacted.json`, логи и crash-файлы); `ashgate logs query` фильтрует логи и восстанавливает полную цепочку событий по одному ID (`--chain <op_id|conn_id>`). Спецификация Schema v1 (общий стандарт для Desktop и Android) и пошаговый рецепт отладки описаны в `docs/logging.md`.
+
 ## 0.9.13
 
 Улучшения вкладки «Приложения», компактное дерево процессов, портальные меню и новый значок Ashgate.

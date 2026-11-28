@@ -3,6 +3,7 @@
 package killswitch
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"ashgate/internal/logging"
 	"ashgate/internal/windivert"
 )
 
@@ -50,15 +52,27 @@ func StartGuard(state string) (stop func(), err error) {
 	}
 	if err := cmd.Start(); err != nil {
 		windows.CloseHandle(ev)
+		logging.Error(context.Background(), "killswitch", logging.EventKillSwitchGuardStart, "kill switch guard failed to start", err)
 		return nil, err
 	}
+	guardPID := 0
+	if cmd.Process != nil {
+		guardPID = cmd.Process.Pid
+	}
+	logging.Info(context.Background(), "killswitch", logging.EventKillSwitchGuardStart, "kill switch guard started",
+		"guard_pid", guardPID)
 	// Clear inheritance on the parent's copy so unrelated child processes do not
 	// accidentally inherit the guard event.
 	_ = windows.SetHandleInformation(ev, windows.HANDLE_FLAG_INHERIT, 0)
-	go func() { _ = cmd.Wait() }()
+	go func() {
+		defer logging.Recover(context.Background(), "killswitch.guard-wait")
+		_ = cmd.Wait()
+	}()
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			logging.Info(context.Background(), "killswitch", logging.EventKillSwitchGuardStop, "kill switch guard stopping",
+				"guard_pid", guardPID)
 			_ = windows.SetEvent(ev)
 			windows.CloseHandle(ev)
 		})

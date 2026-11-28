@@ -5,9 +5,11 @@ import (
 	"context"
 	"errors"
 	"io"
+	"log/slog"
 	"math/rand/v2"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -17,6 +19,7 @@ import (
 	"ashgate/internal/engine"
 	"ashgate/internal/failover"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/socks5"
 	"ashgate/internal/subs"
 	"ashgate/internal/vless"
@@ -98,6 +101,9 @@ type subGroup struct {
 	retried   bool
 	checking  bool
 	probing   bool
+	// retries counts refused checks of the active server in a row; the log
+	// reports them as reconnect attempts.
+	retries int
 	// applying is set from a switch until the new server's tunnel is up.
 	// Nothing is judged meanwhile.
 	applying bool
@@ -333,6 +339,7 @@ func (c *controller) subLog(name, status, msg string) {
 // servers for the checks and probes it calls for.
 func (c *controller) subsLoop() {
 	defer close(c.loopDone)
+	defer logging.Recover(c.baseCtx(), "subs.loop")
 	t := time.NewTicker(subTick)
 	defer t.Stop()
 	for {
@@ -380,6 +387,9 @@ func (c *controller) subsTick(now time.Time) {
 			g.checking = true
 			g.fo.Begin(now)
 			checks = append(checks, name)
+			logging.Warn(c.baseCtx(), "failover", logging.EventFailoverSuspect, "server suspected unhealthy",
+				"proxy", name, "active_server", logging.MaskServerAddr(g.activeAddr()),
+				"reason", suspectReason(ev))
 		}
 		if !g.checking && !g.probing && g.fo.ProbeDue(now) {
 			g.probing = true
@@ -388,13 +398,22 @@ func (c *controller) subsTick(now time.Time) {
 	}
 	c.mu.Unlock()
 	if fetch != "" {
-		go func() { _ = c.fetchSub(fetch) }()
+		go func() {
+			defer logging.Recover(c.baseCtx(), "subs.fetch")
+			_ = c.fetchSub(fetch)
+		}()
 	}
 	for _, name := range checks {
-		go c.healthCheck(name)
+		go func(name string) {
+			defer logging.Recover(c.baseCtx(), "subs.check")
+			c.healthCheck(name)
+		}(name)
 	}
 	for _, name := range probes {
-		go c.probePrimary(name)
+		go func(name string) {
+			defer logging.Recover(c.baseCtx(), "subs.probe")
+			c.probePrimary(name)
+		}(name)
 	}
 }
 
@@ -429,7 +448,7 @@ func (c *controller) fetchSub(name string) error {
 		c.mu.Unlock()
 		return errors.New("подписка не найдена")
 	}
-	url := g.url
+	rawURL := g.url
 	c.mu.Unlock()
 	// Through the tunnel when it is proven to work, otherwise one direct
 	// try.
@@ -440,15 +459,20 @@ func (c *controller) fetchSub(name string) error {
 		client, timeout = tunnelClient(st), subTunnelTimeout
 	}
 	defer client.CloseIdleConnections()
-	ctx, cancel := context.WithTimeout(c.baseCtx(), timeout)
+	ctx, op := logging.StartOp(c.baseCtx(), "subs", "subs.fetch", "fetching subscription",
+		"proxy", name, "host", subHost(rawURL), "via_tunnel", viaTunnel)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	entries, err := subs.Fetch(ctx, client, url)
+	entries, err := subs.Fetch(ctx, client, rawURL)
 	now := time.Now()
 	if err != nil {
+		op.End(err, "servers_count", 0)
 		c.subFailed(name, err, now)
 		return errors.New("Подписка не обновилась: " + err.Error())
 	}
-	return c.subApply(name, url, entries, now)
+	err = c.subApply(name, rawURL, entries, now)
+	op.End(err, "servers_count", len(entries))
+	return err
 }
 
 // provenTunnel reports whether the subscription's tunnel is known to work
@@ -562,7 +586,7 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 	if reconnect && activeLink != "" && active < len(ordered) {
 		reason = "Подписка обновлена, прежнего сервера в ней нет → " + ordered[active].Label()
 	}
-	g.entries, g.sealed, g.retried = ordered, sealed, false
+	g.entries, g.sealed, g.retried, g.retries = ordered, sealed, false, 0
 	g.fo.Reset(len(ordered), active, now, reason != "", reason)
 	g.gen++
 	g.nextFetch = nextUpdate(now)
@@ -575,6 +599,8 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 	}
 	c.mu.Unlock()
 	c.subLog(name, "info", "Подписка обновлена: серверов "+strconv.Itoa(len(ordered)))
+	logging.Info(c.baseCtx(), "subs", logging.EventSubsUpdateApplied, "subscription update applied",
+		"proxy", name, "servers_count", len(ordered), "switched", reconnect)
 	if reconnect {
 		c.switchedGen(g, applyGen)
 	}
@@ -642,10 +668,14 @@ func (c *controller) healthCheck(name string) {
 	if st.Server != "" {
 		server = st.Server
 	}
+	_, op := logging.StartOpLevel(c.baseCtx(), slog.LevelDebug, "failover", "failover.check",
+		"checking the active server", "proxy", name, "server", logging.MaskServerAddr(server))
 	res := check(st)
 	if res != failover.OK && !route(server) {
 		res = failover.NoNetwork
 	}
+	op.End(checkResultErr(res), "proxy", name, "server", logging.MaskServerAddr(server),
+		"check_result", checkResultName(res))
 	c.mu.Lock()
 	if g == nil || c.subs[name] != g {
 		c.mu.Unlock()
@@ -661,8 +691,21 @@ func (c *controller) healthCheck(name string) {
 	if sess := c.tunnel(); sess != nil && sess.Running() {
 		good = sess.RelayHealth(name, g.fo.Since()).LastGood
 	}
+	fromIdx := g.fo.Active
 	switched := g.fo.Check(time.Now(), res, good, g.label)
 	reason := g.fo.Reason
+	var fromAddr, toAddr string
+	if switched {
+		fromAddr, toAddr = g.addrAt(fromIdx), g.addrAt(g.fo.Active)
+	}
+	attempt := 0
+	switch {
+	case switched, res == failover.OK, res == failover.NoNetwork:
+		g.retries = 0
+	case res == failover.Failed:
+		g.retries++
+		attempt = g.retries
+	}
 	var applyGen uint64
 	if switched {
 		g.gen++
@@ -672,8 +715,17 @@ func (c *controller) healthCheck(name string) {
 	}
 	c.mu.Unlock()
 	if switched {
+		logging.Warn(c.baseCtx(), "failover", logging.EventFailoverServerSwitch, "switched to another server",
+			"proxy", name,
+			"from_server", logging.MaskServerAddr(fromAddr),
+			"to_server", logging.MaskServerAddr(toAddr),
+			"reason", reason)
 		c.subLog(name, "error", "Переключение сервера: "+reason)
 		c.switchedGen(g, applyGen)
+	} else if attempt > 0 {
+		logging.Warn(c.baseCtx(), "failover", logging.EventFailoverReconnectAttempt, "reconnect attempt",
+			"proxy", name, "server", logging.MaskServerAddr(server), "attempt", attempt,
+			"backoff_ms", failover.Defaults.RetryAfter.Milliseconds(), "reason", "connection refused")
 	}
 }
 
@@ -769,7 +821,14 @@ func (c *controller) probePrimary(name string) {
 	if c.fo.probe != nil {
 		probe = c.fo.probe
 	}
+	_, op := logging.StartOpLevel(c.baseCtx(), slog.LevelDebug, "failover", "failover.probe",
+		"probing the primary server", "proxy", name, "server", logging.MaskServerAddr(e.Address))
 	ok := e.Link != "" && probe(e)
+	var probeErr error
+	if !ok {
+		probeErr = errProbeFailed
+	}
+	op.End(probeErr, "proxy", name, "server", logging.MaskServerAddr(e.Address), "ok", ok)
 	c.mu.Lock()
 	if g == nil || c.subs[name] != g {
 		c.mu.Unlock()
@@ -790,6 +849,7 @@ func (c *controller) probePrimary(name string) {
 	reason := g.fo.Reason
 	var applyGen uint64
 	if back {
+		g.retries = 0
 		g.gen++
 		g.applyGen++
 		applyGen = g.applyGen
@@ -797,6 +857,8 @@ func (c *controller) probePrimary(name string) {
 	}
 	c.mu.Unlock()
 	if back {
+		logging.Info(c.baseCtx(), "failover", logging.EventFailoverServerReturn, "returned to the primary server",
+			"proxy", name, "server", logging.MaskServerAddr(e.Address), "reason", reason)
 		c.subLog(name, "info", "Переключение сервера: "+reason)
 		c.switchedGen(g, applyGen)
 	}
@@ -807,6 +869,79 @@ func (g *subGroup) label(i int) string {
 		return "сервер"
 	}
 	return g.entries[i].Label()
+}
+
+// addrAt is the address of entry i, or "" when there is no such entry.
+func (g *subGroup) addrAt(i int) string {
+	if g == nil || i < 0 || i >= len(g.entries) {
+		return ""
+	}
+	return g.entries[i].Address
+}
+
+// activeAddr is the address of the active entry.
+func (g *subGroup) activeAddr() string {
+	if g == nil || g.fo == nil {
+		return ""
+	}
+	return g.addrAt(g.fo.Active)
+}
+
+// suspectReason describes what made the failover observe a problem.
+func suspectReason(ev failover.Evidence) string {
+	switch {
+	case !ev.LastDead.IsZero():
+		return "connection ended without an answer"
+	case !ev.WaitingSince.IsZero():
+		return "traffic waiting for an answer"
+	default:
+		return "traffic sent into silence"
+	}
+}
+
+var (
+	errCheckRefused = errors.New("tunnel refused the check")
+	errCheckNoRoute = errors.New("no route to the server")
+	errProbeFailed  = errors.New("primary server did not answer")
+)
+
+// checkResultErr turns a failover result into the error an operation ends
+// with, so its "result" field tells a timeout from a refusal.
+func checkResultErr(r failover.Result) error {
+	switch r {
+	case failover.OK:
+		return nil
+	case failover.Frozen:
+		return context.DeadlineExceeded
+	case failover.NoNetwork:
+		return errCheckNoRoute
+	default:
+		return errCheckRefused
+	}
+}
+
+// checkResultName is the check_result field of the log.
+func checkResultName(r failover.Result) string {
+	switch r {
+	case failover.OK:
+		return "ok"
+	case failover.Frozen:
+		return "frozen"
+	case failover.NoNetwork:
+		return "no_network"
+	default:
+		return "failed"
+	}
+}
+
+// subHost masks the subscription host for the log. The URL itself, which
+// carries the secret token, never reaches the log.
+func subHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	return logging.MaskServerAddr(u.Host)
 }
 
 // checkTunnel requests generate_204 through a bridge's private inbound.

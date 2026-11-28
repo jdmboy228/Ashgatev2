@@ -11,6 +11,7 @@ import (
 
 	"ashgate/internal/config"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
 )
@@ -19,6 +20,8 @@ type tcpFlow struct {
 	ver  int
 	app  packet.Addr
 	orig packet.Addr
+	// connID correlates every structured log record of this flow.
+	connID string
 	// dial, when set, is where the proxy connects instead of orig (DNS
 	// over TCP goes to the configured servers).
 	dial     packet.Addr
@@ -84,8 +87,20 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if flow.connID == "" {
+		flow.connID = logging.NewID()
+	}
+	ctx = logging.WithConnID(ctx, flow.connID)
 	defer conn.Close()
 	defer e.finishTCP(flow)
+
+	procName, procPID := display(flow.proc), flow.proc.PID
+	dest := flow.orig.String()
+	server := logging.MaskServerAddr(flow.proxy.Address)
+	start := time.Now()
+	logging.Debug(ctx, "tunnel", logging.EventTunnelConnectStart, "tunnel connection started",
+		"proto", "TCP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 
 	target := flow.orig
 	if !flow.dial.IsZero() {
@@ -101,17 +116,32 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		e.relays.dead(flow.proxy.Name, flow.created, e.now())
 		flow.stat.fail(err.Error(), e.now())
 		e.log(logbuf.Event{
-			Process: display(flow.proc),
-			PID:     flow.proc.PID,
+			Process: procName,
+			PID:     procPID,
 			Proto:   "TCP",
-			Dest:    flow.orig.String(),
+			Dest:    dest,
 			Via:     flow.proxy.Name,
 			Status:  "error",
 			Error:   err.Error(),
 			Parent:  flow.parent,
 		})
+		failAttrs := []any{
+			"duration_ms", time.Since(start).Milliseconds(),
+			"result", logging.ClassifyResult(err),
+			"proxy", flow.proxy.Name, "server", server,
+			"dest", dest, "process", procName, "process_pid", procPID,
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			logging.Warn(ctx, "tunnel", logging.EventTunnelTimeout, "tunnel dial timed out", failAttrs...)
+		}
+		logging.Error(ctx, "tunnel", logging.EventTunnelConnectFailed, "tunnel connection failed", err, failAttrs...)
 		return
 	}
+	logging.Debug(ctx, "tunnel", logging.EventTunnelConnectEnd, "tunnel connection established",
+		"duration_ms", time.Since(start).Milliseconds(), "result", "ok",
+		"proto", "TCP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 	defer upstream.Close()
 	stop := context.AfterFunc(ctx, func() {
 		_ = conn.Close()
@@ -149,16 +179,22 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		e.relays.dead(flow.proxy.Name, flow.created, e.now())
 	}
 	e.log(logbuf.Event{
-		Process:   display(flow.proc),
-		PID:       flow.proc.PID,
+		Process:   procName,
+		PID:       procPID,
 		Proto:     "TCP",
-		Dest:      flow.orig.String(),
+		Dest:      dest,
 		Via:       flow.proxy.Name,
 		Status:    "closed",
 		BytesUp:   up.Load(),
 		BytesDown: down.Load(),
 		Parent:    flow.parent,
 	})
+	logging.Debug(ctx, "tunnel", logging.EventTunnelDisconnect, "tunnel disconnected",
+		"duration_ms", time.Since(start).Milliseconds(),
+		"bytes_up", up.Load(), "bytes_down", down.Load(),
+		"result", logging.ClassifyResult(upErr),
+		"proto", "TCP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 }
 
 func (e *Engine) finishTCP(flow *tcpFlow) {
@@ -343,6 +379,7 @@ func splice(app, upstream net.Conn, up, down counter) error {
 	var grace atomic.Pointer[time.Timer]
 	go func() {
 		defer wg.Done()
+		defer logging.Recover(context.Background(), "engine.tcp-splice")
 		appSrc := &source{r: app}
 		werr := relay(countWriter{upstream, up}, appSrc)
 		if (appSrc.err != nil && appSrc.err != io.EOF) || (werr != nil && appSrc.err == nil) {

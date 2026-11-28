@@ -8,6 +8,9 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
+
+	"ashgate/internal/logging"
 )
 
 // Status is one bridge as Ashgate and the window see it.
@@ -92,6 +95,12 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 	// so fixed SOCKSPort renames, replacements, and port swaps do not conflict.
 	for name, cur := range m.by {
 		if fp, ok := want[name]; !ok || cur.fp != fp {
+			reason := "removed"
+			if ok {
+				reason = "changed"
+			}
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+				"proxy", name, "reason", reason)
 			cur.bridge.Close()
 			delete(m.by, name)
 		}
@@ -108,12 +117,24 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 			status[item.Name] = statusOf(cur.bridge)
 			continue
 		}
+		start := time.Now()
 		br, err := ListenWith(m.ctx, item.Address, item.Params, item.Inbound, item.Routing)
+		attrs := []any{
+			"proxy", item.Name,
+			"server", logging.MaskServerAddr(item.Address),
+			"network", item.Params.Network,
+			"security", item.Params.Security,
+			"duration_ms", time.Since(start).Milliseconds(),
+		}
 		if err != nil {
 			errs = append(errs, fmt.Errorf("прокси %s: %w", item.Name, err))
 			status[item.Name] = Status{Err: err.Error()}
+			logging.Error(ctx, "vless", logging.EventVLESSBridgeFailed, "VLESS bridge failed", err,
+				append(attrs, "result", logging.ClassifyResult(err))...)
 			continue
 		}
+		logging.Info(ctx, "vless", logging.EventVLESSBridgeStart, "VLESS bridge started",
+			append(attrs, "result", "ok")...)
 		next[item.Name] = &running{fp: fp, bridge: br}
 		status[item.Name] = statusOf(br)
 	}
@@ -137,6 +158,8 @@ func (m *Manager) Close() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	for name, cur := range m.by {
+		logging.Info(context.Background(), "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+			"proxy", name, "reason", "closed")
 		cur.bridge.Close()
 		delete(m.by, name)
 	}

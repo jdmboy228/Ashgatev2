@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"sort"
 	"strconv"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"ashgate/internal/config"
+	"ashgate/internal/logging"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
 )
@@ -271,6 +273,7 @@ func (m *autoMatcher) noteRuleProc(ruleIdx int, p rules.Process) {
 // enqueue wake it.
 func (m *autoMatcher) run() {
 	defer close(m.done)
+	defer logging.Recover(context.Background(), "engine.auto")
 	tick := time.NewTicker(m.refresh)
 	defer tick.Stop()
 	for {
@@ -499,10 +502,26 @@ drained:
 		if m.stopping() {
 			return
 		}
+		logAutoMatch(am)
 		if m.onMatch != nil {
 			m.onMatch(am)
 		}
 	}
+}
+
+// logAutoMatch announces a process the auto matcher newly attributed to a
+// rule. It runs once per match, on the matcher goroutine, so it is not on the
+// packet path.
+func logAutoMatch(am AutoMatch) {
+	if logging.Default() == nil {
+		return
+	}
+	logging.Debug(context.Background(), "routing", logging.EventRoutingRuleAutoMatch,
+		"automatic routing rule matched",
+		"process", display(am.Proc), "path", am.Proc.Path,
+		"process_pid", am.Proc.PID, "ppid", am.Proc.PPID,
+		"action", am.Action, "proxy", am.Proxy,
+		"rule_key", am.RuleKey, "match_kind", "auto", "reason", am.Reason)
 }
 
 // drainNotes folds the packet path's rule matches into m.notes.

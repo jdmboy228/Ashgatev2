@@ -4,6 +4,7 @@ package app
 import (
 	"context"
 	"errors"
+	"flag"
 	"fmt"
 	"os"
 	"os/signal"
@@ -14,9 +15,12 @@ import (
 	"ashgate/internal/autostart"
 	"ashgate/internal/bootstrap"
 	"ashgate/internal/config"
+	"ashgate/internal/diag"
 	"ashgate/internal/gui"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
+	"ashgate/internal/netmon"
 	"ashgate/internal/runtime"
 	"ashgate/internal/service"
 	"ashgate/internal/version"
@@ -38,6 +42,13 @@ const helpText = `Ashgate — прозрачный прокси для отде�
   ashgate quit                    закрыть запущенное окно, как «Выход» (для update.bat)
   ashgate cleanup [-config файл]  перед удалением: закрыть окно, снять правила
                                   kill switch и задачу автозапуска
+  ashgate logs export [-out файл.zip] [-config файл] [-dir каталог]
+                                  собрать диагностический ZIP: summary.md,
+                                  system.json, config.redacted.json и журналы
+  ashgate logs query [--level WARN] [--event tunnel.*] [--component имя]
+                     [--op id] [--conn id] [--run id] [--since 1h] [--chain id]
+                     [--dir каталог] [--limit 200] [--json]
+                                  искать по структурированным журналам
   ashgate version
 
 Без -config используется %ProgramData%\Ashgate\config.json
@@ -45,13 +56,26 @@ const helpText = `Ashgate — прозрачный прокси для отде�
 --autostart открывает окно и сразу включает перехват. Его ставит задача
 планировщика «Запускать с Windows». Запуск перехвата и окна требует прав
 администратора. Команда run остаётся для ручного запуска без окна.
+
+Команды logs работают из обычного терминала: права администратора не нужны.
 `
 
 // Main runs one invocation and returns an exit code.
 func Main() int {
+	// A panic anywhere in the process becomes a crash record, not a silent
+	// exit; this covers service.Serve and dispatch alike.
+	defer logging.Recover(context.Background(), "app.main")
 	// VLESS server names are looked up over DoH, never with the provider's
 	// DNS; see internal/bootstrap.
 	vless.ResolveServer = bootstrap.Default.LookupIP
+	gui.ExportLogsFunc = func(ctx context.Context, configPath, destPath string) (string, error) {
+		return diag.Export(ctx, diag.ExportOptions{
+			LogDir:             logging.LogDir(),
+			ConfigPath:         configPath,
+			DestPath:           destPath,
+			IncludeServiceLogs: true,
+		})
+	}
 	if service.RunningAsService() {
 		if err := service.Serve(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -112,6 +136,10 @@ func dispatch(args []string) int {
 			return code
 		}
 		return cmdGUI(rest)
+	case "logs":
+		// Diagnostics run from a normal terminal: reading logs needs no UAC.
+		prepareConsole()
+		return cmdLogs(rest)
 	default:
 		prepareConsole()
 		fmt.Fprintf(os.Stderr, "неизвестная команда %q\n\n%s", cmd, helpText)
@@ -142,6 +170,10 @@ func cmdQuit() int {
 // does not leave proxied programs blocked by the kill switch's firewall
 // rules or an autostart task that points at a deleted exe. The config in
 // ProgramData is kept, like other programs keep their settings.
+//
+// Do not initialize structured file logging here: cleanup deletes
+// %LOCALAPPDATA%\Ashgate (WebView2, logs, exports), and holding open file
+// handles inside %LOCALAPPDATA%\Ashgate\logs would prevent directory removal.
 func cmdCleanup(args []string) int {
 	path, _, err := parseArgs(args)
 	if err != nil {
@@ -180,6 +212,16 @@ func cmdGUI(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	// The window loads the config itself; a missing or invalid file is left to
+	// gui.Run to report, so logging starts with built-in defaults.
+	cfg, cfgErr := config.Load(path)
+	if cfgErr != nil {
+		cfg = nil
+	}
+	cleanup := initLogging(cfg)
+	defer cleanup()
+	logAppStart("gui", args)
+	defer logAppStop("gui")
 	if err := gui.Run(path, auto); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
@@ -198,6 +240,12 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	// The human-readable ashgate.log and the structured logs run side by side
+	// during the transition; both must work.
+	cleanup := initLogging(cfg)
+	defer cleanup()
+	logAppStart("run", args)
+	defer logAppStop("run")
 	bootstrap.Default.SetFile(bootstrap.CacheFile(path))
 	file := cfg.Log.File
 	if file == "" {
@@ -211,6 +259,9 @@ func cmdRun(args []string) int {
 	defer logs.Close()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
+	if nm, nmErr := netmon.Start(ctx); nmErr == nil && nm != nil {
+		defer nm.Stop()
+	}
 	sess, err := runtime.Start(ctx, cfg, logs)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -258,6 +309,12 @@ func cmdService(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 2
 	}
+	cfg, _ := config.Load(path)
+	mode := "service." + args[0]
+	cleanup := initLogging(cfg)
+	defer cleanup()
+	logAppStart(mode, args)
+	defer logAppStop(mode)
 	var runErr error
 	switch args[0] {
 	case "install":
@@ -283,6 +340,176 @@ func cmdService(args []string) int {
 	}
 	fmt.Println("ok")
 	return 0
+}
+
+// initLogging starts the structured logger for one command. The config's
+// level and per-component levels apply unless the environment sets them
+// explicitly, which keeps ASHGATE_LOG_LEVEL / ASHGATE_LOG_COMPONENTS able to
+// debug a bad config. The returned func flushes and closes the logger.
+func initLogging(cfg *config.Config) func() {
+	if err := logging.Init(logging.Options{}); err != nil {
+		return func() {}
+	}
+	levels := logging.Levels()
+	if os.Getenv("ASHGATE_LOG_LEVEL") == "" && cfg != nil && cfg.Log.Level != "" {
+		if lvl, ok := logging.ParseLevel(cfg.Log.Level); ok && lvl != levels.Global() {
+			levels.SetLevel(lvl)
+		}
+	}
+	if os.Getenv("ASHGATE_LOG_COMPONENTS") == "" && cfg != nil && len(cfg.Log.Components) > 0 {
+		levels.SetComponents(cfg.Log.Components)
+	}
+	return func() {
+		logging.Flush(2 * time.Second)
+		_ = logging.Close()
+	}
+}
+
+// logAppStart records how this process was launched. The attributes are
+// sanitized by the logging handler, including each command-line argument.
+func logAppStart(mode string, args []string) {
+	build := version.Build()
+	logging.Info(context.Background(), "app", logging.EventAppStart, "application started",
+		"mode", mode, "version", build.Version, "commit", build.Commit,
+		"modified", build.Modified, "args", args)
+}
+
+func logAppStop(mode string) {
+	logging.Info(context.Background(), "app", logging.EventAppStop, "application stopping",
+		"mode", mode)
+}
+
+const logsHelpText = `Использование:
+  ashgate logs export [-out файл.zip] [-config файл] [-dir каталог] [-service=false]
+      Собрать диагностический ZIP: summary.md, system.json,
+      config.redacted.json и структурированные журналы.
+
+  ashgate logs query [--level WARN] [--event tunnel.*] [--component имя]
+                     [--op id] [--conn id] [--run id] [--since 1h]
+                     [--chain id] [--dir каталог] [--limit 200] [--json]
+      Найти записи в журналах. --chain показывает всю цепочку операции
+      (родитель → дочерние операции → связанные соединения).
+
+Команды logs не требуют прав администратора.
+`
+
+func cmdLogs(args []string) int {
+	if len(args) == 0 {
+		fmt.Fprint(os.Stderr, logsHelpText)
+		return 2
+	}
+	switch args[0] {
+	case "export":
+		return cmdLogsExport(args[1:])
+	case "query":
+		return cmdLogsQuery(args[1:])
+	case "help", "-h", "--help":
+		fmt.Fprint(os.Stdout, logsHelpText)
+		return 0
+	default:
+		fmt.Fprintf(os.Stderr, "неизвестная команда logs %q\n\n%s", args[0], logsHelpText)
+		return 2
+	}
+}
+
+func cmdLogsExport(args []string) int {
+	fs := flag.NewFlagSet("logs export", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	out := fs.String("out", "", "путь к ZIP-файлу")
+	configPath := fs.String("config", "", "путь к config.json")
+	logDir := fs.String("dir", "", "каталог журналов")
+	service := fs.Bool("service", true, "включить журналы службы")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	if *configPath == "" {
+		*configPath = config.DefaultPath()
+	}
+	path, err := diag.Export(context.Background(), diag.ExportOptions{
+		LogDir:             *logDir,
+		ConfigPath:         *configPath,
+		DestPath:           *out,
+		IncludeServiceLogs: *service,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	fmt.Println(path)
+	return 0
+}
+
+// stringList collects a repeatable string flag.
+type stringList []string
+
+func (s *stringList) String() string { return strings.Join(*s, ",") }
+
+func (s *stringList) Set(v string) error {
+	*s = append(*s, v)
+	return nil
+}
+
+func cmdLogsQuery(args []string) int {
+	fs := flag.NewFlagSet("logs query", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	level := fs.String("level", "", "минимальный уровень: DEBUG, INFO, WARN или ERROR")
+	event := fs.String("event", "", "код события или шаблон с *")
+	component := fs.String("component", "", "компонент")
+	opID := fs.String("op", "", "op_id")
+	connID := fs.String("conn", "", "conn_id")
+	runID := fs.String("run", "", "run_id")
+	since := fs.String("since", "", "начало: длительность (1h) или время RFC3339")
+	chain := fs.String("chain", "", "op_id или conn_id: показать всю цепочку")
+	limit := fs.Int("limit", 0, "оставить последние N записей")
+	asJSON := fs.Bool("json", false, "выводить JSONL")
+	var dirs stringList
+	fs.Var(&dirs, "dir", "каталог журналов (можно несколько)")
+	if err := fs.Parse(args); err != nil {
+		return 2
+	}
+	filter := diag.QueryFilter{
+		Dirs:      []string(dirs),
+		MinLevel:  *level,
+		Event:     *event,
+		Component: *component,
+		OpID:      *opID,
+		ConnID:    *connID,
+		RunID:     *runID,
+		ChainID:   *chain,
+		Limit:     *limit,
+		AsJSON:    *asJSON,
+	}
+	if len(filter.Dirs) == 0 {
+		filter.Dirs = []string{logging.DefaultLogDir()}
+	}
+	if *since != "" {
+		t, err := parseSince(*since)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			return 2
+		}
+		filter.Since = t
+	}
+	records, err := diag.Query(filter)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	if err := diag.FormatResults(os.Stdout, records, *asJSON, filter.ChainID != ""); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
+	return 0
+}
+
+func parseSince(s string) (time.Time, error) {
+	if d, err := time.ParseDuration(s); err == nil {
+		return time.Now().Add(-d), nil
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, nil
+	}
+	return time.Time{}, fmt.Errorf("--since: укажите длительность (1h, 30m) или время RFC3339, получено %q", s)
 }
 
 func isGUIFlag(s string) bool {

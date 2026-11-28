@@ -19,6 +19,7 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/dialer"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
@@ -213,6 +214,21 @@ type Engine struct {
 	// auto attributes the processes rules cover indirectly (see auto.go). It
 	// is nil unless Options.Inspector was set.
 	auto *autoMatcher
+
+	// Structured logging. The limiters are nil while no process logger exists,
+	// so the packet path builds no keys and allocates nothing (see logDecision).
+	routingRL *logging.RateLimiter
+	dnsRL     *logging.RateLimiter
+	stopLog   func()
+	// logClosed keeps startLogging from restarting the summarizer after Close.
+	logClosed atomic.Bool
+	// logMu guards stopLog, which Apply and Close touch outside the packet
+	// path; the limiter fields themselves are guarded by e.mu (see
+	// startLogging).
+	logMu sync.Mutex
+	// processSeen holds the process instances already announced; e.mu guards
+	// it (see logProcessDiscovered).
+	processSeen map[procKey]struct{}
 }
 
 type fragKey struct {
@@ -307,7 +323,9 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 	if opt.Injector != nil {
 		e.SetInjector(opt.Injector)
 	}
+	e.startLogging()
 	if err := e.Apply(cfg); err != nil {
+		e.Close()
 		return nil, err
 	}
 	if opt.Inspector != nil {
@@ -319,13 +337,23 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 	return e, nil
 }
 
-// Close stops the auto matcher. It is safe to call more than once and safe
-// when the matcher was never created.
+// Close stops the auto matcher and the structured-logging summarizer. It is
+// safe to call more than once and safe when neither was ever created.
 func (e *Engine) Close() {
-	if e == nil || e.auto == nil {
+	if e == nil {
 		return
 	}
-	e.auto.stop()
+	e.logClosed.Store(true)
+	e.logMu.Lock()
+	stop := e.stopLog
+	e.stopLog = nil
+	e.logMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if e.auto != nil {
+		e.auto.stop()
+	}
 }
 
 // AutoMatches copies the processes the auto matcher currently attributes to
@@ -422,6 +450,8 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	}
 	e.verbose.Store(strings.EqualFold(cfg.Log.Level, "debug"))
 	e.mu.Lock()
+	// Under e.mu: the packet path reads the limiter fields without a lock.
+	e.startLogging()
 	e.snap.Store(snap)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
 	e.directUDP = newAgeMap[udpKey, *directProcEntry]()
@@ -451,6 +481,7 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	if e.auto != nil {
 		e.auto.configure(cfg.EffectiveRules(), snap.rules, snap.ruleKeys)
 	}
+	e.logConfigApply(cfg)
 	return nil
 }
 
@@ -847,6 +878,10 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	// program's query.
 	dns := h.Dst.Port == 53
 	if destinationBypass(h.Dst, snap.bypassPrivate && !dns, dns) {
+		if dns {
+			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "destination bypass")
+		}
+		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "destination bypass")
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}
 	}
@@ -855,6 +890,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			return Result{Action: ActionUnknown}
 		}
 		if e.proxyServer(h.Dst) {
+			e.logDecision(h, proc, snap, rules.Decision{}, "direct", "proxy server address")
 			e.rememberDirectExceptDNS(h, nil)
 			return Result{Action: ActionPass}
 		}
@@ -868,6 +904,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			// last FIN/ACK). If that connection was proxied before a restart
 			// of capture, passing it would put the app's own address on the
 			// wire. A dead socket loses nothing by being dropped.
+			e.logDecision(h, proc, snap, rules.Decision{}, "block", "dead socket")
 			e.rememberBlock(h)
 			return Result{Action: ActionDrop}
 		}
@@ -884,12 +921,16 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 				e.unknownUDP.add(udpKey{Src: h.Src, Dst: h.Dst})
 			}
 			e.unknownDropLocked()
+			e.logDecision(h, proc, snap, rules.Decision{}, "block", "process unknown")
 			return Result{Action: ActionDrop}
 		}
+		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "process unknown")
 		e.rememberDirect(h, nil)
 		return Result{Action: ActionPass}
 	}
+	e.logProcessDiscovered(proc)
 	if e.selfPID != 0 && proc.PID == e.selfPID {
+		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "own traffic")
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}
 	}
@@ -946,6 +987,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	}
 	switch action {
 	case "direct":
+		e.logDecision(h, proc, snap, dec, "direct", "rule direct")
 		e.rememberDirectExceptDNS(h, nil)
 		e.log(logbuf.Event{
 			Process: display(proc),
@@ -959,6 +1001,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		})
 		return Result{Action: ActionPass}
 	case "block":
+		e.logDecision(h, proc, snap, dec, "block", "rule block")
 		e.rememberBlock(h)
 		e.dropFragment(h)
 		e.log(logbuf.Event{
@@ -974,6 +1017,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	case "proxy":
 		p, ok := snap.proxies[proxyName]
 		if !ok {
+			e.logDecision(h, proc, snap, dec, "block", "unknown proxy")
 			e.rememberBlock(h)
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: protoName(h.Proto), Dest: h.Dst.String(), Via: proxyName, Status: "error", Error: "unknown proxy"})
 			return Result{Action: ActionDrop}
@@ -981,26 +1025,39 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		if h.Proto == packet.ProtoTCP {
 			if !(h.SYN && !h.ACK) {
 				if dec.KillSwitch {
+					e.logDecision(h, proc, snap, dec, "block", "kill switch: connection reset")
 					return e.resetExisting(h, meta, proc, p, parent)
 				}
+				e.logDecision(h, proc, snap, dec, "direct", "connection started before capture")
 				e.rememberDirect(h, nil)
 				return Result{Action: ActionPass}
+			}
+			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
+			if dns {
+				e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
 			}
 			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, false)
 		}
 		if dec.TCPOnly && h.Dst.Port != 53 {
 			// "Only TCP": drop UDP so QUIC and the like fall back to TCP,
 			// which goes through the proxy. DNS still goes via the proxy.
+			e.logDecision(h, proc, snap, dec, "block", "tcp only: udp dropped")
 			e.rememberBlock(h)
 			e.dropFragment(h)
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
 			return Result{Action: ActionDrop}
 		}
+		e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
+		if dns {
+			e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
+		}
 		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, dec.KillSwitch, false)
 	default:
 		if dns {
+			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "program without a rule")
 			e.debugDNS(h, proc, "программа без правила: DNS напрямую")
 		}
+		e.logDecision(h, proc, snap, dec, "direct", "no matching rule")
 		// A known program with no matching rule: remember it for the window,
 		// so it can be attached to an application as a companion.
 		dp := e.direct.record(proc, protoName(h.Proto), h.Dst.String(), len(pkt), e.now())
@@ -1126,7 +1183,12 @@ func (e *Engine) unknownDropLocked() {
 		return
 	}
 	e.unknownLogAt = now
-	e.log(logbuf.Event{Status: "blocked", Error: fmt.Sprintf("программа не определена: пакеты отброшены (%d)", e.unknownDrops)})
+	n := e.unknownDrops
+	e.log(logbuf.Event{Status: "blocked", Error: fmt.Sprintf("программа не определена: пакеты отброшены (%d)", n)})
+	if logging.Default() != nil {
+		logging.Warn(context.Background(), "process", logging.EventProcessUnknownDrop,
+			"packets of an unknown process dropped", "dropped_count", n)
+	}
 	e.unknownDrops = 0
 }
 
@@ -1340,4 +1402,183 @@ func protoName(p uint8) string {
 	default:
 		return "IP"
 	}
+}
+
+// Structured logging. Every helper below starts with a nil check on the
+// package logger: while structured logging is off, the packet path must not
+// build keys or attributes, so it adds one atomic load and no allocation.
+//
+// The owning process is reported as "process_pid": the schema reserves "pid"
+// for Ashgate's own process (see internal/logging/handler.go).
+
+const (
+	// logRateWindow and logRateKeys bound the routing and DNS rate limiters.
+	logRateWindow = 30 * time.Second
+	logRateKeys   = 4096
+	// maxProcessSeen bounds the announced process instances. A full set is
+	// cleared; the processes that matter are announced again on their next
+	// packet.
+	maxProcessSeen = 4096
+)
+
+// procKey identifies one running process instance even after Windows reuses
+// its PID.
+type procKey struct {
+	pid     uint32
+	started int64
+	path    string
+}
+
+// startLogging creates the rate limiters and the summarizer goroutine. It runs
+// from New and, under e.mu, from Apply, so an engine created before
+// logging.Init picks the logger up on its next configuration change.
+func (e *Engine) startLogging() {
+	if logging.Default() == nil || e.logClosed.Load() {
+		return
+	}
+	// The caller runs before the engine is shared (New) or holds e.mu
+	// (Apply, and the packet helpers below), so the limiter fields and
+	// processSeen need no lock of their own.
+	if e.routingRL == nil {
+		e.routingRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	if e.dnsRL == nil {
+		e.dnsRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	if e.processSeen == nil {
+		e.processSeen = map[procKey]struct{}{}
+	}
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	if e.stopLog == nil {
+		e.stopLog = e.routingRL.Start(logRateWindow, e.emitRoutingSummary)
+	}
+}
+
+// emitRoutingSummary reports the routing decisions suppressed during the last
+// window. It runs on the limiter's goroutine.
+func (e *Engine) emitRoutingSummary(key string, count int64, firstSeen, lastSeen time.Time) {
+	if logging.Default() == nil {
+		return
+	}
+	logging.Info(context.Background(), "routing", logging.EventRoutingDecisionSummary,
+		"suppressed routing decisions",
+		"key", key, "count", count,
+		"first_seen", firstSeen.UTC().Format(time.RFC3339Nano),
+		"last_seen", lastSeen.UTC().Format(time.RFC3339Nano))
+}
+
+// logConfigApply reports the rule set that became active.
+func (e *Engine) logConfigApply(cfg *config.Config) {
+	if logging.Default() == nil {
+		return
+	}
+	logging.Info(context.Background(), "routing", logging.EventRoutingConfigApply,
+		"routing configuration applied",
+		"rules_count", len(cfg.Rules),
+		"proxies_count", len(cfg.Proxies),
+		"groups_count", len(cfg.Groups),
+		"bypass_private", cfg.BypassPrivate,
+		"dns_mode", cfg.DNS.Mode,
+		"system_resolver", cfg.DNS.SystemResolver,
+		"kill_switch", cfg.KillSwitch)
+}
+
+// logProcessDiscovered announces a process instance once. The caller holds
+// e.mu; the set is bounded like the resolver's caches.
+func (e *Engine) logProcessDiscovered(proc rules.Process) {
+	if logging.Default() == nil || proc.PID == 0 {
+		return
+	}
+	if e.processSeen == nil {
+		e.processSeen = map[procKey]struct{}{}
+	}
+	k := procKey{pid: proc.PID, started: proc.Started, path: proc.Path}
+	if _, ok := e.processSeen[k]; ok {
+		return
+	}
+	if len(e.processSeen) >= maxProcessSeen {
+		clear(e.processSeen)
+	}
+	e.processSeen[k] = struct{}{}
+	logging.Debug(context.Background(), "process", logging.EventProcessDiscover,
+		"process discovered",
+		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID)
+}
+
+// logDecision records the first routing decision for a (process, rule, action)
+// tuple and the rule match behind it. Later identical decisions are counted
+// and appear in the periodic summary instead. The caller holds e.mu.
+func (e *Engine) logDecision(h *packet.Header, proc rules.Process, snap *snapshot, dec rules.Decision, action, reason string) {
+	if logging.Default() == nil || snap == nil {
+		return
+	}
+	if e.routingRL == nil {
+		e.routingRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	ruleKey := ""
+	if dec.RuleIndex >= 0 && dec.RuleIndex < len(snap.ruleKeys) {
+		ruleKey = snap.ruleKeys[dec.RuleIndex]
+	}
+	kind := matchKindName(dec.MatchKind)
+	if !e.routingRL.Record(decisionKey(proc, ruleKey, action)) {
+		return
+	}
+	ctx := context.Background()
+	logging.Debug(ctx, "routing", logging.EventRoutingDecision, "routing decision",
+		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
+		"proto", protoName(h.Proto), "dest", h.Dst.String(),
+		"action", action, "proxy", dec.Proxy, "rule_key", ruleKey,
+		"match_kind", kind, "reason", reason, "parent", dec.Parent)
+	if kind == "none" {
+		return
+	}
+	event := logging.EventRoutingRuleMatch
+	switch kind {
+	case rules.MatchChild:
+		event = logging.EventRoutingRuleChildInherit
+	case rules.MatchCompanion:
+		event = logging.EventRoutingRuleCompanion
+	case rules.MatchAuto:
+		event = logging.EventRoutingRuleAutoMatch
+	}
+	logging.Debug(ctx, "routing", event, "routing rule matched",
+		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
+		"action", action, "proxy", dec.Proxy, "rule_key", ruleKey,
+		"match_kind", kind, "reason", reason, "parent", dec.Parent)
+}
+
+// matchKindName maps rules.MatchKind to the schema's match_kind values. A
+// folder match is explicit: the process lives in a folder a rule or companion
+// names.
+func matchKindName(kind string) string {
+	switch kind {
+	case rules.MatchExact, rules.MatchFolder:
+		return "explicit"
+	case rules.MatchChild:
+		return "child"
+	case rules.MatchCompanion:
+		return "companion"
+	case rules.MatchAuto:
+		return "auto"
+	default:
+		return "none"
+	}
+}
+
+// decisionKey identifies the (process, rule, action) tuple a decision belongs
+// to, so the limiter suppresses only exact repeats.
+func decisionKey(proc rules.Process, ruleKey, action string) string {
+	var b strings.Builder
+	b.Grow(len(proc.Path) + len(ruleKey) + 48)
+	b.WriteString(display(proc))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatUint(uint64(proc.PID), 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(proc.Started, 10))
+	b.WriteByte('|')
+	b.WriteString(ruleKey)
+	b.WriteByte('|')
+	b.WriteString(action)
+	return b.String()
 }

@@ -3,11 +3,13 @@
 package gui
 
 import (
+	"context"
 	"fmt"
 	"image/color"
 	"runtime"
 	"unsafe"
 
+	"ashgate/internal/logging"
 	"golang.org/x/sys/windows"
 )
 
@@ -321,7 +323,10 @@ func trayAct(id int) {
 	case 1:
 		showMain()
 	case 2:
-		go toggleEngine()
+		go func() {
+			defer logging.Recover(context.Background(), "gui.tray-toggle")
+			toggleEngine()
+		}()
 	case 3:
 		hostQuit()
 	}

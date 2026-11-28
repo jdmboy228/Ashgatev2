@@ -1,0 +1,536 @@
+package diag
+
+import (
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"ashgate/internal/logging"
+)
+
+// newTestLogger returns a logger that writes to dir and never filters a test
+// record because of an environment override.
+func newTestLogger(t *testing.T, dir string, maxBytes int64) *logging.Logger {
+	t.Helper()
+	t.Setenv("ASHGATE_LOG_LEVEL", "debug")
+	t.Setenv("ASHGATE_LOG_COMPONENTS", "")
+	l, err := logging.New(logging.Options{
+		Dir:           dir,
+		Level:         slog.LevelDebug,
+		MaxBytes:      maxBytes,
+		MaxFiles:      50,
+		FlushInterval: 5 * time.Millisecond,
+	})
+	if err != nil {
+		t.Fatalf("logging.New: %v", err)
+	}
+	t.Cleanup(func() { _ = l.Close() })
+	return l
+}
+
+func TestGenerateSummary(t *testing.T) {
+	dir := t.TempDir()
+	l := newTestLogger(t, dir, 0)
+	ctx := context.Background()
+
+	for i := 0; i < 3; i++ {
+		l.Error(ctx, "tunnel", logging.EventTunnelConnectFailed,
+			"failed to reach the server", errors.New("dial tcp: connection refused"),
+			"server", "203.0.113.10:443", "op_id", "op-err-1", "conn_id", "conn-err-1")
+	}
+	for i := 0; i < 2; i++ {
+		l.Warn(ctx, "tunnel", logging.EventTunnelTimeout, "connect timed out")
+	}
+	l.Warn(ctx, "failover", logging.EventFailoverServerSwitch, "switched server",
+		"to", "203.0.113.10:443", "server", "203.0.113.10:443", "proxy", "vpn-a")
+	l.Warn(ctx, "failover", logging.EventFailoverReconnectAttempt, "reconnect attempt",
+		"server", "203.0.113.10:443", "proxy", "vpn-a")
+	l.Error(ctx, "failover", logging.EventFailoverCheckEnd, "check failed",
+		errors.New("timeout"), "server", "203.0.113.10:443", "proxy", "vpn-a", "result", "error")
+	l.Info(ctx, "failover", logging.EventFailoverServerReturn, "returned",
+		"server", "203.0.113.10:443", "proxy", "vpn-a")
+
+	l.Info(ctx, "tunnel", logging.EventTunnelConnectEnd, "connected",
+		"duration_ms", 1500, "result", "ok")
+	l.Info(ctx, "tunnel", logging.EventTunnelConnectEnd, "connected slowly",
+		"duration_ms", 4200, "result", "ok")
+
+	l.Warn(ctx, "perf", logging.EventPerfAnomaly, "resource usage anomaly", "anomaly", "goroutines")
+	l.Warn(ctx, "diag", logging.EventLogBufferDropped, "log records dropped", "dropped_count", 7)
+	l.WriteCrash(ctx, "worker.goroutine", errors.New("boom"), []byte("goroutine 1 [running]:"))
+	l.Flush(2 * time.Second)
+	_ = l.Close()
+
+	sys := SystemInfo{
+		AshgateVersion:  "0.9.13",
+		AshgateCommit:   "abc1234",
+		OS:              "windows",
+		Arch:            "amd64",
+		NumCPU:          8,
+		WindowsVersion:  "10.0.22631",
+		RunID:           "run-1",
+		LogDir:          dir,
+		LogLevel:        "info",
+		LogComponents:   map[string]string{"tunnel": "debug"},
+		CollectedAt:     time.Now().UTC().Format(time.RFC3339),
+		NetworkAdapters: nil,
+	}
+
+	md, stats, err := GenerateSummary([]string{dir}, sys)
+	if err != nil {
+		t.Fatalf("GenerateSummary: %v", err)
+	}
+	if stats.TotalRecords == 0 {
+		t.Fatal("no records counted")
+	}
+	if stats.FilesAnalyzed == 0 {
+		t.Fatal("no files counted")
+	}
+	checks := []string{
+		"0.9.13", "abc1234", "10.0.22631", "run-1",
+		"| tunnel.connect.failed | tunnel | 3 | 0 | 3 |",
+		"| tunnel.timeout | tunnel | 0 | 2 | 2 |",
+		"op-err-1", "conn-err-1",
+		"203.0.*.*:443", "| 203.0.*.*:443 | vpn-a | 1 | 1 | 1 | 1 |",
+		"worker.goroutine", "boom",
+		"4200", "1500",
+		"perf.anomaly", "log.buffer.dropped", "goroutines",
+	}
+	for _, want := range checks {
+		if !strings.Contains(md, want) {
+			t.Errorf("summary.md missing %q\n---\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "203.0.113.10") {
+		t.Errorf("summary leaked the unmasked server address:\n%s", md)
+	}
+}
+
+func TestQueryAndChain(t *testing.T) {
+	dir := t.TempDir()
+	l := newTestLogger(t, dir, 1200)
+	ctx := context.Background()
+
+	ctxA, opA := l.StartOp(ctx, "chain", "chain.root", "root operation")
+	l.Info(ctxA, "tunnel", logging.EventTunnelSessionStart, "session started", "conn_id", "conn-1")
+
+	ctxB, opB := l.StartSubOp(ctxA, "chain", "chain.child", "child operation")
+	l.Warn(ctxB, "tunnel", logging.EventTunnelTimeout, "timed out", "conn_id", "conn-1")
+
+	_, opC := l.StartSubOp(ctxB, "chain", "chain.grandchild", "grandchild operation")
+	opC.End(nil)
+	opB.End(nil)
+	opA.End(nil)
+
+	// A record outside the operation tree but on the same connection: chain
+	// expansion must pull it in through conn_id.
+	l.Info(ctx, "engine", logging.EventTunnelSessionStart, "same connection", "conn_id", "conn-1")
+	l.Info(ctx, "other", "other.event", "unrelated")
+	l.Flush(2 * time.Second)
+	_ = l.Close()
+
+	if gz, _ := filepath.Glob(filepath.Join(dir, "*.gz")); len(gz) == 0 {
+		t.Fatal("expected a rotated .gz log for the chain test")
+	}
+
+	chain, err := Query(QueryFilter{Dirs: []string{dir}, ChainID: opA.ID()})
+	if err != nil {
+		t.Fatalf("Query chain: %v", err)
+	}
+	events := map[string]int{}
+	for _, r := range chain {
+		events[r.Event]++
+	}
+	for _, want := range []string{
+		"chain.root.start", "chain.root.end",
+		"chain.child.start", "chain.child.end",
+		"chain.grandchild.start", "chain.grandchild.end",
+		logging.EventTunnelSessionStart, logging.EventTunnelTimeout,
+	} {
+		if events[want] == 0 {
+			t.Errorf("chain missing %q; events: %v", want, events)
+		}
+	}
+	if events["other.event"] != 0 {
+		t.Errorf("chain included an unrelated record")
+	}
+	connSeen := false
+	for _, r := range chain {
+		if r.Component == "engine" && r.ConnID == "conn-1" {
+			connSeen = true
+		}
+	}
+	if !connSeen {
+		t.Error("chain did not follow the shared conn_id")
+	}
+	for i := 1; i < len(chain); i++ {
+		if chain[i].TS.Before(chain[i-1].TS) {
+			t.Fatalf("chain is not chronological at %d", i)
+		}
+	}
+
+	warn, err := Query(QueryFilter{Dirs: []string{dir}, MinLevel: "WARN"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warn) == 0 {
+		t.Fatal("no WARN records returned")
+	}
+	for _, r := range warn {
+		if rank, _ := parseLevelRank(r.Level); rank < 2 {
+			t.Errorf("level filter returned %s %s", r.Level, r.Event)
+		}
+	}
+
+	tunnel, err := Query(QueryFilter{Dirs: []string{dir}, Event: "tunnel.*"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tunnel) == 0 {
+		t.Fatal("event glob returned nothing")
+	}
+	for _, r := range tunnel {
+		if !strings.HasPrefix(r.Event, "tunnel.") {
+			t.Errorf("event glob returned %q", r.Event)
+		}
+	}
+
+	byOp, err := Query(QueryFilter{Dirs: []string{dir}, OpID: opB.ID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byOp) < 2 {
+		t.Fatalf("op filter returned %d records, want the child start and end", len(byOp))
+	}
+	for _, r := range byOp {
+		if r.OpID != opB.ID() {
+			t.Errorf("op filter returned %q", r.OpID)
+		}
+	}
+
+	byConn, err := Query(QueryFilter{Dirs: []string{dir}, ConnID: "conn-1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byConn) < 2 {
+		t.Fatalf("conn filter returned %d records", len(byConn))
+	}
+	for _, r := range byConn {
+		if r.ConnID != "conn-1" {
+			t.Errorf("conn filter returned %q", r.ConnID)
+		}
+	}
+
+	byComponent, err := Query(QueryFilter{Dirs: []string{dir}, Component: "chain"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(byComponent) == 0 {
+		t.Fatal("component filter returned nothing")
+	}
+	for _, r := range byComponent {
+		if r.Component != "chain" {
+			t.Errorf("component filter returned %q", r.Component)
+		}
+	}
+
+	future, err := Query(QueryFilter{Dirs: []string{dir}, Since: time.Now().Add(time.Hour)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(future) != 0 {
+		t.Errorf("since in the future returned %d records", len(future))
+	}
+	past, err := Query(QueryFilter{Dirs: []string{dir}, Since: time.Now().Add(-time.Hour)})
+	if err != nil || len(past) == 0 {
+		t.Fatalf("since in the past returned %d, %v", len(past), err)
+	}
+
+	limited, err := Query(QueryFilter{Dirs: []string{dir}, Limit: 2})
+	if err != nil || len(limited) != 2 {
+		t.Fatalf("limit returned %d, %v", len(limited), err)
+	}
+
+	var jsonOut bytes.Buffer
+	if err := FormatResults(&jsonOut, chain, true, true); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range strings.Split(strings.TrimSpace(jsonOut.String()), "\n") {
+		var v map[string]any
+		if err := json.Unmarshal([]byte(line), &v); err != nil {
+			t.Fatalf("--json line is not JSON: %q: %v", line, err)
+		}
+	}
+
+	var textOut bytes.Buffer
+	if err := FormatResults(&textOut, chain, false, true); err != nil {
+		t.Fatal(err)
+	}
+	text := textOut.String()
+	childIndented, grandchildIndented, rootUnindented := false, false, false
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case strings.Contains(line, "chain.grandchild.start"):
+			grandchildIndented = strings.HasPrefix(line, "    ")
+		case strings.Contains(line, "chain.child.start"):
+			childIndented = strings.HasPrefix(line, "  ") && !strings.HasPrefix(line, "    ")
+		case strings.Contains(line, "chain.root.start"):
+			rootUnindented = !strings.HasPrefix(line, " ")
+		}
+	}
+	if !childIndented {
+		t.Errorf("chain child is not indented:\n%s", text)
+	}
+	if !grandchildIndented {
+		t.Errorf("chain grandchild is not indented twice:\n%s", text)
+	}
+	if !rootUnindented {
+		t.Errorf("chain root is indented:\n%s", text)
+	}
+	for _, r := range chain {
+		if strings.Contains(r.Msg, "\n") {
+			t.Error("record message contains a newline")
+		}
+	}
+}
+
+// TestExportZipContainsZeroSecrets is the gate on the whole feature: a bundle
+// may contain no credential in any file, in any common encoding.
+func TestExportZipContainsZeroSecrets(t *testing.T) {
+	const (
+		uuid       = "a1b2c3d4-e5f6-4a7b-8c9d-0e1f2a3b4c5d"
+		pbk        = "Xk9mN2pQr7sT4vW8yZaBcDeFgHiJkLmNoPqRsTuVwXy"
+		sid        = "a1b2c3d4e5f6a7b8"
+		spx        = "/secret_spider_path"
+		pcs        = "sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+		socksUser  = "socksuser777"
+		socksPass  = "SocksPass!2026xyz"
+		httpUser   = "httpuser888"
+		httpPass   = "HttpPass!2026abc"
+		localUser  = "localuser999"
+		localPass  = "LocalPass!2026def"
+		sealedBlob = "dpapi:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAAsecretblobvalue0123456789=="
+		serverIP   = "198.51.100.42"
+		subURL     = "https://panel.secret-vps.example:8443/sub/tok_AbCdEf1234567890"
+		runtimeTok = "X-Tok-9f8e7d6c5b4a3210"
+	)
+	vlessLink := "vless://" + uuid + "@198.51.100.42:443?encryption=none&security=reality&pbk=" + pbk + "&sid=" + sid + "&spx=" + url.QueryEscape(spx) + "&pcs=" + url.QueryEscape(pcs) + "#secret-node"
+
+	logging.ClearRuntimeSecrets()
+	t.Cleanup(logging.ClearRuntimeSecrets)
+	logging.RegisterRuntimeSecret(runtimeTok)
+
+	configDir := t.TempDir()
+	cfgPath := filepath.Join(configDir, "config.json")
+	cfgDoc := map[string]any{
+		"version": 1,
+		"log":     map[string]any{"level": "debug"},
+		"proxies": []any{
+			map[string]any{
+				"name":    "vless-secret",
+				"type":    "vless",
+				"address": serverIP + ":443",
+				"link":    vlessLink,
+				"vless": map[string]any{
+					"uuid": uuid, "network": "tcp", "security": "reality",
+					"pbk": pbk, "sid": sid, "spx": spx, "pcs": pcs,
+				},
+				"subscription": map[string]any{
+					"sealed": sealedBlob,
+					"count":  1,
+					"host":   "panel.secret-vps.example:8443",
+				},
+			},
+			map[string]any{
+				"name": "socks-secret", "type": "socks5", "address": serverIP + ":1080",
+				"username": socksUser, "password": socksPass,
+				"localUser": localUser, "localPass": localPass,
+			},
+			map[string]any{
+				"name": "http-secret", "type": "http", "address": serverIP + ":8080",
+				"username": httpUser, "password": httpPass,
+			},
+		},
+		"rules":           []any{},
+		"subscriptionUrl": subURL,
+	}
+	data, err := json.MarshalIndent(cfgDoc, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	logDir := t.TempDir()
+	l := newTestLogger(t, logDir, 1200)
+	ctx := context.Background()
+	l.Info(ctx, "tunnel", logging.EventTunnelConnectStart, "connecting to the proxy",
+		"server", serverIP+":443")
+	l.Error(ctx, "tunnel", logging.EventTunnelConnectFailed,
+		"auth failed for socks5://"+socksUser+":"+socksPass+"@"+serverIP+":1080 password="+socksPass,
+		errors.New("uuid="+uuid+" pbk="+pbk+" sid="+sid+" spx="+spx+" pcs="+pcs))
+	l.Error(ctx, "vless", logging.EventVLESSBridgeFailed, "bad link "+vlessLink,
+		errors.New("subscription "+subURL+" token="+runtimeTok+" sealed="+sealedBlob),
+		"username", socksUser, "localUser", localUser, "sealed", sealedBlob)
+	l.Error(ctx, "windivert", logging.EventDriverError, "http proxy auth failed", nil,
+		"username", httpUser, "password", httpPass, "localPass", localPass)
+	for i := 0; i < 20; i++ {
+		l.Info(ctx, "tunnel", logging.EventTunnelTrafficStats, "traffic snapshot", "bytes", i)
+	}
+	// A real goroutine stack holds file names and line numbers, not values;
+	// the crash message itself is where an accidental secret would appear.
+	l.WriteCrash(ctx, "test.goroutine",
+		fmt.Errorf("panic with password=%s", socksPass),
+		[]byte("goroutine 1 [running]:\nashgate/internal/vless.(*Bridge).Close()"))
+	l.Flush(2 * time.Second)
+	_ = l.Close()
+
+	if gz, _ := filepath.Glob(filepath.Join(logDir, "*.gz")); len(gz) == 0 {
+		t.Fatal("expected a rotated .gz log")
+	}
+	if crash, _ := filepath.Glob(filepath.Join(logDir, "crash-*.jsonl")); len(crash) == 0 {
+		t.Fatal("expected a crash file")
+	}
+
+	dest := filepath.Join(t.TempDir(), "ashgate-diag.zip")
+	got, err := Export(ctx, ExportOptions{
+		LogDir:     logDir,
+		ConfigPath: cfgPath,
+		DestPath:   dest,
+	})
+	if err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+	if got != dest {
+		t.Fatalf("Export returned %q, want %q", got, dest)
+	}
+
+	zr, err := zip.OpenReader(dest)
+	if err != nil {
+		t.Fatalf("zip.OpenReader: %v", err)
+	}
+	defer zr.Close()
+
+	secrets := []string{
+		uuid, pbk, sid, spx, pcs, vlessLink,
+		socksUser, socksPass, httpUser, httpPass, localUser, localPass,
+		sealedBlob, serverIP, serverIP + ":443", subURL, runtimeTok,
+	}
+	required := map[string]int64{
+		"summary.md":           0,
+		"system.json":          0,
+		"config.redacted.json": 0,
+		"logs/ashgate.jsonl":   0,
+	}
+	sawGz := false
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", f.Name, err)
+		}
+		content, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", f.Name, err)
+		}
+		if _, ok := required[f.Name]; ok {
+			required[f.Name] = int64(len(content))
+		}
+		if strings.HasSuffix(f.Name, ".gz") {
+			sawGz = true
+			gzr, err := gzip.NewReader(bytes.NewReader(content))
+			if err != nil {
+				t.Fatalf("gunzip %s: %v", f.Name, err)
+			}
+			content, err = io.ReadAll(gzr)
+			_ = gzr.Close()
+			if err != nil {
+				t.Fatalf("read gunzip %s: %v", f.Name, err)
+			}
+		}
+		for _, secret := range secrets {
+			for _, variant := range secretVariants(secret) {
+				if len(variant) < 8 {
+					continue
+				}
+				if bytes.Contains(content, []byte(variant)) {
+					t.Errorf("secret %q leaked as %q in %s", secret, variant, f.Name)
+				}
+			}
+		}
+	}
+	for name, size := range required {
+		if size <= 0 {
+			t.Errorf("%s is missing or empty", name)
+		}
+	}
+	if !sawGz {
+		t.Error("the ZIP contains no rotated .gz log to inspect")
+	}
+
+	// The redacted config must still be useful: markers present, secrets gone.
+	var cfgEntry []byte
+	for _, f := range zr.File {
+		if f.Name == "config.redacted.json" {
+			rc, _ := f.Open()
+			cfgEntry, _ = io.ReadAll(rc)
+			_ = rc.Close()
+		}
+	}
+	if !bytes.Contains(cfgEntry, []byte("[REDACTED]")) {
+		t.Errorf("config.redacted.json has no redaction marker:\n%s", cfgEntry)
+	}
+}
+
+// secretVariants returns the encodings a leak could hide in.
+func secretVariants(secret string) []string {
+	out := []string{
+		secret,
+		strings.ToUpper(secret),
+		strings.ToLower(secret),
+		url.QueryEscape(secret),
+		url.PathEscape(secret),
+		base64.StdEncoding.EncodeToString([]byte(secret)),
+		base64.RawStdEncoding.EncodeToString([]byte(secret)),
+		base64.URLEncoding.EncodeToString([]byte(secret)),
+		base64.RawURLEncoding.EncodeToString([]byte(secret)),
+	}
+	if looksUUID(secret) {
+		dashless := strings.ReplaceAll(secret, "-", "")
+		out = append(out, dashless, strings.ToUpper(dashless))
+	}
+	return out
+}
+
+func looksUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i, c := range s {
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+				return false
+			}
+		}
+	}
+	return true
+}

@@ -1,0 +1,699 @@
+// Package logging holds Ashgate's structured logging. This file is the single
+// authoritative set of secret-redaction helpers: every log path, config dump
+// and diagnostic export goes through SanitizeText, SanitizeValue or
+// SanitizeConfigJSON so no credential reaches a log file, a crash report or a
+// ZIP exported for support.
+package logging
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net"
+	"net/url"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
+	"unicode/utf8"
+)
+
+// Replacement markers. They are deliberately stable strings so tests and log
+// readers can tell a redacted value from a truncated one.
+const (
+	Redacted          = "[REDACTED]"
+	RedactedProxyLink = "[REDACTED_PROXY_LINK]"
+	RedactedUUID      = "[REDACTED_UUID]"
+	RedactedSubURL    = "[REDACTED_SUB_URL]"
+)
+
+// ---------------------------------------------------------------------------
+// Runtime secret registry
+// ---------------------------------------------------------------------------
+
+var (
+	runtimeSecretsMu sync.RWMutex
+	runtimeSecrets   = map[string]struct{}{}
+)
+
+// RegisterRuntimeSecret records a secret made up while the program runs, such
+// as the GUI's ephemeral X-Ashgate-Token. Every later SanitizeText call
+// removes it. Values shorter than four bytes are ignored: redacting every
+// "a" or "key" would destroy ordinary logs.
+func RegisterRuntimeSecret(secret string) {
+	secret = strings.TrimSpace(secret)
+	if len(secret) < 4 {
+		return
+	}
+	runtimeSecretsMu.Lock()
+	runtimeSecrets[secret] = struct{}{}
+	runtimeSecretsMu.Unlock()
+}
+
+// ClearRuntimeSecrets forgets every registered runtime secret. Tests use it;
+// the application calls it when a token is rotated.
+func ClearRuntimeSecrets() {
+	runtimeSecretsMu.Lock()
+	runtimeSecrets = map[string]struct{}{}
+	runtimeSecretsMu.Unlock()
+}
+
+func maskRuntimeSecrets(s string) string {
+	runtimeSecretsMu.RLock()
+	n := len(runtimeSecrets)
+	if n == 0 {
+		runtimeSecretsMu.RUnlock()
+		return s
+	}
+	secrets := make([]string, 0, n)
+	for sec := range runtimeSecrets {
+		secrets = append(secrets, sec)
+	}
+	runtimeSecretsMu.RUnlock()
+	for _, sec := range secrets {
+		if sec != "" && strings.Contains(s, sec) {
+			s = strings.ReplaceAll(s, sec, Redacted)
+		}
+	}
+	return s
+}
+
+// MaskKnownSecrets replaces dynamic values the caller knows about and the
+// registered runtime secrets. Values shorter than four bytes are skipped.
+func MaskKnownSecrets(s string, extra []string) string {
+	if s == "" {
+		return s
+	}
+	for _, sec := range extra {
+		if len(sec) >= 4 {
+			s = strings.ReplaceAll(s, sec, Redacted)
+		}
+	}
+	return maskRuntimeSecrets(s)
+}
+
+// ---------------------------------------------------------------------------
+// MaskServerAddr
+// ---------------------------------------------------------------------------
+
+// MaskServerAddr partially masks a proxy or VPN server address so a log still
+// shows the provider and port while the exact host stays private:
+//
+//	127.0.0.1:34010           -> unchanged (local relay debugging)
+//	10.1.2.3:1080             -> unchanged (private network)
+//	203.0.113.10:443          -> 203.0.*.*:443
+//	[2001:db8:85a3::1]:443    -> [2001:db8:*:*]:443
+//	vpn-node1.example.com:443 -> v***.example.com:443
+//	myvps.ru:443              -> m***.ru:443
+//	myhost:443                -> m***:443
+func MaskServerAddr(addr string) string {
+	if addr == "" {
+		return ""
+	}
+	host, port := splitHostPortLoose(addr)
+	if host == "" {
+		return addr
+	}
+	if readableHost(host) {
+		return addr
+	}
+	masked := maskHost(host)
+	if masked == host {
+		return addr
+	}
+	if port != "" {
+		return net.JoinHostPort(masked, port)
+	}
+	return masked
+}
+
+// splitHostPortLoose splits "host:port" and "[v6]:port", and returns the whole
+// string as the host when there is no port (net.SplitHostPort's error).
+func splitHostPortLoose(addr string) (host, port string) {
+	if h, p, err := net.SplitHostPort(addr); err == nil {
+		return h, p
+	}
+	if strings.HasPrefix(addr, "[") && strings.HasSuffix(addr, "]") {
+		return addr[1 : len(addr)-1], ""
+	}
+	return addr, ""
+}
+
+// readableHost reports hosts whose exact value carries no privacy risk:
+// loopback, RFC1918/ULA and the unspecified address.
+func readableHost(host string) bool {
+	h := strings.Trim(host, "[]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLoopback() || ip.IsPrivate() || ip.IsUnspecified()
+}
+
+// maskHost masks one bare host (no port).
+func maskHost(host string) string {
+	h := strings.Trim(strings.TrimSpace(host), "[]")
+	if h == "" {
+		return host
+	}
+	if ip := net.ParseIP(h); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return strconv.Itoa(int(v4[0])) + "." + strconv.Itoa(int(v4[1])) + ".*.*"
+		}
+		if groups := ipv6Hextets(ip); len(groups) >= 2 {
+			return groups[0] + ":" + groups[1] + ":*:*"
+		}
+		return "*"
+	}
+	labels := strings.Split(h, ".")
+	if first := labels[0]; first != "" {
+		maskedFirst := maskLabel(first)
+		if len(labels) == 1 {
+			return maskedFirst
+		}
+		return maskedFirst + "." + strings.Join(labels[1:], ".")
+	}
+	if len(labels) > 1 {
+		return "*." + strings.Join(labels[1:], ".")
+	}
+	return "*"
+}
+
+// maskLabel keeps the first character of one host name label.
+func maskLabel(label string) string {
+	r, size := utf8.DecodeRuneInString(label)
+	if size <= 0 || r == utf8.RuneError {
+		return "***"
+	}
+	return string(r) + "***"
+}
+
+// ipv6Hextets renders an IPv6 address as its eight groups, lower-case.
+func ipv6Hextets(ip net.IP) []string {
+	b := ip.To16()
+	if b == nil {
+		return nil
+	}
+	out := make([]string, 8)
+	for i := 0; i < 8; i++ {
+		out[i] = strconv.FormatUint(uint64(b[i*2])<<8|uint64(b[i*2+1]), 16)
+	}
+	return out
+}
+
+// ---------------------------------------------------------------------------
+// SanitizeText
+// ---------------------------------------------------------------------------
+
+var (
+	// Whole proxy/VPN share links.
+	reProxyLink = regexp.MustCompile(`(?i)\b(?:vless|vmess|trojan|ssr|ss|hysteria2|hy2|tuic)://[^\s"'<>()\[\]{},;]+`)
+
+	// Any URL, so embedded credentials and subscription secrets can be
+	// rewritten without touching the surrounding text.
+	reURL = regexp.MustCompile(`(?i)\b[a-z][a-z0-9+.\-]*://[^\s"'<>\\]+`)
+
+	reUUID  = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
+	reHex32 = regexp.MustCompile(`(?i)\b[0-9a-f]{32}\b`)
+
+	reAuthHeader   = regexp.MustCompile(`(?i)(authorization\s*:\s*)(?:(?:bearer|basic|digest|negotiate)\s+)?[^\s,;]+`)
+	reCookieHeader = regexp.MustCompile(`(?i)((?:set-)?cookie\s*:\s*)[^\r\n"'<]+`)
+	reTokenHeader  = regexp.MustCompile(`(?i)(x-ashgate-token\s*:\s*)[^\s"',;]+`)
+	reDPAPIBlob    = regexp.MustCompile(`(?i)\bdpapi:[a-z0-9+/=_\-]{8,}`)
+
+	// key=value and `"key":"value"` pairs. Quoted values are handled before
+	// unquoted ones so JSON keeps its quotes.
+	kvKey = `password|passwd|pwd|secret|token|api[_-]?key|access[_-]?token|` +
+		`refresh[_-]?token|private[_-]?key|public[_-]?key|pbk|short[_-]?id|sid|` +
+		`local[_-]?pass|local[_-]?auth[_-]?pass|pub[_-]?pass|spider[_-]?x|spx|` +
+		`pcs|sealed|uuid|credentials|credential|auth|pass`
+	reKVQuotedDouble = regexp.MustCompile(`(?i)\b(` + kvKey + `)\b("?\s*[:=]\s*)"[^"]*"`)
+	reKVQuotedSingle = regexp.MustCompile(`(?i)\b(` + kvKey + `)\b("?\s*[:=]\s*)'[^']*'`)
+	reKVPlain        = regexp.MustCompile(`(?i)\b(` + kvKey + `)\b("?\s*[:=]\s*)[^\s,;&}\]"']+`)
+)
+
+// SanitizeText scans free-form text and redacts every known secret form while
+// leaving ordinary messages, paths and rule names untouched:
+//
+//   - vless:// vmess:// trojan:// ss:// ssr:// hysteria2:// hy2:// tuic:// links
+//   - URL userinfo (scheme://user:pass@host) and subscription URLs/secrets
+//   - UUIDs, Authorization/Cookie/X-Ashgate-Token headers, DPAPI blobs
+//   - key=value and JSON key/value password, token, pbk, sid, sealed, ...
+//   - runtime secrets registered with RegisterRuntimeSecret
+//
+// It never panics: invalid UTF-8 is repaired and matching is linear (RE2).
+func SanitizeText(s string) string {
+	if s == "" {
+		return s
+	}
+	if !utf8.ValidString(s) {
+		s = strings.ToValidUTF8(s, "�")
+	}
+	s = maskRuntimeSecrets(s)
+	s = reProxyLink.ReplaceAllString(s, RedactedProxyLink)
+	s = reURL.ReplaceAllStringFunc(s, sanitizeURL)
+	s = reAuthHeader.ReplaceAllString(s, "${1}"+Redacted)
+	s = reCookieHeader.ReplaceAllString(s, "${1}"+Redacted)
+	s = reTokenHeader.ReplaceAllString(s, "${1}"+Redacted)
+	s = reDPAPIBlob.ReplaceAllString(s, "dpapi:"+Redacted)
+	s = reKVQuotedDouble.ReplaceAllString(s, "${1}${2}"+`"[REDACTED]"`)
+	s = reKVQuotedSingle.ReplaceAllString(s, "${1}${2}'[REDACTED]'")
+	s = reKVPlain.ReplaceAllString(s, "${1}${2}"+Redacted)
+	s = reUUID.ReplaceAllString(s, RedactedUUID)
+	s = reHex32.ReplaceAllStringFunc(s, func(m string) string {
+		// A bare 32-digit decimal is a number, not a dashless UUID.
+		if strings.ContainsAny(m, "abcdefABCDEF") {
+			return RedactedUUID
+		}
+		return m
+	})
+	return s
+}
+
+// secretQueryKey reports a query parameter whose value is a credential.
+func secretQueryKey(k string) bool {
+	switch normalizeKeyName(k) {
+	case "token", "key", "secret", "pass", "password", "pwd", "auth", "uuid",
+		"pbk", "sid", "spx", "pcs", "accesstoken", "apikey", "bearer":
+		return true
+	}
+	return false
+}
+
+// sanitizeURL rewrites one parsed URL. A URL with no credentials, no secret
+// query parameter and no subscription path is returned unchanged so ordinary
+// links in log messages stay readable.
+func sanitizeURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return sanitizeURLFallback(raw)
+	}
+	host := u.Hostname()
+	if host == "" {
+		return raw
+	}
+	hasUser := u.User != nil
+	q := u.Query()
+	secretQuery := false
+	for k := range q {
+		if secretQueryKey(k) {
+			secretQuery = true
+			break
+		}
+	}
+	path := strings.ToLower(u.Path)
+	isSub := strings.Contains(path, "/sub/") || strings.Contains(path, "/subscription/") ||
+		path == "/sub" || path == "/subscription"
+	if !hasUser && !secretQuery && !isSub {
+		return raw
+	}
+	hostPort := host
+	if port := u.Port(); port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	}
+	var b strings.Builder
+	b.WriteString(u.Scheme)
+	b.WriteString("://")
+	if hasUser {
+		b.WriteString(Redacted)
+		b.WriteByte('@')
+	}
+	b.WriteString(MaskServerAddr(hostPort))
+	if isSub {
+		b.WriteByte('/')
+		b.WriteString(RedactedSubURL)
+	} else {
+		b.WriteString(u.EscapedPath())
+		if len(q) > 0 {
+			safe := make(url.Values, len(q))
+			for k, vals := range q {
+				if secretQueryKey(k) {
+					safe[k] = []string{Redacted}
+					continue
+				}
+				safe[k] = vals
+			}
+			b.WriteByte('?')
+			enc := safe.Encode()
+			enc = strings.ReplaceAll(enc, url.QueryEscape(Redacted), Redacted)
+			b.WriteString(enc)
+		}
+	}
+	if u.Fragment != "" {
+		b.WriteByte('#')
+		b.WriteString(u.Fragment)
+	}
+	return b.String()
+}
+
+// sanitizeURLFallback handles text url.Parse rejects: it still strips
+// userinfo and masks the host.
+func sanitizeURLFallback(raw string) string {
+	i := strings.Index(raw, "://")
+	if i <= 0 {
+		return raw
+	}
+	rest := raw[i+3:]
+	authority, suffix := rest, ""
+	if j := strings.IndexAny(rest, "/?#"); j >= 0 {
+		authority, suffix = rest[:j], rest[j:]
+	}
+	if at := strings.LastIndex(authority, "@"); at >= 0 {
+		return raw[:i+3] + Redacted + "@" + MaskServerAddr(authority[at+1:]) + suffix
+	}
+	return raw
+}
+
+// ---------------------------------------------------------------------------
+// SanitizeValue
+// ---------------------------------------------------------------------------
+
+var sensitiveNames = map[string]bool{
+	"password": true, "pass": true, "passwd": true, "pwd": true,
+	"localpass": true, "localauthpass": true, "pubpass": true,
+	"secret": true, "token": true, "apikey": true, "accesstoken": true,
+	"refreshtoken": true, "authorization": true, "cookie": true, "setcookie": true,
+	"xashgatetoken": true, "uuid": true, "pbk": true, "publickey": true,
+	"privatekey": true, "sid": true, "shortid": true, "spx": true, "spiderx": true,
+	"sealed": true, "link": true, "suburl": true, "subscriptionurl": true,
+	"pcs": true, "pinnedpeercertsha256": true, "pinnedsha256": true,
+	"credential": true, "credentials": true, "auth": true, "key": true,
+}
+
+// sanitizeMaxDepth bounds recursion so a cyclic structure cannot hang a log
+// call.
+const sanitizeMaxDepth = 32
+
+// SanitizeValue sanitizes one structured log attribute using its key:
+// sensitive keys become [REDACTED], address keys are masked with
+// MaskServerAddr, other strings pass through SanitizeText, and maps/slices
+// are walked recursively. Primitives of other types are returned unchanged.
+func SanitizeValue(key string, val any) any {
+	return sanitizeValueDepth(key, val, 0)
+}
+
+func sanitizeValueDepth(key string, val any, depth int) any {
+	if val == nil {
+		return nil
+	}
+	if depth > sanitizeMaxDepth {
+		return Redacted
+	}
+	n := normalizeKeyName(key)
+	if sensitiveKey(n) || userKey(n) {
+		return redactValue(val)
+	}
+	if addressKey(n) {
+		if s, ok := val.(string); ok {
+			if s == "" || strings.Contains(s, "://") {
+				return SanitizeText(s)
+			}
+			return MaskServerAddr(s)
+		}
+	}
+	switch v := val.(type) {
+	case string:
+		return SanitizeText(v)
+	case map[string]any:
+		out := make(map[string]any, len(v))
+		for k, child := range v {
+			out[k] = sanitizeValueDepth(k, child, depth+1)
+		}
+		return out
+	case map[string]string:
+		out := make(map[string]string, len(v))
+		for k, child := range v {
+			san := sanitizeValueDepth(k, child, depth+1)
+			if str, ok := san.(string); ok {
+				out[k] = str
+			}
+		}
+		return out
+	case []any:
+		out := make([]any, len(v))
+		for i, child := range v {
+			out[i] = sanitizeValueDepth(key, child, depth+1)
+		}
+		return out
+	case []string:
+		out := make([]string, len(v))
+		for i, child := range v {
+			out[i] = sanitizeStringForKey(n, child)
+		}
+		return out
+	default:
+		return val
+	}
+}
+
+func sanitizeStringForKey(n, s string) string {
+	if s == "" {
+		return s
+	}
+	if sensitiveKey(n) || userKey(n) {
+		return Redacted
+	}
+	if addressKey(n) {
+		if strings.Contains(s, "://") {
+			return SanitizeText(s)
+		}
+		return MaskServerAddr(s)
+	}
+	return SanitizeText(s)
+}
+
+// redactValue is the value a sensitive key turns into. Empty strings stay
+// empty so absent credentials do not look present.
+func redactValue(val any) any {
+	if s, ok := val.(string); ok && s == "" {
+		return s
+	}
+	return Redacted
+}
+
+// normalizeKeyName lower-cases a key and drops '_' and '-' so localPass,
+// local_pass and LOCAL-PASS are the same key.
+func normalizeKeyName(key string) string {
+	var b strings.Builder
+	for _, r := range key {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteByte(byte(r - 'A' + 'a'))
+		case r == '_' || r == '-' || r == ' ':
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// sensitiveKey reports credential-bearing key names, including compounds such
+// as public_key while leaving rule_key, ruleKey, hotkey and key_name alone.
+func sensitiveKey(n string) bool {
+	if n == "" {
+		return false
+	}
+	if sensitiveNames[n] {
+		return true
+	}
+	switch {
+	case strings.HasSuffix(n, "password"), strings.HasSuffix(n, "passwd"):
+		return true
+	case strings.HasSuffix(n, "pass") && !strings.HasSuffix(n, "bypass"):
+		return true
+	case strings.HasSuffix(n, "token"):
+		return true
+	case strings.HasSuffix(n, "secret"):
+		return true
+	case strings.HasSuffix(n, "apikey"), strings.HasSuffix(n, "publickey"),
+		strings.HasSuffix(n, "privatekey"), strings.HasSuffix(n, "secretkey"),
+		strings.HasSuffix(n, "accesskey"), strings.HasSuffix(n, "masterkey"):
+		return true
+	case strings.HasSuffix(n, "auth") && !strings.HasSuffix(n, "oauth"):
+		return true
+	}
+	return false
+}
+
+// userKey reports account names, which are personal even without a password.
+func userKey(n string) bool {
+	switch n {
+	case "username", "user", "localuser", "localauthuser", "pubuser":
+		return true
+	}
+	return false
+}
+
+// addressKey reports keys whose value is a server address to mask.
+func addressKey(n string) bool {
+	switch n {
+	case "server", "serveraddr", "proxyaddr", "proxyaddress", "remoteserver",
+		"upstreamaddr", "endpoint", "address":
+		return true
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// Config masking
+// ---------------------------------------------------------------------------
+
+// SanitizeConfigJSON is the one function every config dump passes through: the
+// load/save log, config diffing and the diagnostic ZIP. It knows Ashgate's
+// config.json layout: proxy credentials and links, the VLESS secrets and the
+// 3x-ui subscription's sealed links and host are redacted or masked, while
+// everything useful for debugging (rules, dns, network, security, count,
+// revision, unknown keys) is preserved.
+func SanitizeConfigJSON(raw []byte) ([]byte, error) {
+	doc, err := parseConfigDoc(raw)
+	if err != nil {
+		return nil, err
+	}
+	sanitizeConfigDoc(doc)
+	return json.MarshalIndent(doc, "", "  ")
+}
+
+// SanitizeConfigMap is SanitizeConfigJSON for structured log attributes.
+func SanitizeConfigMap(raw []byte) (map[string]any, error) {
+	doc, err := parseConfigDoc(raw)
+	if err != nil {
+		return nil, err
+	}
+	sanitizeConfigDoc(doc)
+	return doc, nil
+}
+
+// parseConfigDoc decodes JSON into maps without losing integer precision.
+func parseConfigDoc(raw []byte) (map[string]any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc map[string]any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, err
+	}
+	if doc == nil {
+		return nil, fmt.Errorf("config root is not a JSON object")
+	}
+	return doc, nil
+}
+
+// sanitizeConfigDoc walks a whole config document. Unknown top-level keys are
+// sanitized generically so a newer file cannot smuggle a secret through.
+func sanitizeConfigDoc(doc map[string]any) {
+	for k, v := range doc {
+		if k == "proxies" {
+			doc[k] = sanitizeProxiesValue(v)
+			continue
+		}
+		doc[k] = sanitizeValueDepth(k, v, 0)
+	}
+}
+
+func sanitizeProxiesValue(v any) any {
+	arr, ok := v.([]any)
+	if !ok {
+		return sanitizeValueDepth("proxies", v, 0)
+	}
+	out := make([]any, len(arr))
+	for i, item := range arr {
+		if m, ok := item.(map[string]any); ok {
+			out[i] = sanitizeProxyMap(m)
+			continue
+		}
+		out[i] = sanitizeValueDepth("proxy", item, 0)
+	}
+	return out
+}
+
+func sanitizeProxyMap(m map[string]any) map[string]any {
+	out := make(map[string]any, len(m))
+	for k, v := range m {
+		switch k {
+		case "username", "password", "link", "localUser", "localPass",
+			"localAuthUser", "localAuthPass":
+			out[k] = redactIfPresent(v)
+		case "address":
+			if s, ok := v.(string); ok {
+				out[k] = MaskServerAddr(s)
+			} else {
+				out[k] = sanitizeValueDepth(k, v, 1)
+			}
+		case "vless":
+			out[k] = sanitizeVlessValue(v)
+		case "subscription":
+			out[k] = sanitizeSubscriptionValue(v)
+		default:
+			out[k] = sanitizeValueDepth(k, v, 1)
+		}
+	}
+	return out
+}
+
+// sanitizeVlessValue keeps transport/security fields readable for debugging
+// and redacts the REALITY/TLS secrets.
+func sanitizeVlessValue(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return sanitizeValueDepth("vless", v, 1)
+	}
+	out := make(map[string]any, len(m))
+	for k, child := range m {
+		switch k {
+		case "uuid", "pbk", "sid", "spx", "pcs":
+			out[k] = redactIfPresent(child)
+		default:
+			// network, security, flow, fp, mode, alpn, allowInsecure, sni,
+			// host and the tuning blob are sanitized generically.
+			out[k] = sanitizeValueDepth(k, child, 2)
+		}
+	}
+	return out
+}
+
+// sanitizeSubscriptionValue redacts the sealed links, masks the host and
+// keeps count/updatedAt/checkedAt for diagnostics.
+func sanitizeSubscriptionValue(v any) any {
+	m, ok := v.(map[string]any)
+	if !ok {
+		return sanitizeValueDepth("subscription", v, 1)
+	}
+	out := make(map[string]any, len(m))
+	for k, child := range m {
+		switch k {
+		case "sealed":
+			out[k] = redactIfPresent(child)
+		case "host":
+			if s, ok := child.(string); ok {
+				out[k] = MaskServerAddr(s)
+			} else {
+				out[k] = sanitizeValueDepth(k, child, 2)
+			}
+		case "error":
+			if s, ok := child.(string); ok {
+				out[k] = SanitizeText(s)
+			} else {
+				out[k] = sanitizeValueDepth(k, child, 2)
+			}
+		default:
+			out[k] = sanitizeValueDepth(k, child, 2)
+		}
+	}
+	return out
+}
+
+func redactIfPresent(v any) any {
+	switch s := v.(type) {
+	case nil:
+		return nil
+	case string:
+		if s == "" {
+			return s
+		}
+		return Redacted
+	default:
+		return Redacted
+	}
+}

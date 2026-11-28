@@ -1,12 +1,14 @@
 package gui
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"time"
 
 	"ashgate/internal/config"
 	"ashgate/internal/killswitch"
+	"ashgate/internal/logging"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
 )
@@ -24,6 +26,7 @@ const ksEvery = 15 * time.Second
 // ksLoop keeps the firewall rules in step with the config and with the
 // processes that start while capture is stopped.
 func (c *controller) ksLoop() {
+	defer logging.Recover(context.Background(), "gui.ks-loop")
 	c.syncKill()
 	t := time.NewTicker(ksEvery)
 	defer t.Stop()
@@ -274,6 +277,7 @@ func (c *controller) kickKill() {
 		return
 	}
 	go func() {
+		defer logging.Recover(context.Background(), "gui.ks-sync")
 		for {
 			c.mu.Lock()
 			if !c.ksPending {
