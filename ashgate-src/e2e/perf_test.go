@@ -58,14 +58,25 @@ func idle(t *testing.T, env *harness.Env, a *harness.App, label string, d time.D
 	}
 	if err == nil && label != "tray" {
 		// Pin the page. The app asks /api/state once a second on most tabs,
-		// but twice a second on «Правила»; which tab it opens on is a race
-		// between the config write and the page's first fetch (a config
-		// without proxies lands on «Прокси»). Left alone, ui.*.state_polls
-		// jumps between 60 and 120/min from run to run, which reads as a
-		// regression twice. Same page here every time. The tray page does
-		// not poll, so it needs no pin and must not get a stray render.
-		if e := cdp.Eval("location.hash = '#rules'; true", nil); e != nil {
+		// but twice a second on «Приложения» (the rules tab); which tab it
+		// opens on is a race between the config write and the page's first
+		// fetch (a config without proxies lands on «Прокси»). Left alone,
+		// ui.*.state_polls jumps between 60 and 120/min from run to run,
+		// which reads as a regression twice. The click goes through the
+		// app's own nav button: the window has no hash listener, only the
+		// demo page does. The tray page does not poll, so it needs no pin
+		// and must not get a stray render.
+		const click = `(() => {
+			const b = document.querySelector('#nav [data-nav="rules"]');
+			if (!b) return false;
+			b.click();
+			return true;
+		})()`
+		var clicked bool
+		if e := cdp.Eval(click, &clicked); e != nil {
 			t.Logf("cdp route: %v", e)
+		} else if !clicked {
+			t.Logf("cdp route: no «Приложения» nav button")
 		}
 		time.Sleep(1500 * time.Millisecond)
 		var shown string
