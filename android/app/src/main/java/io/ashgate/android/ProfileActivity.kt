@@ -138,11 +138,11 @@ class ProfileActivity : Activity() {
                         LogComponent.UI,
                         LogEvents.UI_BUTTON_CLICK,
                         "button clicked",
-                        mapOf("button" to "show_qr", "profile_id" to (id?.take(8) ?: "")),
+                        mapOf("button" to "show_qr", "profile_id" to (this@ProfileActivity.id?.take(8) ?: "")),
                     )
                     startActivity(
                         Intent(this@ProfileActivity, ProfileQrActivity::class.java)
-                            .putExtra(ProfileQrActivity.EXTRA_PROFILE_ID, id),
+                            .putExtra(ProfileQrActivity.EXTRA_PROFILE_ID, this@ProfileActivity.id),
                     )
                 }
             }
@@ -153,7 +153,7 @@ class ProfileActivity : Activity() {
                         LogComponent.UI,
                         LogEvents.UI_BUTTON_CLICK,
                         "button clicked",
-                        mapOf("button" to "delete", "profile_id" to (id?.take(8) ?: "")),
+                        mapOf("button" to "delete", "profile_id" to (this@ProfileActivity.id?.take(8) ?: "")),
                     )
                     confirmDelete()
                 }
