@@ -23,6 +23,7 @@
          passwords, and their Keystore key never moves anyway. No cleartext: a plain
          http:// subscription would show its servers' keys to the network. -->
     <application
+        android:name=".AshgateApp"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:icon="@drawable/ic_launcher"
@@ -63,6 +64,18 @@
             android:name=".AppsActivity"
             android:exported="false"
             android:label="@string/apps" />
+        <activity
+            android:name=".LogsActivity"
+            android:exported="false"
+            android:label="@string/logs" />
+
+        <!-- Read-only, and only for the ZIP archives the log screen has just written:
+             the share sheet grants the receiving app a URI, nothing is exported. -->
+        <provider
+            android:name=".LogExportProvider"
+            android:authorities="${applicationId}.logexport"
+            android:exported="false"
+            android:grantUriPermissions="true" />
 
         <!-- Для активного VpnService допуск systemExempted даёт appop ACTIVATE_VPN;
              права SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM не требуются (ложное срабатывание Lint). -->

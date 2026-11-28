@@ -34,6 +34,12 @@ class ProfileActivity : Activity() {
     private lateinit var delete: Button
     private var id: String? = null
 
+    /** The kind shown now: a programmatic setup or a restore is not logged as a user change. */
+    private var currentKind: String? = null
+
+    /** False until the first onResume: the RadioGroup restores its state before that. */
+    private var userReady = false
+
     @Volatile
     private var closed = false
 
@@ -53,11 +59,24 @@ class ProfileActivity : Activity() {
 
         id = intent.getStringExtra("id")
         kind.setOnCheckedChangeListener { _, checked ->
+            val newKind = kindOf(checked)
+            val oldKind = currentKind
+            currentKind = newKind
+            if (userReady && oldKind != null && oldKind != newKind) {
+                AppLog.i(LogCategory.UI, "profile kind changed", mapOf("old" to oldKind, "new" to newKind))
+            }
             link.visibility = if (checked == R.id.kind_vless) View.VISIBLE else View.GONE
             proxy.visibility = if (checked == R.id.kind_vless) View.GONE else View.VISIBLE
             findViewById<View>(R.id.proxy_note).visibility = proxy.visibility
         }
-        save.onClick { save() }
+        save.onClick {
+            AppLog.i(
+                LogCategory.UI,
+                "button clicked",
+                mapOf("control" to "save", "screen" to "profile", "mode" to if (id == null) "create" else "edit"),
+            )
+            save()
+        }
 
         if (Store.isOpen) {
             bindProfile(Store.find(this, id))
@@ -77,6 +96,17 @@ class ProfileActivity : Activity() {
         }
     }
 
+    private fun kindOf(checkedId: Int): String = when (checkedId) {
+        R.id.kind_http -> "http"
+        R.id.kind_socks5 -> "socks5"
+        else -> "vless"
+    }
+
+    override fun onResume() {
+        super.onResume()
+        userReady = true
+    }
+
     private fun bindProfile(old: JSONObject?) {
         kind.check(
             when (old?.optString("kind")) {
@@ -85,6 +115,7 @@ class ProfileActivity : Activity() {
                 else -> R.id.kind_vless
             },
         )
+        currentKind = kindOf(kind.checkedRadioButtonId)
         if (old != null) {
             link.setText(old.optString("link"))
             if (old.optString("kind") != "vless") {
@@ -97,6 +128,11 @@ class ProfileActivity : Activity() {
             showQr.apply {
                 visibility = View.VISIBLE
                 onClick {
+                    AppLog.i(
+                        LogCategory.UI,
+                        "button clicked",
+                        mapOf("control" to "show_qr", "screen" to "profile", "profileId" to id),
+                    )
                     startActivity(
                         Intent(this@ProfileActivity, ProfileQrActivity::class.java)
                             .putExtra(ProfileQrActivity.EXTRA_PROFILE_ID, id),
@@ -105,12 +141,20 @@ class ProfileActivity : Activity() {
             }
             delete.apply {
                 visibility = View.VISIBLE
-                onClick { confirmDelete() }
+                onClick {
+                    AppLog.i(
+                        LogCategory.UI,
+                        "button clicked",
+                        mapOf("control" to "delete", "screen" to "profile", "profileId" to id),
+                    )
+                    confirmDelete()
+                }
             }
         } else {
             scanQr.apply {
                 visibility = View.VISIBLE
                 onClick {
+                    AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "scan_qr", "screen" to "profile"))
                     startActivityForResult(Intent(this@ProfileActivity, QrScanActivity::class.java), REQ_QR_SCAN)
                 }
             }
@@ -119,22 +163,40 @@ class ProfileActivity : Activity() {
 
     private fun confirmDelete() {
         val targetId = id ?: return
+        AppLog.i(LogCategory.UI, "dialog opened", mapOf("dialog" to "delete_profile"))
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_confirm_title)
             .setMessage(R.string.delete_confirm_message)
-            .setNegativeButton(R.string.cancel, null)
+            .setNegativeButton(R.string.cancel) { _, _ ->
+                AppLog.i(LogCategory.UI, "dialog cancelled", mapOf("dialog" to "delete_profile"))
+            }
             .setPositiveButton(R.string.delete) { _, _ ->
                 closed = true
                 save.isEnabled = false
                 delete.isEnabled = false
                 thread {
                     val wasSelected = Store.selectedId(this) == targetId
+                    AppLog.i(
+                        LogCategory.UI,
+                        "dialog confirmed",
+                        mapOf("dialog" to "delete_profile", "profileId" to targetId, "wasSelected" to wasSelected),
+                    )
                     Store.delete(this, targetId)
                     runOnUiThread {
                         if (wasSelected) reconnect()
                         if (!isFinishing && !isDestroyed) finish()
                     }
                 }
+            }
+            .setOnCancelListener {
+                AppLog.d(
+                    LogCategory.UI,
+                    "dialog cancelled",
+                    mapOf("dialog" to "delete_profile", "source" to "touch_outside_or_back"),
+                )
+            }
+            .setOnDismissListener {
+                AppLog.d(LogCategory.UI, "dialog dismissed", mapOf("dialog" to "delete_profile"))
             }
             .show()
     }
@@ -166,8 +228,12 @@ class ProfileActivity : Activity() {
         val pasted = link.text.toString().trim()
         val proxyKind = if (kind.checkedRadioButtonId == R.id.kind_http) "http" else "socks5"
         val form = listOf(R.id.name, R.id.host, R.id.port, R.id.user, R.id.pass).map(::text)
+        val mode = if (id == null) "create" else "edit"
+        val importKind = if (vless) "vless" else proxyKind
         thread {
-            val failure = try {
+            var failure: String? = null
+            var thrown: Exception? = null
+            try {
                 ProfileImporter.importForm(
                     this,
                     vless,
@@ -180,20 +246,32 @@ class ProfileActivity : Activity() {
                     form[4],
                     id,
                 )
-                null
             } catch (e: Exception) {
-                e.message ?: e.javaClass.simpleName
+                thrown = e
+                failure = e.message ?: e.javaClass.simpleName
+            }
+            if (thrown != null) {
+                // The pasted link and the password never reach the log; AppLog redacts what it gets.
+                AppLog.w(
+                    LogCategory.ERROR,
+                    "profile save failed",
+                    mapOf("mode" to mode, "kind" to importKind),
+                    throwable = thrown,
+                )
+            } else {
+                AppLog.i(LogCategory.UI, "profile saved", mapOf("mode" to mode, "kind" to importKind))
             }
             runOnUiThread {
                 if (closed || isFinishing || isDestroyed) return@runOnUiThread
-                if (failure == null) {
+                val message = failure
+                if (message == null) {
                     finish()
                 } else {
                     save.isEnabled = true
                     scanQr.isEnabled = true
                     showQr.isEnabled = true
                     delete.isEnabled = true
-                    error.text = failure
+                    error.text = message
                     error.visibility = View.VISIBLE
                 }
             }

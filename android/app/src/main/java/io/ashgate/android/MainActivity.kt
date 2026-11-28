@@ -67,8 +67,9 @@ class MainActivity : Activity() {
         Fonts.set(Fonts.monoSemibold(this), status)
         Fonts.set(Fonts.extrabold(this), title, toggleText)
         Fonts.set(Fonts.medium(this), sub, findViewById(R.id.label_profile), findViewById(R.id.label_apps),
-            findViewById(R.id.label_russia))
+            findViewById(R.id.label_russia), findViewById(R.id.label_logs))
         Fonts.set(Fonts.bold(this), profile, apps, findViewById(R.id.russia))
+        findViewById<TextView>(R.id.logs_level)?.let { Fonts.set(Fonts.mono(this), it) }
         findViewById<TextView>(R.id.version).apply {
             typeface = Fonts.mono(this@MainActivity)
             val v = try {
@@ -88,10 +89,26 @@ class MainActivity : Activity() {
 
         // A quick second tap would connect twice or connect right after disconnecting.
         findViewById<View>(R.id.toggle).onClick {
+            val action = if (TunnelService.state == State.OFF) "connect" else "disconnect"
+            AppLog.i(
+                LogCategory.UI,
+                "button clicked",
+                mapOf("control" to "toggle", "action" to action, "vpnState" to TunnelService.state.name),
+            )
             if (TunnelService.state == State.OFF) connect() else TunnelService.disconnect(this)
         }
-        findViewById<View>(R.id.row_profile).onClick { open(ProfilesActivity::class.java) }
-        findViewById<View>(R.id.row_apps).onClick { open(AppsActivity::class.java) }
+        findViewById<View>(R.id.row_profile).onClick {
+            AppLog.i(LogCategory.UI, "navigate", mapOf("target" to "ProfilesActivity"))
+            open(ProfilesActivity::class.java)
+        }
+        findViewById<View>(R.id.row_apps).onClick {
+            AppLog.i(LogCategory.UI, "navigate", mapOf("target" to "AppsActivity"))
+            open(AppsActivity::class.java)
+        }
+        findViewById<View>(R.id.row_logs)?.onClick {
+            AppLog.i(LogCategory.UI, "navigate", mapOf("target" to "LogsActivity"))
+            startActivity(Intent(this, LogsActivity::class.java))
+        }
     }
 
     private fun open(screen: Class<out Activity>) {
@@ -113,6 +130,7 @@ class MainActivity : Activity() {
         visible = true
         TunnelService.listener = onState
         showRows()
+        showLogLevel()
         showState(animate = false)
         loadInBackground()
     }
@@ -127,6 +145,12 @@ class MainActivity : Activity() {
             val installed = try {
                 AppsActivity.installedPackages(this)
             } catch (e: Exception) {
+                AppLog.e(
+                    LogCategory.ERROR,
+                    "installed apps query failed",
+                    throwable = e,
+                    rateLimitKey = "installed_packages",
+                )
                 null
             }
             runOnUiThread {
@@ -140,6 +164,11 @@ class MainActivity : Activity() {
                 afterLoad = null
                 val unavailable = getString(R.string.store_unavailable)
                 if (!usable) {
+                    AppLog.w(
+                        LogCategory.SYSTEM,
+                        "store_unavailable",
+                        rateLimitKey = "store_unavailable",
+                    )
                     notice = unavailable
                 } else {
                     // A notice whose cause was fixed elsewhere (a profile or apps picked) goes away.
@@ -149,7 +178,10 @@ class MainActivity : Activity() {
                     ) {
                         notice = null
                     }
-                    if (visible && Store.takeWiped(this)) notice = getString(R.string.store_wiped)
+                    if (visible && Store.takeWiped(this)) {
+                        AppLog.w(LogCategory.SYSTEM, "store_wiped")
+                        notice = getString(R.string.store_wiped)
+                    }
                 }
                 showRows()
                 showState(animate = false)
@@ -180,10 +212,16 @@ class MainActivity : Activity() {
     }
 
     private fun showRows() {
+        showLogLevel()
         if (!Store.isOpen) return
         profile.text = Store.selected(this)?.optString("name") ?: getString(R.string.need_profile)
         val n = pickedAppsCount()
         apps.text = appsTotal?.let { getString(R.string.apps_of, n, it) } ?: n.toString()
+    }
+
+    /** The logs row shows the level the logger is set to; the settings screen changes it. */
+    private fun showLogLevel() {
+        findViewById<TextView>(R.id.logs_level)?.text = AppLog.minLevel.shortName
     }
 
     private fun showState(animate: Boolean) {
@@ -332,9 +370,15 @@ class MainActivity : Activity() {
             pickedAppsCount() == 0 -> getString(R.string.need_apps)
             else -> null
         }
-        if (notice != null) return showState(animate = true)
+        if (notice != null) {
+            val reason = if (Store.selected(this) == null) "need_profile" else "need_apps"
+            AppLog.i(LogCategory.VPN, "connect refused", mapOf("reason" to reason))
+            return showState(animate = true)
+        }
         try {
             val consent = VpnService.prepare(this)
+            // A consent dialog is needed only when the system says so.
+            AppLog.i(LogCategory.VPN, "vpn prepare", mapOf("needsConsent" to (consent != null)))
             if (consent != null) {
                 startActivityForResult(consent, 1)
             } else {
@@ -342,6 +386,7 @@ class MainActivity : Activity() {
             }
         } catch (e: Exception) {
             // Some firmwares have no consent screen, or fail in prepare().
+            AppLog.e(LogCategory.ERROR, "vpn prepare failed", throwable = e)
             notice = getString(R.string.no_vpn_permission)
             showState(animate = true)
         }
@@ -351,16 +396,30 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
+            AppLog.i(LogCategory.SYSTEM, "notification permission requested")
             // Requested only after VPN consent is settled so two system dialogs never race.
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
         TunnelService.connect(this)
     }
 
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != 0) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        AppLog.i(LogCategory.SYSTEM, "notification permission result", mapOf("granted" to granted))
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         if (requestCode != 1) return
-        if (resultCode == RESULT_OK) {
+        val granted = resultCode == RESULT_OK
+        AppLog.i(LogCategory.VPN, "vpn permission result", mapOf("granted" to granted))
+        if (granted) {
             startTunnel()
         } else {
             notice = getString(R.string.no_vpn_permission)

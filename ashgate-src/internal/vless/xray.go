@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,6 +18,7 @@ import (
 
 	applog "github.com/xtls/xray-core/app/log"
 	xraylog "github.com/xtls/xray-core/common/log"
+	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
 
@@ -74,7 +77,11 @@ func (logHook) Handle(msg xraylog.Message) {
 		return
 	}
 	switch m := msg.(type) {
-	case *xraylog.AccessMessage, *xraylog.DNSLog:
+	case *xraylog.AccessMessage:
+		observeAccess(m)
+		return
+	case *xraylog.DNSLog:
+		observeDNS(m)
 		return
 	case *xraylog.GeneralMessage:
 		s := msg.String()
@@ -87,7 +94,9 @@ func (logHook) Handle(msg xraylog.Message) {
 		if m.Severity > xraylog.Severity_Warning && !isDiagnosticInfo(s) {
 			return
 		}
+		// Событие отдаётся наблюдателю после pushLog, то есть уже без logMu.
 		pushLog(s)
+		observeGeneral(m.Severity, s)
 		return
 	}
 	s := msg.String()
@@ -113,6 +122,240 @@ func isDiagnosticInfo(s string) bool {
 		strings.Contains(low, "handshake") ||
 		strings.Contains(low, "refused") ||
 		strings.Contains(low, "timeout")
+}
+
+// LogObserver receives structured events from Xray: a level ("DEBUG", "INFO",
+// "WARN", "ERROR"), a category ("VPN", "NET", "ROUTING") and a message with
+// already partially masked fields. It runs on Xray's own goroutines and must
+// not block; it never carries payload, keys or full addresses.
+type LogObserver func(level, category, message string, fields map[string]string)
+
+// logObserver is read on every log message, so it is a single atomic pointer.
+var logObserver atomic.Pointer[LogObserver]
+
+// SetLogObserver installs fn as the receiver of structured events and nil
+// removes it. Safe for concurrent use. Desktop builds never call it.
+func SetLogObserver(fn LogObserver) {
+	if fn == nil {
+		logObserver.Store(nil)
+		return
+	}
+	logObserver.Store(&fn)
+}
+
+func getLogObserver() LogObserver {
+	if p := logObserver.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// Routing decisions and DNS answers follow every connection, so each bucket
+// passes at most logRateMax events per second; the next allowed event reports
+// how many were dropped in between.
+const (
+	logRateMax = 5
+
+	rateRouting = iota
+	rateDNS
+	rateNet
+	rateBuckets
+)
+
+type rateBucket struct {
+	sec int64
+	n   int
+	sup int
+}
+
+type rateLimiter struct {
+	mu sync.Mutex
+	b  [rateBuckets]rateBucket
+}
+
+var logRates rateLimiter
+
+// allow reports whether an event of bucket i may pass and how many events of
+// that bucket were dropped since the previous allowed one.
+func (r *rateLimiter) allow(i int) (suppressed int, ok bool) {
+	now := time.Now().Unix()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	b := &r.b[i]
+	if b.sec != now {
+		b.sec, b.n = now, 0
+	}
+	if b.n >= logRateMax {
+		b.sup++
+		return 0, false
+	}
+	b.n++
+	suppressed, b.sup = b.sup, 0
+	return suppressed, true
+}
+
+// observeAccess emits where a connection went without its destination payload.
+func observeAccess(m *xraylog.AccessMessage) {
+	if m == nil {
+		return
+	}
+	obs := getLogObserver()
+	if obs == nil {
+		return
+	}
+	sup, ok := logRates.allow(rateRouting)
+	if !ok {
+		return
+	}
+	fields := make(map[string]string, 4)
+	fields["status"] = string(m.Status)
+	if m.Detour != "" {
+		fields["detour"] = m.Detour
+	}
+	if dest := maskedDestination(m.To); dest != "" {
+		fields["dest"] = dest
+	}
+	putSuppressed(fields, sup)
+	callObserver(obs, "DEBUG", "ROUTING", "route decision", fields)
+}
+
+// maskedDestination formats a connection's target with its host partially
+// masked, or "" when there is nothing to show.
+func maskedDestination(to any) string {
+	d, ok := to.(xnet.Destination)
+	if !ok || d.Address == nil {
+		return ""
+	}
+	host := maskHostPart(d.Address.String())
+	if port := d.Port.Value(); port > 0 {
+		return net.JoinHostPort(host, strconv.Itoa(int(port)))
+	}
+	return host
+}
+
+// observeDNS emits one DNS answer: status, masked server and domain, and the
+// number of addresses, never the addresses themselves in full.
+func observeDNS(l *xraylog.DNSLog) {
+	if l == nil {
+		return
+	}
+	obs := getLogObserver()
+	if obs == nil {
+		return
+	}
+	sup, ok := logRates.allow(rateDNS)
+	if !ok {
+		return
+	}
+	fields := make(map[string]string, 6)
+	fields["status"] = string(l.Status)
+	if l.Domain != "" {
+		fields["domain"] = maskHostPart(strings.TrimSuffix(l.Domain, "."))
+	}
+	fields["ipCount"] = strconv.Itoa(len(l.Result))
+	if l.Server != "" {
+		fields["server"] = maskHostPart(hostOnly(l.Server))
+	}
+	if l.Elapsed > 0 {
+		fields["durationMs"] = strconv.FormatInt(l.Elapsed.Milliseconds(), 10)
+	}
+	if l.Error != nil {
+		fields["error"] = l.Error.Error()
+	}
+	putSuppressed(fields, sup)
+	callObserver(obs, "DEBUG", "NET", "dns query", fields)
+}
+
+// observeGeneral emits an Xray message that the ring buffer keeps as well:
+// errors, warnings and diagnostic info. Transport-level failures are VPN
+// events, everything else is NET.
+func observeGeneral(sev xraylog.Severity, s string) {
+	obs := getLogObserver()
+	if obs == nil {
+		return
+	}
+	sup, ok := logRates.allow(rateNet)
+	if !ok {
+		return
+	}
+	level := "DEBUG"
+	switch sev {
+	case xraylog.Severity_Error:
+		level = "ERROR"
+	case xraylog.Severity_Warning:
+		level = "WARN"
+	}
+	category := "NET"
+	low := strings.ToLower(s)
+	if strings.Contains(low, "[tun]") || strings.Contains(low, "reality") || strings.Contains(low, "splithttp") {
+		category = "VPN"
+	}
+	fields := make(map[string]string, 1)
+	putSuppressed(fields, sup)
+	callObserver(obs, level, category, strings.TrimSpace(s), fields)
+}
+
+func putSuppressed(fields map[string]string, n int) {
+	if n > 0 {
+		fields["suppressed"] = strconv.Itoa(n)
+	}
+}
+
+// callObserver keeps a panic in the app's callback out of Xray's goroutines.
+func callObserver(obs LogObserver, level, category, message string, fields map[string]string) {
+	defer func() { _ = recover() }()
+	obs(level, category, message, fields)
+}
+
+// hostOnly strips a scheme, a path and a port from a resolver address, so a
+// DoH URL does not leak its full form into the log.
+func hostOnly(s string) string {
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+	}
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		s = s[:i]
+	}
+	if h, _, err := net.SplitHostPort(s); err == nil {
+		s = h
+	}
+	return s
+}
+
+// maskHostPart keeps enough of a host to tell one from another in a log
+// without recording it: 1.2.3.4 -> 1.2.***.4, 2001:db8::1 -> 2001:***,
+// example.com -> ex***.com.
+func maskHostPart(host string) string {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return ""
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if ip.To4() == nil {
+			if i := strings.IndexByte(host, ':'); i > 0 {
+				head := host[:i]
+				if len(head) > 4 {
+					head = head[:4]
+				}
+				return head + ":***"
+			}
+			return "***"
+		}
+		parts := strings.Split(host, ".")
+		if len(parts) == 4 {
+			return parts[0] + "." + parts[1] + ".***." + parts[3]
+		}
+		return "***"
+	}
+	labels := strings.Split(host, ".")
+	first := labels[0]
+	if len(first) > 2 {
+		first = first[:2]
+	}
+	if len(labels) > 1 {
+		return first + "***." + labels[len(labels)-1]
+	}
+	return first + "***"
 }
 
 func loadAndStart(raw []byte) (*instance, error) {

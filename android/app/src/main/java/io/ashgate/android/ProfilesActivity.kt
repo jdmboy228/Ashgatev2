@@ -25,8 +25,14 @@ class ProfilesActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.profiles)
-        findViewById<View>(R.id.back).onClick { finish() }
-        findViewById<View>(R.id.scan_qr).onClick { startActivity(Intent(this, QrScanActivity::class.java)) }
+        findViewById<View>(R.id.back).onClick {
+            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "profiles"))
+            finish()
+        }
+        findViewById<View>(R.id.scan_qr).onClick {
+            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "scan_qr", "screen" to "profiles"))
+            startActivity(Intent(this, QrScanActivity::class.java))
+        }
         findViewById<TextView>(R.id.title).apply { setText(R.string.profiles); typeface = Fonts.extrabold(context) }
         findViewById<TextView>(R.id.sub).apply { setText(R.string.profiles_sub); typeface = Fonts.medium(context) }
         Fonts.set(Fonts.medium(this), findViewById(R.id.empty))
@@ -38,8 +44,22 @@ class ProfilesActivity : Activity() {
         list.setOnItemClickListener { _, row, position, _ ->
             val id = profiles[position].getString("id")
             if (id == selectedId) return@setOnItemClickListener
+            val p = profiles[position]
+            val reconnecting = TunnelService.state != State.OFF
+            val oldId = selectedId
             Store.select(this, id)
             selectedId = id
+            AppLog.i(
+                LogCategory.UI,
+                "profile selected",
+                mapOf(
+                    "oldId" to oldId,
+                    "newId" to id,
+                    "kind" to kindOf(p),
+                    "host" to LogSanitizer.maskHost(hostOf(p)),
+                    "reconnecting" to reconnecting,
+                ),
+            )
             adapter.notifyDataSetChanged()
             // The check fades in on the picked profile.
             row.findViewById<View>(R.id.check).apply {
@@ -48,21 +68,31 @@ class ProfilesActivity : Activity() {
                 animate().alpha(1f).setDuration(200).start()
             }
             // A running tunnel moves to the new profile.
-            if (TunnelService.state != State.OFF) TunnelService.connect(this)
+            if (reconnecting) TunnelService.connect(this)
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
             // A tap on «Назад» or «Добавить» right before would open two screens.
             if (allowTap()) {
-                startActivity(
-                    Intent(this, ProfileActivity::class.java).putExtra("id", profiles[position].getString("id")),
+                val id = profiles[position].getString("id")
+                AppLog.i(
+                    LogCategory.UI,
+                    "profile opened",
+                    mapOf("profileId" to id, "kind" to kindOf(profiles[position]), "source" to "long_press"),
                 )
+                startActivity(Intent(this, ProfileActivity::class.java).putExtra("id", id))
             }
             true
         }
         findViewById<View>(R.id.add).onClick {
+            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "add", "screen" to "profiles"))
             startActivity(Intent(this, ProfileActivity::class.java))
         }
     }
+
+    private fun kindOf(p: JSONObject): String = p.optString("kind").ifEmpty { "vless" }
+
+    private fun hostOf(p: JSONObject): String =
+        p.optString("host").ifEmpty { Uri.parse(p.optString("link")).host ?: "" }
 
     override fun onResume() {
         super.onResume()
@@ -117,6 +147,11 @@ class ProfilesActivity : Activity() {
                 typeface = Fonts.mono(context)
             }
             v.findViewById<View>(R.id.qr).onClick {
+                AppLog.i(
+                    LogCategory.UI,
+                    "button clicked",
+                    mapOf("control" to "qr", "screen" to "profiles", "profileId" to p.getString("id"), "kind" to kindOf(p)),
+                )
                 startActivity(
                     Intent(this@ProfilesActivity, ProfileQrActivity::class.java)
                         .putExtra(ProfileQrActivity.EXTRA_PROFILE_ID, p.getString("id")),
