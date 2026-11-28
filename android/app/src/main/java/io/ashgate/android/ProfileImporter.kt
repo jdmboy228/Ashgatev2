@@ -10,7 +10,21 @@ import java.net.URL
 object ProfileImporter {
     data class ImportResult(val count: Int, val firstName: String, val changedIds: Set<String>)
 
-    fun importQr(ctx: Context, raw: String): ImportResult {
+    /**
+     * Imports the text of a scanned or picked QR. [parentOp] is the caller's
+     * operation (`ui.qr.scan`), so the download and the saves nest under it;
+     * without one the import runs its own timed operation.
+     */
+    fun importQr(ctx: Context, raw: String, parentOp: AppLog.LogOp? = null): ImportResult {
+        if (parentOp == null) {
+            val op = AppLog.startOp(LogComponent.UI, "ui.profile.import", "qr import")
+            return try {
+                importQr(ctx, raw, op).also { op.end() }
+            } catch (e: Exception) {
+                op.end(throwable = e)
+                throw e
+            }
+        }
         var type = "unknown"
         try {
             val payload = ProfileQr.parse(raw)
@@ -21,13 +35,13 @@ object ProfileImporter {
                 is QrPayload.Subscription -> "subscription"
                 is QrPayload.Proxy -> payload.kind
             }
-            AppLog.i(LogCategory.UI, "qr import", mapOf("type" to type))
+            AppLog.d(LogComponent.UI, LogEvents.LOG_MESSAGE, "qr import", mapOf("type" to type), opId = parentOp.id)
             val found: List<JSONObject> = when (payload) {
                 is QrPayload.Invalid -> throw Exception(ctx.getString(R.string.qr_invalid))
                 is QrPayload.InsecureSubscription -> throw Exception(ctx.getString(R.string.sub_insecure))
                 is QrPayload.VlessLink -> listOf(JSONObject(Mobile.parseLink(payload.link)))
                 is QrPayload.Subscription -> {
-                    val arr = JSONArray(Mobile.parseSubscription(download(ctx, payload.url)))
+                    val arr = JSONArray(Mobile.parseSubscription(download(ctx, payload.url, parentOp)))
                     List(arr.length()) { arr.getJSONObject(it) }
                 }
                 is QrPayload.Proxy -> listOf(
@@ -38,20 +52,27 @@ object ProfileImporter {
                     ),
                 )
             }
-            val result = saveProfiles(ctx, found, null)
-            AppLog.i(
-                LogCategory.UI,
-                "qr imported",
-                mapOf("type" to type, "count" to result.count, "changed" to result.changedIds.size),
-            )
+            val result = saveProfiles(ctx, found, null, parentOp.id)
+            if (type == "subscription") logSubscriptionApplied(result, parentOp.id)
             return result
         } catch (e: Exception) {
             // The raw QR text (a link, a UUID, a password) never reaches the log.
-            AppLog.w(LogCategory.ERROR, "qr import failed", mapOf("type" to type), throwable = e)
+            AppLog.w(
+                LogComponent.UI,
+                LogEvents.LOG_MESSAGE,
+                "qr import failed",
+                mapOf("type" to type),
+                throwable = e,
+                opId = parentOp.id,
+            )
             throw e
         }
     }
 
+    /**
+     * Imports the form of `ProfileActivity`. [parentOp] is the caller's
+     * `ui.profile.import` operation; the subscription fetch nests under it.
+     */
     fun importForm(
         ctx: Context,
         isVless: Boolean,
@@ -63,8 +84,24 @@ object ProfileImporter {
         user: String,
         pass: String,
         editedId: String?,
+        parentOp: AppLog.LogOp? = null,
     ): ImportResult {
         val mode = if (editedId == null) "create" else "edit"
+        if (parentOp == null) {
+            val op = AppLog.startOp(
+                LogComponent.UI,
+                "ui.profile.import",
+                "profile import",
+                fields = mapOf("mode" to mode),
+            )
+            return try {
+                importForm(ctx, isVless, pasted, proxyKind, name, host, port, user, pass, editedId, op)
+                    .also { op.end() }
+            } catch (e: Exception) {
+                op.end(throwable = e)
+                throw e
+            }
+        }
         var type = if (isVless) "vless" else proxyKind
         try {
             val found: List<JSONObject> = when {
@@ -82,37 +119,46 @@ object ProfileImporter {
                     }
                     ProfileInput.Kind.SUBSCRIPTION -> {
                         type = "subscription"
-                        val arr = JSONArray(Mobile.parseSubscription(download(ctx, pasted)))
+                        val arr = JSONArray(Mobile.parseSubscription(download(ctx, pasted, parentOp)))
                         List(arr.length()) { arr.getJSONObject(it) }
                     }
                     ProfileInput.Kind.LINK -> listOf(JSONObject(Mobile.parseLink(pasted)))
                 }
             }
-            val result = saveProfiles(ctx, found, editedId)
-            AppLog.i(
-                LogCategory.UI,
-                "profile import",
-                mapOf(
-                    "type" to type,
-                    "mode" to mode,
-                    "count" to result.count,
-                    "changed" to result.changedIds.size,
-                ),
-            )
+            val result = saveProfiles(ctx, found, editedId, parentOp.id)
+            if (type == "subscription") logSubscriptionApplied(result, parentOp.id)
             return result
         } catch (e: Exception) {
             // The pasted link, the subscription URL and the password never reach the log.
             AppLog.w(
-                LogCategory.ERROR,
+                LogComponent.UI,
+                LogEvents.LOG_MESSAGE,
                 "profile import failed",
                 mapOf("type" to type, "mode" to mode),
                 throwable = e,
+                opId = parentOp.id,
             )
             throw e
         }
     }
 
-    private fun saveProfiles(ctx: Context, found: List<JSONObject>, editedId: String?): ImportResult {
+    /** One record for a subscription that was parsed and stored: counts only, never the servers. */
+    private fun logSubscriptionApplied(result: ImportResult, opId: String?) {
+        AppLog.i(
+            LogComponent.SUBS,
+            LogEvents.SUBS_UPDATE_APPLIED,
+            "subscription applied",
+            mapOf("servers" to result.count, "changed" to result.changedIds.size),
+            opId = opId,
+        )
+    }
+
+    private fun saveProfiles(
+        ctx: Context,
+        found: List<JSONObject>,
+        editedId: String?,
+        opId: String? = null,
+    ): ImportResult {
         if (found.isEmpty()) return ImportResult(0, "", emptySet())
         val saved = Store.profiles(ctx)
             .mapNotNull { p ->
@@ -132,24 +178,36 @@ object ProfileImporter {
             ProfileInput.duplicateOnEdit(saved, incomingKeys, ids, editedId)?.let { Store.delete(ctx, it) }
         }
         val changedIds = found.map { it.getString("id") }.toSet()
-        reconnectIfNeeded(ctx, changedIds)
+        reconnectIfNeeded(ctx, changedIds, opId)
         return ImportResult(found.size, found.first().optString("name"), changedIds)
     }
 
-    fun reconnectIfNeeded(ctx: Context, changedIds: Set<String>) {
+    fun reconnectIfNeeded(ctx: Context, changedIds: Set<String>, opId: String? = null) {
         if (TunnelService.state != TunnelService.State.OFF && Store.selectedId(ctx)?.let { it in changedIds } == true) {
-            TunnelService.connect(ctx)
+            TunnelService.connect(ctx, opId)
         }
     }
 
-    private fun download(ctx: Context, address: String): ByteArray {
-        val startedAt = System.currentTimeMillis()
-        var host = ""
+    private fun download(ctx: Context, address: String, parentOp: AppLog.LogOp?): ByteArray {
+        // Only the masked host is logged: the path of a subscription URL is its token.
+        val host = try {
+            LogSanitizer.maskServerAddr(URL(address).host ?: "")
+        } catch (_: Exception) {
+            ""
+        }
+        val subOp = parentOp?.subOp(
+            "subs.fetch",
+            "download subscription",
+            component = LogComponent.SUBS,
+            fields = mapOf("server" to host),
+        ) ?: AppLog.startOp(
+            LogComponent.SUBS,
+            "subs.fetch",
+            "download subscription",
+            fields = mapOf("server" to host),
+        )
         var statusCode = -1
         try {
-            // Only the masked host is logged: the path of a subscription URL is its token.
-            host = LogSanitizer.maskHost(URL(address).host ?: "")
-            AppLog.i(LogCategory.NET, "subscription download", mapOf("host" to host))
             val conn = URL(address).openConnection() as HttpURLConnection
             conn.connectTimeout = 15_000
             conn.readTimeout = 15_000
@@ -159,31 +217,13 @@ object ProfileImporter {
                 statusCode = conn.responseCode
                 if (statusCode != 200) throw Exception()
                 val bytes = conn.inputStream.use { readAtMost(it, 1 shl 20) }
-                AppLog.i(
-                    LogCategory.NET,
-                    "subscription downloaded",
-                    mapOf(
-                        "host" to host,
-                        "statusCode" to statusCode,
-                        "bytes" to bytes.size,
-                        "durationMs" to (System.currentTimeMillis() - startedAt),
-                    ),
-                )
+                subOp.end(fields = mapOf("status_code" to statusCode, "bytes" to bytes.size))
                 return bytes
             } finally {
                 conn.disconnect()
             }
         } catch (e: Exception) {
-            AppLog.w(
-                LogCategory.NET,
-                "subscription download failed",
-                mapOf(
-                    "host" to host,
-                    "statusCode" to statusCode,
-                    "durationMs" to (System.currentTimeMillis() - startedAt),
-                ),
-                throwable = e,
-            )
+            subOp.end(throwable = e, fields = mapOf("status_code" to statusCode))
             throw Exception(ctx.getString(R.string.sub_failed))
         }
     }

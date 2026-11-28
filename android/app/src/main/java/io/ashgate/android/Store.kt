@@ -47,7 +47,8 @@ object Store {
     } catch (e: Unavailable) {
         // Called from several threads and on every resume: keep one line per window.
         AppLog.w(
-            LogCategory.SYSTEM,
+            LogComponent.CONFIG,
+            LogEvents.CONFIG_STORE_UNAVAILABLE,
             "store unavailable",
             throwable = e,
             rateLimitKey = "store_unavailable",
@@ -64,7 +65,8 @@ object Store {
         var lastError: Exception? = null
         tryOpen(ctx) { lastError = it }?.let { return it }
         AppLog.w(
-            LogCategory.SYSTEM,
+            LogComponent.CONFIG,
+            LogEvents.CONFIG_STORE_UNAVAILABLE,
             "store open failed, retrying",
             throwable = lastError,
             rateLimitKey = "store_open",
@@ -76,7 +78,8 @@ object Store {
         tryOpen(ctx) { lastError = it }?.let { return it }
         if (!fileIsLost(lastError)) {
             AppLog.e(
-                LogCategory.SYSTEM,
+                LogComponent.CONFIG,
+                LogEvents.CONFIG_STORE_UNAVAILABLE,
                 "store unavailable",
                 throwable = lastError,
                 rateLimitKey = "store_unavailable",
@@ -84,7 +87,8 @@ object Store {
             throw Unavailable()
         }
         AppLog.e(
-            LogCategory.SYSTEM,
+            LogComponent.CONFIG,
+            LogEvents.CONFIG_STORE_WIPED,
             "encrypted store lost, wiping",
             throwable = lastError,
             rateLimitKey = "store_wipe",
@@ -145,7 +149,7 @@ object Store {
         } catch (e: Exception) {
         }
         wiped = true
-        AppLog.e(LogCategory.SYSTEM, "encrypted store wiped")
+        AppLog.e(LogComponent.CONFIG, LogEvents.CONFIG_STORE_WIPED, "encrypted store wiped")
         return tryOpen(ctx) ?: throw Unavailable()
     }
 
@@ -176,10 +180,12 @@ object Store {
         } catch (e: Exception) {
             // JSONException messages quote the input, which holds links and passwords: only the type.
             AppLog.w(
-                LogCategory.ERROR,
+                LogComponent.CONFIG,
+                LogEvents.CONFIG_LOAD_END,
                 "profiles parse failed",
-                mapOf("errorType" to e.javaClass.name),
+                mapOf("error_type" to e.javaClass.name),
                 rateLimitKey = "profiles_parse",
+                result = "error",
             )
             return emptyList()
         }
@@ -238,13 +244,15 @@ object Store {
         }
         save(ctx, list)
         AppLog.d(
-            LogCategory.SYSTEM,
+            LogComponent.CONFIG,
+            LogEvents.CONFIG_SAVE_END,
             "profiles stored",
             mapOf(
                 "incoming" to incoming.size,
                 "added" to (list.size - before),
-                "profilesCount" to list.size,
+                "profiles_count" to list.size,
             ),
+            result = "ok",
         )
         if (selectedId(ctx) == null) select(ctx, incoming.first().getString("id"))
     }
@@ -257,13 +265,15 @@ object Store {
         val newSelected = if (oldSelected == id) list.firstOrNull()?.getString("id") else oldSelected
         if (oldSelected == id) select(ctx, newSelected)
         AppLog.d(
-            LogCategory.SYSTEM,
+            LogComponent.CONFIG,
+            LogEvents.CONFIG_SAVE_END,
             "profile deleted",
             mapOf(
-                "profilesCount" to list.size,
-                "oldSelected" to oldSelected,
-                "newSelected" to newSelected,
+                "profiles_count" to list.size,
+                "old_selected" to oldSelected?.take(8),
+                "new_selected" to newSelected?.take(8),
             ),
+            result = "ok",
         )
     }
 
@@ -287,9 +297,11 @@ object Store {
         p.edit().putString("selected", id).apply()
         if (old != id) {
             AppLog.d(
-                LogCategory.SYSTEM,
+                LogComponent.CONFIG,
+                LogEvents.CONFIG_SAVE_END,
                 "selection stored",
-                mapOf("oldSelected" to old, "newSelected" to id),
+                mapOf("old_selected" to old?.take(8), "new_selected" to id?.take(8)),
+                result = "ok",
             )
         }
     }
@@ -312,9 +324,11 @@ object Store {
         cachedApps = copy
         p.edit().putStringSet("apps", copy).apply()
         AppLog.d(
-            LogCategory.SYSTEM,
+            LogComponent.CONFIG,
+            LogEvents.CONFIG_SAVE_END,
             "apps stored",
-            mapOf("appsCount" to copy.size, "oldCount" to oldCount),
+            mapOf("apps_count" to copy.size, "old_count" to oldCount),
+            result = "ok",
         )
     }
 }

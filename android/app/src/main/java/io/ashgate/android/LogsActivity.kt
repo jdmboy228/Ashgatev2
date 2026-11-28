@@ -37,11 +37,11 @@ class LogsActivity : Activity() {
     private lateinit var sub: TextView
     private lateinit var levelValue: TextView
     private lateinit var filterLevel: TextView
-    private lateinit var filterCategory: TextView
+    private lateinit var filterComponent: TextView
 
     /** null means «Все». */
     private var levelFilter: LogLevel? = null
-    private var categoryFilter: LogCategory? = null
+    private var componentFilter: LogComponent? = null
 
     private var records: List<LogRecord> = emptyList()
 
@@ -68,13 +68,13 @@ class LogsActivity : Activity() {
         sub = findViewById(R.id.sub)
         levelValue = findViewById(R.id.level_value)
         filterLevel = findViewById(R.id.filter_level)
-        filterCategory = findViewById(R.id.filter_category)
+        filterComponent = findViewById(R.id.filter_category)
         list = findViewById(R.id.list)
         val empty = findViewById<TextView>(R.id.empty)
 
         Fonts.set(Fonts.medium(this), sub, empty, findViewById(R.id.level_label))
         Fonts.set(Fonts.bold(this), levelValue)
-        Fonts.set(Fonts.monoSemibold(this), filterLevel, filterCategory)
+        Fonts.set(Fonts.monoSemibold(this), filterLevel, filterComponent)
         Fonts.set(Fonts.extrabold(this), findViewById(R.id.export_text))
         Fonts.set(Fonts.semibold(this), findViewById(R.id.btn_clear))
 
@@ -86,10 +86,15 @@ class LogsActivity : Activity() {
 
         findViewById<View>(R.id.level).onClick { pickLevel() }
         filterLevel.onClick { pickLevelFilter() }
-        filterCategory.onClick { pickCategoryFilter() }
+        filterComponent.onClick { pickComponentFilter() }
         findViewById<View>(R.id.btn_export).onClick { export() }
         findViewById<View>(R.id.btn_clear).onClick { confirmClear() }
-        AppLog.d(LogCategory.UI, "logs screen opened")
+        AppLog.d(
+            LogComponent.UI,
+            LogEvents.UI_WINDOW_OPEN,
+            "logs screen opened",
+            mapOf("page" to "logs"),
+        )
     }
 
     override fun onResume() {
@@ -104,15 +109,15 @@ class LogsActivity : Activity() {
             R.string.logs_filter_level,
             levelFilter?.shortName ?: getString(R.string.logs_filter_all),
         )
-        filterCategory.text = getString(
-            R.string.logs_filter_category,
-            categoryFilter?.name ?: getString(R.string.logs_filter_all),
+        filterComponent.text = getString(
+            R.string.logs_filter_component,
+            componentFilter?.wireName ?: getString(R.string.logs_filter_all),
         )
         val token = ++generation
         val level = levelFilter
-        val category = categoryFilter
+        val component = componentFilter
         thread {
-            val loaded = AppLog.readRecent(MAX_RECORDS, exactLevel = level, category = category)
+            val loaded = AppLog.readRecent(MAX_RECORDS, exactLevel = level, component = component?.wireName)
             val size = AppLog.store()?.totalSizeBytes() ?: 0L
             runOnUiThread {
                 if (isFinishing || isDestroyed || token != generation) return@runOnUiThread
@@ -168,9 +173,14 @@ class LogsActivity : Activity() {
                 if (chosen == levelFilter) return@setSingleChoiceItems
                 levelFilter = chosen
                 AppLog.d(
-                    LogCategory.UI,
+                    LogComponent.UI,
+                    LogEvents.UI_FILTER_CHANGE,
                     "log filter changed",
-                    mapOf("filter" to "level", "value" to (chosen?.shortName ?: "all")),
+                    mapOf(
+                        "list" to "logs",
+                        "filter" to "level",
+                        "value" to (chosen?.shortName ?: "all"),
+                    ),
                 )
                 reload()
             }
@@ -178,23 +188,28 @@ class LogsActivity : Activity() {
             .show()
     }
 
-    private fun pickCategoryFilter() {
-        val categories = LogCategory.entries
-        val items = ArrayList<CharSequence>(categories.size + 1)
+    private fun pickComponentFilter() {
+        val components = LogComponent.entries
+        val items = ArrayList<CharSequence>(components.size + 1)
         items.add(getString(R.string.logs_filter_all))
-        for (category in categories) items.add(category.name)
-        val checked = categoryFilter?.let { it.ordinal + 1 } ?: 0
+        for (component in components) items.add(component.wireName)
+        val checked = componentFilter?.let { it.ordinal + 1 } ?: 0
         AlertDialog.Builder(this)
-            .setTitle(R.string.logs_filter_category_title)
+            .setTitle(R.string.logs_filter_component_title)
             .setSingleChoiceItems(items.toTypedArray(), checked) { dialog, which ->
                 dialog.dismiss()
-                val chosen = if (which == 0) null else categories[which - 1]
-                if (chosen == categoryFilter) return@setSingleChoiceItems
-                categoryFilter = chosen
+                val chosen = if (which == 0) null else components[which - 1]
+                if (chosen == componentFilter) return@setSingleChoiceItems
+                componentFilter = chosen
                 AppLog.d(
-                    LogCategory.UI,
+                    LogComponent.UI,
+                    LogEvents.UI_FILTER_CHANGE,
                     "log filter changed",
-                    mapOf("filter" to "category", "value" to (chosen?.name ?: "all")),
+                    mapOf(
+                        "list" to "logs",
+                        "filter" to "component",
+                        "value" to (chosen?.wireName ?: "all"),
+                    ),
                 )
                 reload()
             }
@@ -204,16 +219,29 @@ class LogsActivity : Activity() {
 
     /** Builds the archive off the main thread and opens the share sheet. */
     private fun export() {
-        AppLog.i(LogCategory.UI, "export logs clicked")
+        val opId = AppLog.newId()
+        AppLog.d(
+            LogComponent.UI,
+            LogEvents.UI_BUTTON_CLICK,
+            "export logs clicked",
+            mapOf("button" to "export", "page" to "logs"),
+            opId = opId,
+        )
         thread {
             try {
-                val file = LogExporter.exportZip(this)
+                val file = LogExporter.exportZip(this, opId)
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     share(file)
                 }
             } catch (e: Exception) {
-                AppLog.e(LogCategory.UI, "log export failed", throwable = e)
+                AppLog.e(
+                    LogComponent.UI,
+                    LogEvents.UI_ERROR_UNHANDLED,
+                    "log export failed",
+                    throwable = e,
+                    opId = opId,
+                )
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     Toast.makeText(this, R.string.logs_export_failed, Toast.LENGTH_LONG).show()
@@ -227,7 +255,7 @@ class LogsActivity : Activity() {
         val send = Intent(Intent.ACTION_SEND).apply {
             type = "application/zip"
             putExtra(Intent.EXTRA_STREAM, uri)
-            putExtra(Intent.EXTRA_SUBJECT, getString(R.string.logs_share_subject, AppLog.sessionId))
+            putExtra(Intent.EXTRA_SUBJECT, getString(R.string.logs_share_subject, AppLog.runId))
             clipData = ClipData.newRawUri(file.name, uri)
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         }
@@ -236,39 +264,64 @@ class LogsActivity : Activity() {
         try {
             startActivity(chooser)
         } catch (e: ActivityNotFoundException) {
-            AppLog.w(LogCategory.UI, "no app accepts the log archive", throwable = e)
+            AppLog.w(
+                LogComponent.UI,
+                LogEvents.UI_ERROR_UNHANDLED,
+                "no app accepts the log archive",
+                throwable = e,
+            )
             Toast.makeText(this, R.string.logs_share_unavailable, Toast.LENGTH_LONG).show()
         }
     }
 
     private fun confirmClear() {
-        AppLog.i(LogCategory.UI, "dialog opened", mapOf("dialog" to "clear_logs"))
+        AppLog.d(
+            LogComponent.UI,
+            LogEvents.UI_DIALOG_OPEN,
+            "clear logs dialog opened",
+            mapOf("dialog" to "clear_logs", "page" to "logs"),
+        )
         AlertDialog.Builder(this)
             .setTitle(R.string.logs_clear_title)
             .setMessage(R.string.logs_clear_message)
             .setNegativeButton(R.string.cancel) { _, _ ->
-                AppLog.i(LogCategory.UI, "dialog cancelled", mapOf("dialog" to "clear_logs"))
+                logDialogClose("cancelled")
             }
             .setPositiveButton(R.string.logs_clear) { _, _ ->
-                AppLog.i(LogCategory.UI, "dialog confirmed", mapOf("dialog" to "clear_logs"))
+                logDialogClose("confirmed")
                 clearLogs()
             }
             .setOnCancelListener {
-                AppLog.i(
-                    LogCategory.UI,
-                    "dialog cancelled",
-                    mapOf("dialog" to "clear_logs", "source" to "touch_outside_or_back"),
+                AppLog.d(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "clear logs dialog closed",
+                    fields = mapOf(
+                        "dialog" to "clear_logs",
+                        "trigger" to "touch_outside_or_back",
+                    ),
+                    result = "cancelled",
                 )
-            }
-            .setOnDismissListener {
-                AppLog.d(LogCategory.UI, "dialog dismissed", mapOf("dialog" to "clear_logs"))
             }
             .show()
     }
 
+    private fun logDialogClose(result: String) {
+        AppLog.d(
+            LogComponent.UI,
+            LogEvents.UI_DIALOG_CLOSE,
+            "clear logs dialog closed",
+            fields = mapOf("dialog" to "clear_logs"),
+            result = result,
+        )
+    }
+
     private fun clearLogs() {
         thread {
-            AppLog.clearLogs()
+            val op = AppLog.startOp(LogComponent.DIAG, "log.clear", "clear logs")
+            // clearLogs writes `log.clear.end` into the fresh file itself, so
+            // op.end() must not be called again.
+            AppLog.clearLogs(op.id)
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 reload()
@@ -277,27 +330,52 @@ class LogsActivity : Activity() {
         }
     }
 
-    /** Full record in a scrollable dialog: everything the row had to shorten. */
+    /** Full record in a scrollable dialog: every Schema v1 field the row had to shorten. */
     private fun showDetails(record: LogRecord) {
         val text = StringBuilder()
-        text.append(getString(R.string.logs_detail_time, record.ts)).append('\n')
-        text.append(getString(R.string.logs_detail_level, record.level.shortName)).append('\n')
-        text.append(getString(R.string.logs_detail_category, record.category.name)).append('\n')
-        text.append(getString(R.string.logs_detail_thread, record.thread)).append('\n')
-        text.append(getString(R.string.logs_detail_session, record.sessionId))
-        record.connectionId?.let { text.append('\n').append(getString(R.string.logs_detail_connection, it)) }
-        text.append("\n\n").append(getString(R.string.logs_detail_message, record.message))
-        if (record.context.isNotEmpty()) {
+        appendLine(text, getString(R.string.logs_detail_time, record.ts))
+        if (record.tsLocal.isNotEmpty() && record.tsLocal != record.ts) {
+            appendLine(text, getString(R.string.logs_detail_ts_local, record.tsLocal))
+        }
+        appendLine(text, getString(R.string.logs_detail_level, record.level.shortName))
+        if (record.event.isNotEmpty()) {
+            appendLine(text, getString(R.string.logs_detail_event, record.event))
+        }
+        appendLine(text, getString(R.string.logs_detail_component, record.component))
+        appendLine(text, getString(R.string.logs_detail_run_id, record.runId))
+        if (record.pid > 0) appendLine(text, getString(R.string.logs_detail_pid, record.pid))
+        record.opId?.takeIf { it.isNotEmpty() }
+            ?.let { appendLine(text, getString(R.string.logs_detail_op_id, it)) }
+        record.parentId?.takeIf { it.isNotEmpty() }
+            ?.let { appendLine(text, getString(R.string.logs_detail_parent_id, it)) }
+        record.connId?.takeIf { it.isNotEmpty() }
+            ?.let { appendLine(text, getString(R.string.logs_detail_connection, it)) }
+        record.thread?.takeIf { it.isNotEmpty() }
+            ?.let { appendLine(text, getString(R.string.logs_detail_thread, it)) }
+        record.durationMs?.let { appendLine(text, getString(R.string.logs_detail_duration, it)) }
+        record.result?.takeIf { it.isNotEmpty() }
+            ?.let { appendLine(text, getString(R.string.logs_detail_result, it)) }
+        text.append("\n\n").append(getString(R.string.logs_detail_message, record.msg))
+        if (record.fields.isNotEmpty()) {
             text.append("\n\n").append(getString(R.string.logs_detail_context))
-            for ((key, value) in record.context) {
-                text.append('\n').append("  ").append(key).append(" = ").append(value ?: "null")
+            for ((key, value) in record.fields) {
+                text.append('\n').append("  ").append(key).append(" = ").append(flatValue(value))
             }
         }
-        if (record.errorType != null || record.errorMessage != null || record.errorStack != null) {
+        val hasError = record.errType != null || record.err != null || record.errCode != null ||
+            record.errChain?.isNotEmpty() == true || record.stack != null
+        if (hasError) {
             text.append("\n\n").append(getString(R.string.logs_detail_error))
-            record.errorType?.let { text.append('\n').append(it) }
-            record.errorMessage?.let { text.append('\n').append(it) }
-            record.errorStack?.let { text.append("\n\n").append(it) }
+            record.errType?.takeIf { it.isNotEmpty() }
+                ?.let { text.append('\n').append(getString(R.string.logs_detail_err_type, it)) }
+            record.err?.takeIf { it.isNotEmpty() }?.let { text.append('\n').append(it) }
+            record.errCode?.takeIf { it.isNotEmpty() }
+                ?.let { text.append('\n').append(getString(R.string.logs_detail_err_code, it)) }
+            record.errChain?.takeIf { it.isNotEmpty() }?.let { chain ->
+                text.append('\n').append(getString(R.string.logs_detail_err_chain))
+                for (item in chain) text.append("\n  ").append(item)
+            }
+            record.stack?.takeIf { it.isNotEmpty() }?.let { text.append("\n\n").append(it) }
         }
         val dialog = AlertDialog.Builder(this)
             .setTitle(R.string.logs_detail_title)
@@ -311,12 +389,17 @@ class LogsActivity : Activity() {
         }
     }
 
+    private fun appendLine(text: StringBuilder, line: String) {
+        if (text.isNotEmpty()) text.append('\n')
+        text.append(line)
+    }
+
     private fun levelColor(level: LogLevel): Int = getColor(
         when (level) {
             LogLevel.ERROR -> R.color.ag_error
             LogLevel.WARN -> R.color.ag_accent
             LogLevel.INFO -> R.color.ag_success
-            LogLevel.DEBUG, LogLevel.VERBOSE -> R.color.ag_text2
+            LogLevel.DEBUG -> R.color.ag_text2
         },
     )
 
@@ -339,11 +422,41 @@ class LogsActivity : Activity() {
         return if (date == null) ts else timeFormat.format(date)
     }
 
-    /** The context pairs and the error summary of one row, or an empty string. */
+    /**
+     * `HH:mm:ss.SSS` taken out of a `YYYY-MM-DDTHH:MM:SS.SSS±HH:MM` local
+     * timestamp without parsing; null when the value has another shape.
+     */
+    private fun shortLocalTime(tsLocal: String): String? {
+        if (tsLocal.length < 23 || tsLocal[10] != 'T') return null
+        val candidate = tsLocal.substring(11, 23)
+        if (candidate[2] != ':' || candidate[5] != ':' || candidate[8] != '.') return null
+        return candidate
+    }
+
+    /** The local time of a row, or the UTC timestamp as a fallback. */
+    private fun displayTime(record: LogRecord): String =
+        shortLocalTime(record.tsLocal) ?: formatTime(record.ts)
+
+    private fun flatValue(value: Any?): String = value?.toString()
+        ?.replace('\r', ' ')
+        ?.replace('\n', ' ')
+        ?.replace('\t', ' ')
+        ?: "null"
+
+    /** The event, timing, ids, context pairs and error summary of one row. */
     private fun contextLine(record: LogRecord): String {
-        val parts = ArrayList<String>(record.context.size + 1)
-        for ((key, value) in record.context) parts.add(key + "=" + (value ?: "null"))
-        val error = record.errorMessage ?: record.errorType
+        val parts = ArrayList<String>(record.fields.size + 6)
+        if (record.event.isNotEmpty() && record.event != LogEvents.LOG_MESSAGE) {
+            parts.add("event=" + record.event)
+        }
+        record.durationMs?.let { parts.add("duration_ms=" + it) }
+        record.result?.takeIf { it.isNotEmpty() }?.let { parts.add("result=" + it) }
+        // The row already shows conn_id when present, so op_id is added here
+        // to keep both ids visible.
+        if (record.connId != null) record.opId?.let { parts.add("op_id=" + it) }
+        record.errCode?.takeIf { it.isNotEmpty() }?.let { parts.add("err_code=" + it) }
+        for ((key, value) in record.fields) parts.add(key + "=" + flatValue(value))
+        val error = record.err ?: record.errType
         if (error != null) parts.add("err=" + error)
         return parts.joinToString("  ")
     }
@@ -360,7 +473,7 @@ class LogsActivity : Activity() {
             val record = records[position]
             view.findViewById<View>(R.id.divider).visibility = if (position == 0) View.GONE else View.VISIBLE
             view.findViewById<TextView>(R.id.time).apply {
-                text = formatTime(record.ts)
+                text = displayTime(record)
                 typeface = Fonts.mono(context)
             }
             view.findViewById<TextView>(R.id.level).apply {
@@ -370,16 +483,17 @@ class LogsActivity : Activity() {
                 background = badge(record.level)
             }
             view.findViewById<TextView>(R.id.category).apply {
-                text = record.category.name
+                text = record.component
                 typeface = Fonts.monoSemibold(context)
             }
+            val correlationId = record.connId ?: record.opId ?: ""
             view.findViewById<TextView>(R.id.cid).apply {
-                text = record.connectionId ?: ""
-                visibility = if (record.connectionId != null) View.VISIBLE else View.GONE
+                text = correlationId
+                visibility = if (correlationId.isNotEmpty()) View.VISIBLE else View.GONE
                 typeface = Fonts.mono(context)
             }
             view.findViewById<TextView>(R.id.message).apply {
-                text = record.message
+                text = record.msg
                 typeface = Fonts.medium(context)
             }
             val details = contextLine(record)

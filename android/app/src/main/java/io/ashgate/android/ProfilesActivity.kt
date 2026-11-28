@@ -26,11 +26,11 @@ class ProfilesActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.profiles)
         findViewById<View>(R.id.back).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "profiles"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "back"))
             finish()
         }
         findViewById<View>(R.id.scan_qr).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "scan_qr", "screen" to "profiles"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "scan_qr"))
             startActivity(Intent(this, QrScanActivity::class.java))
         }
         findViewById<TextView>(R.id.title).apply { setText(R.string.profiles); typeface = Fonts.extrabold(context) }
@@ -47,18 +47,22 @@ class ProfilesActivity : Activity() {
             val p = profiles[position]
             val reconnecting = TunnelService.state != State.OFF
             val oldId = selectedId
+            val opId = AppLog.newId()
             Store.select(this, id)
             selectedId = id
             AppLog.i(
-                LogCategory.UI,
+                LogComponent.UI,
+                LogEvents.UI_PROXY_CHANGE,
                 "profile selected",
                 mapOf(
-                    "oldId" to oldId,
-                    "newId" to id,
+                    "action" to "select",
+                    "old_id" to oldId?.take(8),
+                    "new_id" to id.take(8),
                     "kind" to kindOf(p),
-                    "host" to LogSanitizer.maskHost(hostOf(p)),
+                    "server" to LogSanitizer.maskServerAddr(hostOf(p)),
                     "reconnecting" to reconnecting,
                 ),
+                opId = opId,
             )
             adapter.notifyDataSetChanged()
             // The check fades in on the picked profile.
@@ -68,23 +72,29 @@ class ProfilesActivity : Activity() {
                 animate().alpha(1f).setDuration(200).start()
             }
             // A running tunnel moves to the new profile.
-            if (reconnecting) TunnelService.connect(this)
+            if (reconnecting) TunnelService.connect(this, opId)
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
             // A tap on «Назад» or «Добавить» right before would open two screens.
             if (allowTap()) {
                 val id = profiles[position].getString("id")
                 AppLog.i(
-                    LogCategory.UI,
+                    LogComponent.UI,
+                    LogEvents.UI_BUTTON_CLICK,
                     "profile opened",
-                    mapOf("profileId" to id, "kind" to kindOf(profiles[position]), "source" to "long_press"),
+                    mapOf(
+                        "button" to "profile_row",
+                        "profile_id" to id.take(8),
+                        "kind" to kindOf(profiles[position]),
+                        "trigger" to "long_press",
+                    ),
                 )
                 startActivity(Intent(this, ProfileActivity::class.java).putExtra("id", id))
             }
             true
         }
         findViewById<View>(R.id.add).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "add", "screen" to "profiles"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "add"))
             startActivity(Intent(this, ProfileActivity::class.java))
         }
     }
@@ -147,10 +157,11 @@ class ProfilesActivity : Activity() {
                 typeface = Fonts.mono(context)
             }
             v.findViewById<View>(R.id.qr).onClick {
-                AppLog.i(
-                    LogCategory.UI,
+                AppLog.d(
+                    LogComponent.UI,
+                    LogEvents.UI_BUTTON_CLICK,
                     "button clicked",
-                    mapOf("control" to "qr", "screen" to "profiles", "profileId" to p.getString("id"), "kind" to kindOf(p)),
+                    mapOf("button" to "qr", "profile_id" to p.getString("id").take(8), "kind" to kindOf(p)),
                 )
                 startActivity(
                     Intent(this@ProfilesActivity, ProfileQrActivity::class.java)

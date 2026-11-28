@@ -75,13 +75,14 @@ class AshgateApp : Application() {
             }
             val locale = newConfig.locales.get(0)?.toLanguageTag() ?: ""
             AppLog.i(
-                LogCategory.LIFECYCLE,
+                LogComponent.APP,
+                LogEvents.APP_CONFIG_CHANGE,
                 "configuration changed",
                 mapOf(
                     "orientation" to orientation,
-                    "uiMode" to uiMode,
+                    "ui_mode" to uiMode,
                     "locale" to locale,
-                    "fontScale" to newConfig.fontScale,
+                    "font_scale" to newConfig.fontScale,
                 ),
             )
         } catch (_: Throwable) {
@@ -95,13 +96,19 @@ class AshgateApp : Application() {
         val critical = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
             level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
         if (critical) {
-            AppLog.e(LogCategory.ERROR, "memory critical", memoryContext("trimLevel" to level))
+            AppLog.e(
+                LogComponent.DIAG,
+                LogEvents.SYS_MEMORY_LOW,
+                "memory critical",
+                memoryContext("trim_level" to level),
+            )
         } else {
             // Ordinary trims come in bursts; one line per window is enough.
             AppLog.w(
-                LogCategory.SYSTEM,
+                LogComponent.DIAG,
+                LogEvents.SYS_MEMORY_TRIM,
                 "memory trim",
-                memoryContext("trimLevel" to level),
+                memoryContext("trim_level" to level),
                 rateLimitKey = "memory_trim",
             )
         }
@@ -109,7 +116,12 @@ class AshgateApp : Application() {
 
     override fun onLowMemory() {
         super.onLowMemory()
-        AppLog.e(LogCategory.ERROR, "low memory", memoryContext("trimLevel" to "onLowMemory"))
+        AppLog.e(
+            LogComponent.DIAG,
+            LogEvents.SYS_MEMORY_LOW,
+            "low memory",
+            memoryContext("trim_level" to "onLowMemory"),
+        )
     }
 
     // ---- Crash ----
@@ -121,9 +133,13 @@ class AshgateApp : Application() {
                 // logSync flushes the queue first, so the crash is the last record on disk.
                 AppLog.logSync(
                     level = LogLevel.ERROR,
-                    category = LogCategory.ERROR,
-                    message = "uncaught exception",
-                    ctx = mapOf("thread" to thread.name, "isOom" to (error is OutOfMemoryError)),
+                    component = LogComponent.DIAG,
+                    event = LogEvents.RUNTIME_PANIC,
+                    msg = "uncaught exception",
+                    fields = mapOf(
+                        "crash_thread" to thread.name,
+                        "is_oom" to (error is OutOfMemoryError),
+                    ),
                     throwable = error,
                 )
             } catch (_: Throwable) {
@@ -147,17 +163,18 @@ class AshgateApp : Application() {
                 if (Build.VERSION.SDK_INT >= 28) it.longVersionCode else it.versionCode.toLong()
             } ?: -1L
             AppLog.i(
-                LogCategory.LIFECYCLE,
-                "app onCreate",
+                LogComponent.APP,
+                LogEvents.APP_START,
+                "app started",
                 mapOf(
-                    "versionName" to (info?.versionName ?: "unknown"),
-                    "versionCode" to versionCode,
-                    "sdkInt" to Build.VERSION.SDK_INT,
-                    "androidRelease" to Build.VERSION.RELEASE,
+                    "version" to (info?.versionName ?: "unknown"),
+                    "version_code" to versionCode,
+                    "sdk_int" to Build.VERSION.SDK_INT,
+                    "android_release" to Build.VERSION.RELEASE,
                     "model" to Build.MODEL,
                     "manufacturer" to Build.MANUFACTURER,
                     "abi" to (Build.SUPPORTED_ABIS.firstOrNull() ?: "unknown"),
-                    "logLevel" to AppLog.minLevel.name,
+                    "log_level" to AppLog.minLevel.shortName,
                 ),
             )
         } catch (_: Throwable) {
@@ -186,16 +203,17 @@ class AshgateApp : Application() {
                 false
             }
             AppLog.i(
-                LogCategory.SYSTEM,
+                LogComponent.DIAG,
+                LogEvents.LOG_MESSAGE,
                 "system state",
                 mapOf(
-                    "isDeviceIdleMode" to idle,
-                    "isPowerSaveMode" to powerSave,
-                    "isIgnoringBatteryOptimizations" to ignoringBattery,
-                    "isInteractive" to (pm?.isInteractive ?: false),
-                    "postNotifications" to notificationPermission(),
+                    "is_device_idle_mode" to idle,
+                    "is_power_save_mode" to powerSave,
+                    "is_ignoring_battery_optimizations" to ignoringBattery,
+                    "is_interactive" to (pm?.isInteractive ?: false),
+                    "post_notifications" to notificationPermission(),
                     "camera" to hasPermission(Manifest.permission.CAMERA),
-                    "vpnPrepared" to vpnPrepared(),
+                    "vpn_prepared" to vpnPrepared(),
                 ),
             )
         } catch (_: Throwable) {
@@ -234,9 +252,9 @@ class AshgateApp : Application() {
                     "description" to (reason.description?.let { LogSanitizer.sanitizeText(it) } ?: ""),
                 )
                 if (isBadExit(code)) {
-                    AppLog.w(LogCategory.SYSTEM, "previous process exit", ctx)
+                    AppLog.w(LogComponent.APP, LogEvents.APP_EXIT_PREVIOUS, "previous process exit", ctx)
                 } else {
-                    AppLog.i(LogCategory.SYSTEM, "previous process exit", ctx)
+                    AppLog.i(LogComponent.APP, LogEvents.APP_EXIT_PREVIOUS, "previous process exit", ctx)
                 }
             } catch (_: Throwable) {
                 // Historical exits are a diagnostic extra, never a reason to fail the start.
@@ -270,11 +288,12 @@ class AshgateApp : Application() {
     private inner class LifecycleWatcher : Application.ActivityLifecycleCallbacks {
         override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) {
             AppLog.i(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_WINDOW_OPEN,
                 "activity created",
                 mapOf(
-                    "activity" to activity.javaClass.simpleName,
-                    "hasSavedState" to (savedInstanceState != null),
+                    "screen" to activity.javaClass.simpleName,
+                    "has_saved_state" to (savedInstanceState != null),
                 ),
             )
         }
@@ -283,9 +302,13 @@ class AshgateApp : Application() {
             val wasForeground = startedActivities > 0
             startedActivities++
             AppLog.d(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_SCREEN_LIFECYCLE,
                 "activity started",
-                mapOf("activity" to activity.javaClass.simpleName),
+                mapOf(
+                    "screen" to activity.javaClass.simpleName,
+                    "lifecycle" to "started",
+                ),
             )
             if (!wasForeground) {
                 if (configChangePending) {
@@ -293,24 +316,32 @@ class AshgateApp : Application() {
                     configChangePending = false
                 } else {
                     isForeground = true
-                    AppLog.i(LogCategory.LIFECYCLE, "app foreground")
+                    AppLog.i(LogComponent.APP, LogEvents.APP_FOREGROUND, "app foreground")
                 }
             }
         }
 
         override fun onActivityResumed(activity: Activity) {
             AppLog.d(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_SCREEN_LIFECYCLE,
                 "activity resumed",
-                mapOf("activity" to activity.javaClass.simpleName),
+                mapOf(
+                    "screen" to activity.javaClass.simpleName,
+                    "lifecycle" to "resumed",
+                ),
             )
         }
 
         override fun onActivityPaused(activity: Activity) {
             AppLog.d(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_SCREEN_LIFECYCLE,
                 "activity paused",
-                mapOf("activity" to activity.javaClass.simpleName),
+                mapOf(
+                    "screen" to activity.javaClass.simpleName,
+                    "lifecycle" to "paused",
+                ),
             )
         }
 
@@ -318,11 +349,13 @@ class AshgateApp : Application() {
             val changingConfigurations = activity.isChangingConfigurations
             if (startedActivities > 0) startedActivities--
             AppLog.d(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_SCREEN_LIFECYCLE,
                 "activity stopped",
                 mapOf(
-                    "activity" to activity.javaClass.simpleName,
-                    "changingConfigurations" to changingConfigurations,
+                    "screen" to activity.javaClass.simpleName,
+                    "lifecycle" to "stopped",
+                    "is_changing_configurations" to changingConfigurations,
                 ),
             )
             if (startedActivities == 0) {
@@ -331,27 +364,32 @@ class AshgateApp : Application() {
                 } else {
                     isForeground = false
                     configChangePending = false
-                    AppLog.i(LogCategory.LIFECYCLE, "app background")
+                    AppLog.i(LogComponent.APP, LogEvents.APP_BACKGROUND, "app background")
                 }
             }
         }
 
         override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) {
             AppLog.d(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_SCREEN_LIFECYCLE,
                 "activity saved state",
-                mapOf("activity" to activity.javaClass.simpleName),
+                mapOf(
+                    "screen" to activity.javaClass.simpleName,
+                    "lifecycle" to "save_state",
+                ),
             )
         }
 
         override fun onActivityDestroyed(activity: Activity) {
             AppLog.i(
-                LogCategory.LIFECYCLE,
+                LogComponent.UI,
+                LogEvents.UI_WINDOW_CLOSE,
                 "activity destroyed",
                 mapOf(
-                    "activity" to activity.javaClass.simpleName,
-                    "isFinishing" to activity.isFinishing,
-                    "isChangingConfigurations" to activity.isChangingConfigurations,
+                    "screen" to activity.javaClass.simpleName,
+                    "is_finishing" to activity.isFinishing,
+                    "is_changing_configurations" to activity.isChangingConfigurations,
                 ),
             )
         }
@@ -368,7 +406,8 @@ class AshgateApp : Application() {
                         PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                             val now = pm.isDeviceIdleMode
                             AppLog.i(
-                                LogCategory.SYSTEM,
+                                LogComponent.DIAG,
+                                LogEvents.SYS_POWER_IDLE,
                                 "device idle mode changed",
                                 mapOf("old" to lastIdleMode, "new" to now),
                             )
@@ -378,7 +417,8 @@ class AshgateApp : Application() {
                         PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
                             val now = pm.isPowerSaveMode
                             AppLog.i(
-                                LogCategory.SYSTEM,
+                                LogComponent.DIAG,
+                                LogEvents.SYS_POWER_SAVE,
                                 "power save mode changed",
                                 mapOf("old" to lastPowerSaveMode, "new" to now),
                             )
@@ -435,10 +475,17 @@ class AshgateApp : Application() {
                     val stack = mainThread.stackTrace
                         .take(MAX_STACK_FRAMES)
                         .joinToString("\n") { it.toString() }
-                    AppLog.w(
-                        LogCategory.ERROR,
-                        "anr suspected",
-                        mapOf("blockedMs" to (now - postedAt), "mainStack" to stack),
+                    val blockedMs = now - postedAt
+                    AppLog.e(
+                        LogComponent.WATCHDOG,
+                        LogEvents.WATCHDOG_GOROUTINE_STALLED,
+                        "main thread stalled (ANR suspected)",
+                        fields = mapOf(
+                            "operation" to "main_looper",
+                            "elapsed_ms" to blockedMs,
+                            "main_stack" to stack,
+                        ),
+                        durationMs = blockedMs,
                         rateLimitKey = "anr",
                     )
                 } catch (_: InterruptedException) {
@@ -455,8 +502,8 @@ class AshgateApp : Application() {
     private fun memoryContext(extra: Pair<String, Any?>? = null): Map<String, Any?> {
         val runtime = Runtime.getRuntime()
         val map = LinkedHashMap<String, Any?>()
-        map["usedHeapMb"] = (runtime.totalMemory() - runtime.freeMemory()) / MIB
-        map["maxHeapMb"] = runtime.maxMemory() / MIB
+        map["used_heap_mb"] = (runtime.totalMemory() - runtime.freeMemory()) / MIB
+        map["max_heap_mb"] = runtime.maxMemory() / MIB
         if (extra != null) map[extra.first] = extra.second
         return map
     }

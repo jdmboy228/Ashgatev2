@@ -49,6 +49,9 @@ class TunnelService : VpnService() {
     companion object {
         private const val DISCONNECT = "io.ashgate.android.DISCONNECT"
         private const val RETRY = "io.ashgate.android.RETRY"
+
+        /** Correlation id the UI passes in, so one tap and its tunnel records share an op_id. */
+        private const val EXTRA_OP_ID = "io.ashgate.android.OP_ID"
         private const val NOTE_TUNNEL = 1
         private const val NOTE_DOWN = 2
 
@@ -91,14 +94,31 @@ class TunnelService : VpnService() {
                 try {
                     Mobile.setLogger(
                         object : LogSink {
-                            override fun onLog(level: String?, category: String?, message: String?, ctxJSON: String?) {
-                                AppLog.logFromCore(level ?: "INFO", category ?: "NET", message ?: "", ctxJSON)
+                            override fun onLog(
+                                level: String?,
+                                component: String?,
+                                event: String?,
+                                message: String?,
+                                ctxJSON: String?,
+                            ) {
+                                AppLog.logFromCore(
+                                    level ?: "INFO",
+                                    component ?: LogComponent.NETWORK.wireName,
+                                    event ?: LogEvents.LOG_MESSAGE,
+                                    message ?: "",
+                                    ctxJSON,
+                                )
                             }
                         },
                     )
                     Mobile.setLogLevel(AppLog.minLevel.shortName)
                 } catch (e: Throwable) {
-                    AppLog.w(LogCategory.SYSTEM, "go log bridge unavailable", mapOf("error" to e.javaClass.name))
+                    AppLog.w(
+                        LogComponent.DIAG,
+                        LogEvents.VLESS_BRIDGE_FAILED,
+                        "go log bridge unavailable",
+                        throwable = e,
+                    )
                 }
                 AppLog.onLevelChanged = { level ->
                     try {
@@ -115,7 +135,7 @@ class TunnelService : VpnService() {
                 try {
                     Mobile.stop()
                 } catch (e: Throwable) {
-                    AppLog.e(LogCategory.VPN, "abort core failed", throwable = e)
+                    AppLog.e(LogComponent.TUNNEL, LogEvents.TUNNEL_CONNECT_FAILED, "abort core failed", throwable = e)
                 }
             }
         }
@@ -125,7 +145,7 @@ class TunnelService : VpnService() {
                 try {
                     block()
                 } catch (e: Throwable) {
-                    AppLog.e(LogCategory.ERROR, "tunnel task failed", throwable = e)
+                    AppLog.e(LogComponent.DIAG, LogEvents.LOG_MESSAGE, "tunnel task failed", throwable = e)
                 }
             }
         }
@@ -153,12 +173,21 @@ class TunnelService : VpnService() {
         @Volatile
         private var active: TunnelService? = null
 
-        fun connect(ctx: Context) {
-            ctx.startService(Intent(ctx, TunnelService::class.java))
+        /**
+         * Asks the service to bring the tunnel up. [opId] correlates the
+         * records of this request with the tap that started it.
+         */
+        fun connect(ctx: Context, opId: String? = null) {
+            val intent = Intent(ctx, TunnelService::class.java)
+            if (opId != null) intent.putExtra(EXTRA_OP_ID, opId)
+            ctx.startService(intent)
         }
 
-        fun disconnect(ctx: Context) {
-            ctx.startService(Intent(ctx, TunnelService::class.java).setAction(DISCONNECT))
+        /** Asks the service to take the tunnel down; [opId] follows the request into its records. */
+        fun disconnect(ctx: Context, opId: String? = null) {
+            val intent = Intent(ctx, TunnelService::class.java).setAction(DISCONNECT)
+            if (opId != null) intent.putExtra(EXTRA_OP_ID, opId)
+            ctx.startService(intent)
         }
 
         private fun set(s: State, e: String? = null) {
@@ -168,7 +197,8 @@ class TunnelService : VpnService() {
             error = e
             if (previousState != s || previousError != e) {
                 AppLog.i(
-                    LogCategory.VPN,
+                    LogComponent.TUNNEL,
+                    LogEvents.TUNNEL_STATE_CHANGE,
                     "vpn state changed",
                     mapOf("old" to previousState.name, "new" to s.name, "reason" to e),
                 )
@@ -213,10 +243,11 @@ class TunnelService : VpnService() {
         super.onCreate()
         AppLog.init(this)
         connectLogBridge()
-        AppLog.i(LogCategory.LIFECYCLE, "TunnelService onCreate")
+        AppLog.i(LogComponent.SERVICE, LogEvents.SERVICE_START, "TunnelService onCreate")
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        val opId = intent?.getStringExtra(EXTRA_OP_ID)
         val disconnect = intent?.action == DISCONNECT
         val systemStart = intent == null || intent.action == SERVICE_INTERFACE
         val connectReason = when {
@@ -226,20 +257,27 @@ class TunnelService : VpnService() {
             else -> "user_connect"
         }
         AppLog.i(
-            LogCategory.LIFECYCLE,
+            LogComponent.SERVICE,
+            LogEvents.SERVICE_COMMAND,
             "TunnelService onStartCommand",
             mapOf(
                 "action" to (intent?.action ?: "null"),
                 "flags" to flags,
-                "startId" to startId,
-                "systemStart" to systemStart,
-                "currentState" to state.name,
-                "isStickyRestart" to (intent == null),
+                "start_id" to startId,
+                "system_start" to systemStart,
+                "current_state" to state.name,
+                "is_sticky_restart" to (intent == null),
                 "reason" to connectReason,
             ),
+            opId = opId,
         )
         if (intent == null) {
-            AppLog.w(LogCategory.SYSTEM, "service restarted by system (START_STICKY)", mapOf("startId" to startId))
+            AppLog.w(
+                LogComponent.SERVICE,
+                LogEvents.SERVICE_START,
+                "service restarted by system (START_STICKY)",
+                mapOf("start_id" to startId, "is_sticky_restart" to true),
+            )
         }
         active = this
         // Системный bind/start VpnService во время уже идущего старта или работы не должен сбрасывать туннель.
@@ -260,12 +298,12 @@ class TunnelService : VpnService() {
             if (destroyed || active !== this) return@onWorker
             if (systemStart) expectedUp = true
             when {
-                disconnect -> stop(null, seq)
+                disconnect -> stop(null, seq, opId)
                 else -> {
                     blockedAttempt = 0
                     cancelBlockedRetry()
                     cancelRestart()
-                    start(seq, connectReason)
+                    start(seq, connectReason, opId = opId)
                 }
             }
         }
@@ -275,7 +313,12 @@ class TunnelService : VpnService() {
     override fun onRevoke() {
         // Система уже забрала VPN-интерфейс: немедленно прерываем идущий Mobile.start/check.
         val seq = commandSeq.incrementAndGet()
-        AppLog.w(LogCategory.VPN, "vpn permission revoked by system", mapOf("state" to state.name))
+        AppLog.w(
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_PERMISSION_REVOKE,
+            "vpn permission revoked by system",
+            mapOf("state" to state.name),
+        )
         abortCore()
         later { stop(getString(R.string.vpn_revoked), seq) }
     }
@@ -287,20 +330,35 @@ class TunnelService : VpnService() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         AppLog.i(
-            LogCategory.SYSTEM,
+            LogComponent.SERVICE,
+            LogEvents.SERVICE_COMMAND,
             "TunnelService onTaskRemoved",
-            mapOf("state" to state.name, "isCurrent" to (active === this)),
+            mapOf(
+                "command" to "task_removed",
+                "state" to state.name,
+                "is_current" to (active === this),
+            ),
         )
         super.onTaskRemoved(rootIntent)
     }
 
     override fun onLowMemory() {
-        AppLog.e(LogCategory.SYSTEM, "system low on memory", mapOf("state" to state.name))
+        AppLog.e(
+            LogComponent.DIAG,
+            LogEvents.SYS_MEMORY_LOW,
+            "system low on memory",
+            mapOf("state" to state.name),
+        )
         super.onLowMemory()
     }
 
     override fun onTrimMemory(level: Int) {
-        AppLog.w(LogCategory.SYSTEM, "system trim memory", mapOf("level" to level, "state" to state.name))
+        AppLog.w(
+            LogComponent.DIAG,
+            LogEvents.SYS_MEMORY_TRIM,
+            "system trim memory",
+            mapOf("trim_level" to level, "state" to state.name),
+        )
         super.onTrimMemory(level)
     }
 
@@ -321,9 +379,14 @@ class TunnelService : VpnService() {
             unwatch()
             close(stopCore = shouldStopCore)
             AppLog.i(
-                LogCategory.LIFECYCLE,
+                LogComponent.SERVICE,
+                LogEvents.SERVICE_STOP,
                 "TunnelService onDestroy",
-                mapOf("isCurrent" to isCurrent, "state" to state.name, "hadTun" to hadTun),
+                mapOf(
+                    "is_current" to isCurrent,
+                    "state" to state.name,
+                    "had_tun" to hadTun,
+                ),
             )
             if (shouldStopCore) set(State.OFF, error)
             // The service is going away: let the queue reach the disk before the process may die.
@@ -339,9 +402,10 @@ class TunnelService : VpnService() {
         if (restart != null) return
         val seq = commandSeq.get()
         AppLog.d(
-            LogCategory.VPN,
+            LogComponent.TUNNEL,
+            LogEvents.LOG_MESSAGE,
             "restart scheduled",
-            mapOf("full" to restartFull, "delayMs" to RESTART_DELAY_MS, "reason" to reason),
+            mapOf("full" to restartFull, "delay_ms" to RESTART_DELAY_MS, "reason" to reason),
         )
         restart = worker.schedule(
             Runnable {
@@ -353,11 +417,16 @@ class TunnelService : VpnService() {
                 if (destroyed || active !== this || seq != commandSeq.get() || state == State.OFF || state == State.STARTING) {
                     return@Runnable
                 }
-                AppLog.d(LogCategory.VPN, "restart executing", mapOf("rebuild" to rebuild, "reason" to why))
+                AppLog.d(
+                    LogComponent.TUNNEL,
+                    LogEvents.LOG_MESSAGE,
+                    "restart executing",
+                    mapOf("rebuild" to rebuild, "reason" to why),
+                )
                 if (rebuild) {
                     start(seq, why, delayMs = RESTART_DELAY_MS)
                 } else {
-                    guarded { restartXray(seq, why, delayMs = RESTART_DELAY_MS) }
+                    guarded(null) { restartXray(seq, why, delayMs = RESTART_DELAY_MS) }
                 }
             },
             RESTART_DELAY_MS,
@@ -373,15 +442,27 @@ class TunnelService : VpnService() {
     }
 
     /** Разделяем сбой Keystore и прочие ошибки (например, отсутствие геоданных или битый JSON). */
-    private inline fun guarded(block: () -> Unit) {
+    private inline fun guarded(opId: String?, block: () -> Unit) {
         try {
             block()
         } catch (e: Store.Unavailable) {
-            AppLog.w(LogCategory.VPN, "profile store unavailable", throwable = e)
-            fail(getString(R.string.store_unavailable))
+            AppLog.w(
+                LogComponent.CONFIG,
+                LogEvents.CONFIG_STORE_UNAVAILABLE,
+                "profile store unavailable",
+                throwable = e,
+                opId = opId,
+            )
+            fail(getString(R.string.store_unavailable), opId)
         } catch (e: Exception) {
-            AppLog.e(LogCategory.ERROR, "tunnel guard failed", throwable = e)
-            fail(e.message ?: e.javaClass.simpleName)
+            AppLog.e(
+                LogComponent.DIAG,
+                LogEvents.LOG_MESSAGE,
+                "tunnel guard failed",
+                throwable = e,
+                opId = opId,
+            )
+            fail(e.message ?: e.javaClass.simpleName, opId)
         }
     }
 
@@ -389,11 +470,11 @@ class TunnelService : VpnService() {
      * Поднимает туннель или переводит работающий на текущий профиль и список приложений.
      * Новый интерфейс создаётся до закрытия старого, чтобы трафик приложений не утёк.
      */
-    private fun start(seq: Int, reason: String, attempt: Int = 0, delayMs: Long? = null) {
-        guarded { bringUp(seq, reason, attempt, delayMs) }
+    private fun start(seq: Int, reason: String, attempt: Int = 0, delayMs: Long? = null, opId: String? = null) {
+        guarded(opId) { bringUp(seq, reason, attempt, delayMs, opId) }
     }
 
-    private fun bringUp(seq: Int, reason: String, attempt: Int, delayMs: Long?) {
+    private fun bringUp(seq: Int, reason: String, attempt: Int, delayMs: Long?, opId: String?) {
         if (destroyed || active !== this || seq != commandSeq.get()) return
         cancelBlockedRetry()
         // New id first, so even the STARTING record belongs to this connection.
@@ -402,18 +483,20 @@ class TunnelService : VpnService() {
         // Переводим сервис в foreground сразу, не дожидаясь Mobile.start (Verify может занять до ~19 с).
         foreground(NoteMode.STARTING)
         AppLog.i(
-            LogCategory.VPN,
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_SESSION_START,
             "tunnel starting",
             mapOf(
                 "reason" to reason,
                 "attempt" to attempt,
-                "delayMs" to delayMs,
-                "hasTun" to (tun != null),
+                "delay_ms" to delayMs,
+                "has_tun" to (tun != null),
             ),
-            connectionId = cid,
+            opId = opId,
+            connId = cid,
         )
-        val profile = Store.selected(this) ?: return fail(getString(R.string.need_profile))
-        logProfile(profile, reason, attempt, cid)
+        val profile = Store.selected(this) ?: return fail(getString(R.string.need_profile), opId)
+        logProfile(profile, reason, attempt, cid, opId)
         val mtu = Mobile.Mtu.toInt()
         val builder = Builder()
             .setSession(getString(R.string.app_name))
@@ -444,34 +527,60 @@ class TunnelService : VpnService() {
         }
         if (allowed == 0) {
             AppLog.w(
-                LogCategory.ROUTING,
+                LogComponent.ROUTING,
+                LogEvents.ROUTING_CONFIG_APPLY,
                 "no allowed apps to route",
-                mapOf("missingCount" to missing.size, "missing" to missing.joinToString(",")),
+                mapOf(
+                    "allowed_count" to 0,
+                    "missing_count" to missing.size,
+                    "missing" to missing.joinToString(","),
+                ),
+                opId = opId,
+                connId = cid,
             )
-            return fail(getString(R.string.need_apps))
+            return fail(getString(R.string.need_apps), opId)
         }
         AppLog.i(
-            LogCategory.ROUTING,
+            LogComponent.ROUTING,
+            LogEvents.ROUTING_CONFIG_APPLY,
             "vpn app rules applied",
             mapOf(
-                "allowedCount" to allowed,
-                "missingCount" to missing.size,
+                "allowed_count" to allowed,
+                "missing_count" to missing.size,
                 "apps" to applied.joinToString(","),
                 "missing" to missing.joinToString(","),
             ),
+            opId = opId,
+            connId = cid,
         )
         if (destroyed || active !== this || seq != commandSeq.get()) return
         var fd: ParcelFileDescriptor? = null
         try {
             fd = builder.establish()
         } catch (e: Exception) {
-            AppLog.e(LogCategory.VPN, "tun establish failed", mapOf("reason" to reason), throwable = e)
-            return fail(e.message ?: e.javaClass.simpleName)
+            AppLog.e(
+                LogComponent.TUNNEL,
+                LogEvents.TUNNEL_TUN_ESTABLISH,
+                "tun establish failed",
+                mapOf("reason" to reason),
+                throwable = e,
+                opId = opId,
+                connId = cid,
+                result = "error",
+            )
+            return fail(e.message ?: e.javaClass.simpleName, opId)
         }
         // null: разрешение на VPN отозвано, и старый интерфейс уже снят.
         if (fd == null) {
-            AppLog.w(LogCategory.VPN, "vpn permission missing (establish returned null)", mapOf("reason" to reason))
-            return stop(getString(R.string.no_vpn_permission), seq)
+            AppLog.w(
+                LogComponent.TUNNEL,
+                LogEvents.TUNNEL_PERMISSION_RESULT,
+                "vpn permission missing (establish returned null)",
+                mapOf("reason" to reason, "granted" to false),
+                opId = opId,
+                connId = cid,
+            )
+            return stop(getString(R.string.no_vpn_permission), seq, opId)
         }
         if (destroyed || active !== this || seq != commandSeq.get()) {
             closeQuietly(fd)
@@ -481,16 +590,25 @@ class TunnelService : VpnService() {
         tun = fd
         closeQuietly(old)
         AppLog.i(
-            LogCategory.VPN,
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_TUN_ESTABLISH,
             "tun interface established",
-            mapOf("mtu" to mtu, "fd" to fd.fd, "replacedOld" to (old != null)),
-            connectionId = cid,
+            mapOf("mtu" to mtu, "replaced_old" to (old != null)),
+            opId = opId,
+            connId = cid,
+            result = "ok",
         )
-        runXray(profile, fd, seq, reason, attempt, cid)
+        runXray(profile, fd, seq, reason, attempt, cid, opId)
     }
 
     /** Перезапускает Xray на уже поднятом TUN-интерфейсе без утечки трафика. */
-    private fun restartXray(seq: Int, reason: String, attempt: Int = 0, delayMs: Long? = null) {
+    private fun restartXray(
+        seq: Int,
+        reason: String,
+        attempt: Int = 0,
+        delayMs: Long? = null,
+        opId: String? = null,
+    ) {
         if (destroyed || active !== this || seq != commandSeq.get()) return
         val fd = tun ?: return
         cancelBlockedRetry()
@@ -499,14 +617,16 @@ class TunnelService : VpnService() {
         set(State.STARTING)
         foreground(NoteMode.STARTING)
         AppLog.i(
-            LogCategory.VPN,
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_SESSION_START,
             "xray restarting",
-            mapOf("reason" to reason, "attempt" to attempt, "delayMs" to delayMs),
-            connectionId = cid,
+            mapOf("reason" to reason, "attempt" to attempt, "delay_ms" to delayMs),
+            opId = opId,
+            connId = cid,
         )
-        val profile = Store.selected(this) ?: return fail(getString(R.string.need_profile))
-        logProfile(profile, reason, attempt, cid)
-        runXray(profile, fd, seq, reason, attempt, cid)
+        val profile = Store.selected(this) ?: return fail(getString(R.string.need_profile), opId)
+        logProfile(profile, reason, attempt, cid, opId)
+        runXray(profile, fd, seq, reason, attempt, cid, opId)
     }
 
     private fun runXray(
@@ -516,6 +636,7 @@ class TunnelService : VpnService() {
         reason: String,
         attempt: Int,
         connectionId: String,
+        opId: String?,
     ) {
         if (destroyed || active !== this || seq != commandSeq.get()) return
         cancelHealthCheck()
@@ -527,18 +648,21 @@ class TunnelService : VpnService() {
         } catch (e: Throwable) {
             if (destroyed || active !== this || seq != commandSeq.get()) return
             AppLog.e(
-                LogCategory.VPN,
+                LogComponent.TUNNEL,
+                LogEvents.TUNNEL_CONNECT_FAILED,
                 "xray start failed",
-                ctx = mapOf(
-                    "durationMs" to (SystemClock.elapsedRealtime() - started),
+                mapOf(
                     "reason" to reason,
                     "attempt" to attempt,
-                    "profileKind" to profile.optString("kind"),
+                    "profile_kind" to profile.optString("kind"),
                 ),
                 throwable = e,
-                connectionId = connectionId,
+                opId = opId,
+                connId = connectionId,
+                durationMs = SystemClock.elapsedRealtime() - started,
+                result = LogError.classifyResult(e),
             )
-            return fail(e.message ?: e.javaClass.simpleName)
+            return fail(e.message ?: e.javaClass.simpleName, opId)
         }
         val durationMs = SystemClock.elapsedRealtime() - started
         if (destroyed || active !== this || seq != commandSeq.get()) {
@@ -552,29 +676,38 @@ class TunnelService : VpnService() {
         foreground(NoteMode.ON, profile.optString("name"))
         set(State.ON)
         AppLog.i(
-            LogCategory.VPN,
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_CONNECT_END,
             "tunnel up",
             mapOf(
-                "durationMs" to durationMs,
-                "profileId" to profileId(profile),
-                "profileKind" to profile.optString("kind"),
-                "host" to LogSanitizer.maskHost(profile.optString("host")),
-                "port" to profile.optInt("port"),
+                "profile_id" to profileId(profile),
+                "profile_kind" to profile.optString("kind"),
+                "server" to serverAddress(profile),
                 "attempt" to attempt,
                 "reason" to reason,
             ),
-            connectionId = connectionId,
+            opId = opId,
+            connId = connectionId,
+            durationMs = durationMs,
+            result = "ok",
         )
         scheduleHealthCheck(seq)
     }
 
+    /** The profile's host and port, masked: a log line never carries the exact server. */
+    private fun serverAddress(profile: JSONObject): String {
+        val host = profile.optString("host")
+        if (host.isEmpty()) return ""
+        val port = profile.optInt("port")
+        return LogSanitizer.maskServerAddr(if (port > 0) "$host:$port" else host)
+    }
+
     /** Profile fields that are safe to write: no link, no user, no uuid; the host is masked. */
     private fun profileContext(profile: JSONObject): Map<String, Any?> = mapOf(
-        "profileId" to profileId(profile),
-        "profileName" to profile.optString("name"),
-        "profileKind" to profile.optString("kind"),
-        "host" to LogSanitizer.maskHost(profile.optString("host")),
-        "port" to profile.optInt("port"),
+        "profile_id" to profileId(profile),
+        "profile_name" to profile.optString("name"),
+        "profile_kind" to profile.optString("kind"),
+        "server" to serverAddress(profile),
     )
 
     /**
@@ -584,15 +717,22 @@ class TunnelService : VpnService() {
     private fun profileId(profile: JSONObject): String = profile.optString("id").take(8)
 
     /** Logs the profile in use, and the switch when it differs from the previous one. */
-    private fun logProfile(profile: JSONObject, reason: String, attempt: Int, connectionId: String) {
+    private fun logProfile(profile: JSONObject, reason: String, attempt: Int, connectionId: String, opId: String?) {
         val id = profileId(profile)
         val previous = activeProfileId
         activeProfileId = id
         val ctx = HashMap<String, Any?>(profileContext(profile))
         ctx["reason"] = reason
         ctx["attempt"] = attempt
-        if (previous != null && previous != id) ctx["oldProfileId"] = previous
-        AppLog.i(LogCategory.VPN, "profile active", ctx, connectionId = connectionId)
+        if (previous != null && previous != id) ctx["old_profile_id"] = previous
+        AppLog.i(
+            LogComponent.TUNNEL,
+            LogEvents.LOG_MESSAGE,
+            "profile active",
+            ctx,
+            opId = opId,
+            connId = connectionId,
+        )
     }
 
     @Suppress("DEPRECATION")
@@ -618,37 +758,39 @@ class TunnelService : VpnService() {
         val interactive = isInteractive()
         val delayMs = nextHealthDelayMs(interactive)
         AppLog.d(
-            LogCategory.VPN,
+            LogComponent.FAILOVER,
+            LogEvents.LOG_MESSAGE,
             "health check scheduled",
-            mapOf("delayMs" to delayMs, "interactive" to interactive, "streak" to healthOkStreak),
+            mapOf("delay_ms" to delayMs, "interactive" to interactive, "streak" to healthOkStreak),
         )
         healthCheck = worker.schedule(
             Runnable {
                 healthCheck = null
                 if (destroyed || active !== this || seq != commandSeq.get() || state != State.ON) return@Runnable
-                val started = SystemClock.elapsedRealtime()
+                val checkOp = AppLog.startOp(
+                    LogComponent.FAILOVER,
+                    "failover.check",
+                    "health check",
+                    level = LogLevel.DEBUG,
+                    connId = AppLog.currentConnectionId,
+                )
                 try {
                     Mobile.check()
                 } catch (e: Throwable) {
-                    if (destroyed || active !== this || seq != commandSeq.get() || state != State.ON) return@Runnable
-                    AppLog.w(
-                        LogCategory.VPN,
-                        "health check failed",
-                        mapOf("durationMs" to (SystemClock.elapsedRealtime() - started)),
-                        throwable = e,
-                    )
+                    if (destroyed || active !== this || seq != commandSeq.get() || state != State.ON) {
+                        checkOp.end(result = "cancelled")
+                        return@Runnable
+                    }
+                    checkOp.end(throwable = e)
                     fail(e.message ?: e.javaClass.simpleName)
                     return@Runnable
                 }
-                val durationMs = SystemClock.elapsedRealtime() - started
                 if (!destroyed && active === this && seq == commandSeq.get() && state == State.ON) {
                     healthOkStreak++
-                    AppLog.d(
-                        LogCategory.VPN,
-                        "health check ok",
-                        mapOf("durationMs" to durationMs, "streak" to healthOkStreak),
-                    )
+                    checkOp.end(fields = mapOf("streak" to healthOkStreak))
                     scheduleHealthCheck(seq)
+                } else {
+                    checkOp.end(result = "cancelled")
                 }
             },
             delayMs,
@@ -669,9 +811,14 @@ class TunnelService : VpnService() {
         blockedAttempt++
         val attempt = blockedAttempt
         AppLog.i(
-            LogCategory.VPN,
+            LogComponent.FAILOVER,
+            LogEvents.FAILOVER_RECONNECT_ATTEMPT,
             "blocked reconnect scheduled",
-            mapOf("attempt" to attempt, "delayMs" to delayMs, "maxDelayMs" to BLOCKED_RETRY_MS.last()),
+            mapOf(
+                "attempt" to attempt,
+                "delay_ms" to delayMs,
+                "max_delay_ms" to BLOCKED_RETRY_MS.last(),
+            ),
         )
         blockedRetry = worker.schedule(
             Runnable {
@@ -679,8 +826,13 @@ class TunnelService : VpnService() {
                 if (destroyed || active !== this || seq != commandSeq.get() || state != State.BLOCKED || tun == null) {
                     return@Runnable
                 }
-                AppLog.i(LogCategory.VPN, "blocked reconnect attempt", mapOf("attempt" to attempt))
-                guarded { restartXray(seq, "blocked_retry", attempt, delayMs) }
+                AppLog.i(
+                    LogComponent.FAILOVER,
+                    LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                    "blocked reconnect attempt",
+                    mapOf("attempt" to attempt, "delay_ms" to delayMs),
+                )
+                guarded(null) { restartXray(seq, "blocked_retry", attempt, delayMs) }
             },
             delayMs,
             TimeUnit.MILLISECONDS,
@@ -696,16 +848,19 @@ class TunnelService : VpnService() {
      * Неудачный запуск или разрыв. Если TUN-интерфейс уже поднят, он остаётся без Xray
      * (fail-closed: выбранные приложения без сети, утечки нет), но планируется автоповтор.
      */
-    private fun fail(reason: String) {
+    private fun fail(reason: String, opId: String? = null) {
         cancelHealthCheck()
         val seq = commandSeq.get()
         val hasTun = tun != null
         AppLog.w(
-            LogCategory.VPN,
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_CONNECT_FAILED,
             "tunnel failed",
-            mapOf("reason" to reason, "hasTun" to hasTun, "willBlock" to hasTun),
+            mapOf("reason" to reason, "has_tun" to hasTun, "will_block" to hasTun),
+            opId = opId,
+            result = "error",
         )
-        if (!hasTun) return stop(reason, seq)
+        if (!hasTun) return stop(reason, seq, opId)
         Mobile.stop()
         // Сначала обновляем состояние, чтобы UI показал причину независимо от дальнейших шагов.
         set(State.BLOCKED, reason)
@@ -714,7 +869,7 @@ class TunnelService : VpnService() {
         scheduleBlockedRetry(seq)
     }
 
-    private fun stop(reason: String?, seq: Int) {
+    private fun stop(reason: String?, seq: Int, opId: String? = null) {
         val wasUp = tun != null || expectedUp
         expectedUp = false
         blockedAttempt = 0
@@ -727,7 +882,13 @@ class TunnelService : VpnService() {
         if (seq != commandSeq.get()) return
         if (active === this) active = null
         // Before set(OFF): set() clears the connection id once the tunnel is off.
-        AppLog.i(LogCategory.VPN, "tunnel stopped", mapOf("reason" to reason, "wasUp" to wasUp))
+        AppLog.i(
+            LogComponent.TUNNEL,
+            LogEvents.TUNNEL_DISCONNECT,
+            "tunnel stopped",
+            mapOf("reason" to reason, "was_up" to wasUp),
+            opId = opId,
+        )
         set(State.OFF, reason)
         stopForeground(STOP_FOREGROUND_REMOVE)
         if (reason != null && wasUp) notifyDown()
@@ -815,10 +976,11 @@ class TunnelService : VpnService() {
                     val switched = previous != null && changed
                     val oldTransport = if (previous != null) transportOf(previous, manager) else "NONE"
                     AppLog.i(
-                        LogCategory.NET,
+                        LogComponent.NETWORK,
+                        LogEvents.NET_ADAPTER_CHANGE,
                         "network available",
                         mapOf(
-                            "netId" to n.toString(),
+                            "net_id" to n.toString(),
                             "transport" to snapshot.transport,
                             "validated" to snapshot.validated,
                             "seeded" to seeded,
@@ -828,13 +990,14 @@ class TunnelService : VpnService() {
                     network = n
                     if (switched) {
                         AppLog.i(
-                            LogCategory.NET,
+                            LogComponent.NETWORK,
+                            LogEvents.NET_ADAPTER_CHANGE,
                             "network switched",
                             mapOf(
-                                "oldNet" to previous?.toString(),
-                                "newNet" to n.toString(),
-                                "oldTransport" to oldTransport,
-                                "newTransport" to snapshot.transport,
+                                "old_net" to previous?.toString(),
+                                "new_net" to n.toString(),
+                                "old_transport" to oldTransport,
+                                "new_transport" to snapshot.transport,
                             ),
                         )
                     }
@@ -854,9 +1017,10 @@ class TunnelService : VpnService() {
                 later {
                     if (watching !== this) return@later
                     AppLog.w(
-                        LogCategory.NET,
+                        LogComponent.NETWORK,
+                        LogEvents.NET_LOST,
                         "network lost",
-                        mapOf("netId" to n.toString(), "wasActive" to (network == n)),
+                        mapOf("net_id" to n.toString(), "was_active" to (network == n)),
                     )
                 }
             }
@@ -871,14 +1035,15 @@ class TunnelService : VpnService() {
                     lastValidated = snapshot.validated
                     lastMetered = metered
                     AppLog.i(
-                        LogCategory.NET,
+                        LogComponent.NETWORK,
+                        LogEvents.NET_CAPABILITIES_CHANGE,
                         "network capabilities changed",
                         mapOf(
-                            "netId" to n.toString(),
+                            "net_id" to n.toString(),
                             "transport" to snapshot.transport,
                             "validated" to snapshot.validated,
                             "metered" to metered,
-                            "hasInternet" to snapshot.hasInternet,
+                            "has_internet" to snapshot.hasInternet,
                         ),
                         rateLimitKey = "net_caps",
                     )
@@ -914,14 +1079,15 @@ class TunnelService : VpnService() {
                     if (host.contains(':')) ipv6++ else ipv4++
                 }
                 AppLog.i(
-                    LogCategory.NET,
+                    LogComponent.NETWORK,
+                    LogEvents.NET_DNS_CHANGE,
                     "network dns changed",
                     mapOf(
-                        "netId" to n.toString(),
-                        "dnsCount" to raw.size,
+                        "net_id" to n.toString(),
+                        "dns_count" to raw.size,
                         "ipv4" to ipv4,
                         "ipv6" to ipv6,
-                        "dns" to raw.joinToString(",") { LogSanitizer.maskHost(it) },
+                        "dns" to raw.joinToString(",") { LogSanitizer.maskServerAddr(it) },
                     ),
                     rateLimitKey = "link_props",
                 )
@@ -932,7 +1098,12 @@ class TunnelService : VpnService() {
             watching = callback
         } catch (e: Exception) {
             // Too many callbacks registered system-wide; the tunnel works without it.
-            AppLog.w(LogCategory.NET, "network callback registration failed", throwable = e)
+            AppLog.w(
+                LogComponent.NETWORK,
+                LogEvents.NET_ADAPTER_CHANGE,
+                "network callback registration failed",
+                throwable = e,
+            )
         }
     }
 
@@ -949,12 +1120,13 @@ class TunnelService : VpnService() {
                     val savedApps = Store.apps(this@TunnelService)
                     if (pkg !in savedApps) return@later
                     AppLog.i(
-                        LogCategory.ROUTING,
+                        LogComponent.ROUTING,
+                        LogEvents.ROUTING_PACKAGE_CHANGE,
                         "tracked app package event",
                         mapOf(
                             "package" to pkg,
                             "action" to if (removed) "removed" else "added",
-                            "tunActive" to (tun != null),
+                            "tun_active" to (tun != null),
                         ),
                     )
                     if (removed) {
@@ -989,7 +1161,12 @@ class TunnelService : VpnService() {
             installs = receiver
         } catch (e: Exception) {
             // Too many receivers in the process; the tunnel works without it.
-            AppLog.w(LogCategory.ROUTING, "package receiver registration failed", throwable = e)
+            AppLog.w(
+                LogComponent.ROUTING,
+                LogEvents.ROUTING_PACKAGE_CHANGE,
+                "package receiver registration failed",
+                throwable = e,
+            )
         }
     }
 
@@ -1002,7 +1179,12 @@ class TunnelService : VpnService() {
         try {
             getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
         } catch (e: Exception) {
-            AppLog.w(LogCategory.NET, "network callback unregistration failed", throwable = e)
+            AppLog.w(
+                LogComponent.NETWORK,
+                LogEvents.NET_ADAPTER_CHANGE,
+                "network callback unregistration failed",
+                throwable = e,
+            )
         }
     }
 
@@ -1024,17 +1206,23 @@ class TunnelService : VpnService() {
                     File(dir, name).outputStream().use { input.copyTo(it) }
                 }
             } catch (e: Exception) {
-                AppLog.e(LogCategory.SYSTEM, "geodata copy failed", mapOf("file" to name), throwable = e)
+                AppLog.e(
+                    LogComponent.DIAG,
+                    LogEvents.SYS_GEODATA_COPY,
+                    "geodata copy failed",
+                    mapOf("file" to name),
+                    throwable = e,
+                    result = "error",
+                )
                 throw IllegalStateException(getString(R.string.geodata_missing), e)
             }
             AppLog.i(
-                LogCategory.SYSTEM,
+                LogComponent.DIAG,
+                LogEvents.SYS_GEODATA_COPY,
                 "geodata copied",
-                mapOf(
-                    "file" to name,
-                    "bytes" to File(dir, name).length(),
-                    "durationMs" to (SystemClock.elapsedRealtime() - started),
-                ),
+                mapOf("file" to name, "bytes" to File(dir, name).length()),
+                durationMs = SystemClock.elapsedRealtime() - started,
+                result = "ok",
             )
         }
         stamp.writeText(build)
@@ -1115,7 +1303,12 @@ class TunnelService : VpnService() {
             }
         } catch (e: Exception) {
             // Активный VpnService продолжает работу; в записи остаётся тип исключения.
-            AppLog.w(LogCategory.SYSTEM, "startForeground failed", throwable = e)
+            AppLog.w(
+                LogComponent.SERVICE,
+                LogEvents.SYS_PRIVILEGE_DENIED,
+                "startForeground failed",
+                throwable = e,
+            )
         }
     }
 }
