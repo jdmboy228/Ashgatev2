@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
-// TestBuildXrayConfigBufferSize pins the per-connection pipe size. Xray's
-// 512 KiB default holds that much in each direction of every connection; the
-// generated document must ask for 256 KiB per pipe instead.
+// TestBuildXrayConfigBufferSize pins the per-connection pipe size to Xray's
+// 512 KiB default: the generated document must not shrink it. A smaller
+// buffer measured a load-throughput drop in CI, and the pipes carry a
+// pipelined download, so the override must stay out.
 func TestBuildXrayConfigBufferSize(t *testing.T) {
 	raw, err := ClientJSON(ClientConfig{
 		Server: "203.0.113.10", ServerPort: 443,
@@ -32,12 +33,12 @@ func TestBuildXrayConfigBufferSize(t *testing.T) {
 		t.Fatal(err)
 	}
 	level := doc.Policy.Levels["0"]
-	got, ok := level["bufferSize"].(float64)
-	if !ok {
-		t.Fatalf("policy.levels[0].bufferSize missing: %v", level)
+	if got, ok := level["bufferSize"]; ok {
+		t.Fatalf("policy.levels[0].bufferSize = %v, want the Xray 512 KiB default (no override)", got)
 	}
-	if int(got) != 256 {
-		t.Fatalf("bufferSize = %v, want 256", got)
+	// The timeout overrides next to it must stay.
+	if level["connIdle"] != float64(1800) || level["uplinkOnly"] != float64(2) || level["downlinkOnly"] != float64(5) {
+		t.Fatalf("policy.levels[0] timeouts = %v", level)
 	}
 }
 

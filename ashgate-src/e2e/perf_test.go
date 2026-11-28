@@ -56,6 +56,23 @@ func idle(t *testing.T, env *harness.Env, a *harness.App, label string, d time.D
 			}
 		})
 	}
+	if err == nil && label != "tray" {
+		// Pin the page. The app asks /api/state once a second on most tabs,
+		// but twice a second on «Правила»; which tab it opens on is a race
+		// between the config write and the page's first fetch (a config
+		// without proxies lands on «Прокси»). Left alone, ui.*.state_polls
+		// jumps between 60 and 120/min from run to run, which reads as a
+		// regression twice. Same page here every time. The tray page does
+		// not poll, so it needs no pin and must not get a stray render.
+		if e := cdp.Eval("location.hash = '#rules'; true", nil); e != nil {
+			t.Logf("cdp route: %v", e)
+		}
+		time.Sleep(1500 * time.Millisecond)
+		var shown string
+		if e := cdp.Eval("page", &shown); e == nil && shown != "rules" {
+			t.Logf("page = %q after the route (want rules)", shown)
+		}
+	}
 	var m0 map[string]float64
 	if err == nil {
 		_ = cdp.Call("Network.enable", nil, nil)
