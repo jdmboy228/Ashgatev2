@@ -59,7 +59,10 @@ class AppsActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.apps)
-        findViewById<View>(R.id.back).onClick { finish() }
+        findViewById<View>(R.id.back).onClick {
+            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "apps"))
+            finish()
+        }
         findViewById<TextView>(R.id.title).apply { setText(R.string.apps); typeface = Fonts.extrabold(context) }
         findViewById<TextView>(R.id.sub).apply { setText(R.string.apps_sub); typeface = Fonts.medium(context) }
         Fonts.set(Fonts.medium(this), findViewById(R.id.note))
@@ -75,6 +78,12 @@ class AppsActivity : Activity() {
             val found = try {
                 launcherApps(this)
             } catch (e: Exception) {
+                AppLog.e(
+                    LogCategory.ERROR,
+                    "launcher apps query failed",
+                    throwable = e,
+                    rateLimitKey = "launcher_apps",
+                )
                 emptyList<ResolveInfo>()
             }
             val apps = found
@@ -82,7 +91,15 @@ class AppsActivity : Activity() {
                     try {
                         App(it.activityInfo.packageName, labelOf(packageManager, it), it)
                     } catch (e: Exception) {
-                        null // Приложение удаляется в данный момент.
+                        // Приложение удаляется в данный момент.
+                        AppLog.d(
+                            LogCategory.ERROR,
+                            "app label read failed",
+                            mapOf("package" to it.activityInfo.packageName),
+                            throwable = e,
+                            rateLimitKey = "app_label",
+                        )
+                        null
                     }
                 }
                 // Сначала выбранные, затем по имени без зависимости от локали.
@@ -98,7 +115,30 @@ class AppsActivity : Activity() {
                 list.setOnItemClickListener { _, row, position, _ ->
                     val app = adapter.getItem(position) as? App ?: return@setOnItemClickListener
                     chosen.retainAll(installedPkgs)
+                    val wasOn = app.pkg in chosen
                     if (!chosen.remove(app.pkg)) chosen.add(app.pkg)
+                    val isOn = app.pkg in chosen
+                    val uid = try {
+                        app.info.activityInfo.applicationInfo.uid
+                    } catch (_: Exception) {
+                        -1
+                    }
+                    AppLog.i(
+                        LogCategory.UI,
+                        "app rule toggled",
+                        mapOf("package" to app.pkg, "old" to wasOn, "new" to isOn),
+                    )
+                    AppLog.i(
+                        LogCategory.ROUTING,
+                        "app rule toggled",
+                        mapOf(
+                            "package" to app.pkg,
+                            "uid" to uid,
+                            "old" to wasOn,
+                            "new" to isOn,
+                            "selectedCount" to chosen.size,
+                        ),
+                    )
                     Store.saveApps(this, chosen.toSet())
                     adapter.notifyDataSetChanged()
                     pop(row.findViewById(R.id.check))
@@ -123,6 +163,13 @@ class AppsActivity : Activity() {
             val icon = try {
                 app.info.activityInfo.applicationInfo.loadIcon(packageManager)
             } catch (e: Exception) {
+                AppLog.d(
+                    LogCategory.ERROR,
+                    "app icon load failed",
+                    mapOf("package" to app.pkg),
+                    throwable = e,
+                    rateLimitKey = "app_icon",
+                )
                 return@execute
             }
             runOnUiThread {
@@ -146,10 +193,27 @@ class AppsActivity : Activity() {
         super.onPause()
         val initial = before ?: return
         if (!Store.isOpen) return
-        // Пересобираем запущенный туннель с новым списком приложений.
         val now = Store.apps(this)
-        if (now != initial && TunnelService.state != State.OFF) {
-            before = now
+        if (now == initial) return
+        val tunnelOff = TunnelService.state == State.OFF
+        val action = when {
+            tunnelOff -> "none"
+            now.isEmpty() -> "disconnect"
+            else -> "reconnect"
+        }
+        AppLog.i(
+            LogCategory.ROUTING,
+            "routing rules changed",
+            mapOf(
+                "added" to (now - initial).size,
+                "removed" to (initial - now).size,
+                "total" to now.size,
+                "tunnelAction" to action,
+            ),
+        )
+        before = now
+        // Пересобираем запущенный туннель с новым списком приложений.
+        if (!tunnelOff) {
             if (now.isEmpty()) TunnelService.disconnect(this) else TunnelService.connect(this)
         }
     }

@@ -66,8 +66,11 @@ var (
 	mu            sync.Mutex
 	running       io.Closer
 	activeProfile mobilecfg.Profile
-	gen           uint64
-	cancelBoot    context.CancelFunc
+	// logProfile — профиль текущей попытки Start: им маскируются секреты в логах,
+	// пока activeProfile ещё пуст (резолв адреса идёт до запуска ядра).
+	logProfile mobilecfg.Profile
+	gen        uint64
+	cancelBoot context.CancelFunc
 )
 
 // resolveServerIP резолвит доменное имя сервера через DoH по IP (internal/bootstrap),
@@ -79,6 +82,8 @@ func resolveServerIP(ctx context.Context, host, assetDir string) (string, error)
 	if assetDir != "" {
 		bootstrap.Default.SetFile(filepath.Join(filepath.Dir(assetDir), "dnscache.json"))
 	}
+	started := time.Now()
+	emitLog("DEBUG", "NET", "doh resolve", map[string]any{"host": maskHost(host)})
 	rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	ips, err := bootstrap.Default.LookupIP(rctx, host)
@@ -90,14 +95,26 @@ func resolveServerIP(ctx context.Context, host, assetDir string) (string, error)
 		if err != nil {
 			why = err.Error()
 		}
+		emitLog("WARN", "NET", "doh resolve failed", map[string]any{
+			"host":       maskHost(host),
+			"error":      why,
+			"durationMs": time.Since(started).Milliseconds(),
+		})
 		return "", fmt.Errorf("VLESS: не удалось узнать адрес сервера %s без DNS провайдера (%s). Укажите в ссылке IP-адрес сервера", host, why)
 	}
+	resolved := ips[0].String()
 	for _, ip := range ips {
 		if ip.To4() != nil {
-			return ip.String(), nil
+			resolved = ip.String()
+			break
 		}
 	}
-	return ips[0].String(), nil
+	emitLog("INFO", "NET", "doh resolved", map[string]any{
+		"host":       maskHost(host),
+		"resolvedIp": maskHost(resolved),
+		"durationMs": time.Since(started).Milliseconds(),
+	})
+	return resolved, nil
 }
 
 func formatError(p mobilecfg.Profile, err error) error {
@@ -123,6 +140,12 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	if err != nil {
 		return err
 	}
+	started := time.Now()
+	emitLog("INFO", "VPN", "start xray", map[string]any{
+		"kind": p.Kind,
+		"host": maskHost(host),
+		"port": p.Port,
+	})
 
 	startMu.Lock()
 	defer startMu.Unlock()
@@ -134,6 +157,7 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	prev := running
 	running = nil
 	activeProfile = mobilecfg.Profile{}
+	logProfile = p
 	oldBoot := cancelBoot
 	cancelBoot = bootCancel
 	mu.Unlock()
@@ -156,6 +180,7 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	mu.Lock()
 	if gen != myGen {
 		mu.Unlock()
+		emitLog("INFO", "VPN", "start cancelled", nil)
 		return errors.New("Подключение отменено")
 	}
 	mu.Unlock()
@@ -166,12 +191,17 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	}
 	raw, err := mobilecfg.XrayJSONWithAddress(p, resolvedIP)
 	if err != nil {
+		emitLog("WARN", "VPN", "config build failed", map[string]any{
+			"error":      p.Mask(err.Error()),
+			"durationMs": time.Since(started).Milliseconds(),
+		})
 		return err
 	}
 
 	mu.Lock()
 	if gen != myGen {
 		mu.Unlock()
+		emitLog("INFO", "VPN", "start cancelled", nil)
 		return errors.New("Подключение отменено")
 	}
 	mu.Unlock()
@@ -180,6 +210,10 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	os.Setenv("xray.tun.fd", strconv.Itoa(fd))
 	inst, err := vless.Run(raw)
 	if err != nil {
+		emitLog("ERROR", "VPN", "xray failed to start", map[string]any{
+			"error":      p.Mask(err.Error()),
+			"durationMs": time.Since(started).Milliseconds(),
+		})
 		return errors.New("Не удалось запустить Xray: " + p.Mask(err.Error()))
 	}
 
@@ -187,6 +221,7 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	if gen != myGen {
 		mu.Unlock()
 		_ = inst.Close()
+		emitLog("INFO", "VPN", "start cancelled", nil)
 		return errors.New("Подключение отменено")
 	}
 	running = inst
@@ -205,23 +240,34 @@ func Start(profileJSON string, fd int, assetDir string) error {
 		mu.Unlock()
 		_ = inst.Close()
 		if cancelled || errors.Is(err, context.Canceled) {
+			emitLog("INFO", "VPN", "start cancelled", nil)
 			return errors.New("Подключение отменено")
 		}
-		return formatError(p, err)
+		ferr := formatError(p, err)
+		emitLog("WARN", "VPN", "verify failed", map[string]any{
+			"error":      ferr.Error(),
+			"durationMs": time.Since(started).Milliseconds(),
+		})
+		return ferr
 	}
 	mu.Lock()
 	if gen != myGen || running != inst {
 		mu.Unlock()
 		_ = inst.Close()
+		emitLog("INFO", "VPN", "start cancelled", nil)
 		return errors.New("Подключение отменено")
 	}
 	mu.Unlock()
+	emitLog("INFO", "VPN", "connected", map[string]any{
+		"durationMs": time.Since(started).Milliseconds(),
+	})
 	return nil
 }
 
 // Check проверяет, что запущенный туннель продолжает пропускать трафик через
 // прокси-сервер. Возвращает ошибку, если туннель не запущен или сервер перестал отвечать.
 func Check() error {
+	started := time.Now()
 	mu.Lock()
 	inst := running
 	p := activeProfile
@@ -237,8 +283,16 @@ func Check() error {
 		if stale || errors.Is(err, context.Canceled) {
 			return errors.New("Подключение отменено")
 		}
-		return formatError(p, err)
+		ferr := formatError(p, err)
+		emitLog("WARN", "VPN", "check failed", map[string]any{
+			"error":      ferr.Error(),
+			"durationMs": time.Since(started).Milliseconds(),
+		})
+		return ferr
 	}
+	emitLog("DEBUG", "VPN", "check ok", map[string]any{
+		"durationMs": time.Since(started).Milliseconds(),
+	})
 	return nil
 }
 
@@ -253,6 +307,7 @@ func Stop() {
 	boot := cancelBoot
 	cancelBoot = nil
 	mu.Unlock()
+	emitLog("INFO", "VPN", "stop core", map[string]any{"wasRunning": r != nil})
 	if boot != nil {
 		boot()
 	}

@@ -29,7 +29,10 @@ class ProfileQrActivity : Activity() {
         val error = findViewById<TextView>(R.id.qr_error)
         val image = findViewById<ImageView>(R.id.qr_image)
         Fonts.set(Fonts.medium(this), hint, error)
-        findViewById<View>(R.id.back).onClick { finish() }
+        findViewById<View>(R.id.back).onClick {
+            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "profile_qr"))
+            finish()
+        }
 
         val profileId = intent.getStringExtra(EXTRA_PROFILE_ID)
         val size = (280 * resources.displayMetrics.density).toInt().coerceIn(360, 1024).coerceAtMost(720)
@@ -46,8 +49,22 @@ class ProfileQrActivity : Activity() {
             }
             val bmp = try {
                 QrBitmap.encodePayload(profile)?.let { QrBitmap.generate(it, size) }
-            } catch (_: Throwable) {
+            } catch (e: Throwable) {
+                // Neither the encoded payload nor any of its secrets may reach the log.
+                AppLog.e(
+                    LogCategory.ERROR,
+                    "qr generation failed",
+                    mapOf("kind" to profile.optString("kind")),
+                    throwable = e,
+                )
                 null
+            }
+            if (bmp != null) {
+                AppLog.i(
+                    LogCategory.UI,
+                    "qr generated",
+                    mapOf("kind" to profile.optString("kind"), "widthPx" to size),
+                )
             }
             runOnUiThread {
                 if (isFinishing || isDestroyed) {

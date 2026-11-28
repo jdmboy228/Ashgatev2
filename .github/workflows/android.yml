@@ -24,6 +24,22 @@ on:
       - "ashgate-src/go.mod"
       - "ashgate-src/go.sum"
       - ".github/workflows/android.yml"
+  pull_request:
+    branches: [android-mvp]
+    paths:
+      - "android/**"
+      - "ashgate-src/mobile/**"
+      - "ashgate-src/internal/mobilecfg/**"
+      - "ashgate-src/internal/vless/**"
+      - "ashgate-src/internal/subs/**"
+      - "ashgate-src/internal/config/**"
+      - "ashgate-src/internal/secret/**"
+      - "ashgate-src/internal/bootstrap/**"
+      - "ashgate-src/internal/atomicfile/**"
+      - "ashgate-src/cmd/geotrim/**"
+      - "ashgate-src/go.mod"
+      - "ashgate-src/go.sum"
+      - ".github/workflows/android.yml"
 
 permissions:
   contents: read

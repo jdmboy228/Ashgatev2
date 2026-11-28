@@ -1,0 +1,136 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Logs screen, «Тишина»: the level, two filters, the newest records, export and clear. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:orientation="vertical">
+
+        <include layout="@layout/screen_head" />
+
+        <!-- The stored minimum level; the dialog changes it. -->
+        <LinearLayout
+            android:id="@+id/level"
+            style="@style/MainRow"
+            android:paddingStart="@dimen/ag_screen_h"
+            android:paddingEnd="@dimen/ag_screen_h">
+
+            <TextView
+                android:id="@+id/level_label"
+                style="@style/MainRowLabel"
+                android:text="@string/logs_level_label" />
+
+            <TextView
+                android:id="@+id/level_value"
+                style="@style/MainRowValue" />
+
+            <ImageView style="@style/MainRowChevron" />
+        </LinearLayout>
+
+        <View style="@style/Hairline" />
+
+        <!-- Two compact filters: by level and by category. -->
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="44dp"
+            android:orientation="horizontal"
+            android:paddingStart="@dimen/ag_screen_h"
+            android:paddingEnd="@dimen/ag_screen_h">
+
+            <TextView
+                android:id="@+id/filter_level"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="?android:attr/selectableItemBackground"
+                android:ellipsize="end"
+                android:gravity="center_vertical"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/ag_text2_strong"
+                android:textSize="12sp" />
+
+            <TextView
+                android:id="@+id/filter_category"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_marginStart="16dp"
+                android:layout_weight="1"
+                android:background="?android:attr/selectableItemBackground"
+                android:ellipsize="end"
+                android:gravity="center_vertical|end"
+                android:includeFontPadding="false"
+                android:singleLine="true"
+                android:textColor="@color/ag_text2_strong"
+                android:textSize="12sp" />
+        </LinearLayout>
+
+        <View style="@style/Hairline" />
+
+        <!-- The bottom panel floats over the list, so the last rows scroll above it. -->
+        <ListView
+            android:id="@+id/list"
+            style="@style/ScreenList"
+            android:paddingBottom="102dp" />
+
+        <!-- Shown in place of the list when nothing matches the filters. -->
+        <TextView
+            android:id="@+id/empty"
+            android:layout_width="match_parent"
+            android:layout_height="0dp"
+            android:layout_weight="1"
+            android:includeFontPadding="false"
+            android:paddingStart="@dimen/ag_screen_h"
+            android:paddingTop="8dp"
+            android:paddingEnd="@dimen/ag_screen_h"
+            android:text="@string/logs_empty"
+            android:textColor="@color/ag_text2"
+            android:textSize="@dimen/ag_ts_body"
+            android:visibility="gone" />
+    </LinearLayout>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="@dimen/ag_screen_h"
+        android:paddingTop="8dp"
+        android:paddingEnd="@dimen/ag_screen_h"
+        android:paddingBottom="@dimen/ag_button_bottom">
+
+        <LinearLayout
+            android:id="@+id/btn_export"
+            style="@style/MainButton"
+            android:layout_width="0dp"
+            android:layout_marginBottom="0dp"
+            android:layout_weight="1">
+
+            <TextView
+                android:id="@+id/export_text"
+                style="@style/MainButtonText"
+                android:layout_marginLeft="0dp"
+                android:text="@string/logs_export" />
+        </LinearLayout>
+
+        <TextView
+            android:id="@+id/btn_clear"
+            android:layout_width="wrap_content"
+            android:layout_height="@dimen/ag_button_h"
+            android:layout_marginStart="12dp"
+            android:background="?android:attr/selectableItemBackground"
+            android:gravity="center"
+            android:includeFontPadding="false"
+            android:paddingStart="20dp"
+            android:paddingEnd="20dp"
+            android:singleLine="true"
+            android:text="@string/logs_clear"
+            android:textColor="@color/ag_text2"
+            android:textSize="@dimen/ag_ts_button" />
+    </LinearLayout>
+</FrameLayout>

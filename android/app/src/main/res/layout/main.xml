@@ -156,6 +156,25 @@
                 </LinearLayout>
 
                 <View style="@style/Hairline" />
+
+                <!-- The log screen: the level is shown, the screen sets and exports. -->
+                <LinearLayout
+                    android:id="@+id/row_logs"
+                    style="@style/MainRow">
+
+                    <TextView
+                        android:id="@+id/label_logs"
+                        style="@style/MainRowLabel"
+                        android:text="@string/logs" />
+
+                    <TextView
+                        android:id="@+id/logs_level"
+                        style="@style/MainRowValue" />
+
+                    <ImageView style="@style/MainRowChevron" />
+                </LinearLayout>
+
+                <View style="@style/Hairline" />
             </LinearLayout>
         </ScrollView>
 

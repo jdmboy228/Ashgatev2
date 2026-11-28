@@ -45,6 +45,13 @@ object Store {
         prefs(ctx)
         true
     } catch (e: Unavailable) {
+        // Called from several threads and on every resume: keep one line per window.
+        AppLog.w(
+            LogCategory.SYSTEM,
+            "store unavailable",
+            throwable = e,
+            rateLimitKey = "store_unavailable",
+        )
         false
     }
 
@@ -56,12 +63,32 @@ object Store {
     private fun openOrWipe(ctx: Context): SharedPreferences {
         var lastError: Exception? = null
         tryOpen(ctx) { lastError = it }?.let { return it }
+        AppLog.w(
+            LogCategory.SYSTEM,
+            "store open failed, retrying",
+            throwable = lastError,
+            rateLimitKey = "store_open",
+        )
         try {
             Thread.sleep(50)
         } catch (_: InterruptedException) {
         }
         tryOpen(ctx) { lastError = it }?.let { return it }
-        if (!fileIsLost(lastError)) throw Unavailable()
+        if (!fileIsLost(lastError)) {
+            AppLog.e(
+                LogCategory.SYSTEM,
+                "store unavailable",
+                throwable = lastError,
+                rateLimitKey = "store_unavailable",
+            )
+            throw Unavailable()
+        }
+        AppLog.e(
+            LogCategory.SYSTEM,
+            "encrypted store lost, wiping",
+            throwable = lastError,
+            rateLimitKey = "store_wipe",
+        )
         // Ключ либо окончательно потерян, либо рабочий ключ не может расшифровать повреждённый файл.
         return tryOpen(ctx) { lastError = it } ?: wipeAndOpen(ctx)
     }
@@ -118,6 +145,7 @@ object Store {
         } catch (e: Exception) {
         }
         wiped = true
+        AppLog.e(LogCategory.SYSTEM, "encrypted store wiped")
         return tryOpen(ctx) ?: throw Unavailable()
     }
 
@@ -145,7 +173,14 @@ object Store {
         if (raw.isNullOrBlank()) return emptyList()
         val arr = try {
             JSONArray(raw)
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // JSONException messages quote the input, which holds links and passwords: only the type.
+            AppLog.w(
+                LogCategory.ERROR,
+                "profiles parse failed",
+                mapOf("errorType" to e.javaClass.name),
+                rateLimitKey = "profiles_parse",
+            )
             return emptyList()
         }
         val out = ArrayList<String>(arr.length())
@@ -195,20 +230,41 @@ object Store {
     fun putAll(ctx: Context, incoming: List<JSONObject>) {
         if (incoming.isEmpty()) return
         val list = profiles(ctx)
+        val before = list.size
         for (profile in incoming) {
             if (!profile.has("id")) profile.put("id", UUID.randomUUID().toString())
             val at = list.indexOfFirst { it.getString("id") == profile.getString("id") }
             if (at >= 0) list[at] = profile else list.add(profile)
         }
         save(ctx, list)
+        AppLog.d(
+            LogCategory.SYSTEM,
+            "profiles stored",
+            mapOf(
+                "incoming" to incoming.size,
+                "added" to (list.size - before),
+                "profilesCount" to list.size,
+            ),
+        )
         if (selectedId(ctx) == null) select(ctx, incoming.first().getString("id"))
     }
 
     @Synchronized
     fun delete(ctx: Context, id: String) {
+        val oldSelected = selectedId(ctx)
         val list = profiles(ctx).filter { it.getString("id") != id }
         save(ctx, list)
-        if (selectedId(ctx) == id) select(ctx, list.firstOrNull()?.getString("id"))
+        val newSelected = if (oldSelected == id) list.firstOrNull()?.getString("id") else oldSelected
+        if (oldSelected == id) select(ctx, newSelected)
+        AppLog.d(
+            LogCategory.SYSTEM,
+            "profile deleted",
+            mapOf(
+                "profilesCount" to list.size,
+                "oldSelected" to oldSelected,
+                "newSelected" to newSelected,
+            ),
+        )
     }
 
     @Synchronized
@@ -226,8 +282,16 @@ object Store {
     @Synchronized
     fun select(ctx: Context, id: String?) {
         val p = prefs(ctx)
+        val old = cachedSelected
         cachedSelected = id
         p.edit().putString("selected", id).apply()
+        if (old != id) {
+            AppLog.d(
+                LogCategory.SYSTEM,
+                "selection stored",
+                mapOf("oldSelected" to old, "newSelected" to id),
+            )
+        }
     }
 
     @Synchronized
@@ -244,7 +308,13 @@ object Store {
     fun saveApps(ctx: Context, apps: Set<String>) {
         val p = prefs(ctx)
         val copy = apps.toSet()
+        val oldCount = cachedApps.size
         cachedApps = copy
         p.edit().putStringSet("apps", copy).apply()
+        AppLog.d(
+            LogCategory.SYSTEM,
+            "apps stored",
+            mapOf("appsCount" to copy.size, "oldCount" to oldCount),
+        )
     }
 }
