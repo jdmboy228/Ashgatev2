@@ -170,16 +170,15 @@ func cmdQuit() int {
 // does not leave proxied programs blocked by the kill switch's firewall
 // rules or an autostart task that points at a deleted exe. The config in
 // ProgramData is kept, like other programs keep their settings.
+//
+// Do not initialize structured file logging here: cleanup deletes
+// %LOCALAPPDATA%\Ashgate (WebView2, logs, exports), and holding open file
+// handles inside %LOCALAPPDATA%\Ashgate\logs would prevent directory removal.
 func cmdCleanup(args []string) int {
 	path, _, err := parseArgs(args)
 	if err != nil {
 		return 2
 	}
-	cfg, _ := config.Load(path)
-	cleanup := initLogging(cfg)
-	defer cleanup()
-	logAppStart("cleanup", args)
-	defer logAppStop("cleanup")
 	code := 0
 	// Close the window first: it would put the firewall rules back.
 	switch gui.Quit(20 * time.Second) {

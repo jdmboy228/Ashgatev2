@@ -1315,7 +1315,9 @@ func removeWebViewInBase(base string) {
 	if err != nil {
 		return
 	}
-	removeWebViewChild(ashRoot)
+	removeChildDir(ashRoot, "WebView2")
+	removeChildDir(ashRoot, "logs")
+	removeChildDir(ashRoot, "exports")
 	_ = ashRoot.Close()
 	_ = baseRoot.Remove("Ashgate") // if now empty
 }
@@ -1329,20 +1331,20 @@ func removeWebViewSubdirInRoot(parentDir string) {
 		return
 	}
 	defer root.Close()
-	removeWebViewChild(root)
+	removeChildDir(root, "WebView2")
 }
 
-func removeWebViewChild(parentRoot *os.Root) {
-	fi, err := parentRoot.Lstat("WebView2")
+func removeChildDir(parentRoot *os.Root, name string) {
+	fi, err := parentRoot.Lstat(name)
 	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
 		return
 	}
 	for i := 0; i < 20; i++ {
-		fi2, lerr := parentRoot.Lstat("WebView2")
+		fi2, lerr := parentRoot.Lstat(name)
 		if lerr != nil || fi2.Mode()&os.ModeSymlink != 0 || !fi2.IsDir() {
 			return
 		}
-		if err := parentRoot.RemoveAll("WebView2"); err == nil {
+		if err := parentRoot.RemoveAll(name); err == nil {
 			return
 		}
 		time.Sleep(500 * time.Millisecond)
