@@ -1,5 +1,5 @@
 {
   "version": "0.9.15",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Исправлены сводки routing.decision.summary (отдельные поля process, process_pid, rule, action, proxy, dest вместо маскируемого поля key; публичные dest остаются читаемыми в живых логах и маскируются по умолчанию при экспорте в ZIP через -redact-dest), снижено потребление памяти (Xray bufferSize 128 КиБ, очереди UDP 128, ограничение буферов WinDivert recycle/batch до 512 КиБ, мягкий лимит Go GC 512 МиБ при пустом GOMEMLIMIT) и добавлен опциональный защищённый токеном эндпоинт GET /api/debug/pprof/heap за ASHGATE_PPROF=1."
+  "release_notes": "Исправлены сводки routing.decision.summary (отдельные поля process, process_pid, rule, action, proxy, dest вместо маскируемого поля key; публичные dest остаются читаемыми в живых логах и маскируются по умолчанию при экспорте в ZIP через -redact-dest), снижено потребление памяти (Xray bufferSize 256 КиБ, очереди UDP 128, ограничение буферов WinDivert recycle/batch до 512 КиБ, мягкий лимит Go GC 512 МиБ при пустом GOMEMLIMIT) и добавлен опциональный защищённый токеном эндпоинт GET /api/debug/pprof/heap за ASHGATE_PPROF=1."
 }

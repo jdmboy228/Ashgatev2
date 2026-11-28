@@ -13,7 +13,7 @@ import (
 
 // TestBuildXrayConfigBufferSize pins the per-connection pipe size. Xray's
 // 512 KiB default holds that much in each direction of every connection; the
-// generated document must ask for 128 KiB per pipe instead.
+// generated document must ask for 256 KiB per pipe instead.
 func TestBuildXrayConfigBufferSize(t *testing.T) {
 	raw, err := ClientJSON(ClientConfig{
 		Server: "203.0.113.10", ServerPort: 443,
@@ -36,8 +36,8 @@ func TestBuildXrayConfigBufferSize(t *testing.T) {
 	if !ok {
 		t.Fatalf("policy.levels[0].bufferSize missing: %v", level)
 	}
-	if int(got) != 128 {
-		t.Fatalf("bufferSize = %v, want 128", got)
+	if int(got) != 256 {
+		t.Fatalf("bufferSize = %v, want 256", got)
 	}
 }
 

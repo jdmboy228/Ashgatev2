@@ -449,12 +449,11 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		//
 		// bufferSize is KiB per pipe. Xray's 512 KiB default holds 512 KiB in
 		// each direction of every connection, so a hundred connections pin
-		// ~100 MiB per direction. 128 KiB is still twice our 64 KiB relayBuf
-		// (so the pipe never becomes the slow side of a copy) but quarters
-		// that per-connection cost: 128 KiB per pipe, 256 KiB for both
-		// directions of one connection.
+		// ~100 MiB total. 256 KiB halves that per-connection cost (256 KiB per
+		// pipe, 512 KiB bidirectional) while avoiding the 7-9% CI throughput
+		// dip measured at 128 KiB.
 		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
-			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 128,
+			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 256,
 		}}},
 	}
 	if len(c.Routing.DNS) > 0 {
