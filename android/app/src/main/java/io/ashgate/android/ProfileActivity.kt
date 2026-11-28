@@ -63,17 +63,23 @@ class ProfileActivity : Activity() {
             val oldKind = currentKind
             currentKind = newKind
             if (userReady && oldKind != null && oldKind != newKind) {
-                AppLog.i(LogCategory.UI, "profile kind changed", mapOf("old" to oldKind, "new" to newKind))
+                AppLog.i(
+                    LogComponent.UI,
+                    LogEvents.UI_TOGGLE_CHANGE,
+                    "profile kind changed",
+                    mapOf("setting" to "profile_kind", "old" to oldKind, "new" to newKind),
+                )
             }
             link.visibility = if (checked == R.id.kind_vless) View.VISIBLE else View.GONE
             proxy.visibility = if (checked == R.id.kind_vless) View.GONE else View.VISIBLE
             findViewById<View>(R.id.proxy_note).visibility = proxy.visibility
         }
         save.onClick {
-            AppLog.i(
-                LogCategory.UI,
+            AppLog.d(
+                LogComponent.UI,
+                LogEvents.UI_BUTTON_CLICK,
                 "button clicked",
-                mapOf("control" to "save", "screen" to "profile", "mode" to if (id == null) "create" else "edit"),
+                mapOf("button" to "save", "mode" to if (id == null) "create" else "edit"),
             )
             save()
         }
@@ -128,10 +134,11 @@ class ProfileActivity : Activity() {
             showQr.apply {
                 visibility = View.VISIBLE
                 onClick {
-                    AppLog.i(
-                        LogCategory.UI,
+                    AppLog.d(
+                        LogComponent.UI,
+                        LogEvents.UI_BUTTON_CLICK,
                         "button clicked",
-                        mapOf("control" to "show_qr", "screen" to "profile", "profileId" to id),
+                        mapOf("button" to "show_qr", "profile_id" to (id?.take(8) ?: "")),
                     )
                     startActivity(
                         Intent(this@ProfileActivity, ProfileQrActivity::class.java)
@@ -142,10 +149,11 @@ class ProfileActivity : Activity() {
             delete.apply {
                 visibility = View.VISIBLE
                 onClick {
-                    AppLog.i(
-                        LogCategory.UI,
+                    AppLog.d(
+                        LogComponent.UI,
+                        LogEvents.UI_BUTTON_CLICK,
                         "button clicked",
-                        mapOf("control" to "delete", "screen" to "profile", "profileId" to id),
+                        mapOf("button" to "delete", "profile_id" to (id?.take(8) ?: "")),
                     )
                     confirmDelete()
                 }
@@ -154,7 +162,12 @@ class ProfileActivity : Activity() {
             scanQr.apply {
                 visibility = View.VISIBLE
                 onClick {
-                    AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "scan_qr", "screen" to "profile"))
+                    AppLog.d(
+                        LogComponent.UI,
+                        LogEvents.UI_BUTTON_CLICK,
+                        "button clicked",
+                        mapOf("button" to "scan_qr"),
+                    )
                     startActivityForResult(Intent(this@ProfileActivity, QrScanActivity::class.java), REQ_QR_SCAN)
                 }
             }
@@ -163,40 +176,67 @@ class ProfileActivity : Activity() {
 
     private fun confirmDelete() {
         val targetId = id ?: return
-        AppLog.i(LogCategory.UI, "dialog opened", mapOf("dialog" to "delete_profile"))
+        AppLog.i(LogComponent.UI, LogEvents.UI_DIALOG_OPEN, "dialog opened", mapOf("dialog" to "delete_profile"))
         AlertDialog.Builder(this)
             .setTitle(R.string.delete_confirm_title)
             .setMessage(R.string.delete_confirm_message)
             .setNegativeButton(R.string.cancel) { _, _ ->
-                AppLog.i(LogCategory.UI, "dialog cancelled", mapOf("dialog" to "delete_profile"))
+                AppLog.i(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "dialog cancelled",
+                    mapOf("dialog" to "delete_profile"),
+                    result = "cancelled",
+                )
             }
             .setPositiveButton(R.string.delete) { _, _ ->
+                AppLog.i(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "dialog confirmed",
+                    mapOf("dialog" to "delete_profile", "profile_id" to targetId.take(8)),
+                    result = "confirmed",
+                )
                 closed = true
                 save.isEnabled = false
                 delete.isEnabled = false
                 thread {
                     val wasSelected = Store.selectedId(this) == targetId
-                    AppLog.i(
-                        LogCategory.UI,
-                        "dialog confirmed",
-                        mapOf("dialog" to "delete_profile", "profileId" to targetId, "wasSelected" to wasSelected),
+                    val delOp = AppLog.startOp(
+                        LogComponent.UI,
+                        "ui.profile.delete",
+                        "delete profile",
+                        fields = mapOf("profile_id" to targetId.take(8), "was_selected" to wasSelected),
                     )
-                    Store.delete(this, targetId)
+                    var thrown: Exception? = null
+                    try {
+                        Store.delete(this, targetId)
+                    } catch (e: Exception) {
+                        thrown = e
+                    }
+                    delOp.end(throwable = thrown)
                     runOnUiThread {
-                        if (wasSelected) reconnect()
+                        if (wasSelected) reconnect(delOp.id)
                         if (!isFinishing && !isDestroyed) finish()
                     }
                 }
             }
             .setOnCancelListener {
                 AppLog.d(
-                    LogCategory.UI,
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
                     "dialog cancelled",
-                    mapOf("dialog" to "delete_profile", "source" to "touch_outside_or_back"),
+                    mapOf("dialog" to "delete_profile", "trigger" to "touch_outside_or_back"),
+                    result = "cancelled",
                 )
             }
             .setOnDismissListener {
-                AppLog.d(LogCategory.UI, "dialog dismissed", mapOf("dialog" to "delete_profile"))
+                AppLog.d(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "dialog dismissed",
+                    mapOf("dialog" to "delete_profile"),
+                )
             }
             .show()
     }
@@ -230,6 +270,13 @@ class ProfileActivity : Activity() {
         val form = listOf(R.id.name, R.id.host, R.id.port, R.id.user, R.id.pass).map(::text)
         val mode = if (id == null) "create" else "edit"
         val importKind = if (vless) "vless" else proxyKind
+        // Starts before the worker, so every fetch and save of this import nests under one op.
+        val op = AppLog.startOp(
+            LogComponent.UI,
+            "ui.profile.import",
+            "save profile",
+            fields = mapOf("mode" to mode, "kind" to importKind),
+        )
         thread {
             var failure: String? = null
             var thrown: Exception? = null
@@ -245,22 +292,14 @@ class ProfileActivity : Activity() {
                     form[3],
                     form[4],
                     id,
+                    parentOp = op,
                 )
             } catch (e: Exception) {
                 thrown = e
                 failure = e.message ?: e.javaClass.simpleName
             }
-            if (thrown != null) {
-                // The pasted link and the password never reach the log; AppLog redacts what it gets.
-                AppLog.w(
-                    LogCategory.ERROR,
-                    "profile save failed",
-                    mapOf("mode" to mode, "kind" to importKind),
-                    throwable = thrown,
-                )
-            } else {
-                AppLog.i(LogCategory.UI, "profile saved", mapOf("mode" to mode, "kind" to importKind))
-            }
+            // The pasted link and the password never reach the log; the op records only the outcome.
+            op.end(throwable = thrown)
             runOnUiThread {
                 if (closed || isFinishing || isDestroyed) return@runOnUiThread
                 val message = failure
@@ -279,8 +318,12 @@ class ProfileActivity : Activity() {
     }
 
     /** A running tunnel picks up the changed profile, or stops when none are left. */
-    private fun reconnect() {
+    private fun reconnect(opId: String? = null) {
         if (TunnelService.state == State.OFF) return
-        if (Store.selectedId(this) == null) TunnelService.disconnect(this) else TunnelService.connect(this)
+        if (Store.selectedId(this) == null) {
+            TunnelService.disconnect(this, opId)
+        } else {
+            TunnelService.connect(this, opId)
+        }
     }
 }

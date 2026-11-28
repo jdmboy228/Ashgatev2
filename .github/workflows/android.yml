@@ -14,6 +14,7 @@ on:
       - "android/**"
       - "ashgate-src/mobile/**"
       - "ashgate-src/internal/mobilecfg/**"
+      - "ashgate-src/internal/logging/**"
       - "ashgate-src/internal/vless/**"
       - "ashgate-src/internal/subs/**"
       - "ashgate-src/internal/config/**"
@@ -30,6 +31,7 @@ on:
       - "android/**"
       - "ashgate-src/mobile/**"
       - "ashgate-src/internal/mobilecfg/**"
+      - "ashgate-src/internal/logging/**"
       - "ashgate-src/internal/vless/**"
       - "ashgate-src/internal/subs/**"
       - "ashgate-src/internal/config/**"
@@ -85,8 +87,8 @@ jobs:
         env:
           ASHGATE_GEODATA: ${{ github.workspace }}/android/app/src/main/assets
         run: |
-          go vet ./mobile/ ./internal/mobilecfg/ ./internal/vless/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
-          go test -race ./internal/mobilecfg/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
+          go vet ./mobile/ ./internal/mobilecfg/ ./internal/logging/ ./internal/vless/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
+          go test -race ./internal/mobilecfg/ ./internal/logging/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
           go test -v ./mobile/
           go test ./internal/vless/ -run 'Parse|ClientJSON|Outbound|TLSPinned|Fingerprint|Normalize|UnknownType|TestExplain|TestRunTrackerClosesLiveSockets|TestLogHookMarksTunDead|TestVerifyAndCheckXHTTPReality'
 

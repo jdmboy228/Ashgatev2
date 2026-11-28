@@ -22,6 +22,8 @@ import (
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/infra/conf/serial"
 
+	"ashgate/internal/logging"
+
 	_ "github.com/xtls/xray-core/app/dispatcher"
 	_ "github.com/xtls/xray-core/app/dns"
 	_ "github.com/xtls/xray-core/app/geodata"
@@ -124,11 +126,13 @@ func isDiagnosticInfo(s string) bool {
 		strings.Contains(low, "timeout")
 }
 
-// LogObserver receives structured events from Xray: a level ("DEBUG", "INFO",
-// "WARN", "ERROR"), a category ("VPN", "NET", "ROUTING") and a message with
-// already partially masked fields. It runs on Xray's own goroutines and must
-// not block; it never carries payload, keys or full addresses.
-type LogObserver func(level, category, message string, fields map[string]string)
+// LogObserver receives structured events from Xray following logging Schema
+// v1: a level ("DEBUG", "INFO", "WARN", "ERROR"), the owning component
+// ("routing", "dns", "tunnel", "network"), a stable event code from
+// internal/logging, a message and typed fields. It runs on Xray's own
+// goroutines and must not block; address-like values are already masked with
+// logging.MaskServerAddr and never carry payload, keys or full addresses.
+type LogObserver func(level, component, event, message string, fields map[string]any)
 
 // logObserver is read on every log message, so it is a single atomic pointer.
 var logObserver atomic.Pointer[LogObserver]
@@ -207,16 +211,16 @@ func observeAccess(m *xraylog.AccessMessage) {
 	if !ok {
 		return
 	}
-	fields := make(map[string]string, 4)
+	fields := make(map[string]any, 4)
 	fields["status"] = string(m.Status)
 	if m.Detour != "" {
 		fields["detour"] = m.Detour
 	}
 	if dest := maskedDestination(m.To); dest != "" {
-		fields["dest"] = dest
+		fields["dst"] = dest
 	}
 	putSuppressed(fields, sup)
-	callObserver(obs, "DEBUG", "ROUTING", "route decision", fields)
+	callObserver(obs, "DEBUG", "routing", logging.EventRoutingDecision, "route decision", fields)
 }
 
 // maskedDestination formats a connection's target with its host partially
@@ -226,11 +230,11 @@ func maskedDestination(to any) string {
 	if !ok || d.Address == nil {
 		return ""
 	}
-	host := maskHostPart(d.Address.String())
+	addr := d.Address.String()
 	if port := d.Port.Value(); port > 0 {
-		return net.JoinHostPort(host, strconv.Itoa(int(port)))
+		addr = net.JoinHostPort(addr, strconv.Itoa(int(port)))
 	}
-	return host
+	return logging.MaskServerAddr(addr)
 }
 
 // observeDNS emits one DNS answer: status, masked server and domain, and the
@@ -247,23 +251,25 @@ func observeDNS(l *xraylog.DNSLog) {
 	if !ok {
 		return
 	}
-	fields := make(map[string]string, 6)
+	fields := make(map[string]any, 6)
 	fields["status"] = string(l.Status)
 	if l.Domain != "" {
-		fields["domain"] = maskHostPart(strings.TrimSuffix(l.Domain, "."))
+		fields["name"] = logging.MaskServerAddr(strings.TrimSuffix(l.Domain, "."))
 	}
-	fields["ipCount"] = strconv.Itoa(len(l.Result))
+	fields["ip_count"] = len(l.Result)
 	if l.Server != "" {
-		fields["server"] = maskHostPart(hostOnly(l.Server))
+		fields["server"] = logging.MaskServerAddr(hostOnly(l.Server))
 	}
 	if l.Elapsed > 0 {
-		fields["durationMs"] = strconv.FormatInt(l.Elapsed.Milliseconds(), 10)
+		fields["duration_ms"] = l.Elapsed.Milliseconds()
 	}
+	level, event := "DEBUG", logging.EventDNSQueryProxy
 	if l.Error != nil {
-		fields["error"] = l.Error.Error()
+		level, event = "WARN", logging.EventDNSQueryFailed
+		fields["err"] = logging.SanitizeText(l.Error.Error())
 	}
 	putSuppressed(fields, sup)
-	callObserver(obs, "DEBUG", "NET", "dns query", fields)
+	callObserver(obs, level, "dns", event, "dns query", fields)
 }
 
 // observeGeneral emits an Xray message that the ring buffer keeps as well:
@@ -285,26 +291,30 @@ func observeGeneral(sev xraylog.Severity, s string) {
 	case xraylog.Severity_Warning:
 		level = "WARN"
 	}
-	category := "NET"
+	component := "network"
 	low := strings.ToLower(s)
 	if strings.Contains(low, "[tun]") || strings.Contains(low, "reality") || strings.Contains(low, "splithttp") {
-		category = "VPN"
+		component = "tunnel"
 	}
-	fields := make(map[string]string, 1)
+	event := logging.EventVLESSXrayLog
+	if sev == xraylog.Severity_Error {
+		event = logging.EventVLESSBridgeFailed
+	}
+	fields := make(map[string]any, 1)
 	putSuppressed(fields, sup)
-	callObserver(obs, level, category, strings.TrimSpace(s), fields)
+	callObserver(obs, level, component, event, logging.SanitizeText(strings.TrimSpace(s)), fields)
 }
 
-func putSuppressed(fields map[string]string, n int) {
+func putSuppressed(fields map[string]any, n int) {
 	if n > 0 {
-		fields["suppressed"] = strconv.Itoa(n)
+		fields["suppressed"] = n
 	}
 }
 
 // callObserver keeps a panic in the app's callback out of Xray's goroutines.
-func callObserver(obs LogObserver, level, category, message string, fields map[string]string) {
+func callObserver(obs LogObserver, level, component, event, message string, fields map[string]any) {
 	defer func() { _ = recover() }()
-	obs(level, category, message, fields)
+	obs(level, component, event, message, fields)
 }
 
 // hostOnly strips a scheme, a path and a port from a resolver address, so a
@@ -320,42 +330,6 @@ func hostOnly(s string) string {
 		s = h
 	}
 	return s
-}
-
-// maskHostPart keeps enough of a host to tell one from another in a log
-// without recording it: 1.2.3.4 -> 1.2.***.4, 2001:db8::1 -> 2001:***,
-// example.com -> ex***.com.
-func maskHostPart(host string) string {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return ""
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.To4() == nil {
-			if i := strings.IndexByte(host, ':'); i > 0 {
-				head := host[:i]
-				if len(head) > 4 {
-					head = head[:4]
-				}
-				return head + ":***"
-			}
-			return "***"
-		}
-		parts := strings.Split(host, ".")
-		if len(parts) == 4 {
-			return parts[0] + "." + parts[1] + ".***." + parts[3]
-		}
-		return "***"
-	}
-	labels := strings.Split(host, ".")
-	first := labels[0]
-	if len(first) > 2 {
-		first = first[:2]
-	}
-	if len(labels) > 1 {
-		return first + "***." + labels[len(labels)-1]
-	}
-	return first + "***"
 }
 
 func loadAndStart(raw []byte) (*instance, error) {
@@ -398,8 +372,8 @@ func Run(raw []byte) (io.Closer, error) {
 }
 
 const (
-	defaultProbeHost         = "www.gstatic.com"
-	defaultProbePort  uint16 = 80
+	defaultProbeHost        = "www.gstatic.com"
+	defaultProbePort uint16 = 80
 )
 
 // Настройки пробы для Verify и Check. Тесты перенаправляют ProbeHost и ProbePort

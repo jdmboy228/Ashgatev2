@@ -60,7 +60,7 @@ class AppsActivity : Activity() {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.apps)
         findViewById<View>(R.id.back).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "apps"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "back"))
             finish()
         }
         findViewById<TextView>(R.id.title).apply { setText(R.string.apps); typeface = Fonts.extrabold(context) }
@@ -79,7 +79,8 @@ class AppsActivity : Activity() {
                 launcherApps(this)
             } catch (e: Exception) {
                 AppLog.e(
-                    LogCategory.ERROR,
+                    LogComponent.UI,
+                    LogEvents.UI_ERROR_UNHANDLED,
                     "launcher apps query failed",
                     throwable = e,
                     rateLimitKey = "launcher_apps",
@@ -93,9 +94,10 @@ class AppsActivity : Activity() {
                     } catch (e: Exception) {
                         // Приложение удаляется в данный момент.
                         AppLog.d(
-                            LogCategory.ERROR,
+                            LogComponent.UI,
+                            LogEvents.UI_ERROR_UNHANDLED,
                             "app label read failed",
-                            mapOf("package" to it.activityInfo.packageName),
+                            mapOf("process" to it.activityInfo.packageName),
                             throwable = e,
                             rateLimitKey = "app_label",
                         )
@@ -115,7 +117,6 @@ class AppsActivity : Activity() {
                 list.setOnItemClickListener { _, row, position, _ ->
                     val app = adapter.getItem(position) as? App ?: return@setOnItemClickListener
                     chosen.retainAll(installedPkgs)
-                    val wasOn = app.pkg in chosen
                     if (!chosen.remove(app.pkg)) chosen.add(app.pkg)
                     val isOn = app.pkg in chosen
                     val uid = try {
@@ -124,20 +125,17 @@ class AppsActivity : Activity() {
                         -1
                     }
                     AppLog.i(
-                        LogCategory.UI,
-                        "app rule toggled",
-                        mapOf("package" to app.pkg, "old" to wasOn, "new" to isOn),
-                    )
-                    AppLog.i(
-                        LogCategory.ROUTING,
+                        LogComponent.UI,
+                        LogEvents.UI_RULE_CHANGE,
                         "app rule toggled",
                         mapOf(
-                            "package" to app.pkg,
+                            "action" to if (isOn) "enable" else "disable",
+                            "process" to app.pkg,
                             "uid" to uid,
-                            "old" to wasOn,
-                            "new" to isOn,
-                            "selectedCount" to chosen.size,
+                            "enabled" to isOn,
+                            "selected_count" to chosen.size,
                         ),
+                        opId = AppLog.newId(),
                     )
                     Store.saveApps(this, chosen.toSet())
                     adapter.notifyDataSetChanged()
@@ -164,9 +162,10 @@ class AppsActivity : Activity() {
                 app.info.activityInfo.applicationInfo.loadIcon(packageManager)
             } catch (e: Exception) {
                 AppLog.d(
-                    LogCategory.ERROR,
+                    LogComponent.UI,
+                    LogEvents.UI_ERROR_UNHANDLED,
                     "app icon load failed",
-                    mapOf("package" to app.pkg),
+                    mapOf("process" to app.pkg),
                     throwable = e,
                     rateLimitKey = "app_icon",
                 )
@@ -201,20 +200,23 @@ class AppsActivity : Activity() {
             now.isEmpty() -> "disconnect"
             else -> "reconnect"
         }
+        val opId = AppLog.newId()
         AppLog.i(
-            LogCategory.ROUTING,
+            LogComponent.ROUTING,
+            LogEvents.ROUTING_CONFIG_APPLY,
             "routing rules changed",
             mapOf(
                 "added" to (now - initial).size,
                 "removed" to (initial - now).size,
-                "total" to now.size,
-                "tunnelAction" to action,
+                "rules" to now.size,
+                "tunnel_action" to action,
             ),
+            opId = opId,
         )
         before = now
         // Пересобираем запущенный туннель с новым списком приложений.
         if (!tunnelOff) {
-            if (now.isEmpty()) TunnelService.disconnect(this) else TunnelService.connect(this)
+            if (now.isEmpty()) TunnelService.disconnect(this, opId) else TunnelService.connect(this, opId)
         }
     }
 

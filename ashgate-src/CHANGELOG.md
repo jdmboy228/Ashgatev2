@@ -1,5 +1,33 @@
 # История изменений
 
+## Android 0.1.3
+
+Единая схема логирования Schema v1, общая с desktop-версией:
+
+- Android-логирование и Go-мост переведены на Schema v1: плоский JSONL с
+  полями `ts`, `ts_local`, `level`, `event`, `component`, `msg`, `run_id`,
+  `pid`, `op_id`, `conn_id`, `parent_id`, `thread`, `duration_ms`, `result`,
+  `err`, `err_type`, `err_code`, `err_chain`, `stack`. Вложенный `ctx` больше
+  не пишется; атрибуты события лежат в строке, а совпавшие с полем схемы
+  получают приставку `attr_`.
+- Стабильные машинные event-коды: общие из `internal/logging/events.go` и
+  Android-специфичные из `internal/logging/events_android_catalog.go` и
+  `LogEvents.kt`. Действия UI и фоновые операции размечены сквозным `op_id` с
+  `duration_ms` и `result`; ошибки получают `err_type`, `err_code` и
+  `err_chain`.
+- Маскировка секретов и адресов серверов общая с desktop-ядром: Go-мост
+  (`ashgate-src/mobile`, `internal/vless`) использует `internal/logging`
+  напрямую, `LogSanitizer.kt` повторяет те же маркеры (`[REDACTED]`,
+  `[REDACTED_PROXY_LINK]`, `[REDACTED_UUID]`, `[REDACTED_SUB_URL]`) и правила
+  `MaskServerAddr`.
+- Обновлённый экспорт ZIP (`summary.md`, `system.json`, `logs/*.jsonl`) с
+  операцией `diag.export` и общим `op_id`; экран «Логи» показывает поля Schema
+  v1 и фильтрует по компоненту.
+- Обратная совместимость чтения: строки 0.1.2 (`lvl`, `cat`, `sid`, `cid`,
+  `thr`, вложенные `ctx` и `err`) читаются экраном «Логи» и `summary.md`.
+- Уровень логирования по умолчанию в бете — `DEBUG`, в том числе в
+  release-сборке; сохранённый ранее `VERBOSE` читается как `DEBUG`.
+
 ## Android 0.1.2
 
 Подробное структурированное логирование для диагностики проблем на Android:

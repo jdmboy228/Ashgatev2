@@ -1,28 +1,32 @@
 package mobile
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
-	"regexp"
+	"reflect"
 	"strings"
 	"sync/atomic"
+	"syscall"
 
+	"ashgate/internal/logging"
 	"ashgate/internal/mobilecfg"
 	"ashgate/internal/vless"
 )
 
-// LogSink receives the core's structured log events. The app implements it on
-// the Kotlin side; gomobile binds it as an interface, so every parameter is a
-// plain string and ctxJSON is a flat JSON object of string fields.
+// LogSink receives the core's structured log events following logging Schema
+// v1. The app implements it on the Kotlin side; gomobile binds it as an
+// interface, so every parameter is a plain string and ctxJSON is a flat JSON
+// object of typed fields (numbers stay numbers, slices stay arrays).
 type LogSink interface {
-	OnLog(level string, category string, message string, ctxJSON string)
+	OnLog(level string, component string, event string, message string, ctxJSON string)
 }
 
-// Levels, lowest first. Events below the current one never reach the sink.
+// Levels, lowest first. VERBOSE is accepted as an alias of DEBUG.
 const (
-	levelVerbose = iota
-	levelDebug
+	levelDebug = iota
 	levelInfo
 	levelWarn
 	levelError
@@ -46,22 +50,19 @@ func SetLogger(sink LogSink) {
 		return
 	}
 	logSink.Store(&sink)
-	vless.SetLogObserver(func(level, category, message string, fields map[string]string) {
-		emitLog(level, category, message, anyFields(fields))
+	vless.SetLogObserver(func(level, component, event, message string, fields map[string]any) {
+		emitLog(level, component, event, message, fields)
 	})
 }
 
 // SetLogLevel sets the lowest level that reaches the sink: VERBOSE, DEBUG,
-// INFO, WARN or ERROR, case-insensitive. Anything else means INFO.
+// INFO, WARN (or WARNING) or ERROR, case-insensitive. VERBOSE is an alias of
+// DEBUG; anything else means INFO.
 func SetLogLevel(level string) {
-	switch strings.ToUpper(strings.TrimSpace(level)) {
-	case "VERBOSE":
-		logLevel.Store(levelVerbose)
+	switch normalizeLevel(level) {
 	case "DEBUG":
 		logLevel.Store(levelDebug)
-	case "INFO":
-		logLevel.Store(levelInfo)
-	case "WARN", "WARNING":
+	case "WARN":
 		logLevel.Store(levelWarn)
 	case "ERROR":
 		logLevel.Store(levelError)
@@ -70,50 +71,56 @@ func SetLogLevel(level string) {
 	}
 }
 
-// levelRank maps a level name to its place in the order above. An unknown name
-// counts as INFO, so a typo never hides errors and never floods the app.
-func levelRank(level string) int32 {
+// normalizeLevel maps any accepted spelling to one of the four schema levels.
+// An unknown name counts as INFO, so a typo never hides errors and never
+// floods the app.
+func normalizeLevel(level string) string {
 	switch strings.ToUpper(strings.TrimSpace(level)) {
-	case "VERBOSE":
-		return levelVerbose
+	case "VERBOSE", "DEBUG":
+		return "DEBUG"
+	case "WARN", "WARNING":
+		return "WARN"
+	case "ERROR":
+		return "ERROR"
+	default:
+		return "INFO"
+	}
+}
+
+// levelRank maps a level name to its place in the order above. Unknown names
+// count as INFO.
+func levelRank(level string) int32 {
+	switch normalizeLevel(level) {
 	case "DEBUG":
 		return levelDebug
-	case "WARN", "WARNING":
+	case "WARN":
 		return levelWarn
 	case "ERROR":
 		return levelError
+	default:
+		return levelInfo
 	}
-	return levelInfo
 }
 
-// emitLog delivers one event to the sink. It returns before masking,
+// emitLog delivers one Schema v1 event to the sink. It returns before masking,
 // marshalling or crossing into Java unless a sink is set and the level passes.
-// Message and field values are masked with the active (or starting) profile's
-// secrets; a panic in the app's callback never reaches the core.
-func emitLog(level, category, message string, fields map[string]any) {
+// The message and every field value are masked with the active (or starting)
+// profile's secrets, and fields are sanitized with logging.SanitizeValue; a
+// panic in the app's callback never reaches the core.
+func emitLog(level, component, event, message string, fields map[string]any) {
 	sink := loadSink()
 	if sink == nil || levelRank(level) < logLevel.Load() {
 		return
 	}
+	lvl := normalizeLevel(level)
 	message = sanitizeWithActiveProfile(message)
-	ctx := ""
+	ctx := "{}"
 	if len(fields) > 0 {
-		out := make(map[string]string, len(fields))
-		for k, v := range fields {
-			s, ok := v.(string)
-			if !ok {
-				s = fmt.Sprint(v)
-			}
-			out[k] = sanitizeWithActiveProfile(s)
-		}
-		if raw, err := json.Marshal(out); err == nil {
+		if raw, err := json.Marshal(sanitizeFields(fields)); err == nil {
 			ctx = string(raw)
 		}
 	}
-	if ctx == "" {
-		ctx = "{}"
-	}
-	safeOnLog(sink, strings.ToUpper(level), category, message, ctx)
+	safeOnLog(sink, lvl, component, event, message, ctx)
 }
 
 func loadSink() LogSink {
@@ -124,31 +131,91 @@ func loadSink() LogSink {
 }
 
 // safeOnLog keeps a panic in the Kotlin callback out of the network goroutine.
-func safeOnLog(sink LogSink, level, category, message, ctx string) {
+func safeOnLog(sink LogSink, level, component, event, message, ctx string) {
 	defer func() { _ = recover() }()
-	sink.OnLog(level, category, message, ctx)
+	sink.OnLog(level, component, event, message, ctx)
 }
 
-func anyFields(fields map[string]string) map[string]any {
-	if len(fields) == 0 {
-		return nil
-	}
+// sanitizeFields sanitizes every structured field, preserving JSON types:
+// numbers stay numbers, booleans stay booleans and string slices stay arrays.
+func sanitizeFields(fields map[string]any) map[string]any {
+	p := maskingProfile()
 	out := make(map[string]any, len(fields))
 	for k, v := range fields {
-		out[k] = v
+		out[k] = sanitizeFieldValue(k, v, p)
 	}
 	return out
 }
 
-var (
-	uuidRx   = regexp.MustCompile(`(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b`)
-	uuid32Rx = regexp.MustCompile(`(?i)\b[0-9a-f]{32}\b`)
-	linkRx   = regexp.MustCompile(`(?i)vless://\S+`)
-)
+// sanitizeFieldValue runs one value through the shared sanitizer and then
+// through the active profile's secret mask. Values that logging already
+// masked (they carry its "*" markers) are not masked a second time, which
+// would corrupt an address such as 203.0.*.* into 2***.0.*.*.
+func sanitizeFieldValue(key string, val any, p mobilecfg.Profile) any {
+	addrKey := isAddressKey(key)
+	switch v := val.(type) {
+	case string:
+		if addrKey && alreadyMasked(v) {
+			return sanitizeFieldString(logging.SanitizeText(v), p)
+		}
+		s, _ := logging.SanitizeValue(key, v).(string)
+		return sanitizeFieldString(s, p)
+	case []string:
+		out := make([]string, len(v))
+		for i, s := range v {
+			if addrKey && alreadyMasked(s) {
+				out[i] = sanitizeFieldString(logging.SanitizeText(s), p)
+				continue
+			}
+			san, _ := logging.SanitizeValue(key, s).(string)
+			out[i] = sanitizeFieldString(san, p)
+		}
+		return out
+	default:
+		return logging.SanitizeValue(key, val)
+	}
+}
 
-// sanitizeWithActiveProfile hides every secret of the active profile in msg,
-// plus bare UUIDs and VLESS links the profile does not cover yet (for example
-// while a Start is still resolving the address).
+// isAddressKey matches the address keys logging.SanitizeValue masks with
+// MaskServerAddr, so already-masked addresses are not double-masked while
+// secret keys (even if a password contains "***") are still redacted.
+func isAddressKey(key string) bool {
+	var b strings.Builder
+	for _, r := range key {
+		switch {
+		case r >= 'A' && r <= 'Z':
+			b.WriteByte(byte(r - 'A' + 'a'))
+		case r == '_' || r == '-' || r == ' ':
+		default:
+			b.WriteRune(r)
+		}
+	}
+	switch b.String() {
+	case "server", "serveraddr", "proxyaddr", "proxyaddress", "remoteserver",
+		"upstreamaddr", "endpoint", "address":
+		return true
+	}
+	return false
+}
+
+// sanitizeFieldString hides the active profile's secrets in an already
+// sanitized field value.
+func sanitizeFieldString(s string, p mobilecfg.Profile) string {
+	if p != (mobilecfg.Profile{}) {
+		s = p.Mask(s)
+	}
+	return s
+}
+
+// alreadyMasked reports whether s already carries a MaskServerAddr marker.
+func alreadyMasked(s string) bool {
+	return strings.Contains(s, "***") || strings.Contains(s, "*.*") || strings.Contains(s, ":*:*")
+}
+
+// sanitizeWithActiveProfile hides every secret of the active profile in msg
+// and then runs the shared sanitizer, which covers bare UUIDs, proxy links and
+// key=value secrets the profile does not know yet (for example while a Start
+// is still resolving the address).
 func sanitizeWithActiveProfile(msg string) string {
 	if msg == "" {
 		return ""
@@ -156,10 +223,7 @@ func sanitizeWithActiveProfile(msg string) string {
 	if p := maskingProfile(); p != (mobilecfg.Profile{}) {
 		msg = p.Mask(msg)
 	}
-	msg = uuidRx.ReplaceAllString(msg, "***")
-	msg = uuid32Rx.ReplaceAllString(msg, "***")
-	msg = linkRx.ReplaceAllString(msg, "vless://***")
-	return msg
+	return logging.SanitizeText(msg)
 }
 
 // maskingProfile is the profile whose secrets logs are masked with: the
@@ -175,47 +239,122 @@ func maskingProfile() mobilecfg.Profile {
 	return p
 }
 
-// maskHost hides the identifying part of a host or host:port: 1.2.3.4 ->
-// 1.2.***.4, 2001:db8::1 -> 2001:***, example.com -> ex***.com.
+// maskHost hides the identifying part of a host or host:port with the shared
+// masking rules: 203.0.113.10 -> 203.0.*.*, vpn-node1.example.com -> v***.example.com.
 func maskHost(host string) string {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return ""
-	}
-	if strings.Contains(host, "***") {
-		return host // already masked
-	}
-	if h, port, err := net.SplitHostPort(host); err == nil {
-		return net.JoinHostPort(maskHostOnly(h), port)
-	}
-	return maskHostOnly(host)
+	return logging.MaskServerAddr(host)
 }
 
-func maskHostOnly(host string) string {
-	if ip := net.ParseIP(host); ip != nil {
-		if ip.To4() == nil {
-			if i := strings.IndexByte(host, ':'); i > 0 {
-				head := host[:i]
-				if len(head) > 4 {
-					head = head[:4]
-				}
-				return head + ":***"
+// errorFields builds the Schema v1 error fields for err: the masked message,
+// the concrete type, a stable machine code and the unwrapped chain.
+func errorFields(err error) map[string]any {
+	if err == nil {
+		return nil
+	}
+	f := map[string]any{"err": sanitizeWithActiveProfile(err.Error())}
+	if typ := errorTypeName(err); typ != "" {
+		f["err_type"] = typ
+	}
+	if code := errorCode(err); code != "" {
+		f["err_code"] = code
+	}
+	if chain := errorChain(err); len(chain) > 0 {
+		masked := make([]string, len(chain))
+		for i, s := range chain {
+			masked[i] = sanitizeWithActiveProfile(s)
+		}
+		f["err_chain"] = masked
+	}
+	return f
+}
+
+// addErrorFields merges errorFields(err) into fields and returns it. A nil
+// error leaves fields untouched.
+func addErrorFields(fields map[string]any, err error) map[string]any {
+	if fields == nil {
+		fields = make(map[string]any, 4)
+	}
+	for k, v := range errorFields(err) {
+		fields[k] = v
+	}
+	return fields
+}
+
+// errorTypeName reports the concrete Go type of err, skipping the generic
+// wrappers produced by fmt.Errorf("%w") and errors.Join so callers see the
+// meaningful cause type.
+func errorTypeName(err error) string {
+	t := reflect.TypeOf(err)
+	if t == nil {
+		return ""
+	}
+	switch t.String() {
+	case "*fmt.wrapError", "*fmt.wrapErrors", "*errors.joinError":
+		for _, next := range unwrapped(err) {
+			if name := errorTypeName(next); name != "" {
+				return name
 			}
-			return "***"
 		}
-		parts := strings.Split(host, ".")
-		if len(parts) == 4 {
-			return parts[0] + "." + parts[1] + ".***." + parts[3]
+	}
+	return t.String()
+}
+
+// errorCode derives a stable machine code for common error classes. Android
+// and Linux report syscall errors as errno:N.
+func errorCode(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "ctx:canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "ctx:deadline"
+	}
+	var errno syscall.Errno
+	if errors.As(err, &errno) {
+		return fmt.Sprintf("errno:%d", uint64(errno))
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return "net:timeout"
+	}
+	return ""
+}
+
+// errorChain collects every error in err's unwrap tree in pre-order, removing
+// duplicates while keeping the first occurrence.
+func errorChain(err error) []string {
+	var out []string
+	seen := make(map[string]struct{}, 8)
+	var walk func(error, int)
+	walk = func(e error, depth int) {
+		if e == nil || depth > 32 {
+			return
 		}
-		return "***"
+		s := e.Error()
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+		for _, next := range unwrapped(e) {
+			walk(next, depth+1)
+		}
 	}
-	labels := strings.Split(host, ".")
-	first := labels[0]
-	if len(first) > 2 {
-		first = first[:2]
+	walk(err, 0)
+	return out
+}
+
+// unwrapped returns the direct children of err, handling both Unwrap() error
+// and Unwrap() []error.
+func unwrapped(err error) []error {
+	switch e := err.(type) {
+	case interface{ Unwrap() error }:
+		if next := e.Unwrap(); next != nil {
+			return []error{next}
+		}
+	case interface{ Unwrap() []error }:
+		return e.Unwrap()
 	}
-	if len(labels) > 1 {
-		return first + "***." + labels[len(labels)-1]
-	}
-	return first + "***"
+	return nil
 }

@@ -15,19 +15,29 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
 /**
- * Builds the ZIP archive behind the «Экспорт» button: `header.json` with the
- * app and the device, then the rotating log files exactly as written on disk.
+ * Builds the ZIP archive behind the «Экспорт» button.
  *
- * The archive goes to the cache, is shared through [LogExportProvider] and is
- * replaced on every export, so old copies never pile up.
+ * The layout matches the desktop bundle (§5.2 of the schema):
+ * 1. `summary.md` — the first file to read, rendered by [LogSummary];
+ * 2. `system.json` — the app, the device and this run in snake_case;
+ * 3. `logs/<file>` — every rotating log file exactly as written on disk.
+ *
+ * The whole export is one `diag.export` operation, flushed before the summary
+ * is read, so its `.start` record also appears inside the archive. It goes to
+ * the cache, is shared through [LogExportProvider] and is replaced on every
+ * export.
  */
 object LogExporter {
     /** Suffix of the provider authority: `${applicationId}.logexport`. */
     const val PROVIDER_SUFFIX = ".logexport"
 
     private const val CACHE_DIR = "log_export"
-    private const val HEADER_ENTRY = "header.json"
+    private const val SUMMARY_ENTRY = "summary.md"
+    private const val SYSTEM_ENTRY = "system.json"
+    private const val LOGS_PREFIX = "logs/"
     private const val ZIP_SUFFIX = ".zip"
+
+    private const val EXPORT_EVENT = "diag.export"
 
     /** Anything outside this set is replaced in a file name. */
     private val UNSAFE = Regex("[^A-Za-z0-9._-]")
@@ -35,12 +45,9 @@ object LogExporter {
     /** The cache directory the provider serves; only `.zip` files belong in it. */
     fun exportDir(ctx: Context): File = File(ctx.applicationContext.cacheDir, CACHE_DIR)
 
-    /**
-     * JSON header of an export: the version, the device, the log session and
-     * the level, so a log opened elsewhere says what produced it.
-     */
+    /** The app and device block shared by `summary.md` and `system.json`. */
     @Suppress("DEPRECATION")
-    fun buildHeaderJson(ctx: Context): String {
+    fun buildMeta(ctx: Context): SummaryMeta {
         val app = ctx.applicationContext
         val info = try {
             app.packageManager.getPackageInfo(app.packageName, 0)
@@ -54,57 +61,109 @@ object LogExporter {
         } else {
             info.versionCode.toLong()
         }
-        val header = JSONObject()
-        header.put("appVersion", info?.versionName ?: "")
-        header.put("versionCode", versionCode)
-        header.put("deviceModel", Build.MODEL)
-        header.put("manufacturer", Build.MANUFACTURER)
-        header.put("androidVersion", Build.VERSION.RELEASE)
-        header.put("sdkInt", Build.VERSION.SDK_INT)
-        header.put("abi", Build.SUPPORTED_ABIS.joinToString(","))
-        header.put("sessionId", AppLog.sessionId)
-        header.put("logLevel", AppLog.minLevel.shortName)
-        header.put("exportedAt", LogFormatter.formatTimestamp(System.currentTimeMillis()))
-        return header.toString(2)
+        return SummaryMeta(
+            appVersion = info?.versionName ?: "",
+            versionCode = versionCode,
+            androidVersion = Build.VERSION.RELEASE ?: "",
+            sdkInt = Build.VERSION.SDK_INT,
+            abi = Build.SUPPORTED_ABIS.joinToString(","),
+            deviceModel = Build.MODEL ?: "",
+            manufacturer = Build.MANUFACTURER ?: "",
+            runId = AppLog.runId,
+            logLevel = AppLog.minLevel.shortName,
+            collectedAt = LogFormatter.formatTimestamp(System.currentTimeMillis()),
+        )
+    }
+
+    /** `system.json`: the same facts as the header, in snake_case like the desktop. */
+    private fun buildSystemJson(meta: SummaryMeta): String {
+        val json = JSONObject()
+        json.put("collected_at", meta.collectedAt)
+        json.put("ashgate_version", meta.appVersion)
+        json.put("version_code", meta.versionCode)
+        json.put("platform", "android")
+        json.put("android_version", meta.androidVersion)
+        json.put("sdk_int", meta.sdkInt)
+        json.put("abi", meta.abi)
+        json.put("device_model", meta.deviceModel)
+        json.put("manufacturer", meta.manufacturer)
+        json.put("run_id", meta.runId)
+        json.put("log_level", meta.logLevel)
+        return json.toString(2)
     }
 
     /**
-     * Flushes the queue, writes a fresh archive and returns it. A `header.json`
-     * entry is always present, even before the first log line exists.
+     * Opens one `diag.export` operation, flushes the queue (so its `.start`
+     * record is already on disk), writes a fresh archive and returns it.
+     *
+     * The archive always carries `summary.md`, `system.json` and the `logs/`
+     * directory, even before the first log line exists.
      */
-    fun exportZip(ctx: Context): File {
+    fun exportZip(ctx: Context, opId: String? = null): File {
         val app = ctx.applicationContext
-        AppLog.flushSync(1500L)
-        val dir = exportDir(app)
-        if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
-            throw IOException("cannot create " + dir)
-        }
-        dir.listFiles()?.forEach { old ->
-            if (old.isFile && old.name.endsWith(ZIP_SUFFIX, ignoreCase = true)) old.delete()
-        }
-        val file = File(dir, archiveName())
+        val op = AppLog.startOp(
+            component = LogComponent.DIAG,
+            eventBase = EXPORT_EVENT,
+            msg = "export diagnostic zip",
+            opId = opId,
+        )
+        var file: File? = null
         try {
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(file))).use { zip ->
-                zip.putNextEntry(ZipEntry(HEADER_ENTRY))
-                zip.write(buildHeaderJson(app).toByteArray(Charsets.UTF_8))
+            // Make `diag.export.start` visible in the files this export reads.
+            AppLog.flushSync(1500L)
+            val dir = exportDir(app)
+            if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
+                throw IOException("cannot create " + dir)
+            }
+            dir.listFiles()?.forEach { old ->
+                if (old.isFile && old.name.endsWith(ZIP_SUFFIX, ignoreCase = true)) old.delete()
+            }
+            val meta = buildMeta(app)
+            val logs = AppLog.store()?.listFilesOldestFirst() ?: emptyList()
+            val summary = LogSummary.generate(logs, meta)
+
+            val target = File(dir, archiveName())
+            file = target
+            var copied = 0
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
+                zip.putNextEntry(ZipEntry(SUMMARY_ENTRY))
+                zip.write(summary.markdown.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
-                val logs = AppLog.store()?.listFilesOldestFirst() ?: emptyList()
+
+                zip.putNextEntry(ZipEntry(SYSTEM_ENTRY))
+                zip.write(buildSystemJson(meta).toByteArray(Charsets.UTF_8))
+                zip.closeEntry()
+
                 for (log in logs) {
                     if (!log.isFile || log.length() == 0L) continue
                     try {
-                        zip.putNextEntry(ZipEntry(safeName(log.name)))
+                        zip.putNextEntry(ZipEntry(LOGS_PREFIX + safeName(log.name)))
                         log.inputStream().use { input -> input.copyTo(zip) }
                         zip.closeEntry()
+                        copied++
                     } catch (_: IOException) {
-                        // The store may rotate or delete a file while it is being copied.
+                        // The store may rotate or delete a file while it is copied.
+                        try {
+                            zip.closeEntry()
+                        } catch (_: IOException) {
+                            // The entry was never opened or is already closed.
+                        }
                     }
                 }
             }
+            op.end(
+                fields = mapOf(
+                    "out" to target.name,
+                    "files" to copied,
+                    "size_bytes" to target.length(),
+                ),
+            )
+            return target
         } catch (t: Throwable) {
-            file.delete()
+            file?.delete()
+            op.end(throwable = t)
             throw t
         }
-        return file
     }
 
     /** `content://<applicationId>.logexport/<file name>`; the provider checks the name again. */
@@ -114,10 +173,10 @@ object LogExporter {
         .appendPath(file.name)
         .build()
 
-    /** `ashgate-logs-<sessionId>-<yyyyMMdd-HHmmss>.zip`, only safe ASCII characters. */
+    /** `ashgate-logs-<runId>-<yyyyMMdd-HHmmss>.zip`, only safe ASCII characters. */
     private fun archiveName(): String {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        return safeName("ashgate-logs-" + AppLog.sessionId + "-" + stamp) + ZIP_SUFFIX
+        return safeName("ashgate-logs-" + AppLog.runId + "-" + stamp) + ZIP_SUFFIX
     }
 
     private fun safeName(raw: String): String {

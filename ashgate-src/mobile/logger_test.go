@@ -1,19 +1,24 @@
 package mobile
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 
+	"ashgate/internal/logging"
 	"ashgate/internal/mobilecfg"
 )
 
 type capturedLog struct {
-	level    string
-	category string
-	message  string
-	ctx      string
+	level     string
+	component string
+	event     string
+	message   string
+	ctx       string
 }
 
 type captureSink struct {
@@ -22,10 +27,10 @@ type captureSink struct {
 	boom bool
 }
 
-func (c *captureSink) OnLog(level string, category string, message string, ctxJSON string) {
+func (c *captureSink) OnLog(level string, component string, event string, message string, ctxJSON string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.got = append(c.got, capturedLog{level: level, category: category, message: message, ctx: ctxJSON})
+	c.got = append(c.got, capturedLog{level: level, component: component, event: event, message: message, ctx: ctxJSON})
 	if c.boom {
 		panic("sink panics")
 	}
@@ -56,18 +61,27 @@ func resetLogger(t *testing.T) {
 	})
 }
 
-func TestLoggerMaskHost(t *testing.T) {
+func decodeCtx(t *testing.T, ctx string) map[string]any {
+	t.Helper()
+	var m map[string]any
+	if err := json.Unmarshal([]byte(ctx), &m); err != nil {
+		t.Fatalf("ctx %q is not JSON: %v", ctx, err)
+	}
+	return m
+}
+
+func TestMaskHostDelegatesToMaskServerAddr(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"", ""},
-		{"1.2.3.4", "1.2.***.4"},
-		{"1.2.3.4:443", "1.2.***.4:443"},
-		{"2001:db8::1", "2001:***"},
-		{"[2001:db8::1]:443", "[2001:***]:443"},
-		{"example.com", "ex***.com"},
-		{"example.com:8443", "ex***.com:8443"},
-		{"api.example.com", "ap***.com"},
-		{"localhost", "lo***"},
-		{"1.2.***.4", "1.2.***.4"}, // already masked
+		{"203.0.113.10", "203.0.*.*"},
+		{"203.0.113.10:443", "203.0.*.*:443"},
+		{"2001:db8::1", "2001:db8:*:*"},
+		{"[2001:db8::1]:443", "[2001:db8:*:*]:443"},
+		{"vpn-node1.example.com", "v***.example.com"},
+		{"vpn-node1.example.com:443", "v***.example.com:443"},
+		{"myhost", "m***"},
+		{"127.0.0.1:8080", "127.0.0.1:8080"}, // loopback stays readable
+		{"192.168.1.5", "192.168.1.5"},       // private stays readable
 	}
 	for _, c := range cases {
 		if got := maskHost(c.in); got != c.want {
@@ -76,39 +90,51 @@ func TestLoggerMaskHost(t *testing.T) {
 	}
 }
 
-func TestLoggerLevelFilter(t *testing.T) {
+func TestLoggerLevelFilteringAndSchema(t *testing.T) {
 	resetLogger(t)
 	sink := &captureSink{}
 	SetLogger(sink)
 
 	SetLogLevel("warn")
-	emitLog("DEBUG", "NET", "hidden", nil)
-	emitLog("INFO", "NET", "hidden", nil)
+	emitLog("DEBUG", "net", "net.lost", "hidden", nil)
+	emitLog("INFO", "net", "net.lost", "hidden", nil)
 	if got := sink.events(); len(got) != 0 {
 		t.Fatalf("INFO/DEBUG passed at WARN: %+v", got)
 	}
-	emitLog("WARN", "NET", "shown", map[string]any{"n": 1})
-	emitLog("ERROR", "NET", "shown", nil)
+	emitLog("WARN", "net", logging.EventNetLost, "shown", map[string]any{"n": 1})
+	emitLog("ERROR", "net", logging.EventNetLost, "shown", nil)
 	got := sink.events()
 	if len(got) != 2 || got[0].level != "WARN" || got[1].level != "ERROR" {
 		t.Fatalf("levels = %+v, want WARN and ERROR", got)
 	}
-	if got[0].ctx != `{"n":"1"}` {
-		t.Errorf("ctx = %q, want %q", got[0].ctx, `{"n":"1"}`)
+	if got[0].component != "net" || got[0].event != logging.EventNetLost {
+		t.Fatalf("schema fields = %+v", got[0])
+	}
+	if got[0].ctx != `{"n":1}` {
+		t.Errorf("ctx = %q, want %q (number must stay a number)", got[0].ctx, `{"n":1}`)
 	}
 
+	// VERBOSE is an alias of DEBUG, both on the filter and on the wire.
 	sink.reset()
-	SetLogLevel("DEBUG")
-	emitLog("DEBUG", "ROUTING", "route decision", nil)
-	if got := sink.events(); len(got) != 1 || got[0].category != "ROUTING" || got[0].ctx != "{}" {
-		t.Fatalf("DEBUG event = %+v", got)
+	SetLogLevel("VERBOSE")
+	emitLog("VERBOSE", "app", logging.EventAppForeground, "verbose", nil)
+	if got := sink.events(); len(got) != 1 || got[0].level != "DEBUG" {
+		t.Fatalf("VERBOSE event = %+v, want level DEBUG", got)
+	}
+
+	// WARNING is an alias of WARN.
+	SetLogLevel("WARNING")
+	sink.reset()
+	emitLog("WARNING", "app", logging.EventAppForeground, "warned", nil)
+	if got := sink.events(); len(got) != 1 || got[0].level != "WARN" {
+		t.Fatalf("WARNING event = %+v, want level WARN", got)
 	}
 
 	// Unknown names fall back to INFO.
 	SetLogLevel("nonsense")
 	sink.reset()
-	emitLog("DEBUG", "NET", "hidden", nil)
-	emitLog("INFO", "NET", "shown", nil)
+	emitLog("DEBUG", "net", "net.lost", "hidden", nil)
+	emitLog("INFO", "net", "net.lost", "shown", nil)
 	if got := sink.events(); len(got) != 1 || got[0].message != "shown" {
 		t.Fatalf("after unknown level = %+v", got)
 	}
@@ -131,9 +157,10 @@ func TestLoggerMasksSecrets(t *testing.T) {
 	SetLogger(sink)
 	SetLogLevel("DEBUG")
 
-	emitLog("ERROR", "VPN", "tunnel failed for "+uuid+" via "+link, map[string]any{
-		"error": "reality key " + pbk + " from server.example",
-		"dest":  "server.example:8443",
+	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "tunnel failed for "+uuid+" via "+link, map[string]any{
+		"err":         "reality key " + pbk + " from server.example",
+		"dst":         "server.example:8443",
+		"duration_ms": int64(12),
 	})
 
 	got := sink.events()
@@ -150,8 +177,14 @@ func TestLoggerMasksSecrets(t *testing.T) {
 				t.Fatalf("secret %q leaked in %q", secret, blob)
 			}
 		}
+		if ev.component != "tunnel" || ev.event != logging.EventTunnelConnectFailed {
+			t.Fatalf("schema fields = %+v", ev)
+		}
 		if !json.Valid([]byte(ev.ctx)) {
 			t.Fatalf("ctx is not JSON: %q", ev.ctx)
+		}
+		if got := decodeCtx(t, ev.ctx)["duration_ms"]; got != float64(12) {
+			t.Fatalf("duration_ms = %v, want 12", got)
 		}
 	}
 
@@ -160,7 +193,7 @@ func TestLoggerMasksSecrets(t *testing.T) {
 	activeProfile = secretProxy
 	mu.Unlock()
 	sink.reset()
-	emitLog("WARN", "NET", "proxy login1 secretpass at 192.0.2.10:1080", nil)
+	emitLog("WARN", "network", logging.EventNetLost, "proxy login1 secretpass at 192.0.2.10:1080", nil)
 	got = sink.events()
 	if len(got) != 1 {
 		t.Fatalf("got %d events, want 1", len(got))
@@ -178,7 +211,7 @@ func TestLoggerMasksBareUUID(t *testing.T) {
 	SetLogger(sink)
 	SetLogLevel("DEBUG")
 	const uuid = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"
-	emitLog("ERROR", "NET", "worker "+uuid+" stopped", nil)
+	emitLog("ERROR", "network", logging.EventNetLost, "worker "+uuid+" stopped", nil)
 	got := sink.events()
 	if len(got) != 1 {
 		t.Fatalf("got %d events, want 1", len(got))
@@ -188,20 +221,128 @@ func TestLoggerMasksBareUUID(t *testing.T) {
 	}
 }
 
+func TestLoggerFieldTypesPreserved(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+
+	err := fmt.Errorf("dial: %w", context.DeadlineExceeded)
+	fields := addErrorFields(map[string]any{
+		"duration_ms": int64(42),
+		"port":        443,
+		"ok":          true,
+		"tags":        []string{"a", "b"},
+	}, err)
+	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "boom", fields)
+
+	got := sink.events()
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	m := decodeCtx(t, got[0].ctx)
+	if m["duration_ms"] != float64(42) {
+		t.Fatalf("duration_ms = %v (%T), want 42", m["duration_ms"], m["duration_ms"])
+	}
+	if m["port"] != float64(443) {
+		t.Fatalf("port = %v, want 443", m["port"])
+	}
+	if m["ok"] != true {
+		t.Fatalf("ok = %v, want true", m["ok"])
+	}
+	tags, ok := m["tags"].([]any)
+	if !ok || len(tags) != 2 || tags[0] != "a" || tags[1] != "b" {
+		t.Fatalf("tags = %#v, want [a b]", m["tags"])
+	}
+	if m["err_code"] != "ctx:deadline" {
+		t.Fatalf("err_code = %v, want ctx:deadline", m["err_code"])
+	}
+	if s, _ := m["err_type"].(string); s == "" {
+		t.Fatalf("err_type missing: %v", m)
+	}
+	chain, ok := m["err_chain"].([]any)
+	if !ok || len(chain) < 2 {
+		t.Fatalf("err_chain = %#v, want at least 2 entries", m["err_chain"])
+	}
+	if !strings.Contains(fmt.Sprint(chain[0]), "dial:") {
+		t.Fatalf("err_chain[0] = %v", chain[0])
+	}
+}
+
+func TestErrorFieldsCodes(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"cancel", fmt.Errorf("x: %w", context.Canceled), "ctx:canceled"},
+		{"deadline", fmt.Errorf("x: %w", context.DeadlineExceeded), "ctx:deadline"},
+		{"errno", fmt.Errorf("open: %w", syscall.Errno(2)), "errno:2"},
+		{"timeout", fmt.Errorf("dial: %w", timeoutError{}), "net:timeout"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fields := errorFields(c.err)
+			if got := fields["err_code"]; got != c.want {
+				t.Fatalf("err_code = %v, want %q", got, c.want)
+			}
+			if s, _ := fields["err"].(string); s == "" {
+				t.Fatal("err missing")
+			}
+		})
+	}
+	if got := errorFields(nil); got != nil {
+		t.Fatalf("errorFields(nil) = %v", got)
+	}
+}
+
+type timeoutError struct{}
+
+func (timeoutError) Error() string   { return "i/o timeout" }
+func (timeoutError) Timeout() bool   { return true }
+func (timeoutError) Temporary() bool { return true }
+
 func TestLoggerWithoutSink(t *testing.T) {
 	resetLogger(t)
 	SetLogger(nil)
 	// Ни один из путей не должен паниковать без sink.
-	emitLog("ERROR", "VPN", "x", nil)
-	emitLog("DEBUG", "ROUTING", "y", map[string]any{"a": "b"})
+	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "x", nil)
+	emitLog("DEBUG", "routing", logging.EventRoutingDecision, "y", map[string]any{"a": "b"})
 	SetLogLevel("VERBOSE")
-	emitLog("VERBOSE", "NET", "z", nil)
+	emitLog("VERBOSE", "network", logging.EventNetLost, "z", nil)
 	SetLogger(nil)
 }
 
 func TestLoggerSinkPanicIsContained(t *testing.T) {
 	resetLogger(t)
 	SetLogger(&captureSink{boom: true})
-	emitLog("ERROR", "VPN", "boom", nil)
+	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "boom", nil)
 	// Дошли сюда — паника колбэка не вышла наружу.
+}
+
+func TestSanitizeFieldsDoesNotDoubleMask(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+
+	emitLog("DEBUG", "dns", logging.EventDNSQueryProxy, "query", map[string]any{
+		"server": "8.8.*.*", // already masked by the Xray observer
+		"name":   "e***.com",
+		"dst":    "203.0.*.*:443",
+	})
+	got := sink.events()
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	m := decodeCtx(t, got[0].ctx)
+	for key, want := range map[string]string{
+		"server": "8.8.*.*",
+		"name":   "e***.com",
+		"dst":    "203.0.*.*:443",
+	} {
+		if m[key] != want {
+			t.Fatalf("%s = %v, want %q", key, m[key], want)
+		}
+	}
 }

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"ashgate/internal/bootstrap"
+	"ashgate/internal/logging"
 	"ashgate/internal/mobilecfg"
 	"ashgate/internal/vless"
 )
@@ -83,7 +84,9 @@ func resolveServerIP(ctx context.Context, host, assetDir string) (string, error)
 		bootstrap.Default.SetFile(filepath.Join(filepath.Dir(assetDir), "dnscache.json"))
 	}
 	started := time.Now()
-	emitLog("DEBUG", "NET", "doh resolve", map[string]any{"host": maskHost(host)})
+	emitLog("DEBUG", "dns", logging.EventDNSBootstrapStart, "dns bootstrap start", map[string]any{
+		"server": host,
+	})
 	rctx, cancel := context.WithTimeout(ctx, 12*time.Second)
 	defer cancel()
 	ips, err := bootstrap.Default.LookupIP(rctx, host)
@@ -95,11 +98,17 @@ func resolveServerIP(ctx context.Context, host, assetDir string) (string, error)
 		if err != nil {
 			why = err.Error()
 		}
-		emitLog("WARN", "NET", "doh resolve failed", map[string]any{
-			"host":       maskHost(host),
-			"error":      why,
-			"durationMs": time.Since(started).Milliseconds(),
-		})
+		fields := map[string]any{
+			"server":      host,
+			"duration_ms": time.Since(started).Milliseconds(),
+			"result":      "error",
+		}
+		if err != nil {
+			addErrorFields(fields, err)
+		} else {
+			fields["err"] = sanitizeWithActiveProfile(why)
+		}
+		emitLog("WARN", "dns", logging.EventDNSBootstrapEnd, "dns bootstrap failed", fields)
 		return "", fmt.Errorf("VLESS: не удалось узнать адрес сервера %s без DNS провайдера (%s). Укажите в ссылке IP-адрес сервера", host, why)
 	}
 	resolved := ips[0].String()
@@ -109,10 +118,11 @@ func resolveServerIP(ctx context.Context, host, assetDir string) (string, error)
 			break
 		}
 	}
-	emitLog("INFO", "NET", "doh resolved", map[string]any{
-		"host":       maskHost(host),
-		"resolvedIp": maskHost(resolved),
-		"durationMs": time.Since(started).Milliseconds(),
+	emitLog("INFO", "dns", logging.EventDNSBootstrapEnd, "dns bootstrap end", map[string]any{
+		"server":      host,
+		"resolved_ip": logging.MaskServerAddr(resolved),
+		"duration_ms": time.Since(started).Milliseconds(),
+		"result":      "ok",
 	})
 	return resolved, nil
 }
@@ -141,10 +151,10 @@ func Start(profileJSON string, fd int, assetDir string) error {
 		return err
 	}
 	started := time.Now()
-	emitLog("INFO", "VPN", "start xray", map[string]any{
-		"kind": p.Kind,
-		"host": maskHost(host),
-		"port": p.Port,
+	emitLog("INFO", "tunnel", logging.EventTunnelConnectStart, "tunnel connect start", map[string]any{
+		"kind":   p.Kind,
+		"server": host,
+		"port":   p.Port,
 	})
 
 	startMu.Lock()
@@ -180,7 +190,7 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	mu.Lock()
 	if gen != myGen {
 		mu.Unlock()
-		emitLog("INFO", "VPN", "start cancelled", nil)
+		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
 	mu.Unlock()
@@ -191,17 +201,17 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	}
 	raw, err := mobilecfg.XrayJSONWithAddress(p, resolvedIP)
 	if err != nil {
-		emitLog("WARN", "VPN", "config build failed", map[string]any{
-			"error":      p.Mask(err.Error()),
-			"durationMs": time.Since(started).Milliseconds(),
-		})
+		emitLog("ERROR", "vless", logging.EventVLESSBridgeFailed, "config build failed", addErrorFields(map[string]any{
+			"duration_ms": time.Since(started).Milliseconds(),
+			"result":      "error",
+		}, err))
 		return err
 	}
 
 	mu.Lock()
 	if gen != myGen {
 		mu.Unlock()
-		emitLog("INFO", "VPN", "start cancelled", nil)
+		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
 	mu.Unlock()
@@ -210,10 +220,10 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	os.Setenv("xray.tun.fd", strconv.Itoa(fd))
 	inst, err := vless.Run(raw)
 	if err != nil {
-		emitLog("ERROR", "VPN", "xray failed to start", map[string]any{
-			"error":      p.Mask(err.Error()),
-			"durationMs": time.Since(started).Milliseconds(),
-		})
+		emitLog("ERROR", "vless", logging.EventVLESSBridgeFailed, "xray failed to start", addErrorFields(map[string]any{
+			"duration_ms": time.Since(started).Milliseconds(),
+			"result":      "error",
+		}, err))
 		return errors.New("Не удалось запустить Xray: " + p.Mask(err.Error()))
 	}
 
@@ -221,7 +231,7 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	if gen != myGen {
 		mu.Unlock()
 		_ = inst.Close()
-		emitLog("INFO", "VPN", "start cancelled", nil)
+		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
 	running = inst
@@ -240,28 +250,38 @@ func Start(profileJSON string, fd int, assetDir string) error {
 		mu.Unlock()
 		_ = inst.Close()
 		if cancelled || errors.Is(err, context.Canceled) {
-			emitLog("INFO", "VPN", "start cancelled", nil)
+			logTunnelCancelled(started)
 			return errors.New("Подключение отменено")
 		}
 		ferr := formatError(p, err)
-		emitLog("WARN", "VPN", "verify failed", map[string]any{
-			"error":      ferr.Error(),
-			"durationMs": time.Since(started).Milliseconds(),
-		})
+		emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "tunnel connect failed", addErrorFields(map[string]any{
+			"duration_ms": time.Since(started).Milliseconds(),
+			"result":      logging.ClassifyResult(err),
+		}, err))
 		return ferr
 	}
 	mu.Lock()
 	if gen != myGen || running != inst {
 		mu.Unlock()
 		_ = inst.Close()
-		emitLog("INFO", "VPN", "start cancelled", nil)
+		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
 	mu.Unlock()
-	emitLog("INFO", "VPN", "connected", map[string]any{
-		"durationMs": time.Since(started).Milliseconds(),
+	emitLog("INFO", "tunnel", logging.EventTunnelConnectEnd, "tunnel connect end", map[string]any{
+		"duration_ms": time.Since(started).Milliseconds(),
+		"result":      "ok",
 	})
 	return nil
+}
+
+// logTunnelCancelled reports a Start that lost the race to a newer Start or to
+// Stop before it finished.
+func logTunnelCancelled(started time.Time) {
+	emitLog("WARN", "tunnel", logging.EventTunnelConnectEnd, "tunnel connect end", map[string]any{
+		"duration_ms": time.Since(started).Milliseconds(),
+		"result":      "cancelled",
+	})
 }
 
 // Check проверяет, что запущенный туннель продолжает пропускать трафик через
@@ -284,14 +304,15 @@ func Check() error {
 			return errors.New("Подключение отменено")
 		}
 		ferr := formatError(p, err)
-		emitLog("WARN", "VPN", "check failed", map[string]any{
-			"error":      ferr.Error(),
-			"durationMs": time.Since(started).Milliseconds(),
-		})
+		emitLog("WARN", "failover", logging.EventFailoverCheckEnd, "failover check end", addErrorFields(map[string]any{
+			"duration_ms": time.Since(started).Milliseconds(),
+			"result":      logging.ClassifyResult(err),
+		}, err))
 		return ferr
 	}
-	emitLog("DEBUG", "VPN", "check ok", map[string]any{
-		"durationMs": time.Since(started).Milliseconds(),
+	emitLog("DEBUG", "failover", logging.EventFailoverCheckEnd, "failover check end", map[string]any{
+		"duration_ms": time.Since(started).Milliseconds(),
+		"result":      "ok",
 	})
 	return nil
 }
@@ -307,7 +328,7 @@ func Stop() {
 	boot := cancelBoot
 	cancelBoot = nil
 	mu.Unlock()
-	emitLog("INFO", "VPN", "stop core", map[string]any{"wasRunning": r != nil})
+	emitLog("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", map[string]any{"was_running": r != nil})
 	if boot != nil {
 		boot()
 	}

@@ -124,15 +124,15 @@ class QrScanActivity : Activity() {
         Fonts.set(Fonts.bold(this), grant)
         hint.setText(R.string.qr_scan_hint)
         findViewById<View>(R.id.back).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "qr_scan"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "back"))
             finish()
         }
         findViewById<View>(R.id.pick_gallery).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "pick_gallery", "screen" to "qr_scan"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "pick_gallery"))
             pickImage()
         }
         grant.onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "grant_camera", "screen" to "qr_scan"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "grant_camera"))
             grantCamera()
         }
         torch.visibility = View.GONE
@@ -171,7 +171,12 @@ class QrScanActivity : Activity() {
                 if (preview.isAvailable) startCamera()
             } else if (!asked) {
                 asked = true
-                AppLog.i(LogCategory.SYSTEM, "camera permission requested")
+                AppLog.i(
+                    LogComponent.DIAG,
+                    LogEvents.SYS_PERMISSION_REQUEST,
+                    "camera permission requested",
+                    mapOf("permission" to "CAMERA"),
+                )
                 requestPermissions(arrayOf(Manifest.permission.CAMERA), REQ_CAMERA)
             } else {
                 showStatus(R.string.qr_camera_denied, true)
@@ -207,7 +212,12 @@ class QrScanActivity : Activity() {
         super.onRequestPermissionsResult(code, permissions, results)
         if (code != REQ_CAMERA || isFinishing || isDestroyed) return
         val granted = results.isNotEmpty() && results[0] == PackageManager.PERMISSION_GRANTED
-        AppLog.i(LogCategory.SYSTEM, "camera permission result", mapOf("granted" to granted))
+        AppLog.i(
+            LogComponent.DIAG,
+            LogEvents.SYS_PERMISSION_RESULT,
+            "camera permission result",
+            mapOf("permission" to "CAMERA", "granted" to granted),
+        )
         if (granted) {
             status.visibility = View.GONE
             if (resumed && preview.isAvailable) startCamera()
@@ -313,12 +323,12 @@ class QrScanActivity : Activity() {
                                 try { threadToQuit?.quitSafely() } catch (_: Throwable) {}
                                 return
                             }
-                            AppLog.i(LogCategory.SYSTEM, "camera opened")
+                            AppLog.d(LogComponent.DIAG, LogEvents.LOG_MESSAGE, "camera opened")
                             createSession(camera, continuousAf, flash)
                         }
 
                         override fun onDisconnected(camera: CameraDevice) {
-                            AppLog.w(LogCategory.ERROR, "camera disconnected")
+                            AppLog.w(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera disconnected")
                             var threadToQuit: HandlerThread? = null
                             synchronized(cameraLock) {
                                 opening = false
@@ -335,7 +345,12 @@ class QrScanActivity : Activity() {
                         }
 
                         override fun onError(camera: CameraDevice, error: Int) {
-                            AppLog.e(LogCategory.ERROR, "camera error", mapOf("errorCode" to error))
+                            AppLog.e(
+                                LogComponent.DIAG,
+                                LogEvents.SYS_CAMERA_ERROR,
+                                "camera error",
+                                mapOf("error_code" to error),
+                            )
                             var threadToQuit: HandlerThread? = null
                             synchronized(cameraLock) {
                                 opening = false
@@ -362,7 +377,7 @@ class QrScanActivity : Activity() {
                 )
             } catch (e: Throwable) {
                 // CameraAccessException, SecurityException, IllegalArgumentException, anything the HAL throws.
-                AppLog.e(LogCategory.ERROR, "camera start failed", throwable = e)
+                AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera start failed", throwable = e)
                 opening = false
                 teardown()
                 showStatus(R.string.qr_camera_unavailable, false)
@@ -409,7 +424,7 @@ class QrScanActivity : Activity() {
                         }
 
                         override fun onConfigureFailed(s: CameraCaptureSession) {
-                            AppLog.e(LogCategory.ERROR, "camera configure failed")
+                            AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera configure failed")
                             s.close()
                             runOnUiThread {
                                 stopCamera()
@@ -421,7 +436,7 @@ class QrScanActivity : Activity() {
                 )
             }
         } catch (e: Throwable) {
-            AppLog.e(LogCategory.ERROR, "camera session failed", throwable = e)
+            AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera session failed", throwable = e)
             runOnUiThread {
                 stopCamera()
                 if (!isFinishing && !isDestroyed) showStatus(R.string.qr_camera_unavailable, false)
@@ -486,7 +501,12 @@ class QrScanActivity : Activity() {
             }
         }
         if (old != torchOn) {
-            AppLog.i(LogCategory.UI, "torch toggled", mapOf("old" to old, "new" to torchOn))
+            AppLog.i(
+                LogComponent.UI,
+                LogEvents.UI_TOGGLE_CHANGE,
+                "torch toggled",
+                mapOf("setting" to "torch", "value" to torchOn, "old" to old),
+            )
         }
         updateTorchIcon()
     }
@@ -571,6 +591,14 @@ class QrScanActivity : Activity() {
 
     private fun handleScannedText(raw: String, alreadyLocked: Boolean = false) {
         if (!alreadyLocked && !importing.compareAndSet(false, true)) return
+        // The scanned text itself is a secret: only its source and the result counts are logged.
+        val source = if (alreadyLocked) "gallery" else "camera"
+        val op = AppLog.startOp(
+            LogComponent.UI,
+            "ui.qr.scan",
+            "qr scan import",
+            fields = mapOf("origin" to source),
+        )
         runOnUiThread {
             if (isFinishing || isDestroyed) return@runOnUiThread
             errorView.visibility = View.GONE
@@ -578,10 +606,8 @@ class QrScanActivity : Activity() {
         }
         thread {
             try {
-                val res = ProfileImporter.importQr(this, raw)
-                // The scanned text itself is a secret: only the count is logged.
-                val source = if (alreadyLocked) "gallery" else "camera"
-                AppLog.i(LogCategory.UI, "qr imported", mapOf("count" to res.count, "source" to source))
+                val res = ProfileImporter.importQr(this, raw, parentOp = op)
+                op.end(fields = mapOf("count" to res.count))
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     val msg = try {
@@ -598,12 +624,7 @@ class QrScanActivity : Activity() {
                     finish()
                 }
             } catch (e: Throwable) {
-                AppLog.w(
-                    LogCategory.ERROR,
-                    "qr import failed",
-                    mapOf("isOom" to (e is OutOfMemoryError)),
-                    throwable = e,
-                )
+                op.end(throwable = e, fields = mapOf("is_oom" to (e is OutOfMemoryError)))
                 lastBad = raw
                 lastBadAt = SystemClock.elapsedRealtime()
                 runOnUiThread {
@@ -660,15 +681,17 @@ class QrScanActivity : Activity() {
                 failed = true
                 // Only the failure, never the picture's contents.
                 AppLog.e(
-                    LogCategory.ERROR,
+                    LogComponent.UI,
+                    LogEvents.UI_QR_SCAN_END,
                     "gallery image decode failed",
-                    mapOf("isOom" to (e is OutOfMemoryError)),
+                    mapOf("origin" to "gallery", "is_oom" to (e is OutOfMemoryError)),
                     throwable = e,
+                    result = "error",
                 )
                 null
             }
             if (raw != null) {
-                AppLog.i(LogCategory.UI, "gallery image decoded")
+                AppLog.d(LogComponent.UI, LogEvents.LOG_MESSAGE, "gallery image decoded")
                 handleScannedText(raw, alreadyLocked = true)
             } else {
                 runOnUiThread {

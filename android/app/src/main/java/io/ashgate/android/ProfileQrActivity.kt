@@ -30,7 +30,7 @@ class ProfileQrActivity : Activity() {
         val image = findViewById<ImageView>(R.id.qr_image)
         Fonts.set(Fonts.medium(this), hint, error)
         findViewById<View>(R.id.back).onClick {
-            AppLog.i(LogCategory.UI, "button clicked", mapOf("control" to "back", "screen" to "profile_qr"))
+            AppLog.d(LogComponent.UI, LogEvents.UI_BUTTON_CLICK, "button clicked", mapOf("button" to "back"))
             finish()
         }
 
@@ -47,25 +47,22 @@ class ProfileQrActivity : Activity() {
                 runOnUiThread { if (!isFinishing && !isDestroyed) finish() }
                 return@thread
             }
+            val op = AppLog.startOp(
+                LogComponent.UI,
+                "ui.qr.generate",
+                "generate profile qr",
+                level = LogLevel.DEBUG,
+                fields = mapOf("kind" to profile.optString("kind"), "width_px" to size),
+            )
+            var failure: Throwable? = null
             val bmp = try {
                 QrBitmap.encodePayload(profile)?.let { QrBitmap.generate(it, size) }
             } catch (e: Throwable) {
                 // Neither the encoded payload nor any of its secrets may reach the log.
-                AppLog.e(
-                    LogCategory.ERROR,
-                    "qr generation failed",
-                    mapOf("kind" to profile.optString("kind")),
-                    throwable = e,
-                )
+                failure = e
                 null
             }
-            if (bmp != null) {
-                AppLog.i(
-                    LogCategory.UI,
-                    "qr generated",
-                    mapOf("kind" to profile.optString("kind"), "widthPx" to size),
-                )
-            }
+            op.end(throwable = failure, result = if (bmp != null) "ok" else "error")
             runOnUiThread {
                 if (isFinishing || isDestroyed) {
                     bmp?.recycle()
