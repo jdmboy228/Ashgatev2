@@ -177,12 +177,12 @@ class RotatingLogStore(
     }
 
     private fun isLogFileName(name: String): Boolean {
+        if (name == "$baseName.$extension") return true
         val prefix = "$baseName."
         val suffix = ".$extension"
-        if (name.length < prefix.length + suffix.length) return false
+        if (name.length <= prefix.length + suffix.length) return false
         if (!name.startsWith(prefix) || !name.endsWith(suffix)) return false
         val middle = name.substring(prefix.length, name.length - suffix.length)
-        if (middle.isEmpty()) return true
         for (c in middle) {
             if (!c.isDigit()) return false
         }
