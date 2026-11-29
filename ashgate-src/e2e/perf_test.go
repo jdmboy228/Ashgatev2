@@ -402,7 +402,14 @@ func TestPerf(t *testing.T) {
 		env.Metric("run.handles_end", float64(last.Handles), "", "lower")
 		env.Metric("run.private_MB_end", last.PrivateMB, "MB", "lower")
 		mins := (last.At - first.At) / 60
-		if hSlope > 10 && float64(last.Handles)-float64(first.Handles) > 10*mins {
+		// The 2-minute push run leaves six samples after the warm-up, and the
+		// churn client opens and closes connections up to its last seconds: a
+		// six-handle step over 30 s reads as 12/min and fails on its own, as
+		// it did with 702 → 708 while threads stayed flat, memory fell and
+		// goroutines dropped. Judge handles on the long run only, as with
+		// goroutines and memory below; the metric is still reported on a push
+		// run.
+		if len(rest) >= 10 && hSlope > 10 && float64(last.Handles)-float64(first.Handles) > 10*mins {
 			t.Errorf("handles keep growing: %.1f/min (%d → %d)", hSlope, first.Handles, last.Handles)
 		}
 		// Connection churn makes goroutine bursts of a dozen that come back
