@@ -50,10 +50,17 @@ func init() { logLevel.Store(levelInfo) }
 // assembled. Safe to call at any time.
 func SetLogger(sink LogSink) {
 	if sink == nil {
+		// Shutdown: stop accepting new aggregated events, flush buffered
+		// summaries while the sink is still installed, then stop the noise
+		// ticker and the performance sampler.
+		noise.uninstall()
+		noise.stopAndFlush()
+		perf.stopSampler()
 		logSink.Store(nil)
 		vless.SetLogObserver(nil)
 		return
 	}
+	noise.install()
 	logSink.Store(&sink)
 	vless.SetLogObserver(func(level, component, event, message string, fields map[string]any) {
 		emitLog(level, component, event, message, fields)
@@ -148,6 +155,10 @@ func emitLog(level, component, event, message string, fields map[string]any) {
 // the active (or starting) profile's secrets, and fields are sanitized with
 // logging.SanitizeValue; a panic in the app's callback never reaches the core.
 //
+// DEBUG vless.xray.log and routing.decision are folded into per-window
+// summaries by the aggregator; everything else (including every WARN and ERROR)
+// passes through immediately and unchanged.
+//
 // conn_id is always emitted, even when empty: the Kotlin side must be able to
 // tell "this event belongs to no session" from "an old core sent no id".
 func emitLogWithConn(level, component, event, message string, fields map[string]any, connID string) {
@@ -157,6 +168,15 @@ func emitLogWithConn(level, component, event, message string, fields map[string]
 	}
 	lvl := normalizeLevel(level)
 	message = sanitizeWithActiveProfile(message)
+	if lvl == "DEBUG" && noise.record(lvl, component, event, message, fields) {
+		return
+	}
+	deliver(sink, lvl, component, event, message, fields, connID)
+}
+
+// deliver masks the fields, adds conn_id and crosses into the app. It is the
+// single emission path for both immediate records and aggregated summaries.
+func deliver(sink LogSink, lvl, component, event, message string, fields map[string]any, connID string) {
 	all := make(map[string]any, len(fields)+1)
 	for k, v := range fields {
 		all[k] = v

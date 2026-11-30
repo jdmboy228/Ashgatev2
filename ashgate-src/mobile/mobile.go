@@ -208,6 +208,10 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	if prev != nil {
 		_ = prev.Close()
 	}
+	// The previous session's sampler must not outlive this attempt: if the new
+	// Start fails, no sampler may be left behind. A successful Start starts a
+	// fresh one below.
+	perf.stopSampler()
 
 	mu.Lock()
 	if gen != myGen {
@@ -287,6 +291,13 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
+	// The session is active: start the resource sampler and resume noise
+	// aggregation (a previous Stop disabled it). Starting them under mu makes
+	// the handover with Stop atomic: Stop either invalidates this generation
+	// before the start (and nothing is created) or sees the session and stops
+	// them itself.
+	noise.resume()
+	perf.start()
 	mu.Unlock()
 	// Success is one record, tunnel.connect.end from Kotlin ("tunnel up").
 	return nil
@@ -411,7 +422,12 @@ func Stop() {
 		boot()
 	}
 	if r == nil {
-		// No running instance: a repeated or early Stop is a no-op and silent.
+		// No running instance: a repeated or early Stop is silent about the
+		// session, but it still flushes buffered summaries and stops the
+		// samplers so no goroutine survives a shutdown.
+		perf.stopSampler()
+		noise.pause()
+		noise.stopAndFlush()
 		return
 	}
 	// Emit before Close: a hanging or panicking close must not lose the fact
@@ -419,5 +435,11 @@ func Stop() {
 	// so a concurrent or repeated Stop stays silent. The record keeps the id
 	// of the session that just ended.
 	emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", nil, connID)
+	// Stop sampling while the session tears down, then close, then flush the
+	// noise buffers. Flushing after Close captures the records Xray emits
+	// while shutting down, and stopping the ticker last leaves no goroutine.
+	perf.stopSampler()
 	_ = r.Close()
+	noise.pause()
+	noise.stopAndFlush()
 }
