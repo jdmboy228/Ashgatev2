@@ -113,9 +113,64 @@ func MaskKnownSecrets(s string, extra []string) string {
 // host is empty but which carries a path, query or fragment, keeps only its
 // scheme and becomes "scheme://…" so no part of it is logged verbatim.
 // Masking is idempotent, so masking a masked value leaves it unchanged.
+//
+// A host is taken as already masked only when it has this function's mask
+// shape. A crafted host that merely contains "*" is masked afresh: otherwise
+// "203.0.113.5*:443" would be returned with a real address in it.
 func MaskServerAddr(addr string) string {
 	if addr == "" {
 		return ""
+	}
+	isHexGroup := func(s string) bool {
+		if len(s) < 1 || len(s) > 4 {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			c := s[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f' || c >= 'A' && c <= 'F') {
+				return false
+			}
+		}
+		return true
+	}
+	isDecimal := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		for i := 0; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	}
+	// isMaskedHost reports whether h (no port, brackets allowed) is one of
+	// the shapes maskHost and this function produce.
+	isMaskedHost := func(h string) bool {
+		h = strings.Trim(h, "[]")
+		if h == "*" || h == "…" {
+			return true
+		}
+		if strings.Contains(h, ":") {
+			parts := strings.Split(h, ":")
+			if len(parts) != 4 || parts[2] != "*" || parts[3] != "*" {
+				return false
+			}
+			return isHexGroup(parts[0]) && isHexGroup(parts[1])
+		}
+		parts := strings.Split(h, ".")
+		if len(parts) == 4 && parts[2] == "*" && parts[3] == "*" {
+			return isDecimal(parts[0]) && isDecimal(parts[1])
+		}
+		if parts[0] != "*" && !(len(parts[0]) >= 4 && strings.HasSuffix(parts[0], "***")) {
+			return false
+		}
+		for _, p := range parts[1:] {
+			if strings.Contains(p, "*") {
+				return false
+			}
+		}
+		return true
 	}
 	if i := strings.Index(addr, "://"); i > 0 {
 		scheme := addr[:i]
@@ -134,11 +189,14 @@ func MaskServerAddr(addr string) string {
 					break
 				}
 			}
-			if strings.Contains(authority, "*") && !strings.Contains(authority, "@") {
-				if len(authority) < len(rest) {
-					return scheme + "://" + authority + "/…"
+			if !strings.Contains(authority, "@") {
+				host, _ := splitHostPortLoose(authority)
+				if isMaskedHost(host) {
+					if len(authority) < len(rest) {
+						return scheme + "://" + authority + "/…"
+					}
+					return scheme + "://" + authority
 				}
-				return scheme + "://" + authority
 			}
 			return scheme + "://…"
 		}
@@ -174,8 +232,16 @@ func MaskServerAddr(addr string) string {
 		return addr
 	}
 	if strings.Contains(host, "*") {
-		// Already masked: masking again would eat the visible octets.
-		return addr
+		// Already masked: masking again would eat the visible octets. A
+		// crafted host that merely contains "*" is not a mask, though, and
+		// must not be returned with the address still in it.
+		if isMaskedHost(host) {
+			return addr
+		}
+		if port != "" {
+			return net.JoinHostPort("*", port)
+		}
+		return "*"
 	}
 	if readableHost(host) {
 		return addr

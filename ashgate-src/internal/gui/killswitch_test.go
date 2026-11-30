@@ -178,6 +178,73 @@ func TestSyncKillDoesNotUnblockOnGuardOrSaveFailure(t *testing.T) {
 	}
 }
 
+// A closing controller keeps the kill switch even while a session is still
+// Running: a start() that slipped past the closed check must not unblock.
+func TestSyncKillKeepsBlockWhenClosed(t *testing.T) {
+	dir := t.TempDir()
+	var unblockCalls int
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+		if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
+			unblockCalls++
+		}
+		return nil
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	sessDone := make(chan struct{})
+	t.Cleanup(func() { close(sessDone) })
+	sess := rt.NewFakeSession(func() {}, sessDone)
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		hooks: hooks{firewall: fw, guard: func(string) (func(), error) {
+			return nil, killswitch.ErrUnsupported
+		}},
+	}
+	c.sess = sess
+
+	// A running session normally lifts the block.
+	c.syncKill()
+	if got := fw.Blocked(); len(got) != 0 {
+		t.Fatalf("running session left %v blocked, want none", got)
+	}
+	if unblockCalls == 0 {
+		t.Fatal("running session did not unblock")
+	}
+
+	// Once closed, the same running session must block, not unblock.
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	unblockCalls = 0
+	c.syncKill()
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("closed controller blocked = %v, want [C:\\Apps\\app.exe]", got)
+	}
+	if unblockCalls != 0 {
+		t.Fatalf("closed controller called Unblock %d times, want 0", unblockCalls)
+	}
+
+	// An ordinary stop (stopping=true, not closed) still blocks too.
+	c.mu.Lock()
+	c.closed = false
+	c.stopping = true
+	c.mu.Unlock()
+	if err := fw.Unblock(); err != nil {
+		t.Fatal(err)
+	}
+	c.syncKill()
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("stopping controller blocked = %v, want [C:\\Apps\\app.exe]", got)
+	}
+}
+
 func TestBlockNowPreservesActiveRulesAndFallsBackWhenTargetsEmpty(t *testing.T) {
 	dir := t.TempDir()
 	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })

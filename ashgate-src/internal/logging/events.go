@@ -179,7 +179,7 @@ var Catalog = []EventDef{
 
 	// Routing and process discovery.
 	{EventProcessDiscover, "process", slog.LevelDebug, "process discovered"},
-	{EventProcessUnknownDrop, "process", slog.LevelWarn, "packet dropped for an unknown process"},
+	{EventProcessUnknownDrop, "process", slog.LevelInfo, "packet dropped for an unknown process (WARN for a burst)"},
 	{EventRoutingRuleMatch, "routing", slog.LevelDebug, "routing rule matched"},
 	{EventRoutingRuleAutoMatch, "routing", slog.LevelDebug, "automatic routing rule matched"},
 	{EventRoutingRuleChildInherit, "routing", slog.LevelDebug, "child process inherited a routing rule"},
@@ -202,8 +202,8 @@ var Catalog = []EventDef{
 	{EventVLESSBridgeStop, "vless", slog.LevelInfo, "VLESS bridge stopped"},
 	{EventVLESSBridgeFailed, "vless", slog.LevelError, "VLESS bridge failure"},
 	{EventFailoverSuspect, "failover", slog.LevelWarn, "server suspected unhealthy"},
-	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started"},
-	{EventFailoverCheckEnd, "failover", slog.LevelDebug, "failover check finished"},
+	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started (INFO after a suspicion)"},
+	{EventFailoverCheckEnd, "failover", slog.LevelDebug, "failover check finished (INFO after a suspicion)"},
 	{EventFailoverReconnectAttempt, "failover", slog.LevelWarn, "reconnect attempt"},
 	{EventFailoverServerSwitch, "failover", slog.LevelWarn, "switched to another server"},
 	{EventFailoverProbeStart, "failover", slog.LevelDebug, "probe started"},

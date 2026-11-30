@@ -367,7 +367,6 @@ async function checkUpdate() {
 // exportLogs asks the server for a diagnostic ZIP. The server offers a save
 // dialog when it has one; otherwise it writes under the log folder.
 async function exportLogs() {
-  uiBeginOp();
   if (DEMO) { showToast("Демонстрация: экспорт выключен"); return; }
   showToast("Собираю архив журналов…");
   try {

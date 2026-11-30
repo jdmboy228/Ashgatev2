@@ -264,8 +264,9 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	} else if !lockUntil(&c.startMu, deadline) {
 		// An in-flight start or stop still holds startMu past the budget.
 		// Leave its session and bridges alone rather than racing it: closed
-		// above already stops that start from lifting the kill switch, and
-		// the caller still writes app.stop and flushes the log.
+		// above already makes syncKill see the shutdown and keep the block
+		// (it never takes Unblock), so stopLocked need not run, and the
+		// caller still writes app.stop and flushes the log.
 		return
 	}
 	_ = c.stopLocked()

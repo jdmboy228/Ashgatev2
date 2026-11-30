@@ -1639,6 +1639,19 @@ func TestUIExportAndToggleStatic(t *testing.T) {
 	if got := strings.Count(body, "exportLogs();"); got != 1 {
 		t.Fatalf("app.js invokes exportLogs %d times, want 1", got)
 	}
+	// The capture listener already opened the click's operation; exportLogs
+	// must not open a second one of its own.
+	if i := strings.Index(body, "async function exportLogs() {"); i >= 0 {
+		end := strings.Index(body[i:], "\n}")
+		if end < 0 {
+			end = len(body) - i
+		}
+		if strings.Contains(body[i:i+end], "uiBeginOp(") {
+			t.Fatal("exportLogs opens its own operation; the capture listener already does")
+		}
+	} else {
+		t.Fatal("app.js has no exportLogs function")
+	}
 	if strings.Contains(body, "meta: { key: key }") {
 		t.Fatal(`ui.toggle.change still uses the masked meta key "key"`)
 	}

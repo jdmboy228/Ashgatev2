@@ -618,6 +618,9 @@ func TestMaskServerAddrIdempotent(t *testing.T) {
 		"http://203.0.113.5:2096/%zz",
 		"http://?token=xyz",
 		"http://",
+		"203.0.113.5*:443",
+		"http://203.0.113.5*/sub/abc123?token=xyz",
+		"http://[2001:db8::1]*",
 	}
 	for _, in := range inputs {
 		once := MaskServerAddr(in)
@@ -662,5 +665,26 @@ func TestSanitizeConfigSubscriptionURLHost(t *testing.T) {
 	}
 	if s, _ := out["host"].(string); strings.Contains(s, "203.0.113") || strings.Contains(s, "abc123") {
 		t.Errorf("host leaked: %q", s)
+	}
+}
+
+// A crafted host that merely contains "*" is not one of this function's masks:
+// the real address behind it must not reach the log.
+func TestMaskServerAddrCraftedMaskHost(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"203.0.113.5*:443", "*:443"},
+		{"http://203.0.113.5*/sub/abc123?token=xyz", "http://*/…"},
+		{"http://[2001:db8::1]*", "http://…"},
+	}
+	for _, c := range cases {
+		got := MaskServerAddr(c.in)
+		if got != c.want {
+			t.Errorf("MaskServerAddr(%q) = %q, want %q", c.in, got, c.want)
+		}
+		for _, leak := range []string{"203", "113", "2001", "db8", "abc123", "xyz"} {
+			if strings.Contains(got, leak) {
+				t.Errorf("MaskServerAddr(%q) leaked %q: %q", c.in, leak, got)
+			}
+		}
 	}
 }

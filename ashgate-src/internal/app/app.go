@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -257,10 +258,18 @@ func cmdRun(args []string) int {
 	defer cleanup()
 	marker := markerPath("run")
 	prev := beginRunMarker(marker)
-	defer endRunMarker(marker)
 	logAppStart("run", args, prev)
 	reason := "exit"
-	defer func() { logAppStop("run", reason) }()
+	// One path for a normal exit and for SIGTERM: the marker is removed and
+	// app.stop written exactly once, whichever comes first.
+	var stopOnce sync.Once
+	stopApp := func() {
+		stopOnce.Do(func() {
+			endRunMarker(marker)
+			logAppStop("run", reason)
+		})
+	}
+	defer stopApp()
 	bootstrap.Default.SetFile(bootstrap.CacheFile(path))
 	file := cfg.Log.File
 	if file == "" {
@@ -289,10 +298,19 @@ func cmdRun(args []string) int {
 		reason = "signal"
 	case <-sess.Done():
 	}
+	// Ctrl+Close, logoff and shutdown send SIGTERM and Windows may kill the
+	// process moments later: record the stop and flush the log before the
+	// slow session teardown, and bound that wait more tightly.
+	wait := 10 * time.Second
+	if reason == "signal" {
+		stopApp()
+		logging.Flush(2 * time.Second)
+		wait = 2 * time.Second
+	}
 	sess.Stop()
 	select {
 	case <-sess.Done():
-	case <-time.After(10 * time.Second):
+	case <-time.After(wait):
 	}
 	if err := sess.Err(); err != nil {
 		fmt.Fprintln(os.Stderr, err)
