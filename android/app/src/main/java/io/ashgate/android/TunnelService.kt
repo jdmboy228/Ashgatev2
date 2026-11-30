@@ -22,6 +22,7 @@ import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
+import android.provider.Settings
 import io.ashgate.mobile.LogSink
 import io.ashgate.mobile.Mobile
 import org.json.JSONObject
@@ -57,9 +58,16 @@ class TunnelService : VpnService() {
         private const val EXTRA_OP_ID = "io.ashgate.android.OP_ID"
         private const val NOTE_TUNNEL = 1
         private const val NOTE_DOWN = 2
+        private const val NOTE_BATTERY = 3
+        private const val BATTERY_CHANNEL = "battery"
+        private const val BATTERY_PREFS = "ashgate_flags"
+        private const val BATTERY_HINT_SHOWN = "battery_hint_shown"
 
         /** Changes that come together (a network flapping, quick taps) make one restart. */
         private const val RESTART_DELAY_MS = 1000L
+
+        /** A health check waits while a network restart is already on its way. */
+        private const val HEALTH_RESTART_PENDING_MS = 2_000L
 
         /** Адаптивные интервалы проверки живого туннеля для экономии батареи и радиомодуля. */
         private const val HEALTH_INTERVAL_MS = 60_000L
@@ -243,6 +251,20 @@ class TunnelService : VpnService() {
     private var restartReason: String? = null
     private var healthCheck: ScheduledFuture<*>? = null
     private var healthOkStreak = 0
+
+    /** Consecutive failed probes; reset by a successful check or a fresh start. */
+    private var healthFailures = 0
+
+    /** Consecutive deferred probes (no usable network yet); never escalates. */
+    private var healthDeferrals = 0
+
+    /** elapsedRealtime() moment the scheduled check was due, for late_ms. */
+    private var healthDueAtMs: Long? = null
+
+    /** Delay this check was scheduled with, for scheduled_delay_ms. */
+    private var healthScheduledDelayMs = 0L
+
+    private val healthPolicy = HealthCheckPolicy()
     private var blockedRetry: ScheduledFuture<*>? = null
     private var blockedAttempt = 0
 
@@ -490,6 +512,9 @@ class TunnelService : VpnService() {
      * Новый интерфейс создаётся до закрытия старого, чтобы трафик приложений не утёк.
      */
     private fun start(seq: Int, reason: String, attempt: Int = 0, delayMs: Long? = null, opId: String? = null) {
+        // A rebuild starts a new health history; the old probe counters belong to the old tunnel.
+        healthFailures = 0
+        healthDeferrals = 0
         guarded(opId) { bringUp(seq, reason, attempt, delayMs, opId) }
     }
 
@@ -629,7 +654,9 @@ class TunnelService : VpnService() {
         opId: String? = null,
     ) {
         if (destroyed || active !== this || seq != commandSeq.get()) return
-        val fd = tun ?: return
+        // Never leave the service "ON" without Xray behind the interface:
+        // callers either rebuild or turn a thrown error into BLOCKED.
+        val fd = tun ?: throw IllegalStateException("tun interface is gone")
         cancelBlockedRetry()
         // New id first, so even the STARTING record belongs to this connection.
         val cid = AppLog.newConnectionId()
@@ -690,10 +717,13 @@ class TunnelService : VpnService() {
         }
         blockedAttempt = 0
         healthOkStreak = 0
+        healthFailures = 0
+        healthDeferrals = 0
         cancelBlockedRetry()
         watch()
         foreground(NoteMode.ON, profile.optString("name"))
         set(State.ON)
+        maybeShowBatteryHint()
         // A network change seen while STARTING could not restart the tunnel;
         // replay it now that Xray is up.
         flushPendingNetworkRestart()
@@ -775,47 +805,225 @@ class TunnelService : VpnService() {
         return if (healthOkStreak >= 2) HEALTH_MAX_INTERVAL_MS else HEALTH_INTERVAL_MS
     }
 
-    private fun scheduleHealthCheck(seq: Int) {
+    /** Fields shared by failover.check.start/end and the failure record. */
+    private fun healthFields(
+        attempt: Int,
+        lateMs: Long,
+        sinceChangeMs: Long,
+        physicalKnown: Boolean,
+        physicalValidated: Boolean,
+        inDoze: Boolean,
+        ignoringBattery: Boolean,
+    ): Map<String, Any?> = mapOf(
+        "attempt" to attempt,
+        "late_ms" to lateMs,
+        "due_ms" to (healthDueAtMs ?: 0L),
+        "scheduled_delay_ms" to healthScheduledDelayMs,
+        "physical_known" to physicalKnown,
+        "physical_validated" to physicalValidated,
+        "since_change_ms" to sinceChangeMs,
+        "in_doze" to inDoze,
+        "ignoring_battery" to ignoringBattery,
+    )
+
+    /**
+     * Schedules one live-tunnel probe. [delayMs] overrides the adaptive
+     * interval: retries and deferrals come back in about five seconds, and a
+     * network restart that is already pending gets two seconds.
+     */
+    private fun scheduleHealthCheck(seq: Int, delayMs: Long? = null) {
         cancelHealthCheck()
         val interactive = isInteractive()
-        val delayMs = nextHealthDelayMs(interactive)
+        val delay = delayMs ?: nextHealthDelayMs(interactive)
+        healthDueAtMs = SystemClock.elapsedRealtime() + delay
+        healthScheduledDelayMs = delay
         AppLog.d(
             LogComponent.FAILOVER,
             LogEvents.LOG_MESSAGE,
             "health check scheduled",
-            mapOf("delay_ms" to delayMs, "interactive" to interactive, "streak" to healthOkStreak),
+            mapOf(
+                "delay_ms" to delay,
+                "due_ms" to healthDueAtMs,
+                "interactive" to interactive,
+                "streak" to healthOkStreak,
+                "failures" to healthFailures,
+                "deferrals" to healthDeferrals,
+            ),
         )
         healthCheck = worker.schedule(
             Runnable {
                 healthCheck = null
                 if (destroyed || active !== this || seq != commandSeq.get() || state != State.ON) return@Runnable
+                val now = SystemClock.elapsedRealtime()
+                val due = healthDueAtMs
+                val lateMs = if (due == null) 0L else (now - due).coerceAtLeast(0L)
+                val pm = getSystemService(PowerManager::class.java)
+                val inDoze = try {
+                    pm?.isDeviceIdleMode ?: false
+                } catch (_: Exception) {
+                    false
+                }
+                val ignoringBattery = try {
+                    pm?.isIgnoringBatteryOptimizations(packageName) ?: false
+                } catch (_: Exception) {
+                    false
+                }
+                val snapshot = netTracker?.snapshot()
+                val physicalKnown = snapshot?.known ?: false
+                val physicalValidated = snapshot?.validated ?: false
+                val sinceChangeMs = if (snapshot != null && snapshot.known) {
+                    (now - snapshot.sinceChangeMs).coerceAtLeast(0L)
+                } else {
+                    0L
+                }
+                val tunDead = tun == null
+                val attempt = healthFailures + 1
+                val fields = healthFields(
+                    attempt = attempt,
+                    lateMs = lateMs,
+                    sinceChangeMs = sinceChangeMs,
+                    physicalKnown = physicalKnown,
+                    physicalValidated = physicalValidated,
+                    inDoze = inDoze,
+                    ignoringBattery = ignoringBattery,
+                )
+                val cid = AppLog.currentConnectionId
                 val checkOp = AppLog.startOp(
                     LogComponent.FAILOVER,
                     "failover.check",
                     "health check",
                     level = LogLevel.DEBUG,
-                    connId = AppLog.currentConnectionId,
+                    fields = fields,
+                    connId = cid,
                 )
+                // The network monitor is already replacing Xray; probing the
+                // tunnel it is about to tear down would only add noise.
+                if (restart != null) {
+                    checkOp.end(
+                        fields = fields + mapOf(
+                            "reason" to "restart_pending",
+                            "action" to "defer",
+                            "delay_ms" to HEALTH_RESTART_PENDING_MS,
+                        ),
+                        result = "cancelled",
+                        level = LogLevel.DEBUG,
+                    )
+                    scheduleHealthCheck(seq, HEALTH_RESTART_PENDING_MS)
+                    return@Runnable
+                }
                 try {
                     Mobile.check()
                 } catch (e: Throwable) {
                     if (destroyed || active !== this || seq != commandSeq.get() || state != State.ON) {
-                        checkOp.end(result = "cancelled")
+                        checkOp.end(
+                            fields = fields + mapOf("reason" to "cancelled"),
+                            result = "cancelled",
+                            level = LogLevel.DEBUG,
+                        )
                         return@Runnable
                     }
-                    checkOp.end(throwable = e)
-                    fail(e.message ?: e.javaClass.simpleName)
+                    val failure = healthPolicy.classifyFailure(e)
+                    if (failure == FailureClass.CANCELLED) {
+                        checkOp.end(
+                            fields = fields + mapOf("reason" to "cancelled"),
+                            result = "cancelled",
+                            level = LogLevel.DEBUG,
+                        )
+                        if (!destroyed && active === this && seq == commandSeq.get() && state == State.ON) {
+                            scheduleHealthCheck(seq, HEALTH_RESTART_PENDING_MS)
+                        }
+                        return@Runnable
+                    }
+                    val decision = healthPolicy.decide(
+                        HealthContext(
+                            failures = healthFailures,
+                            deferrals = healthDeferrals,
+                            lateMs = lateMs,
+                            physicalKnown = physicalKnown,
+                            physicalValidated = physicalValidated,
+                            sinceChangeMs = sinceChangeMs,
+                            inDoze = inDoze,
+                            tunDead = tunDead,
+                        ),
+                    )
+                    val suspect = fields + mapOf(
+                        "action" to decision.action.name.lowercase(),
+                        "reason" to decision.reason,
+                        "failure_class" to failure.wireName,
+                        "delay_ms" to decision.delayMs,
+                        "failures" to healthFailures,
+                        "deferrals" to healthDeferrals,
+                    )
+                    // A single failed probe is not an error: WARN, and no
+                    // Java stack, so a field device's log stays readable.
+                    AppLog.log(
+                        level = LogLevel.WARN,
+                        component = LogComponent.FAILOVER,
+                        event = LogEvents.FAILOVER_SUSPECT,
+                        msg = "health check failed",
+                        fields = suspect,
+                        throwable = e,
+                        opId = checkOp.id,
+                        connId = cid,
+                        includeStack = false,
+                    )
+                    val resultValue = if (failure == FailureClass.TIMEOUT) "timeout" else "error"
+                    checkOp.end(
+                        throwable = e,
+                        result = resultValue,
+                        fields = suspect,
+                        level = LogLevel.WARN,
+                        includeStack = false,
+                    )
+                    when (decision.action) {
+                        HealthDecision.Action.RETRY -> {
+                            healthFailures++
+                            scheduleHealthCheck(seq, decision.delayMs)
+                        }
+                        HealthDecision.Action.DEFER -> {
+                            healthDeferrals++
+                            scheduleHealthCheck(seq, decision.delayMs)
+                        }
+                        HealthDecision.Action.SOFT_RESTART -> {
+                            // Reset before the restart: a successful start
+                            // proves the tunnel, and a failed one goes to fail().
+                            healthFailures = 0
+                            healthDeferrals = 0
+                            try {
+                                restartXray(seq, decision.reason, attempt)
+                            } catch (re: Exception) {
+                                if (!destroyed && active === this && seq == commandSeq.get()) {
+                                    fail(re.message ?: re.javaClass.simpleName)
+                                }
+                            }
+                        }
+                        HealthDecision.Action.FULL_RESTART -> {
+                            healthFailures = 0
+                            healthDeferrals = 0
+                            start(seq, decision.reason, attempt)
+                        }
+                    }
                     return@Runnable
                 }
                 if (!destroyed && active === this && seq == commandSeq.get() && state == State.ON) {
                     healthOkStreak++
-                    checkOp.end(fields = mapOf("streak" to healthOkStreak))
+                    healthFailures = 0
+                    healthDeferrals = 0
+                    checkOp.end(
+                        fields = fields + mapOf("streak" to healthOkStreak),
+                        result = "ok",
+                        level = LogLevel.DEBUG,
+                    )
                     scheduleHealthCheck(seq)
                 } else {
-                    checkOp.end(result = "cancelled")
+                    checkOp.end(
+                        fields = fields + mapOf("reason" to "cancelled"),
+                        result = "cancelled",
+                        level = LogLevel.DEBUG,
+                    )
                 }
             },
-            delayMs,
+            delay,
             TimeUnit.MILLISECONDS,
         )
     }
@@ -845,16 +1053,23 @@ class TunnelService : VpnService() {
         blockedRetry = worker.schedule(
             Runnable {
                 blockedRetry = null
-                if (destroyed || active !== this || seq != commandSeq.get() || state != State.BLOCKED || tun == null) {
+                if (destroyed || active !== this || seq != commandSeq.get() || state != State.BLOCKED) {
                     return@Runnable
                 }
+                // Two restarts on the same descriptor failed: stop trusting
+                // it. A lost descriptor also forces the rebuild path.
+                val full = attempt > 2 || tun == null
                 AppLog.i(
                     LogComponent.FAILOVER,
                     LogEvents.FAILOVER_RECONNECT_ATTEMPT,
                     "blocked reconnect attempt",
-                    mapOf("attempt" to attempt, "delay_ms" to delayMs),
+                    mapOf("attempt" to attempt, "delay_ms" to delayMs, "full" to full),
                 )
-                guarded(null) { restartXray(seq, "blocked_retry", attempt, delayMs) }
+                if (full) {
+                    start(seq, "blocked_retry", attempt, delayMs)
+                } else {
+                    guarded(null) { restartXray(seq, "blocked_retry", attempt, delayMs) }
+                }
             },
             delayMs,
             TimeUnit.MILLISECONDS,
@@ -895,6 +1110,9 @@ class TunnelService : VpnService() {
         val wasUp = tun != null || expectedUp
         expectedUp = false
         blockedAttempt = 0
+        healthFailures = 0
+        healthDeferrals = 0
+        healthOkStreak = 0
         cancelRestart()
         cancelHealthCheck()
         cancelBlockedRetry()
@@ -1547,6 +1765,73 @@ class TunnelService : VpnService() {
             .setAutoCancel(true)
             .build()
         getSystemService(NotificationManager::class.java).notify(NOTE_DOWN, notification)
+    }
+
+    /**
+     * Once per install, and only while Android still optimizes Ashgate's
+     * battery: explain that the system may stop the tunnel in the background
+     * and open the battery-optimization settings. No REQUEST_IGNORE_BATTERY_
+     * OPTIMIZATIONS permission is declared and the direct request dialog is
+     * never used, so this stays a hint, not a prompt.
+     */
+    private fun maybeShowBatteryHint() {
+        val pm = getSystemService(PowerManager::class.java) ?: return
+        val ignoring = try {
+            pm.isIgnoringBatteryOptimizations(packageName)
+        } catch (_: Exception) {
+            return
+        }
+        if (ignoring) return
+        val prefs = getSharedPreferences(BATTERY_PREFS, MODE_PRIVATE)
+        if (prefs.getBoolean(BATTERY_HINT_SHOWN, false)) return
+        val manager = getSystemService(NotificationManager::class.java)
+        // Notifications are off (or POST_NOTIFICATIONS was refused): the hint
+        // cannot be seen, so do not spend the one-time flag on it.
+        if (!manager.areNotificationsEnabled()) return
+        val open = PendingIntent.getActivity(
+            this,
+            NOTE_BATTERY,
+            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+        val notification = notificationBuilder(
+            BATTERY_CHANNEL,
+            R.string.channel_battery,
+            NotificationManager.IMPORTANCE_DEFAULT,
+        )
+            .setSmallIcon(R.drawable.ic_stat)
+            .setContentTitle(getString(R.string.battery_hint_title))
+            .setContentText(getString(R.string.battery_hint_text))
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .addAction(
+                Notification.Action.Builder(null, getString(R.string.battery_hint_open), open).build(),
+            )
+            .build()
+        try {
+            manager.notify(NOTE_BATTERY, notification)
+        } catch (e: Exception) {
+            // Notification permission refused: do not burn the one-time flag.
+            AppLog.w(
+                LogComponent.DIAG,
+                LogEvents.SYS_PRIVILEGE_DENIED,
+                "battery hint notification failed",
+                mapOf("permission" to "POST_NOTIFICATIONS"),
+                throwable = e,
+            )
+            return
+        }
+        prefs.edit().putBoolean(BATTERY_HINT_SHOWN, true).apply()
+        AppLog.i(
+            LogComponent.DIAG,
+            LogEvents.SYS_PERMISSION_REQUEST,
+            "battery optimization hint shown",
+            mapOf(
+                "permission" to "IGNORE_BATTERY_OPTIMIZATIONS",
+                "via" to "notification",
+                "trigger" to "tunnel_on",
+            ),
+        )
     }
 
     private enum class NoteMode { STARTING, ON, BLOCKED }
