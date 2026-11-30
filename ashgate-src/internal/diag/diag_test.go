@@ -496,6 +496,170 @@ func TestExportZipContainsZeroSecrets(t *testing.T) {
 	}
 }
 
+// destRecordLine renders one routing.decision.summary record with the given
+// destination, in the schema the export reads.
+func destRecordLine(dest string) string {
+	line, _ := json.Marshal(map[string]any{
+		"ts": "2026-01-02T03:04:05.000Z", "level": "INFO",
+		"event": "routing.decision.summary", "component": "routing",
+		"msg": "suppressed routing decisions", "process": "browser.exe",
+		"process_pid": 4242, "rule": "browser.exe", "action": "direct",
+		"proxy": "", "dest": dest, "count": 7,
+	})
+	return string(line) + "\n"
+}
+
+// writeDestLogs writes ashgate.jsonl and a rotated ashgate.jsonl.1.gz holding
+// records for the given destinations.
+func writeDestLogs(t *testing.T, dir string, plain, rotated []string) {
+	t.Helper()
+	var plainData strings.Builder
+	for _, d := range plain {
+		plainData.WriteString(destRecordLine(d))
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ashgate.jsonl"), []byte(plainData.String()), 0o600); err != nil {
+		t.Fatalf("write ashgate.jsonl: %v", err)
+	}
+	var gz bytes.Buffer
+	zw := gzip.NewWriter(&gz)
+	for _, d := range rotated {
+		if _, err := zw.Write([]byte(destRecordLine(d))); err != nil {
+			t.Fatalf("gzip: %v", err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "ashgate.jsonl.1.gz"), gz.Bytes(), 0o600); err != nil {
+		t.Fatalf("write rotated log: %v", err)
+	}
+}
+
+// zipEntry returns the content of one member of the ZIP at path.
+func zipEntry(t *testing.T, path, name string) []byte {
+	t.Helper()
+	zr, err := zip.OpenReader(path)
+	if err != nil {
+		t.Fatalf("zip.OpenReader: %v", err)
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		if f.Name != name {
+			continue
+		}
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatalf("open %s: %v", name, err)
+		}
+		data, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("read %s: %v", name, err)
+		}
+		return data
+	}
+	t.Fatalf("%s is missing from %s", name, path)
+	return nil
+}
+
+// gunzipEntry decompresses a .gz member of the ZIP.
+func gunzipEntry(t *testing.T, data []byte) []byte {
+	t.Helper()
+	gzr, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	out, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	if err != nil {
+		t.Fatalf("gunzip: %v", err)
+	}
+	return out
+}
+
+// TestExportRedactsDestByDefault: a bundle is meant to be shared, so every
+// destination address is masked unless the caller opts out, while loopback and
+// private addresses (needed for routing debugging) stay readable.
+func TestExportRedactsDestByDefault(t *testing.T) {
+	logDir := t.TempDir()
+	writeDestLogs(t, logDir,
+		[]string{"93.184.216.34:443", "127.0.0.1:53", "192.168.1.1:443", "example.com:443"},
+		[]string{"93.184.216.35:8443", "127.0.0.1:5353"})
+
+	// A corrupt line that mentions dest must be left alone, not break Export.
+	corrupt := "{\"dest\":\"93.184.216.9:443\"\n"
+	f, err := os.OpenFile(filepath.Join(logDir, "ashgate.jsonl"), os.O_APPEND|os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(corrupt + "{not json at all\n"); err != nil {
+		t.Fatal(err)
+	}
+	_ = f.Close()
+
+	dest := filepath.Join(t.TempDir(), "diag.zip")
+	if _, err := Export(context.Background(), ExportOptions{LogDir: logDir, DestPath: dest}); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+
+	plain := string(zipEntry(t, dest, "logs/ashgate.jsonl"))
+	for _, want := range []string{
+		`"dest":"93.184.*.*:443"`,
+		`"dest":"127.0.0.1:53"`,
+		`"dest":"192.168.1.1:443"`,
+		`"dest":"e***.com:443"`,
+		`"process":"browser.exe"`, `"rule":"browser.exe"`, `"action":"direct"`,
+		corrupt,
+	} {
+		if !strings.Contains(plain, want) {
+			t.Errorf("logs/ashgate.jsonl missing %q\n---\n%s", want, plain)
+		}
+	}
+	for _, leaked := range []string{"93.184.216.34", "example.com"} {
+		if strings.Contains(plain, leaked) {
+			t.Errorf("logs/ashgate.jsonl leaked %q:\n%s", leaked, plain)
+		}
+	}
+	// The corrupt line is copied unchanged: one bad record never fails the
+	// export, and the summary counts it as corrupt instead.
+	if strings.Count(plain, corrupt) != 1 {
+		t.Errorf("corrupt line was rewritten:\n%s", plain)
+	}
+
+	gz := string(gunzipEntry(t, zipEntry(t, dest, "logs/ashgate.jsonl.1.gz")))
+	for _, want := range []string{`"dest":"93.184.*.*:8443"`, `"dest":"127.0.0.1:5353"`} {
+		if !strings.Contains(gz, want) {
+			t.Errorf("logs/ashgate.jsonl.1.gz missing %q\n---\n%s", want, gz)
+		}
+	}
+	if strings.Contains(gz, "93.184.216.35") {
+		t.Errorf("logs/ashgate.jsonl.1.gz leaked the public destination:\n%s", gz)
+	}
+}
+
+// TestExportKeepsDestWithNoRedactDest: the opt-out keeps the destination
+// readable, for a bundle that stays on the operator's machine.
+func TestExportKeepsDestWithNoRedactDest(t *testing.T) {
+	logDir := t.TempDir()
+	writeDestLogs(t, logDir, []string{"93.184.216.34:443"}, []string{"93.184.216.35:8443"})
+
+	dest := filepath.Join(t.TempDir(), "diag.zip")
+	if _, err := Export(context.Background(), ExportOptions{
+		LogDir: logDir, DestPath: dest, NoRedactDest: true,
+	}); err != nil {
+		t.Fatalf("Export: %v", err)
+	}
+
+	plain := string(zipEntry(t, dest, "logs/ashgate.jsonl"))
+	if !strings.Contains(plain, `"dest":"93.184.216.34:443"`) {
+		t.Errorf("logs/ashgate.jsonl lost the destination:\n%s", plain)
+	}
+	gz := string(gunzipEntry(t, zipEntry(t, dest, "logs/ashgate.jsonl.1.gz")))
+	if !strings.Contains(gz, `"dest":"93.184.216.35:8443"`) {
+		t.Errorf("logs/ashgate.jsonl.1.gz lost the destination:\n%s", gz)
+	}
+}
+
 // secretVariants returns the encodings a leak could hide in.
 func secretVariants(secret string) []string {
 	out := []string{

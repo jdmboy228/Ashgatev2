@@ -43,8 +43,10 @@ const helpText = `Ashgate — прозрачный прокси для отде�
   ashgate cleanup [-config файл]  перед удалением: закрыть окно, снять правила
                                   kill switch и задачу автозапуска
   ashgate logs export [-out файл.zip] [-config файл] [-dir каталог]
+                     [-redact-dest=true|false]
                                   собрать диагностический ZIP: summary.md,
                                   system.json, config.redacted.json и журналы
+                                  (по умолчанию адреса назначения маскируются)
   ashgate logs query [--level WARN] [--event tunnel.*] [--component имя]
                      [--op id] [--conn id] [--run id] [--since 1h] [--chain id]
                      [--dir каталог] [--limit 200] [--json]
@@ -62,6 +64,7 @@ const helpText = `Ashgate — прозрачный прокси для отде�
 
 // Main runs one invocation and returns an exit code.
 func Main() int {
+	applyDefaultMemoryLimit()
 	// A panic anywhere in the process becomes a crash record, not a silent
 	// exit; this covers service.Serve and dispatch alike.
 	defer logging.Recover(context.Background(), "app.main")
@@ -419,6 +422,7 @@ func cmdLogsExport(args []string) int {
 	configPath := fs.String("config", "", "путь к config.json")
 	logDir := fs.String("dir", "", "каталог журналов")
 	service := fs.Bool("service", true, "включить журналы службы")
+	redactDest := fs.Bool("redact-dest", true, "маскировать адреса назначения (dest) в журналах архива")
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -430,6 +434,7 @@ func cmdLogsExport(args []string) int {
 		ConfigPath:         *configPath,
 		DestPath:           *out,
 		IncludeServiceLogs: *service,
+		NoRedactDest:       !*redactDest,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

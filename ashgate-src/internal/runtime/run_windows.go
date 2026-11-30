@@ -162,8 +162,10 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	go readEvents(ctx, cancel, s, "сокетов", sockH, res, eng, &wg)
 	wg.Add(1)
 	go readEvents(ctx, cancel, s, "потоков", flowH, res, eng, &wg)
-	// Up to 16 batches (1024 packets) wait for consume; the driver's
-	// queue holds the rest.
+	// Up to 16 batches (1024 packets) wait for consume; the driver's queue
+	// holds the rest. A smaller window measured a load-throughput drop in
+	// CI, so the depth stays; the RAM a burst would pin is bounded by
+	// maxRecycleBufCap in capture.go instead.
 	pkts := make(chan netBatch, 16)
 	recycle := make(chan netBatch, 18)
 	wg.Add(1)

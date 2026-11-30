@@ -223,12 +223,30 @@ type Engine struct {
 	// logClosed keeps startLogging from restarting the summarizer after Close.
 	logClosed atomic.Bool
 	// logMu guards stopLog, which Apply and Close touch outside the packet
-	// path; the limiter fields themselves are guarded by e.mu (see
-	// startLogging).
+	// path, and routingMeta. The limiter fields themselves are guarded by e.mu
+	// (see startLogging). Lock order is e.mu -> e.logMu: logDecision runs under
+	// e.mu, emitRoutingSummary on the limiter goroutine takes only e.logMu.
 	logMu sync.Mutex
 	// processSeen holds the process instances already announced; e.mu guards
 	// it (see logProcessDiscovered).
 	processSeen map[procKey]struct{}
+	// routingMeta carries the latest context (process, rule, proxy, destination)
+	// of each routing tuple, so the summary that replaces the suppressed
+	// decisions still says where the traffic went. logMu guards it; the map is
+	// bounded like the rate limiter (see noteRoutingMeta).
+	routingMeta map[string]routingSummaryMeta
+}
+
+// routingSummaryMeta is the latest context of one (process, rule, action)
+// routing tuple. The key itself holds the same identity fields; the
+// destination is what the log reader needs and what a key cannot carry.
+type routingSummaryMeta struct {
+	process    string
+	processPID uint32
+	ruleKey    string
+	action     string
+	proxy      string
+	dest       string
 }
 
 type fragKey struct {
@@ -1456,16 +1474,68 @@ func (e *Engine) startLogging() {
 }
 
 // emitRoutingSummary reports the routing decisions suppressed during the last
-// window. It runs on the limiter's goroutine.
+// window. It runs on the limiter's goroutine, so it takes only e.logMu and
+// never e.mu.
 func (e *Engine) emitRoutingSummary(key string, count int64, firstSeen, lastSeen time.Time) {
 	if logging.Default() == nil {
 		return
 	}
+	meta, ok := e.takeRoutingMeta(key)
+	if !ok {
+		meta = metaFromDecisionKey(key)
+	}
 	logging.Info(context.Background(), "routing", logging.EventRoutingDecisionSummary,
 		"suppressed routing decisions",
-		"key", key, "count", count,
+		"process", meta.process, "process_pid", meta.processPID,
+		"rule", meta.ruleKey, "action", meta.action,
+		"proxy", meta.proxy, "dest", meta.dest,
+		"count", count,
 		"first_seen", firstSeen.UTC().Format(time.RFC3339Nano),
 		"last_seen", lastSeen.UTC().Format(time.RFC3339Nano))
+}
+
+// takeRoutingMeta returns and forgets the context of one routing tuple, so an
+// idle entry does not outlive its summary.
+func (e *Engine) takeRoutingMeta(key string) (routingSummaryMeta, bool) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	meta, ok := e.routingMeta[key]
+	if ok {
+		delete(e.routingMeta, key)
+	}
+	return meta, ok
+}
+
+// noteRoutingMeta records the context of the latest decision for key. The
+// caller holds e.mu; logMu is taken inside, the allowed order (see the Engine
+// fields). The map is bounded like the rate limiter.
+func (e *Engine) noteRoutingMeta(key string, meta routingSummaryMeta) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	if e.routingMeta == nil {
+		e.routingMeta = make(map[string]routingSummaryMeta, 64)
+	} else if _, ok := e.routingMeta[key]; !ok && len(e.routingMeta) >= logRateKeys {
+		// The hot tuples are recorded again on their next packet.
+		clear(e.routingMeta)
+	}
+	e.routingMeta[key] = meta
+}
+
+// metaFromDecisionKey recovers what the decision key itself carries when the
+// stored context is gone (an eviction raced the summary). It returns an empty
+// meta for a key it does not recognize instead of panicking.
+func metaFromDecisionKey(key string) routingSummaryMeta {
+	parts := strings.Split(key, "|")
+	if len(parts) != 5 {
+		return routingSummaryMeta{}
+	}
+	pid, _ := strconv.ParseUint(parts[1], 10, 32)
+	return routingSummaryMeta{
+		process:    parts[0],
+		processPID: uint32(pid),
+		ruleKey:    parts[3],
+		action:     parts[4],
+	}
 }
 
 // logConfigApply reports the rule set that became active.
@@ -1521,7 +1591,15 @@ func (e *Engine) logDecision(h *packet.Header, proc rules.Process, snap *snapsho
 		ruleKey = snap.ruleKeys[dec.RuleIndex]
 	}
 	kind := matchKindName(dec.MatchKind)
-	if !e.routingRL.Record(decisionKey(proc, ruleKey, action)) {
+	key := decisionKey(proc, ruleKey, action)
+	// Record the context before the limiter decides: a suppressed repeat must
+	// still update the destination the summary will report.
+	e.noteRoutingMeta(key, routingSummaryMeta{
+		process: display(proc), processPID: proc.PID,
+		ruleKey: ruleKey, action: action,
+		proxy: dec.Proxy, dest: h.Dst.String(),
+	})
+	if !e.routingRL.Record(key) {
 		return
 	}
 	ctx := context.Background()

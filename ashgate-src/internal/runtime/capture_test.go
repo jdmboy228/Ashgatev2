@@ -310,6 +310,58 @@ func TestCaptureFlushStopsOnClosedHandle(t *testing.T) {
 	}
 }
 
+// TestConsumeDropsOversizedBuf keeps one rare LSO burst from pinning a
+// multi-megabyte buffer in every recycled slot for the session's lifetime.
+func TestConsumeDropsOversizedBuf(t *testing.T) {
+	eng := &fakeEngine{decide: func(uint16, bool) engine.Result { return engine.Result{Action: engine.ActionPass} }}
+	out := &fakeOut{}
+	c, _ := newTestCapture(eng, out, nil)
+
+	run := func(bufCap int) netBatch {
+		in := make(chan netBatch, 1)
+		recycle := make(chan netBatch, 1)
+		b := batchOf(t, 1, 2)
+		b.buf = make([]byte, 0, bufCap)
+		in <- b
+		close(in)
+		consume(context.Background(), c, in, recycle)
+		select {
+		case rb := <-recycle:
+			return rb
+		default:
+			t.Fatal("batch was not recycled")
+			return netBatch{}
+		}
+	}
+
+	if rb := run(maxRecycleBufCap + 1); cap(rb.buf) != 0 {
+		t.Fatalf("oversized buf kept: cap=%d", cap(rb.buf))
+	}
+	if rb := run(maxRecycleBufCap); cap(rb.buf) != maxRecycleBufCap {
+		t.Fatalf("buf within cap dropped: cap=%d", cap(rb.buf))
+	}
+}
+
+// TestFlushReleasesOversizedBatch checks the send batch's own buffer is not
+// pinned after a burst grew it past the recycle cap.
+func TestFlushReleasesOversizedBatch(t *testing.T) {
+	eng := &fakeEngine{decide: func(uint16, bool) engine.Result { return engine.Result{Action: engine.ActionPass} }}
+	out := &fakeOut{}
+	c, _ := newTestCapture(eng, out, nil)
+
+	c.batch.Buf = make([]byte, 0, maxRecycleBufCap+1)
+	c.flush()
+	if c.batch.Buf != nil {
+		t.Fatalf("oversized send buf kept: cap=%d", cap(c.batch.Buf))
+	}
+
+	c.batch.Buf = make([]byte, 0, maxRecycleBufCap)
+	c.flush()
+	if cap(c.batch.Buf) != maxRecycleBufCap {
+		t.Fatalf("send buf within cap dropped: cap=%d", cap(c.batch.Buf))
+	}
+}
+
 func TestConsumeRecyclesBatch(t *testing.T) {
 	eng := &fakeEngine{decide: func(uint16, bool) engine.Result { return engine.Result{Action: engine.ActionPass} }}
 	out := &fakeOut{}

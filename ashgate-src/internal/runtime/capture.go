@@ -14,6 +14,13 @@ const (
 	maxPending = 2048
 	// recvBatch is the most packets one WinDivertRecvEx returns.
 	recvBatch = 64
+	// maxRecycleBufCap bounds the buffer a recycled netBatch keeps. A batch
+	// is at most 64 * MTUMax (about 4 MiB), but routinely a few dozen KiB;
+	// a rare LSO burst can return a multi-megabyte read. Keeping that in
+	// every one of the recycled slots would pin those bytes for the
+	// session's lifetime, so a bigger buffer is dropped and the reader
+	// allocates a fresh one.
+	maxRecycleBufCap = 512 << 10
 )
 
 // classifier is the engine as the capture loop uses it.
@@ -80,6 +87,11 @@ func consume(ctx context.Context, c *capture, in <-chan netBatch, recycle chan<-
 				clear(b.pkts)
 				b.pkts = b.pkts[:0]
 				b.addrs = b.addrs[:0]
+				// Do not let one oversized read pin its buffer in a recycled
+				// slot for the whole session; recvNet allocates a new one.
+				if cap(b.buf) > maxRecycleBufCap {
+					b.buf = nil
+				}
 				select {
 				case recycle <- b:
 				default:
@@ -209,6 +221,12 @@ func (c *capture) flush() {
 		c.batch.Skip(sent)
 	}
 	c.batch.Reset()
+	// A send batch is normally one MTU-bound chunk, but a burst can grow it.
+	// Hand an oversized buffer back to the GC instead of pinning it for the
+	// session.
+	if cap(c.batch.Buf) > maxRecycleBufCap {
+		c.batch.Buf = nil
+	}
 }
 
 func metaOf(a *windivert.Address) engine.Meta {

@@ -446,6 +446,13 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		// quiet SSH and IMAP sessions: 30 minutes. After one side finishes,
 		// Xray's default gives the other side 1 s of silence, which cuts a
 		// slow answer to a half-closed request: 2 s and 5 s, as V2Ray had.
+		//
+		// bufferSize is left at Xray's 512 KiB default on purpose. Shrinking
+		// it to 128 KiB measured a 7-9% load-throughput drop in CI, and 256
+		// KiB did not recover it: the per-pipe buffer is what keeps a
+		// pipelined download from stalling, so throughput wins over the few
+		// MiB it pins. The memory savings we keep are elsewhere (the
+		// WinDivert recycle cap and the soft GC limit).
 		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
 			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5,
 		}}},

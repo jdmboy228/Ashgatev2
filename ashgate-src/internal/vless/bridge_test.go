@@ -2,6 +2,7 @@ package vless
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -9,6 +10,37 @@ import (
 	"testing"
 	"time"
 )
+
+// TestBuildXrayConfigBufferSize pins the per-connection pipe size to Xray's
+// 512 KiB default: the generated document must not shrink it. A smaller
+// buffer measured a load-throughput drop in CI, and the pipes carry a
+// pipelined download, so the override must stay out.
+func TestBuildXrayConfigBufferSize(t *testing.T) {
+	raw, err := ClientJSON(ClientConfig{
+		Server: "203.0.113.10", ServerPort: 443,
+		Params: Params{UUID: sampleUUID, Network: "tcp", Security: "none"},
+		Port:   1080, User: "u", Pass: "p",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc struct {
+		Policy struct {
+			Levels map[string]map[string]any `json:"levels"`
+		} `json:"policy"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	level := doc.Policy.Levels["0"]
+	if got, ok := level["bufferSize"]; ok {
+		t.Fatalf("policy.levels[0].bufferSize = %v, want the Xray 512 KiB default (no override)", got)
+	}
+	// The timeout overrides next to it must stay.
+	if level["connIdle"] != float64(1800) || level["uplinkOnly"] != float64(2) || level["downlinkOnly"] != float64(5) {
+		t.Fatalf("policy.levels[0] timeouts = %v", level)
+	}
+}
 
 func TestFixedPortBusy(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
