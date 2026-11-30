@@ -28,6 +28,35 @@ import (
 	"ashgate/internal/vless"
 )
 
+func TestWaitLimit(t *testing.T) {
+	c := &controller{}
+	const fallback = 8 * time.Second
+	if got := c.waitLimit(fallback); got != fallback {
+		t.Fatalf("no deadline: waitLimit = %v, want %v", got, fallback)
+	}
+
+	c.mu.Lock()
+	c.shutdownDeadline = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+	if got := c.waitLimit(fallback); got != 0 {
+		t.Fatalf("past deadline: waitLimit = %v, want 0", got)
+	}
+
+	c.mu.Lock()
+	c.shutdownDeadline = time.Now().Add(time.Second)
+	c.mu.Unlock()
+	if got := c.waitLimit(fallback); got < 900*time.Millisecond || got > 1100*time.Millisecond {
+		t.Fatalf("1s deadline: waitLimit = %v, want about 1s", got)
+	}
+
+	c.mu.Lock()
+	c.shutdownDeadline = time.Now().Add(20 * time.Second)
+	c.mu.Unlock()
+	if got := c.waitLimit(fallback); got != fallback {
+		t.Fatalf("distant deadline: waitLimit = %v, want %v", got, fallback)
+	}
+}
+
 func TestControllerSavesBlockRule(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")
@@ -1530,6 +1559,88 @@ func TestLogsExportEndpoint(t *testing.T) {
 	}
 	if called {
 		t.Fatal("ExportLogsFunc ran after the save dialog was cancelled")
+	}
+}
+
+// The HTTP export path opens diag.export once and ends it with the archive
+// path; diag.Export adds its own operation only when the context has none.
+func TestExportLogsSingleOp(t *testing.T) {
+	dir := initTestLogging(t)
+	old := ExportLogsFunc
+	defer func() { ExportLogsFunc = old }()
+	ExportLogsFunc = func(ctx context.Context, _, destPath string) (string, error) {
+		if logging.OpIDFrom(ctx) == "" {
+			t.Error("ExportLogsFunc got a context without the GUI operation id")
+		}
+		if err := os.WriteFile(destPath, []byte("PK"), 0o600); err != nil {
+			return "", err
+		}
+		return destPath, nil
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	dest := filepath.Join(t.TempDir(), "diag.zip")
+	body, _ := json.Marshal(map[string]any{"path": dest, "reveal": false})
+	if code, resp := apiPost(t, c, "/api/logs/export", string(body)); code != http.StatusOK {
+		t.Fatalf("export: %d %s", code, resp)
+	}
+	starts, ends := 0, 0
+	for _, rec := range readLogRecords(t, dir) {
+		switch rec["event"] {
+		case "diag.export.start":
+			starts++
+		case "diag.export.end":
+			ends++
+			if rec["path"] != dest {
+				t.Fatalf("diag.export.end path %v, want %q", rec["path"], dest)
+			}
+		}
+	}
+	if starts != 1 || ends != 1 {
+		t.Fatalf("export wrote %d starts and %d ends, want 1 and 1", starts, ends)
+	}
+}
+
+// The export click is emitted by the capture listener only, and the toggle
+// meta key must not be "key", which the sanitizer masks as a secret.
+func TestUIExportAndToggleStatic(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	body := rr.Body.String()
+	if strings.Contains(body, `uiLog("ui.button.click", "export logs"`) {
+		t.Fatal("exportLogs logs a second ui.button.click outside the capture listener")
+	}
+	if got := strings.Count(body, `id === "export-logs"`); got != 1 {
+		t.Fatalf("app.js has %d export click handlers, want 1", got)
+	}
+	if got := strings.Count(body, "exportLogs();"); got != 1 {
+		t.Fatalf("app.js invokes exportLogs %d times, want 1", got)
+	}
+	if strings.Contains(body, "meta: { key: key }") {
+		t.Fatal(`ui.toggle.change still uses the masked meta key "key"`)
+	}
+	if !strings.Contains(body, "meta: { toggle: key }") {
+		t.Fatal("ui.toggle.change does not carry meta.toggle")
+	}
+}
+
+// A stored default resolver is "" (omitempty) while the UI sends "tunnel";
+// saving the unchanged mode must not log a diff, but a real switch must.
+func TestConfigDiffIgnoresDefaultSystemResolver(t *testing.T) {
+	oldCfg := config.Default()
+	oldCfg.DNS.SystemResolver = ""
+
+	next := cloneCfg(oldCfg)
+	next.DNS.SystemResolver = "tunnel"
+	if changes := configDiffChanges(oldCfg, next); len(changes) != 0 {
+		t.Fatalf("default resolver produced a diff: %v", changes)
+	}
+
+	direct := cloneCfg(oldCfg)
+	direct.DNS.SystemResolver = "direct"
+	joined := strings.Join(configDiffChanges(oldCfg, direct), "\n")
+	if !strings.Contains(joined, "dns.systemResolver") {
+		t.Fatalf("tunnel → direct produced no resolver diff: %q", joined)
 	}
 }
 

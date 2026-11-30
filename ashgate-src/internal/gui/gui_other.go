@@ -7,8 +7,12 @@ import (
 	"time"
 )
 
-// Run reports that the window is only available on Windows.
-func Run(string, bool) error {
+// Run reports that the window is only available on Windows. The callback still
+// runs, as it does in the Windows Run, so the caller logs app.stop either way.
+func Run(_ string, _ bool, onStop func(string)) error {
+	if onStop != nil {
+		onStop("exit")
+	}
 	return errors.New("графический интерфейс Ashgate доступен только в Windows")
 }
 

@@ -1,5 +1,5 @@
 {
-  "version": "0.9.15",
+  "version": "0.9.16",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Исправлены сводки routing.decision.summary (отдельные поля process, process_pid, rule, action, proxy, dest вместо маскируемого поля key; публичные dest остаются читаемыми в живых логах и маскируются по умолчанию при экспорте в ZIP через -redact-dest), снижено потребление памяти (очереди UDP 128, сброс разросшихся буферов WinDivert recycle/batch свыше 512 КиБ, мягкий лимит Go GC 512 МиБ при пустом GOMEMLIMIT) и добавлен опциональный защищённый токеном эндпоинт GET /api/debug/pprof/heap за ASHGATE_PPROF=1."
+  "release_notes": "Приватность URL подписки (маскируется только хост, путь и токен скрываются) и идемпотентная маскировка адресов серверов; корректный rule_key для трафика без правила; корректное завершение сеанса Windows (app.stop с reason=session_end) и признак нештатного прошлого запуска prev_run_unclean; меньше шума в журнале (perf, unknown-drop, повторные экспорт и клик, ложный config.diff по dns.systemResolver)."
 }

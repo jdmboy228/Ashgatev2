@@ -213,7 +213,7 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 		}
 		e.logDNSRoute(logging.EventDNSSystemRoute, "DNS query took the system path", h, proc, "", "no system DNS proxy")
 		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "no system DNS proxy")
-		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "system DNS: no proxy")
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "system DNS: no proxy")
 		e.debugDNS(h, proc, "DNS Windows: нет прокси для туннеля")
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}
@@ -228,7 +228,7 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 		// The name is not visible before the handshake: all of it goes
 		// through the tunnel. Windows uses TCP only after a truncated answer.
 		e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
-		e.logDecision(h, proc, snap, rules.Decision{Proxy: p.Name}, "proxy", "system DNS")
+		e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system DNS")
 		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", true)
 	}
 	if h.Frag {
@@ -238,11 +238,11 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 	if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.bypassNames.bypass(name) {
 		e.logDNSRoute(logging.EventDNSSystemRoute, "DNS query took the system path", h, proc, "", "bypass name")
 		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "bypass name")
-		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "system DNS: bypass name")
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "system DNS: bypass name")
 		return Result{Action: ActionPass}
 	}
 	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
-	e.logDecision(h, proc, snap, rules.Decision{Proxy: p.Name}, "proxy", "system DNS")
+	e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system DNS")
 	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", false, true)
 }
 
@@ -307,13 +307,13 @@ func encryptedDNS(h *packet.Header) bool {
 func (e *Engine) systemEncryptedDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, snap *snapshot) Result {
 	if snap.sysProxy == nil {
 		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "no system DNS proxy")
-		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "system encrypted DNS: no proxy")
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "system encrypted DNS: no proxy")
 		e.rememberDirect(h, nil)
 		return Result{Action: ActionPass}
 	}
 	p := *snap.sysProxy
 	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system encrypted dns")
-	e.logDecision(h, proc, snap, rules.Decision{Proxy: p.Name}, "proxy", "system encrypted DNS")
+	e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system encrypted DNS")
 	if h.Proto == packet.ProtoTCP {
 		if !(h.SYN && !h.ACK) {
 			// Opened before capture: reset, Windows reconnects through the tunnel.

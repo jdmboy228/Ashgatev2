@@ -15,8 +15,38 @@ import (
 	"time"
 
 	"ashgate/internal/config"
+	"ashgate/internal/diag"
 	"ashgate/internal/logging"
 )
+
+func TestLogAppStopReason(t *testing.T) {
+	dir := t.TempDir()
+	if err := logging.Init(logging.Options{Dir: dir, Level: slog.LevelDebug}); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	t.Cleanup(func() { _ = logging.Close() })
+	logAppStop("gui", "session_end")
+	logging.Flush(2 * time.Second)
+
+	records, err := diag.Query(diag.QueryFilter{Dirs: []string{dir}, Event: logging.EventAppStop})
+	if err != nil {
+		t.Fatalf("query app.stop: %v", err)
+	}
+	if len(records) != 1 {
+		t.Fatalf("got %d app.stop records, want 1", len(records))
+	}
+	r := records[0]
+	if got := r.Fields["mode"]; got != "gui" {
+		t.Errorf("mode = %v, want gui", got)
+	}
+	if got := r.Fields["reason"]; got != "session_end" {
+		t.Errorf("reason = %v, want session_end", got)
+	}
+	uptime, ok := r.Fields["uptime_ms"].(float64)
+	if !ok || uptime < 0 {
+		t.Errorf("uptime_ms = %v, want a non-negative number", r.Fields["uptime_ms"])
+	}
+}
 
 func TestQuoteArg(t *testing.T) {
 	if quoteArg("curl.exe") != "curl.exe" {

@@ -9,10 +9,12 @@ import (
 )
 
 const (
-	defaultPerfInterval   = 60 * time.Second
-	defaultGoroutineLimit = 500
-	defaultGoroutineJump  = 200
-	defaultHeapAllocLimit = 512 << 20
+	defaultPerfInterval     = 60 * time.Second
+	defaultGoroutineLimit   = 120
+	defaultGoroutinePerConn = 10
+	defaultGoroutineJump    = 200
+	defaultHeapAllocLimit   = 512 << 20
+	defaultPerfWarnEvery    = 10 * time.Minute
 )
 
 // MetricsProvider supplies application counters the runtime does not know.
@@ -27,9 +29,13 @@ type MetricsProvider interface {
 
 // PerfThresholds controls when a snapshot also becomes a WARN perf.anomaly.
 type PerfThresholds struct {
-	Goroutines     int
-	GoroutineJump  int
-	HeapAllocBytes uint64
+	// Goroutines is the allowance of an idle process. Every open tunnel
+	// connection adds GoroutinePerConn, because each connection owns a small
+	// fixed set of goroutines.
+	Goroutines       int
+	GoroutinePerConn int
+	GoroutineJump    int
+	HeapAllocBytes   uint64
 }
 
 // PerfSampler periodically writes a perf.snapshot record with runtime and
@@ -40,9 +46,19 @@ type PerfSampler struct {
 	metrics  MetricsProvider
 	Limit    PerfThresholds
 
+	// WarnEvery limits one goroutine WARN episode to one record per interval.
+	// Zero disables the suppression.
+	WarnEvery time.Duration
+
+	// now and handleCount are seams for tests; the application leaves them
+	// as NewPerfSampler set them.
+	now         func() time.Time
+	handleCount func() (int64, bool)
+
 	mu             sync.Mutex
 	prevGoroutines int
 	prevLogDrops   int64
+	goroutineWarns map[string]time.Time
 	started        bool
 	stop           chan struct{}
 	wg             sync.WaitGroup
@@ -54,14 +70,18 @@ func NewPerfSampler(l *Logger, interval time.Duration, metrics MetricsProvider) 
 		interval = defaultPerfInterval
 	}
 	return &PerfSampler{
-		logger:   l,
-		interval: interval,
-		metrics:  metrics,
+		logger:    l,
+		interval:  interval,
+		metrics:   metrics,
+		WarnEvery: defaultPerfWarnEvery,
 		Limit: PerfThresholds{
-			Goroutines:     defaultGoroutineLimit,
-			GoroutineJump:  defaultGoroutineJump,
-			HeapAllocBytes: defaultHeapAllocLimit,
+			Goroutines:       defaultGoroutineLimit,
+			GoroutinePerConn: defaultGoroutinePerConn,
+			GoroutineJump:    defaultGoroutineJump,
+			HeapAllocBytes:   defaultHeapAllocLimit,
 		},
+		now:         time.Now,
+		handleCount: processHandles,
 	}
 }
 
@@ -140,9 +160,10 @@ func (p *PerfSampler) Sample() {
 		slog.Uint64("total_alloc_bytes", ms.TotalAlloc),
 		slog.Uint64("num_gc", uint64(ms.NumGC)),
 	}
+	var tcp, udp int64
 	if p.metrics != nil {
-		tcp := p.metrics.ActiveTCP()
-		udp := p.metrics.ActiveUDP()
+		tcp = p.metrics.ActiveTCP()
+		udp = p.metrics.ActiveUDP()
 		udpDrops := p.metrics.UDPQueueDrops()
 		queueLen := p.metrics.LogQueueLen()
 		logDrops := p.metrics.LogDropped()
@@ -161,20 +182,106 @@ func (p *PerfSampler) Sample() {
 				slog.Int64("log_dropped_delta", logDrops-prevLogDrops))
 		}
 	}
+	if handles, ok := p.processHandleCount(); ok {
+		attrs = append(attrs, slog.Int64("handles", handles))
+	}
 	p.logger.emit(context.Background(), slog.LevelInfo, "perf", EventPerfSnapshot, "resource snapshot", attrs, 3)
 
-	if p.Limit.Goroutines > 0 && goroutines > p.Limit.Goroutines {
-		p.anomaly("goroutines", slog.Int("goroutines", goroutines),
-			slog.Int("goroutines_limit", p.Limit.Goroutines))
+	conns := tcp + udp
+	limit := p.goroutineLimit(conns)
+	conditions := []struct {
+		kind  string
+		fired bool
+		attrs []slog.Attr
+	}{
+		{
+			kind:  "goroutines",
+			fired: limit > 0 && goroutines > limit,
+			attrs: []slog.Attr{
+				slog.Int("goroutines", goroutines),
+				slog.Int("goroutines_limit", limit),
+				slog.Int64("active_conns", conns),
+			},
+		},
+		{
+			kind:  "goroutine_jump",
+			fired: p.Limit.GoroutineJump > 0 && prevGoroutines > 0 && goroutines-prevGoroutines > p.Limit.GoroutineJump,
+			attrs: []slog.Attr{
+				slog.Int("goroutines", goroutines),
+				slog.Int("goroutines_before", prevGoroutines),
+			},
+		},
 	}
-	if p.Limit.GoroutineJump > 0 && prevGoroutines > 0 && goroutines-prevGoroutines > p.Limit.GoroutineJump {
-		p.anomaly("goroutine_jump", slog.Int("goroutines", goroutines),
-			slog.Int("goroutines_before", prevGoroutines))
+	for _, c := range conditions {
+		if !c.fired {
+			// The episode is over; the next one warns immediately.
+			p.resetEpisode(c.kind)
+			continue
+		}
+		if p.allowWarn(c.kind) {
+			p.anomaly(c.kind, c.attrs...)
+		}
 	}
 	if p.Limit.HeapAllocBytes > 0 && ms.HeapAlloc > p.Limit.HeapAllocBytes {
 		p.anomaly("heap_alloc", slog.Uint64("heap_alloc_bytes", ms.HeapAlloc),
 			slog.Uint64("heap_alloc_limit", p.Limit.HeapAllocBytes))
 	}
+}
+
+// goroutineLimit is the goroutine count above which Sample warns: the idle
+// baseline plus a per-connection allowance. Zero means no limit.
+func (p *PerfSampler) goroutineLimit(conns int64) int {
+	if p.Limit.Goroutines <= 0 && p.Limit.GoroutinePerConn <= 0 {
+		return 0
+	}
+	limit := p.Limit.Goroutines
+	if p.Limit.GoroutinePerConn > 0 && conns > 0 {
+		limit += p.Limit.GoroutinePerConn * int(conns)
+	}
+	return limit
+}
+
+// allowWarn reports whether the current episode of kind may log a WARN now,
+// starting a new episode clock when it may.
+func (p *PerfSampler) allowWarn(kind string) bool {
+	if p.WarnEvery <= 0 {
+		return true
+	}
+	now := p.nowTime()
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.goroutineWarns == nil {
+		p.goroutineWarns = make(map[string]time.Time)
+	}
+	if last, ok := p.goroutineWarns[kind]; ok && now.Sub(last) < p.WarnEvery {
+		return false
+	}
+	p.goroutineWarns[kind] = now
+	return true
+}
+
+// resetEpisode forgets the WARN clock of kind once the condition stops firing.
+func (p *PerfSampler) resetEpisode(kind string) {
+	if p.WarnEvery <= 0 {
+		return
+	}
+	p.mu.Lock()
+	delete(p.goroutineWarns, kind)
+	p.mu.Unlock()
+}
+
+func (p *PerfSampler) nowTime() time.Time {
+	if p.now != nil {
+		return p.now()
+	}
+	return time.Now()
+}
+
+func (p *PerfSampler) processHandleCount() (int64, bool) {
+	if p.handleCount == nil {
+		return 0, false
+	}
+	return p.handleCount()
 }
 
 func (p *PerfSampler) anomaly(kind string, attrs ...slog.Attr) {

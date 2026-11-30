@@ -3,7 +3,9 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -162,9 +164,9 @@ type Engine struct {
 	// directPorts indexes directUDP by source port; see udpport.go.
 	directPorts map[uint16]map[udpKey]struct{}
 	// direct lists the programs whose traffic went direct without a rule.
-	direct directTracker
-	blockTCP    ageSet[tcpKey]
-	blockUDP    ageSet[udpKey]
+	direct   directTracker
+	blockTCP ageSet[tcpKey]
+	blockUDP ageSet[udpKey]
 	// closedTCP holds the app side of proxied TCP flows that ended. Their
 	// last packets (FIN, ACK, keepalives, retransmits) often come after the
 	// relay closed and after the app exited, when the owner can no longer
@@ -235,6 +237,11 @@ type Engine struct {
 	// decisions still says where the traffic went. logMu guards it; the map is
 	// bounded like the rate limiter (see noteRoutingMeta).
 	routingMeta map[string]routingSummaryMeta
+	// appliedCfg is the JSON form of the config whose Apply was logged, so a
+	// repeated Apply of the same routing configuration reports once. The window
+	// starts the engine and then applies the session config again; the log must
+	// not show the same apply twice. e.mu guards it.
+	appliedCfg []byte
 }
 
 // routingSummaryMeta is the latest context of one (process, rule, action)
@@ -467,9 +474,25 @@ func (e *Engine) Apply(cfg *config.Config) error {
 		return err
 	}
 	e.verbose.Store(strings.EqualFold(cfg.Log.Level, "debug"))
+	// A JSON snapshot of the config detects a repeated Apply: the window starts
+	// a session (engine.New applies the config) and then applies the same
+	// config again. The fields that differ between runs (Proxy.Local, its
+	// auth) are json:"-", and encoding/json sorts map keys, so equal
+	// configurations marshal to equal bytes. Only the log is skipped; the
+	// config is still applied.
+	loggingOn := logging.Default() != nil
+	var sig []byte
+	var sigErr error
+	if loggingOn {
+		sig, sigErr = json.Marshal(cfg)
+	}
 	e.mu.Lock()
 	// Under e.mu: the packet path reads the limiter fields without a lock.
 	e.startLogging()
+	changed := loggingOn && (sigErr != nil || !bytes.Equal(e.appliedCfg, sig))
+	if loggingOn {
+		e.appliedCfg = sig
+	}
 	e.snap.Store(snap)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
 	e.directUDP = newAgeMap[udpKey, *directProcEntry]()
@@ -499,7 +522,9 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	if e.auto != nil {
 		e.auto.configure(cfg.EffectiveRules(), snap.rules, snap.ruleKeys)
 	}
-	e.logConfigApply(cfg)
+	if changed {
+		e.logConfigApply(cfg)
+	}
 	return nil
 }
 
@@ -899,7 +924,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		if dns {
 			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "destination bypass")
 		}
-		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "destination bypass")
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "destination bypass")
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}
 	}
@@ -908,7 +933,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			return Result{Action: ActionUnknown}
 		}
 		if e.proxyServer(h.Dst) {
-			e.logDecision(h, proc, snap, rules.Decision{}, "direct", "proxy server address")
+			e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "proxy server address")
 			e.rememberDirectExceptDNS(h, nil)
 			return Result{Action: ActionPass}
 		}
@@ -922,7 +947,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			// last FIN/ACK). If that connection was proxied before a restart
 			// of capture, passing it would put the app's own address on the
 			// wire. A dead socket loses nothing by being dropped.
-			e.logDecision(h, proc, snap, rules.Decision{}, "block", "dead socket")
+			e.logDecision(h, proc, snap, rules.NoRule(""), "block", "dead socket")
 			e.rememberBlock(h)
 			return Result{Action: ActionDrop}
 		}
@@ -939,16 +964,16 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 				e.unknownUDP.add(udpKey{Src: h.Src, Dst: h.Dst})
 			}
 			e.unknownDropLocked()
-			e.logDecision(h, proc, snap, rules.Decision{}, "block", "process unknown")
+			e.logDecision(h, proc, snap, rules.NoRule(""), "block", "process unknown")
 			return Result{Action: ActionDrop}
 		}
-		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "process unknown")
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "process unknown")
 		e.rememberDirect(h, nil)
 		return Result{Action: ActionPass}
 	}
 	e.logProcessDiscovered(proc)
 	if e.selfPID != 0 && proc.PID == e.selfPID {
-		e.logDecision(h, proc, snap, rules.Decision{}, "direct", "own traffic")
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "own traffic")
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}
 	}
@@ -1164,6 +1189,10 @@ func (e *Engine) reset(h *packet.Header) Result {
 const (
 	// unknownLogEvery bounds the log lines about packets of no known program.
 	unknownLogEvery = 10 * time.Second
+	// unknownDropWarnAt is how many such packets in one window make the line a
+	// warning. A stray one is ordinary noise (a closing socket, a protocol
+	// Ashgate cannot parse) and is logged at info.
+	unknownDropWarnAt = 5
 	// unknownKeep is how long unknownUDP remembers a flow without packets.
 	unknownKeep = 30 * time.Second
 	// maxFragHeld bounds fragHeld; a full set ages at once.
@@ -1204,7 +1233,11 @@ func (e *Engine) unknownDropLocked() {
 	n := e.unknownDrops
 	e.log(logbuf.Event{Status: "blocked", Error: fmt.Sprintf("программа не определена: пакеты отброшены (%d)", n)})
 	if logging.Default() != nil {
-		logging.Warn(context.Background(), "process", logging.EventProcessUnknownDrop,
+		log := logging.Info
+		if n >= unknownDropWarnAt {
+			log = logging.Warn
+		}
+		log(context.Background(), "process", logging.EventProcessUnknownDrop,
 			"packets of an unknown process dropped", "dropped_count", n)
 	}
 	e.unknownDrops = 0

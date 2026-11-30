@@ -221,6 +221,7 @@ func code(s string) string {
 type failoverRow struct {
 	server   string
 	proxy    string
+	suspects int
 	switches int
 	attempts int
 	failures int
@@ -247,6 +248,10 @@ func writeFailoverTable(b *strings.Builder, records []Record) {
 	}
 	for _, r := range records {
 		switch r.Event {
+		case logging.EventFailoverSuspect:
+			fr := get(maskServerValue(r.field("active_server", "server", "address")),
+				r.field("proxy", "proxy_name", "name"))
+			fr.suspects++
 		case logging.EventFailoverServerSwitch:
 			fr := get(maskServerValue(r.field("to", "server", "target", "address")),
 				r.field("proxy", "proxy_name", "name"))
@@ -277,19 +282,19 @@ func writeFailoverTable(b *strings.Builder, records []Record) {
 		list = append(list, fr)
 	}
 	sort.Slice(list, func(i, j int) bool {
-		ai := list[i].switches + list[i].attempts + list[i].failures + list[i].returns
-		aj := list[j].switches + list[j].attempts + list[j].failures + list[j].returns
+		ai := list[i].suspects + list[i].switches + list[i].attempts + list[i].failures + list[i].returns
+		aj := list[j].suspects + list[j].switches + list[j].attempts + list[j].failures + list[j].returns
 		if ai != aj {
 			return ai > aj
 		}
 		return list[i].server < list[j].server
 	})
-	b.WriteString("| Server | Proxy | Switches | Reconnect attempts | Failures | Returns |\n")
-	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: |\n")
+	b.WriteString("| Server | Proxy | Suspects | Switches | Reconnect attempts | Failures | Returns |\n")
+	b.WriteString("| --- | --- | ---: | ---: | ---: | ---: | ---: |\n")
 	for _, fr := range list {
-		fmt.Fprintf(b, "| %s | %s | %d | %d | %d | %d |\n",
+		fmt.Fprintf(b, "| %s | %s | %d | %d | %d | %d | %d |\n",
 			cell(fr.server, 120), cell(orDash(fr.proxy), 60),
-			fr.switches, fr.attempts, fr.failures, fr.returns)
+			fr.suspects, fr.switches, fr.attempts, fr.failures, fr.returns)
 	}
 	b.WriteString("\n")
 }
@@ -394,6 +399,12 @@ func writeSlowest(b *strings.Builder, records []Record, limit int) {
 	fmt.Fprintf(b, "## Slowest operations (top %d)\n\n", limit)
 	timed := make([]Record, 0, 32)
 	for _, r := range records {
+		// tunnel.disconnect carries the connection's lifetime in duration_ms,
+		// not the duration of an operation: a long-lived connection is not
+		// slow.
+		if r.Event == logging.EventTunnelDisconnect {
+			continue
+		}
 		if r.HasDuration {
 			timed = append(timed, r)
 		}

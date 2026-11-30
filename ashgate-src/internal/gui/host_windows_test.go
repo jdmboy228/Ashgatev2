@@ -118,6 +118,21 @@ func TestOpenRelRootAndMkdirAllUnderRoot(t *testing.T) {
 	})
 }
 
+func TestSessionEnding(t *testing.T) {
+	for _, tc := range []struct {
+		msg, wp uintptr
+		want    bool
+	}{
+		{wmEndSession, 1, true},
+		{wmEndSession, 0, false},
+		{wmQueryEndSession, 1, false}, // a query only asks; it never ends a session
+	} {
+		if got := sessionEnding(tc.msg, tc.wp); got != tc.want {
+			t.Errorf("sessionEnding(%#x, %d) = %v, want %v", tc.msg, tc.wp, got, tc.want)
+		}
+	}
+}
+
 func TestIsUnderProgramFiles(t *testing.T) {
 	for _, bad := range []string{
 		"",

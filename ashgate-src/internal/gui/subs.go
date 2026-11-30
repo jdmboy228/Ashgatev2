@@ -406,7 +406,7 @@ func (c *controller) subsTick(now time.Time) {
 	for _, name := range checks {
 		go func(name string) {
 			defer logging.Recover(c.baseCtx(), "subs.check")
-			c.healthCheck(name)
+			c.healthCheck(name, "suspect")
 		}(name)
 	}
 	for _, name := range probes {
@@ -515,7 +515,7 @@ func (c *controller) provenTunnel(name string, g *subGroup) (vless.Status, bool)
 			g.checking = true
 			g.fo.BeginOwn(time.Now())
 			c.mu.Unlock()
-			c.healthCheck(name)
+			c.healthCheck(name, "ready")
 		}
 	}
 }
@@ -645,7 +645,12 @@ func (c *controller) subFailed(name string, err error, now time.Time) {
 // healthCheck asks generate_204 through the active server's tunnel and
 // switches servers when the failover rules say so. The caller has set
 // checking and told the group that the check begins.
-func (c *controller) healthCheck(name string) {
+//
+// trigger names what started the check: "suspect" (a suspicion raised by real
+// traffic, so the check runs and is logged at INFO: its outcome resolves the
+// WARN failover.suspect) or "ready" (a routine check before the tunnel is
+// used for an update, logged at DEBUG).
+func (c *controller) healthCheck(name, trigger string) {
 	c.mu.Lock()
 	g := c.subs[name]
 	st := c.bridgeSt[name]
@@ -668,14 +673,19 @@ func (c *controller) healthCheck(name string) {
 	if st.Server != "" {
 		server = st.Server
 	}
-	_, op := logging.StartOpLevel(c.baseCtx(), slog.LevelDebug, "failover", "failover.check",
-		"checking the active server", "proxy", name, "server", logging.MaskServerAddr(server))
+	level := slog.LevelDebug
+	if trigger == "suspect" {
+		level = slog.LevelInfo
+	}
+	_, op := logging.StartOpLevel(c.baseCtx(), level, "failover", "failover.check",
+		"checking the active server", "proxy", name, "server", logging.MaskServerAddr(server),
+		"trigger", trigger)
 	res := check(st)
 	if res != failover.OK && !route(server) {
 		res = failover.NoNetwork
 	}
 	op.End(checkResultErr(res), "proxy", name, "server", logging.MaskServerAddr(server),
-		"check_result", checkResultName(res))
+		"check_result", checkResultName(res), "trigger", trigger)
 	c.mu.Lock()
 	if g == nil || c.subs[name] != g {
 		c.mu.Unlock()

@@ -1,8 +1,10 @@
 package logging
 
 import (
+	"context"
 	"encoding/json"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -542,5 +544,123 @@ func TestSanitizeConfigJSONInvalid(t *testing.T) {
 	}
 	if _, err := SanitizeConfigMap([]byte("[]")); err == nil {
 		t.Fatal("expected an error for a non-object root")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// URL masking and idempotency (0.9.16)
+//
+// The 3x-ui client stores subscription.host as "scheme://host:port/…", so
+// MaskServerAddr must treat a whole URL as a URL instead of as a host name:
+// otherwise three IPv4 octets and the subscription token leak into logs.
+
+func TestMaskServerAddrURL(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"http://203.0.113.5:2096/panel", "http://203.0.*.*:2096/…"},
+		{"https://[2001:db8::1]:2096/panel", "https://[2001:db8:*:*]:2096/…"},
+		{"https://[2001:db8::1]/panel", "https://[2001:db8:*:*]/…"},
+		{"https://sub.example.com:2096/sub", "https://s***.example.com:2096/…"},
+		{"https://user:pass@203.0.113.5:2096/x", "https://203.0.*.*:2096/…"},
+		{"https://sub.example.com/sub/abc123?token=xyz", "https://s***.example.com/…"},
+		{"https://203.0.113.5:2096", "https://203.0.*.*:2096"},
+		{"http://203.0.113.5:2096/%zz", "http://…"},
+		{"http://?token=xyz", "http://…"},
+		{"http://", "http://"},
+		{"garbage", "g***"},
+	}
+	for _, c := range cases {
+		if got := MaskServerAddr(c.in); got != c.want {
+			t.Errorf("MaskServerAddr(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+
+	// Neither the path token nor the query token may survive.
+	got := MaskServerAddr("https://sub.example.com/sub/abc123?token=xyz")
+	if strings.Contains(got, "abc123") || strings.Contains(got, "xyz") {
+		t.Errorf("token survived: %q", got)
+	}
+	// Userinfo is dropped entirely, not masked.
+	got = MaskServerAddr("https://user:pass@203.0.113.5:2096/x")
+	for _, leak := range []string{"user", "pass"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("userinfo %q survived: %q", leak, got)
+		}
+	}
+	// A URL url.Parse rejects must still be hidden, never returned verbatim.
+	got = MaskServerAddr("http://203.0.113.5:2096/%zz")
+	for _, leak := range []string{"203.0", "113", "2096"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("malformed URL leaked %q: %q", leak, got)
+		}
+	}
+	// An empty host with a query carries the secret there; hide it too.
+	got = MaskServerAddr("http://?token=xyz")
+	for _, leak := range []string{"token", "xyz"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("empty-host URL leaked %q: %q", leak, got)
+		}
+	}
+}
+
+func TestMaskServerAddrIdempotent(t *testing.T) {
+	inputs := []string{
+		"203.0.113.10:443",
+		"203.0.113.10",
+		"[2001:db8:85a3::8a2e:370:7334]:443",
+		"[2001:db8:85a3::8a2e:370:7334]",
+		"vpn-node1.example.com:443",
+		"myhost:443",
+		"http://203.0.113.5:2096/sub",
+		"https://[2001:db8::1]:2096/panel",
+		"https://[2001:db8::1]/panel",
+		"https://sub.example.com/sub/abc123?token=xyz",
+		"https://user:pass@203.0.113.5:2096/x",
+		"http://203.0.113.5:2096/%zz",
+		"http://?token=xyz",
+		"http://",
+	}
+	for _, in := range inputs {
+		once := MaskServerAddr(in)
+		if twice := MaskServerAddr(once); twice != once {
+			t.Errorf("not idempotent: MaskServerAddr(%q) = %q, then %q", in, once, twice)
+		}
+	}
+}
+
+func TestServerAttributeMaskedOnce(t *testing.T) {
+	l := newTestLogger(t, Options{})
+	masked := MaskServerAddr("203.0.113.5:443")
+	if masked != "203.0.*.*:443" {
+		t.Fatalf("MaskServerAddr = %q", masked)
+	}
+	l.Info(context.Background(), "tunnel", "test.server_attr", "server", "server", masked)
+	flush(t, l)
+
+	lines := readJSONL(t, filepath.Join(l.LogDir(), mainLogName))
+	m := findOne(t, lines, "test.server_attr")
+	wantString(t, m, "server", "203.0.*.*:443")
+	if strings.Contains(str(t, m, "server"), "2***") {
+		t.Errorf("server masked twice: %q", str(t, m, "server"))
+	}
+}
+
+func TestSanitizeConfigSubscriptionURLHost(t *testing.T) {
+	in := map[string]any{
+		"sealed": "DPAPI-BLOB-SECRET-XYZ",
+		"count":  3,
+		"host":   "https://203.0.113.5:2096/sub/abc123?token=xyz",
+	}
+	out, ok := sanitizeSubscriptionValue(in).(map[string]any)
+	if !ok {
+		t.Fatal("sanitizeSubscriptionValue returned a non-map")
+	}
+	if got := out["host"]; got != "https://203.0.*.*:2096/…" {
+		t.Errorf("host = %v", got)
+	}
+	if out["sealed"] != Redacted || out["count"] != 3 {
+		t.Errorf("subscription fields changed: %#v", out)
+	}
+	if s, _ := out["host"].(string); strings.Contains(s, "203.0.113") || strings.Contains(s, "abc123") {
+		t.Errorf("host leaked: %q", s)
 	}
 }

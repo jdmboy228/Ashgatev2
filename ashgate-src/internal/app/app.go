@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"ashgate/internal/autostart"
@@ -223,9 +224,16 @@ func cmdGUI(args []string) int {
 	}
 	cleanup := initLogging(cfg)
 	defer cleanup()
-	logAppStart("gui", args)
-	defer logAppStop("gui")
-	if err := gui.Run(path, auto); err != nil {
+	marker := markerPath("gui")
+	prev := beginRunMarker(marker)
+	logAppStart("gui", args, prev)
+	// gui.Run reports app.stop itself, so a session end logged on the UI
+	// thread and a normal exit share one code path and one record.
+	onStop := func(reason string) {
+		endRunMarker(marker)
+		logAppStop("gui", reason)
+	}
+	if err := gui.Run(path, auto, onStop); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
@@ -247,8 +255,12 @@ func cmdRun(args []string) int {
 	// during the transition; both must work.
 	cleanup := initLogging(cfg)
 	defer cleanup()
-	logAppStart("run", args)
-	defer logAppStop("run")
+	marker := markerPath("run")
+	prev := beginRunMarker(marker)
+	defer endRunMarker(marker)
+	logAppStart("run", args, prev)
+	reason := "exit"
+	defer func() { logAppStop("run", reason) }()
 	bootstrap.Default.SetFile(bootstrap.CacheFile(path))
 	file := cfg.Log.File
 	if file == "" {
@@ -260,7 +272,8 @@ func cmdRun(args []string) int {
 		return 1
 	}
 	defer logs.Close()
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
+	// Ctrl+Close, logoff and shutdown reach a console process as SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if nm, nmErr := netmon.Start(ctx); nmErr == nil && nm != nil {
 		defer nm.Stop()
@@ -273,6 +286,7 @@ func cmdRun(args []string) int {
 	fmt.Printf("Ashgate %s запущен\nконфигурация: %s\nжурнал: %s\n", version.Build(), path, file)
 	select {
 	case <-ctx.Done():
+		reason = "signal"
 	case <-sess.Done():
 	}
 	sess.Stop()
@@ -316,8 +330,8 @@ func cmdService(args []string) int {
 	mode := "service." + args[0]
 	cleanup := initLogging(cfg)
 	defer cleanup()
-	logAppStart(mode, args)
-	defer logAppStop(mode)
+	logAppStart(mode, args, false)
+	defer logAppStop(mode, "exit")
 	var runErr error
 	switch args[0] {
 	case "install":
@@ -368,18 +382,24 @@ func initLogging(cfg *config.Config) func() {
 	}
 }
 
+// startedAt marks the beginning of the process; app.stop reports it as
+// uptime_ms, which makes a crash or a session end easy to place in time.
+var startedAt = time.Now()
+
 // logAppStart records how this process was launched. The attributes are
 // sanitized by the logging handler, including each command-line argument.
-func logAppStart(mode string, args []string) {
+// prevUnclean is true when the previous run left its marker behind.
+func logAppStart(mode string, args []string, prevUnclean bool) {
 	build := version.Build()
 	logging.Info(context.Background(), "app", logging.EventAppStart, "application started",
 		"mode", mode, "version", build.Version, "commit", build.Commit,
-		"modified", build.Modified, "args", args)
+		"modified", build.Modified, "args", args, "prev_run_unclean", prevUnclean)
 }
 
-func logAppStop(mode string) {
+// logAppStop records the stop reason: exit, signal, or session_end.
+func logAppStop(mode, reason string) {
 	logging.Info(context.Background(), "app", logging.EventAppStop, "application stopping",
-		"mode", mode)
+		"mode", mode, "reason", reason, "uptime_ms", time.Since(startedAt).Milliseconds())
 }
 
 const logsHelpText = `Использование:

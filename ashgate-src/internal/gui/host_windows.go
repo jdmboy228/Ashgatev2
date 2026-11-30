@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unsafe"
@@ -39,6 +40,19 @@ const (
 	pbtApmSuspend         = 0x0004
 	pbtApmResumeAutomatic = 0x0012
 	pbtApmResumeSuspend   = 0x0007
+)
+
+// Session-end messages Windows posts when the user logs off or shuts down.
+const (
+	wmQueryEndSession = 0x0011
+	wmEndSession      = 0x0016
+)
+
+// Budgets for stopping on WM_ENDSESSION. Windows allows the process only a
+// few seconds, so capture stop and the log flush are both bounded.
+const (
+	sessionEndBudget = 2500 * time.Millisecond
+	sessionEndFlush  = 1500 * time.Millisecond
 )
 
 // applyConfiguredLogLevels seeds the level controller from config.json.
@@ -110,6 +124,13 @@ type host struct {
 	iconBig   uintptr
 	iconSmall uintptr
 	cb        uintptr
+	// stop reports app.stop once, from the deferred exit path or a session
+	// end, whichever runs first. Wired by app.cmdGUI.
+	stop func(reason string)
+	// sessionEnded tells Run's deferred shutdown that WM_ENDSESSION already
+	// stopped capture, so it does not wait a second time.
+	sessionEnded   atomic.Bool
+	sessionEndOnce sync.Once
 	// Last restored (not maximized, not minimized) outer rectangle, physical pixels.
 	normalX, normalY int32
 	normalW, normalH int32
@@ -133,9 +154,23 @@ type windowState struct {
 var appHost atomic.Pointer[host]
 
 // Run opens the window and blocks until the user exits from the tray menu.
-func Run(configPath string, startCapture bool) error {
+// onStop reports app.stop once, with the reason of the first stop path
+// ("exit" for a normal close, "session_end" for a Windows logoff/shutdown).
+func Run(configPath string, startCapture bool, onStop func(reason string)) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	// Whichever stop path runs first wins: the deferred exit at the bottom or
+	// the WM_ENDSESSION handler. The wrapper also makes early errors report a
+	// stop, so app.start and app.stop always come in pairs.
+	var stopOnce sync.Once
+	stop := func(reason string) {
+		stopOnce.Do(func() {
+			if onStop != nil {
+				onStop(reason)
+			}
+		})
+	}
+	defer stop("exit")
 	release, already := claimInstance()
 	if already {
 		logging.Info(context.Background(), "app", logging.EventAppSingleInstance, "second instance handed off to running window")
@@ -157,7 +192,7 @@ func Run(configPath string, startCapture bool) error {
 		startCapture = true
 	}
 	logs, logErr := openLog(cfg, configPath)
-	h := &host{path: configPath, logs: logs}
+	h := &host{path: configPath, logs: logs, stop: stop}
 	appHost.Store(h)
 	defer func() {
 		appHost.Store(nil)
@@ -188,9 +223,12 @@ func Run(configPath string, startCapture bool) error {
 		defer nm.Stop()
 	}
 	// Registered before anything below can fail, so an early return still
-	// stops capture and the VLESS bridges and closes the log.
+	// stops capture and the VLESS bridges and closes the log. A session end
+	// already did the stop synchronously; repeating it would wait again.
 	defer func() {
-		h.ctrl.shutdown()
+		if !h.sessionEnded.Load() {
+			h.ctrl.shutdown()
+		}
 		if h.logs != nil {
 			_ = h.logs.Close()
 		}
@@ -504,6 +542,15 @@ func hostProc(hwnd, msg, wp, lp uintptr) uintptr {
 		}
 		hostQuit()
 		return 0
+	case wmQueryEndSession:
+		// Windows asks whether the shutdown may proceed; it may.
+		return 1
+	case wmEndSession:
+		// wParam is 0 when the shutdown was cancelled.
+		if sessionEnding(msg, wp) {
+			h.endSession()
+		}
+		return 0
 	case wmQuitDone:
 		if h.w != nil {
 			h.w.Terminate()
@@ -667,7 +714,7 @@ func hostQuit() {
 	h.noteNormal()
 	h.saveWindow()
 	h.quitting = true
-	logging.Info(context.Background(), "ui", logging.EventUIWindowClose, "window closing")
+	logging.Info(context.Background(), "ui", logging.EventUIWindowClose, "window closing", "reason", "exit")
 	// Stopping capture can take up to 8 seconds. Do it off the UI thread so
 	// the window does not freeze; it exits only after capture stopped and
 	// the kill switch blocked proxied apps.
@@ -698,6 +745,48 @@ func hostQuit() {
 			h.w.Dispatch(func() { h.w.Terminate() })
 		}
 	}()
+}
+
+// sessionEnding reports whether a session message really ends the session.
+// WM_ENDSESSION arrives with wParam 0 when the shutdown was cancelled, and
+// WM_QUERYENDSESSION only asks whether it may proceed.
+func sessionEnding(msg, wp uintptr) bool {
+	return msg == wmEndSession && wp != 0
+}
+
+// endSession stops capture and the app on WM_ENDSESSION, the one path where
+// Windows may kill the process moments later.
+//
+// It runs on the UI thread inside the message loop. It may not wait for that
+// thread or for the WebView: it stops the controller synchronously with a
+// fixed budget, reports app.stop, flushes the log, and only posts wmQuitDone
+// so w.Run can finish the window loop and Run's deferred cleanup runs once.
+func (h *host) endSession() {
+	if h == nil {
+		return
+	}
+	h.sessionEndOnce.Do(func() {
+		hwnd := h.hwnd.Load()
+		h.sessionEnded.Store(true)
+		h.quitting = true
+		h.noteNormal()
+		h.saveWindow()
+		trayRemove()
+		logging.Info(context.Background(), "ui", logging.EventUIWindowClose, "window closing", "reason", "session_end")
+		if hwnd != 0 {
+			pShowWindow.Call(hwnd, swHide)
+		}
+		if h.ctrl != nil {
+			h.ctrl.shutdownWithin(sessionEndBudget)
+		}
+		if h.stop != nil {
+			h.stop("session_end")
+		}
+		logging.Flush(sessionEndFlush)
+		if hwnd != 0 {
+			pPostMessage.Call(hwnd, wmQuitDone, 0, 0)
+		}
+	})
 }
 
 func styleWindow(hwnd uintptr) {

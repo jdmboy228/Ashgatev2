@@ -368,7 +368,6 @@ async function checkUpdate() {
 // dialog when it has one; otherwise it writes under the log folder.
 async function exportLogs() {
   uiBeginOp();
-  uiLog("ui.button.click", "export logs", { level: "debug", target: "export-logs" });
   if (DEMO) { showToast("Демонстрация: экспорт выключен"); return; }
   showToast("Собираю архив журналов…");
   try {
@@ -2158,7 +2157,7 @@ function onClick(e) {
     const nowOn = act.classList.contains("on");
     act.setAttribute("aria-pressed", nowOn ? "true" : "false");
     const key = act.dataset.key || "";
-    uiLog("ui.toggle.change", "toggle " + key, { target: key, old: prevOn, new: nowOn, meta: { key: key } });
+    uiLog("ui.toggle.change", "toggle " + key, { target: key, old: prevOn, new: nowOn, meta: { toggle: key } });
     if (key === "verbose") {
       uiLog("ui.setting.change", "log level " + (nowOn ? "debug" : "info"), { target: "verbose", old: prevOn ? "debug" : "info", new: nowOn ? "debug" : "info", meta: { setting: "log.level" } });
       const lvlSel = document.getElementById("log-level");

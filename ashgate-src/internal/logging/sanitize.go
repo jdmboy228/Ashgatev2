@@ -106,12 +106,75 @@ func MaskKnownSecrets(s string, extra []string) string {
 //	vpn-node1.example.com:443 -> v***.example.com:443
 //	myvps.ru:443              -> m***.ru:443
 //	myhost:443                -> m***:443
+//
+// A whole URL keeps its scheme and masks its authority; userinfo is dropped
+// and any path, query or fragment collapses to "/…" because it may carry a
+// subscription token. A URL-shaped string that url.Parse rejects, or whose
+// host is empty but which carries a path, query or fragment, keeps only its
+// scheme and becomes "scheme://…" so no part of it is logged verbatim.
+// Masking is idempotent, so masking a masked value leaves it unchanged.
 func MaskServerAddr(addr string) string {
 	if addr == "" {
 		return ""
 	}
+	if i := strings.Index(addr, "://"); i > 0 {
+		scheme := addr[:i]
+		u, err := url.Parse(addr)
+		if err != nil {
+			// Something follows the scheme but url.Parse cannot see what it
+			// is; hide it rather than return a URL-shaped string verbatim.
+			// The exception is this function's own masked output, which can
+			// be unparseable (a masked IPv6 host is not a valid IP): keep
+			// the masked authority so masking stays idempotent.
+			rest := addr[i+3:]
+			authority := rest
+			for j, c := range rest {
+				if c == '/' || c == '?' || c == '#' {
+					authority = rest[:j]
+					break
+				}
+			}
+			if strings.Contains(authority, "*") && !strings.Contains(authority, "@") {
+				if len(authority) < len(rest) {
+					return scheme + "://" + authority + "/…"
+				}
+				return scheme + "://" + authority
+			}
+			return scheme + "://…"
+		}
+		if u.Host == "" {
+			if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+				// "http://?token=xyz": the token sits where the host should be.
+				return scheme + "://…"
+			}
+			return addr
+		}
+		if u.Host == "…" {
+			// Already masked by this function; masking the marker again would
+			// turn "…" into "…***" and break idempotency.
+			if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+				return scheme + "://…/…"
+			}
+			return scheme + "://…"
+		}
+		authority := MaskServerAddr(u.Host)
+		if strings.HasPrefix(u.Host, "[") && !strings.Contains(authority, "[") {
+			// A bracketed IPv6 host without a port lost its brackets in the
+			// recursive host:port call; put them back so the URL stays clear.
+			authority = "[" + authority + "]"
+		}
+		masked := u.Scheme + "://" + authority
+		if u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+			masked += "/…"
+		}
+		return masked
+	}
 	host, port := splitHostPortLoose(addr)
 	if host == "" {
+		return addr
+	}
+	if strings.Contains(host, "*") {
+		// Already masked: masking again would eat the visible octets.
 		return addr
 	}
 	if readableHost(host) {
