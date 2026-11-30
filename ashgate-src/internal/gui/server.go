@@ -242,6 +242,15 @@ func (c *controller) setNotice(text string) {
 // shutdown prevents any new capture session from starting, stops an active
 // capture session, stops background loops, and closes published VLESS bridges.
 func (c *controller) shutdown() {
+	c.shutdownUntil(time.Time{})
+}
+
+// shutdownUntil is the one implementation of shutdown. A zero deadline waits
+// for startMu without a limit, as a normal exit may. A non-zero deadline is
+// used by shutdownWithin: taking startMu then must not outlast it, or a
+// shutdown on the UI thread could hang behind an in-flight start or stop until
+// Windows kills the process.
+func (c *controller) shutdownUntil(deadline time.Time) {
 	if c == nil {
 		return
 	}
@@ -250,7 +259,15 @@ func (c *controller) shutdown() {
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
-	c.startMu.Lock()
+	if deadline.IsZero() {
+		c.startMu.Lock()
+	} else if !lockUntil(&c.startMu, deadline) {
+		// An in-flight start or stop still holds startMu past the budget.
+		// Leave its session and bridges alone rather than racing it: closed
+		// above already stops that start from lifting the kill switch, and
+		// the caller still writes app.stop and flushes the log.
+		return
+	}
 	_ = c.stopLocked()
 	c.startMu.Unlock()
 	// Bound the watcher wait to match stopLocked's session stop limit (or the
@@ -289,8 +306,29 @@ func (c *controller) shutdownWithin(limit time.Duration) {
 	if c.shutdownDeadline.IsZero() {
 		c.shutdownDeadline = time.Now().Add(limit)
 	}
+	deadline := c.shutdownDeadline
 	c.mu.Unlock()
-	c.shutdown()
+	c.shutdownUntil(deadline)
+}
+
+// lockUntil acquires mu before deadline, polling so a shutdown on the UI
+// thread can never wait forever behind an in-flight start or stop. It reports
+// false when the deadline passes first.
+func lockUntil(mu *sync.Mutex, deadline time.Time) bool {
+	for {
+		if mu.TryLock() {
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		pause := 10 * time.Millisecond
+		if left < pause {
+			pause = left
+		}
+		time.Sleep(pause)
+	}
 }
 
 // waitLimit caps one shutdown wait by the deadline set by shutdownWithin.

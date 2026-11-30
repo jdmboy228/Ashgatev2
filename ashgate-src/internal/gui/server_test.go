@@ -57,6 +57,29 @@ func TestWaitLimit(t *testing.T) {
 	}
 }
 
+// TestShutdownWithinBoundedByStartMu pins the session-end fix: a shutdown on
+// the UI thread must not hang behind startMu. With startMu held, shutdownWithin
+// returns near its budget, still marks the controller closed, and leaves the
+// in-flight holder untouched.
+func TestShutdownWithinBoundedByStartMu(t *testing.T) {
+	c := &controller{}
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+
+	start := time.Now()
+	c.shutdownWithin(60 * time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed < 40*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("shutdownWithin took %v, want about 60ms", elapsed)
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if !closed {
+		t.Fatal("controller was not marked closed")
+	}
+}
+
 func TestControllerSavesBlockRule(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "config.json")

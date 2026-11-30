@@ -305,7 +305,7 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `watchdog.op.slow` | `watchdog` | WARN | Операция идёт дольше порога. | `operation`, `elapsed_ms`, `threshold_ms`, `op_id` |
 | `watchdog.goroutine.stalled` | `watchdog` | ERROR | Горутина или heartbeat зависли. | `operation`/`heartbeat`, `elapsed_ms`, `goroutines`, `stack` |
 | `perf.snapshot` | `perf` | INFO | Периодический снимок ресурсов. | `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`, `num_gc`, `active_tcp`, `active_udp`, `udp_queue_drops`, `log_queue_len`, `log_dropped`, `handles` (только Windows) |
-| `perf.anomaly` | `perf` | WARN | Аномалия расхода ресурсов. | `anomaly` + относящиеся к ней поля (`goroutines`, `goroutines_limit`, `active_conns`, `heap_alloc_bytes`, `log_dropped_delta`, …) |
+| `perf.anomaly` | `perf` | WARN | Аномалия расхода ресурсов. | `anomaly` + относящиеся к ней поля (`goroutines`, `goroutines_before`, `goroutines_limit`, `active_conns`, `conns_before`, `heap_alloc_bytes`, `log_dropped_delta`, …) |
 | `log.level.change` | `diag` | INFO | Уровень журнала изменён. | `old`, `new`, `target` |
 | `log.rotate` | `diag` | INFO | Файл журнала ротирован. | `file`, `size_bytes`, `archive` |
 | `log.buffer.dropped` | `diag` | WARN | Записи потеряны из-за переполнения очереди. | `dropped_count` |
@@ -323,8 +323,13 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 набором горутин. Когда порог превышен, `perf.anomaly` (`anomaly=goroutines`)
 содержит `goroutines_limit` и `active_conns`; один эпизод пишет `WARN` не чаще
 раза в 10 минут, а когда условие перестаёт выполняться, следующий эпизод
-предупреждает сразу. Поле `handles` в `perf.snapshot` — число открытых
-дескрипторов процесса, его умеет отдавать только Windows.
+предупреждает сразу. Порог скачка горутин (`anomaly=goroutine_jump`) тоже
+учитывает нагрузку: к `GoroutineJump` прибавляется `GoroutinePerConn ×`
+прирост `active_tcp + active_udp` между снимками, поэтому открытие N соединений
+само по себе не считается скачком; поля `active_conns` и `conns_before`
+показывают число соединений в текущем и предыдущем снимках. Поле `handles` в
+`perf.snapshot` — число открытых дескрипторов процесса, его умеет отдавать
+только Windows.
 
 ## 3. Хранение файлов и ротация
 
@@ -423,14 +428,18 @@ best-effort.
 | `run-gui.marker` | окно GUI (`ashgate gui`); |
 | `run-run.marker` | консольный `ashgate run`. |
 
-В маркере хранится PID текущего процесса (запись атомарная: временный файл и
-переименование). При старте `app.start` получает `prev_run_unclean=true`, если
-маркер остался от предыдущего запуска: файл не читается, содержит мусор, PID
-мёртв или совпадает с уже переиспользованным PID. Живой PID другого экземпляра
-маркер не трогает и `prev_run_unclean` не поднимает. При штатном выходе и при
-`session_end` маркер удаляется, но только если в нём записан PID текущего
-процесса. Два режима используют разные файлы, поэтому консольный запуск не
-затирает маркер окна.
+В маркере хранятся PID текущего процесса и время его создания (100-нс
+интервалы, как `FILETIME`; запись атомарная: временный файл и переименование).
+При старте `app.start` получает `prev_run_unclean=true`, если маркер остался от
+предыдущего запуска: файл не читается, содержит мусор, PID мёртв или PID жив,
+но время создания процесса не совпадает с записанным — значит, PID
+переиспользован другим процессом. Живой процесс другого экземпляра с тем же
+временем создания (или с неизвестным временем) маркер не трогает и
+`prev_run_unclean` не поднимает. Старый формат `"<pid>"` без времени создания
+читается как неизвестное время. При штатном выходе и при `session_end` маркер
+удаляется, но только если в нём записан PID текущего процесса и, когда время в
+маркере известно, оно совпадает. Два режима используют разные файлы, поэтому
+консольный запуск не затирает маркер окна.
 
 ## 4. Управление уровнями без перезапуска
 

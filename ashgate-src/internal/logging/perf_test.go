@@ -48,6 +48,58 @@ func TestPerfSamplerGoroutineLimitScalesWithConnections(t *testing.T) {
 	}
 }
 
+// TestPerfSamplerGoroutineJumpAllowsConnectionGrowth pins the fix: goroutines
+// that arrive with new connections are not a jump. The same goroutine count
+// after the connection count settles still is.
+func TestPerfSamplerGoroutineJumpAllowsConnectionGrowth(t *testing.T) {
+	l := newTestLogger(t, Options{})
+	m := &varMetrics{}
+	counts := []int{100, 260, 400}
+	idx := 0
+	p := NewPerfSampler(l, time.Hour, m)
+	p.numGoroutine = func() int {
+		n := counts[idx]
+		if idx < len(counts)-1 {
+			idx++
+		}
+		return n
+	}
+	p.Limit.Goroutines = 1000
+	p.Limit.GoroutinePerConn = 10
+	p.Limit.GoroutineJump = 50
+
+	p.Sample() // 100 goroutines, 0 connections
+	m.tcp = 20 // 20 new connections justify up to 200 extra goroutines
+	p.Sample() // 260: jump 160 < 50+200, not an anomaly
+	p.Sample() // 400 with connections unchanged: jump 140 > 50
+
+	got := perfAnomalies(t, l, "goroutine_jump")
+	if len(got) != 1 {
+		t.Fatalf("goroutine_jump anomalies = %d, want 1: %v", len(got), got)
+	}
+	if v := num(t, got[0], "conns_before"); v != 20 {
+		t.Errorf("conns_before = %v, want 20", v)
+	}
+	if v := num(t, got[0], "active_conns"); v != 20 {
+		t.Errorf("active_conns = %v, want 20", v)
+	}
+	if v := num(t, got[0], "goroutines_before"); v != 260 {
+		t.Errorf("goroutines_before = %v, want 260", v)
+	}
+}
+
+// varMetrics is fakeMetrics with mutable counters, for tests that sample more
+// than once with changing load.
+type varMetrics struct {
+	tcp, udp int64
+}
+
+func (m *varMetrics) ActiveTCP() int64     { return m.tcp }
+func (m *varMetrics) ActiveUDP() int64     { return m.udp }
+func (m *varMetrics) UDPQueueDrops() int64 { return 0 }
+func (m *varMetrics) LogQueueLen() int64   { return 0 }
+func (m *varMetrics) LogDropped() int64    { return 0 }
+
 func TestPerfSamplerGoroutineWarnThrottle(t *testing.T) {
 	l := newTestLogger(t, Options{})
 	clock := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)

@@ -50,13 +50,15 @@ type PerfSampler struct {
 	// Zero disables the suppression.
 	WarnEvery time.Duration
 
-	// now and handleCount are seams for tests; the application leaves them
-	// as NewPerfSampler set them.
-	now         func() time.Time
-	handleCount func() (int64, bool)
+	// now, handleCount and numGoroutine are seams for tests; the application
+	// leaves them as NewPerfSampler set them.
+	now          func() time.Time
+	handleCount  func() (int64, bool)
+	numGoroutine func() int
 
 	mu             sync.Mutex
 	prevGoroutines int
+	prevConns      int64
 	prevLogDrops   int64
 	goroutineWarns map[string]time.Time
 	started        bool
@@ -80,8 +82,9 @@ func NewPerfSampler(l *Logger, interval time.Duration, metrics MetricsProvider) 
 			GoroutineJump:    defaultGoroutineJump,
 			HeapAllocBytes:   defaultHeapAllocLimit,
 		},
-		now:         time.Now,
-		handleCount: processHandles,
+		now:          time.Now,
+		handleCount:  processHandles,
+		numGoroutine: runtime.NumGoroutine,
 	}
 }
 
@@ -145,12 +148,21 @@ func (p *PerfSampler) Sample() {
 	}
 	var ms runtime.MemStats
 	runtime.ReadMemStats(&ms)
-	goroutines := runtime.NumGoroutine()
+	goroutines := p.numGoroutines()
+
+	var tcp, udp int64
+	if p.metrics != nil {
+		tcp = p.metrics.ActiveTCP()
+		udp = p.metrics.ActiveUDP()
+	}
+	conns := tcp + udp
 
 	p.mu.Lock()
 	prevGoroutines := p.prevGoroutines
+	prevConns := p.prevConns
 	prevLogDrops := p.prevLogDrops
 	p.prevGoroutines = goroutines
+	p.prevConns = conns
 	p.mu.Unlock()
 
 	attrs := []slog.Attr{
@@ -160,10 +172,7 @@ func (p *PerfSampler) Sample() {
 		slog.Uint64("total_alloc_bytes", ms.TotalAlloc),
 		slog.Uint64("num_gc", uint64(ms.NumGC)),
 	}
-	var tcp, udp int64
 	if p.metrics != nil {
-		tcp = p.metrics.ActiveTCP()
-		udp = p.metrics.ActiveUDP()
 		udpDrops := p.metrics.UDPQueueDrops()
 		queueLen := p.metrics.LogQueueLen()
 		logDrops := p.metrics.LogDropped()
@@ -187,7 +196,15 @@ func (p *PerfSampler) Sample() {
 	}
 	p.logger.emit(context.Background(), slog.LevelInfo, "perf", EventPerfSnapshot, "resource snapshot", attrs, 3)
 
-	conns := tcp + udp
+	// Opening N connections adds about GoroutinePerConn*N goroutines by
+	// itself, so the jump threshold grows by that much in the same interval.
+	// Only the growth of connections matters; a fall adds no allowance.
+	deltaConns := conns - prevConns
+	if deltaConns < 0 {
+		deltaConns = 0
+	}
+	jumpAllowance := int64(p.Limit.GoroutinePerConn) * deltaConns
+	jumpLimit := int64(p.Limit.GoroutineJump) + jumpAllowance
 	limit := p.goroutineLimit(conns)
 	conditions := []struct {
 		kind  string
@@ -205,10 +222,12 @@ func (p *PerfSampler) Sample() {
 		},
 		{
 			kind:  "goroutine_jump",
-			fired: p.Limit.GoroutineJump > 0 && prevGoroutines > 0 && goroutines-prevGoroutines > p.Limit.GoroutineJump,
+			fired: p.Limit.GoroutineJump > 0 && prevGoroutines > 0 && int64(goroutines-prevGoroutines) > jumpLimit,
 			attrs: []slog.Attr{
 				slog.Int("goroutines", goroutines),
 				slog.Int("goroutines_before", prevGoroutines),
+				slog.Int64("active_conns", conns),
+				slog.Int64("conns_before", prevConns),
 			},
 		},
 	}
@@ -275,6 +294,13 @@ func (p *PerfSampler) nowTime() time.Time {
 		return p.now()
 	}
 	return time.Now()
+}
+
+func (p *PerfSampler) numGoroutines() int {
+	if p.numGoroutine != nil {
+		return p.numGoroutine()
+	}
+	return runtime.NumGoroutine()
 }
 
 func (p *PerfSampler) processHandleCount() (int64, bool) {
