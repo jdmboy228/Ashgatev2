@@ -469,6 +469,7 @@ func isHardFailure(err error) bool {
 		s == certFailed ||
 		strings.Contains(s, "отклонил") ||
 		strings.Contains(s, "отклонена авторизация") ||
+		strings.Contains(s, noNetwork) ||
 		strings.Contains(s, "не удалось найти адрес") ||
 		strings.Contains(s, "(таймаут)")
 }
@@ -519,7 +520,7 @@ func Verify(c io.Closer) error {
 	if lastErr != nil {
 		return lastErr
 	}
-	return errors.New("VLESS: сервер не ответил. Проверьте адрес и порт сервера, UUID и ключи")
+	return logging.NewExplainedError(nil, notAnswered)
 }
 
 // Check probes a running instance to verify that the tunnel is still alive.

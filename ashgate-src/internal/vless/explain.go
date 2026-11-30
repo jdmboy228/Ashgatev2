@@ -3,10 +3,12 @@ package vless
 import (
 	"context"
 	"errors"
-	"fmt"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
+
+	"ashgate/internal/logging"
 )
 
 type logLine struct {
@@ -53,16 +55,20 @@ func RecentLog(since time.Time) string {
 	return b.String()
 }
 
+const (
+	notAnswered = "VLESS: сервер не ответил. Проверьте адрес и порт сервера, UUID и ключи"
+	noNetwork   = "VLESS: нет подключения к сети"
+)
+
 // TunnelError explains why a tunnel opened at start gave no answer. The
 // bridge's SOCKS inbound replies before Xray reaches the server, so the
 // cause is only in Xray's log. Unknown causes get a generic message rather
 // than the raw log.
 func TunnelError(start time.Time, err error) error {
-	in := fmt.Errorf("%v\n%s", err, RecentLog(start))
-	if got := Explain(in); got != in {
+	if got := explainSince(err, start); got != nil {
 		return got
 	}
-	return errors.New("VLESS: сервер не ответил. Проверьте адрес и порт сервера, UUID и ключи")
+	return logging.NewExplainedError(err, notAnswered)
 }
 
 const certFailed = "VLESS: сервер не прошёл проверку подлинности. Для REALITY проверьте публичный ключ, short id и SNI, для TLS — сертификат сервера (pcs)"
@@ -73,34 +79,52 @@ func Explain(err error) error {
 	if err == nil {
 		return nil
 	}
+	if got := explainSince(err, time.Now().Add(-12*time.Second)); got != nil {
+		return got
+	}
+	return err
+}
+
+// explainSince classifies err using the Xray log recorded since `since`. It
+// returns nil when no known cause matches, so callers keep the original error
+// or add their own explanation with NewExplainedError. Every match wraps err,
+// so errors.Is/As still reach the dial or syscall error behind it.
+func explainSince(err error, since time.Time) error {
+	if err == nil {
+		return nil
+	}
 	if errors.Is(err, context.DeadlineExceeded) {
-		return errors.New("VLESS: нет ответа от сервера (таймаут)")
+		return logging.NewExplainedError(err, "VLESS: нет ответа от сервера (таймаут)")
 	}
 	msg := err.Error()
 	low := strings.ToLower(msg)
-	blob := low + "\n" + strings.ToLower(RecentLog(time.Now().Add(-12*time.Second)))
+	blob := low + "\n" + strings.ToLower(RecentLog(since))
 	switch {
 	case strings.Contains(msg, "Не удалось разобрать ссылку VLESS"):
-		return err
+		return nil
 	case strings.Contains(msg, "локальный мост не запущен"):
-		return err
+		return nil
 	case strings.Contains(msg, "отклонена авторизация прокси"):
-		return errors.New("VLESS: отклонена авторизация прокси")
+		return logging.NewExplainedError(err, "VLESS: отклонена авторизация прокси")
 	case strings.Contains(blob, "reality") || (strings.Contains(blob, "handshake") && (strings.Contains(blob, "fail") || strings.Contains(blob, "не уда"))):
-		return errors.New("REALITY: рукопожатие не удалось. Проверьте публичный ключ, short id и SNI")
+		return logging.NewExplainedError(err, "REALITY: рукопожатие не удалось. Проверьте публичный ключ, short id и SNI")
 	case strings.Contains(blob, "x509:") || strings.Contains(blob, "certificate signed by unknown authority") || strings.Contains(blob, "peer cert") || strings.Contains(blob, "bad certificate"):
 		// REALITY with a wrong key ends up checking the decoy site's
 		// certificate; TLS fails here on an untrusted certificate.
-		return errors.New(certFailed)
+		return logging.NewExplainedError(err, certFailed)
 	case strings.Contains(blob, "splithttp") && (strings.Contains(blob, "unexpected status") || strings.Contains(blob, "bad status code") || strings.Contains(blob, "non-200 error response")):
-		return errors.New("VLESS: сервер отклонил запрос XHTTP. Проверьте path и host")
+		return logging.NewExplainedError(err, "VLESS: сервер отклонил запрос XHTTP. Проверьте path и host")
 	case strings.Contains(low, "no such host") || strings.Contains(low, "name resolution"):
-		return errors.New("VLESS: не удалось найти адрес сервера")
+		return logging.NewExplainedError(err, "VLESS: не удалось найти адрес сервера")
 	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline") || strings.Contains(low, "i/o timeout"):
-		return errors.New("VLESS: нет ответа от сервера (таймаут)")
-	case strings.Contains(low, "connection refused") || strings.Contains(low, "general failure") || strings.Contains(low, "host unreachable") || strings.Contains(low, "network unreachable") || strings.Contains(low, "no route to host") || strings.Contains(low, "actively refused"):
-		return errors.New("VLESS: сервер отклонил соединение")
+		return logging.NewExplainedError(err, "VLESS: нет ответа от сервера (таймаут)")
+	case errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(low, "connection refused") || strings.Contains(low, "general failure") || strings.Contains(low, "actively refused"):
+		return logging.NewExplainedError(err, "VLESS: сервер отклонил соединение")
+	case errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		strings.Contains(low, "network is unreachable") || strings.Contains(low, "network unreachable") ||
+		strings.Contains(low, "host unreachable") || strings.Contains(low, "no route to host"):
+		return logging.NewExplainedError(err, noNetwork)
 	default:
-		return err
+		return nil
 	}
 }

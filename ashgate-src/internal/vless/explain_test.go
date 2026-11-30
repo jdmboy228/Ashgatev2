@@ -4,11 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"syscall"
 	"testing"
 	"time"
+
+	"ashgate/internal/logging"
 )
 
 func TestExplainRussianFailures(t *testing.T) {
+	clearLog()
 	if got := Explain(context.DeadlineExceeded); got.Error() != "VLESS: нет ответа от сервера (таймаут)" {
 		t.Fatal(got)
 	}
@@ -51,5 +55,71 @@ func TestExplainRussianFailures(t *testing.T) {
 	clearLog()
 	if got := Explain(errors.New("dial tcp: lookup bad.invalid: no such host")); got.Error() != "VLESS: не удалось найти адрес сервера" {
 		t.Fatal(got)
+	}
+}
+
+func TestExplainNetworkErrors(t *testing.T) {
+	clearLog()
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"econnrefused", fmt.Errorf("dial tcp 203.0.113.10:443: %w", syscall.ECONNREFUSED), "VLESS: сервер отклонил соединение"},
+		{"enetunreach", fmt.Errorf("dial tcp 203.0.113.10:443: %w", syscall.ENETUNREACH), noNetwork},
+		{"ehostunreach", fmt.Errorf("dial tcp 203.0.113.10:443: %w", syscall.EHOSTUNREACH), noNetwork},
+		{"text network is unreachable", errors.New("connect: network is unreachable"), noNetwork},
+		{"text network unreachable", errors.New("network unreachable"), noNetwork},
+		{"text no route to host", errors.New("connect: no route to host"), noNetwork},
+		{"text host unreachable", errors.New("host unreachable"), noNetwork},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := Explain(c.err)
+			if got.Error() != c.want {
+				t.Fatalf("Explain(%v) = %q, want %q", c.err, got.Error(), c.want)
+			}
+			if !errors.Is(got, c.err) {
+				t.Fatalf("Explain(%v) lost the original cause", c.err)
+			}
+		})
+	}
+}
+
+func TestExplainUnknownAndTunnelErrorPreserveCause(t *testing.T) {
+	clearLog()
+	unknown := errors.New("some unexpected failure")
+	if got := Explain(unknown); got != unknown {
+		t.Fatalf("Explain(unknown) = %v, want the original error", got)
+	}
+
+	got := TunnelError(time.Now(), unknown)
+	if got.Error() != notAnswered {
+		t.Fatalf("TunnelError(unknown) = %q, want %q", got.Error(), notAnswered)
+	}
+	if !errors.Is(got, unknown) {
+		t.Fatal("TunnelError(unknown) lost the original cause")
+	}
+	var ex *logging.ExplainedError
+	if !errors.As(got, &ex) || ex.Unwrap() != unknown {
+		t.Fatalf("TunnelError(unknown) = %#v, want an ExplainedError around the cause", got)
+	}
+
+	// TunnelError must classify the original error, not its %v text: the
+	// flattened text still matches the "deadline" substring, but only the
+	// original error keeps context.DeadlineExceeded reachable with errors.Is.
+	deadline := fmt.Errorf("proxy handshake: %w", context.DeadlineExceeded)
+	got = TunnelError(time.Now(), deadline)
+	if got.Error() != "VLESS: нет ответа от сервера (таймаут)" {
+		t.Fatalf("TunnelError(deadline) = %q", got.Error())
+	}
+	if !errors.Is(got, context.DeadlineExceeded) {
+		t.Fatal("TunnelError(deadline) lost context.DeadlineExceeded")
+	}
+
+	// A null-cause explanation still reports its own message.
+	fallback := logging.NewExplainedError(nil, "VLESS: fallback")
+	if fallback.Error() != "VLESS: fallback" {
+		t.Fatalf("fallback = %q", fallback.Error())
 	}
 }

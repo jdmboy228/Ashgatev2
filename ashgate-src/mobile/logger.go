@@ -295,6 +295,13 @@ func errorTypeName(err error) string {
 				return name
 			}
 		}
+	case "*logging.ExplainedError":
+		// The explanation replaces the cause's message, so report the
+		// cause's type; an explanation without a cause has no type.
+		for _, next := range unwrapped(err) {
+			return errorTypeName(next)
+		}
+		return ""
 	}
 	return t.String()
 }

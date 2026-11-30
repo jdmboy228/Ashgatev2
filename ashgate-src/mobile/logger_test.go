@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -11,6 +13,7 @@ import (
 
 	"ashgate/internal/logging"
 	"ashgate/internal/mobilecfg"
+	"ashgate/internal/vless"
 )
 
 type capturedLog struct {
@@ -293,6 +296,63 @@ func TestErrorFieldsCodes(t *testing.T) {
 	}
 	if got := errorFields(nil); got != nil {
 		t.Fatalf("errorFields(nil) = %v", got)
+	}
+}
+
+// TestErrorFieldsExplainedError keeps the cause visible after Explain wraps it
+// in a Russian message: err_code and err_type describe the dial error, while
+// err_chain carries both the explanation and the cause.
+func TestErrorFieldsExplainedError(t *testing.T) {
+	cause := &net.OpError{
+		Op:   "dial",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 443},
+		Err:  syscall.ECONNREFUSED,
+	}
+	explained := vless.Explain(cause)
+	if explained.Error() != "VLESS: сервер отклонил соединение" {
+		t.Fatalf("Explain = %q", explained.Error())
+	}
+	fields := errorFields(explained)
+	wantCode := "errno:" + strconv.FormatUint(uint64(syscall.ECONNREFUSED), 10)
+	if got := fields["err_code"]; got != wantCode {
+		t.Fatalf("err_code = %v, want %q", got, wantCode)
+	}
+	if got := fields["err_type"]; got != "*net.OpError" {
+		t.Fatalf("err_type = %v, want *net.OpError", got)
+	}
+	chain, ok := fields["err_chain"].([]string)
+	if !ok || len(chain) < 2 {
+		t.Fatalf("err_chain = %#v, want at least 2 entries", fields["err_chain"])
+	}
+	if !strings.Contains(chain[0], "VLESS: сервер отклонил соединение") {
+		t.Fatalf("err_chain[0] = %q", chain[0])
+	}
+	if !strings.Contains(chain[1], cause.Error()) {
+		t.Fatalf("err_chain[1] = %q, want the dial error %q", chain[1], cause.Error())
+	}
+
+	deadline := vless.Explain(fmt.Errorf("dial: %w", context.DeadlineExceeded))
+	if got := errorFields(deadline)["err_code"]; got != "ctx:deadline" {
+		t.Fatalf("deadline err_code = %v, want ctx:deadline", got)
+	}
+}
+
+// TestErrorFieldsErrnoClasses pins the errno codes the Android bridge reports
+// for the two network failures Explain now separates. It also records the
+// existing priority: syscall.Errno is checked before net.Error.Timeout(), so a
+// timeout errno yields errno:<N> rather than net:timeout. That order is kept.
+func TestErrorFieldsErrnoClasses(t *testing.T) {
+	for _, errno := range []syscall.Errno{syscall.ECONNREFUSED, syscall.ENETUNREACH, syscall.EHOSTUNREACH} {
+		want := "errno:" + strconv.FormatUint(uint64(errno), 10)
+		got := errorFields(fmt.Errorf("dial: %w", errno))["err_code"]
+		if got != want {
+			t.Fatalf("err_code(%v) = %v, want %q", errno, got, want)
+		}
+	}
+	wantTimeoutErrno := "errno:" + strconv.FormatUint(uint64(syscall.ETIMEDOUT), 10)
+	if got := errorFields(fmt.Errorf("dial: %w", syscall.ETIMEDOUT))["err_code"]; got != wantTimeoutErrno {
+		t.Fatalf("timeout errno = %v, want %q before net:timeout", got, wantTimeoutErrno)
 	}
 }
 
