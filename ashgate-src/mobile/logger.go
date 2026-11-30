@@ -168,7 +168,7 @@ func emitLogWithConn(level, component, event, message string, fields map[string]
 	}
 	lvl := normalizeLevel(level)
 	message = sanitizeWithActiveProfile(message)
-	if lvl == "DEBUG" && noise.record(lvl, component, event, message, fields) {
+	if lvl == "DEBUG" && noise.record(lvl, component, event, message, fields, connID) {
 		return
 	}
 	deliver(sink, lvl, component, event, message, fields, connID)

@@ -18,9 +18,14 @@ const defaultPerfInterval = 60 * time.Second
 type perfSampler struct {
 	interval time.Duration
 
-	// runMu serializes the transition between the two channel pairs, so a
-	// start either sees a running loop or starts a fresh one, never two.
+	// stopMu serializes every stop/detach and is held while waiting for the
+	// loop. A second concurrent Stop therefore waits for an in-flight sample
+	// instead of returning while it completes.
+	stopMu sync.Mutex
+
+	// runMu guards the channel pair and the generation the loop belongs to.
 	runMu sync.Mutex
+	gen   uint64
 	stop  chan struct{}
 	done  chan struct{}
 }
@@ -35,10 +40,14 @@ func newPerfSampler(interval time.Duration) *perfSampler {
 // perf is the process-wide sampler driven by Start and Stop.
 var perf = newPerfSampler(defaultPerfInterval)
 
-// start launches the sampler if it is not already running. A second Start
-// while a session is active is a no-op, so repeated Start calls never create a
+// start launches the sampler with generation 0. Tests use it directly; the
+// app uses startFor with the session generation.
+func (p *perfSampler) start() { p.startFor(0) }
+
+// startFor launches the sampler for the session of generation gen. A second
+// start while one runs is a no-op, so repeated Start calls never create a
 // second goroutine.
-func (p *perfSampler) start() {
+func (p *perfSampler) startFor(gen uint64) {
 	if p == nil {
 		return
 	}
@@ -49,6 +58,7 @@ func (p *perfSampler) start() {
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	p.gen = gen
 	p.stop = stop
 	p.done = done
 	p.runMu.Unlock()
@@ -70,20 +80,47 @@ func (p *perfSampler) loop(stop, done chan struct{}) {
 	}
 }
 
-// stopSampler stops the ticker and waits for the goroutine, so no snapshot is
-// taken after Stop returns. The wait happens outside runMu so a concurrent
-// Start can hand the sampler over without deadlocking. Safe to call repeatedly
-// and from a stopped state.
+// detachFor stops the sampler if it belongs to generation gen and waits for
+// its in-flight sample. It returns false, without touching anything, when the
+// sampler was already replaced by a newer session: an old Stop must not kill a
+// new session's sampler.
+func (p *perfSampler) detachFor(gen uint64) bool {
+	if p == nil {
+		return false
+	}
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
+	p.runMu.Lock()
+	if p.stop == nil || p.gen != gen {
+		p.runMu.Unlock()
+		return false
+	}
+	stop, done := p.stop, p.done
+	p.stop, p.done = nil, nil
+	p.runMu.Unlock()
+	close(stop)
+	<-done
+	return true
+}
+
+// stopSampler stops whichever sampler runs and waits for its goroutine, so no
+// snapshot is taken after Stop returns. Concurrent callers serialize on stopMu;
+// each one returns only after the loop has exited. Safe to call repeatedly and
+// from a stopped state.
 func (p *perfSampler) stopSampler() {
 	if p == nil {
 		return
 	}
+	p.stopMu.Lock()
+	defer p.stopMu.Unlock()
 	p.runMu.Lock()
 	stop, done := p.stop, p.done
 	p.stop, p.done = nil, nil
 	p.runMu.Unlock()
 	if stop != nil {
 		close(stop)
+	}
+	if done != nil {
 		<-done
 	}
 }

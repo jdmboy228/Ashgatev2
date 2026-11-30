@@ -34,12 +34,16 @@ func isAggregatedEvent(event string) bool {
 // groups by its normalized detour (or outbound); vless.xray.log groups by
 // component plus a whitespace-normalized message prefix. The key is what a
 // reader sees in the summary record's "key" field.
+//
+// The routing tag passes through the active profile's masker: an outbound tag
+// is normally one of mobilecfg's fixed tags, but it must never be able to carry
+// a profile host or credential into the key.
 func aggregateKey(component, event, message string, fields map[string]any) string {
 	switch event {
 	case logging.EventRoutingDecision:
 		for _, name := range []string{"detour", "outbound"} {
 			if v, ok := fields[name].(string); ok {
-				if key := normalizeToken(v); key != "" {
+				if key := normalizeToken(sanitizeWithActiveProfile(v)); key != "" {
 					return key
 				}
 			}
@@ -75,15 +79,45 @@ func formatAggregateTS(t time.Time) string {
 	return t.UTC().Format(aggregateTSLayout)
 }
 
+// suppressedEvents reads the "suppressed" counter the vless rate limiter puts
+// on a record it let through: those occurrences never reached mobile, but they
+// belong to the same key and must be counted in the summary.
+func suppressedEvents(fields map[string]any) int64 {
+	switch v := fields["suppressed"].(type) {
+	case int:
+		return int64(v)
+	case int32:
+		return int64(v)
+	case int64:
+		return v
+	case uint:
+		return int64(v)
+	case uint32:
+		return int64(v)
+	case uint64:
+		return int64(v)
+	case float64:
+		return int64(v)
+	case json.Number:
+		n, _ := v.Int64()
+		return n
+	}
+	return 0
+}
+
 // aggregateEntry is one key's counters inside the current window.
 type aggregateEntry struct {
 	key       string
 	component string
 	event     string
 	message   string
-	count     int64
-	first     time.Time
-	last      time.Time
+	connID    string
+	// mixed is set when events of this key carry different conn_ids; the
+	// summary then omits conn_id instead of attributing it to one session.
+	mixed bool
+	count int64
+	first time.Time
+	last  time.Time
 }
 
 // aggregator collapses DEBUG vless.xray.log and routing.decision records into
@@ -97,58 +131,22 @@ type aggregator struct {
 	dataMu  sync.Mutex
 	keys    map[string]*aggregateEntry
 	order   []string // insertion order, oldest first, for eviction
-	evicted int64    // keys dropped by the size cap since the last flush
+	evicted int64    // suppressed EVENTS from keys dropped by the size cap
+	// paused is guarded by dataMu. record re-checks it under dataMu, so an
+	// event can never be inserted after a flush has already passed it.
+	paused bool
 
-	// enabled is the fast-path gate for record; on is the authoritative copy
-	// guarded by runMu, so a pause is serialized with ticker creation.
-	// installed records whether a sink is present: resume only re-enables
-	// aggregation after pause (Stop) while a sink is still installed, and can
-	// never resurrect it after SetLogger(nil).
-	enabled   atomic.Bool
-	runMu     sync.Mutex
-	on        bool
-	installed bool
-	stop      chan struct{}
-	done      chan struct{}
-}
-
-// install turns aggregation on and marks it allowed; SetLogger(sink) calls it.
-func (a *aggregator) install() {
-	a.runMu.Lock()
-	a.installed = true
-	a.on = true
-	a.enabled.Store(true)
-	a.runMu.Unlock()
-}
-
-// uninstall turns aggregation off for the last time; SetLogger(nil) calls it.
-// A later Start cannot re-enable it without a new sink.
-func (a *aggregator) uninstall() {
-	a.runMu.Lock()
-	a.installed = false
-	a.on = false
-	a.enabled.Store(false)
-	a.runMu.Unlock()
-}
-
-// resume turns aggregation back on after a Stop, but only while a sink is
-// installed.
-func (a *aggregator) resume() {
-	a.runMu.Lock()
-	if a.installed {
-		a.on = true
-		a.enabled.Store(true)
-	}
-	a.runMu.Unlock()
-}
-
-// pause turns aggregation off before flushing at Stop. After it returns no new
-// ticker can be started by a late event.
-func (a *aggregator) pause() {
-	a.runMu.Lock()
-	a.on = false
-	a.enabled.Store(false)
-	a.runMu.Unlock()
+	// enabled is the fast-path gate for record; on, installed, sessionGen and
+	// sessionActive are the authoritative copies guarded by runMu, so lifecycle
+	// transitions are serialized with ticker creation.
+	enabled       atomic.Bool
+	runMu         sync.Mutex
+	on            bool
+	installed     bool
+	sessionActive bool
+	sessionGen    uint64
+	stop          chan struct{}
+	done          chan struct{}
 }
 
 func newAggregator(window time.Duration, maxKeys int) *aggregator {
@@ -164,19 +162,115 @@ func newAggregator(window time.Duration, maxKeys int) *aggregator {
 // noise is the process-wide aggregator used by emitLogWithConn.
 var noise = newAggregator(aggregateWindow, aggregateMaxKeys)
 
+// install turns aggregation on when a sink is installed.
+func (a *aggregator) install() {
+	a.runMu.Lock()
+	a.installed = true
+	a.sessionActive = false
+	a.sessionGen = 0
+	a.on = true
+	a.enabled.Store(true)
+	a.runMu.Unlock()
+	a.dataMu.Lock()
+	a.paused = false
+	a.dataMu.Unlock()
+}
+
+// uninstall turns aggregation off for the last time (SetLogger(nil)). A later
+// Start cannot re-enable it without a new sink.
+func (a *aggregator) uninstall() {
+	a.runMu.Lock()
+	a.installed = false
+	a.sessionActive = false
+	a.sessionGen = 0
+	a.on = false
+	a.enabled.Store(false)
+	a.runMu.Unlock()
+	a.dataMu.Lock()
+	a.paused = true
+	a.dataMu.Unlock()
+}
+
+// beginSession re-arms aggregation for the session of generation gen. It is
+// called by a successful Start.
+func (a *aggregator) beginSession(gen uint64) {
+	a.runMu.Lock()
+	if !a.installed {
+		a.runMu.Unlock()
+		return
+	}
+	a.sessionActive = true
+	a.sessionGen = gen
+	a.on = true
+	a.enabled.Store(true)
+	a.runMu.Unlock()
+	a.dataMu.Lock()
+	a.paused = false
+	a.dataMu.Unlock()
+}
+
+// endSession stops the ticker and flushes the buffer, but only for the session
+// that this Stop is ending. If a newer session is already active, it leaves it
+// alone: an old Stop must not disable a new session's aggregation. Returns
+// whether it stopped anything.
+func (a *aggregator) endSession(gen uint64) bool {
+	a.runMu.Lock()
+	if !a.installed {
+		a.runMu.Unlock()
+		return false
+	}
+	if a.sessionActive && a.sessionGen != gen {
+		// A newer Start has already taken over.
+		a.runMu.Unlock()
+		return false
+	}
+	a.sessionActive = false
+	a.on = false
+	a.enabled.Store(false)
+	stop, done := a.stop, a.done
+	a.stop, a.done = nil, nil
+	a.runMu.Unlock()
+
+	// Pause under dataMu before flushing: a record that has not yet inserted
+	// will see paused and pass through immediately instead of being stranded
+	// after this flush.
+	a.dataMu.Lock()
+	a.paused = true
+	a.dataMu.Unlock()
+
+	if stop != nil {
+		close(stop)
+		<-done
+	}
+	a.flush()
+	return true
+}
+
 // record accepts one event for aggregation. It returns false without touching
 // the buffer unless the event is a DEBUG record of an aggregated code, so
 // callers can fall through to immediate emission unchanged.
-func (a *aggregator) record(level, component, event, message string, fields map[string]any) bool {
-	if a == nil || !a.enabled.Load() || normalizeLevel(level) != "DEBUG" || !isAggregatedEvent(event) {
+func (a *aggregator) record(level, component, event, message string, fields map[string]any, connID string) bool {
+	if a == nil || normalizeLevel(level) != "DEBUG" || !isAggregatedEvent(event) {
+		return false
+	}
+	if !a.enabled.Load() {
 		return false
 	}
 	key := aggregateKey(component, event, message, fields)
 	if key == "" {
 		return false
 	}
+	// The event itself plus whatever the vless rate limiter suppressed just
+	// before it.
+	delta := int64(1) + suppressedEvents(fields)
 	now := time.Now()
+
 	a.dataMu.Lock()
+	if a.paused {
+		// endSession/Stop owns the buffer now; pass through immediately.
+		a.dataMu.Unlock()
+		return false
+	}
 	e, ok := a.keys[key]
 	if !ok {
 		if len(a.keys) >= a.maxKeys {
@@ -187,27 +281,31 @@ func (a *aggregator) record(level, component, event, message string, fields map[
 			component: normalizeToken(component),
 			event:     event,
 			message:   message,
+			connID:    connID,
 			first:     now,
 		}
 		a.keys[key] = e
 		a.order = append(a.order, key)
+	} else if e.connID != connID {
+		e.mixed = true
 	}
-	e.count++
+	e.count += delta
 	e.last = now
 	a.dataMu.Unlock()
 	a.ensureTicker()
 	return true
 }
 
-// evictOldestLocked removes the least recently inserted key and counts it.
-// The caller holds dataMu.
+// evictOldestLocked removes the least recently inserted key. Its event count
+// (including occurrences the rate limiter had suppressed) is carried into the
+// summary, so no noise is lost from the accounting. The caller holds dataMu.
 func (a *aggregator) evictOldestLocked() {
 	for len(a.order) > 0 {
 		key := a.order[0]
 		a.order = a.order[1:]
-		if _, ok := a.keys[key]; ok {
+		if e, ok := a.keys[key]; ok {
 			delete(a.keys, key)
-			a.evicted++
+			a.evicted += e.count
 			return
 		}
 	}
@@ -243,9 +341,9 @@ func (a *aggregator) loop(stop, done chan struct{}) {
 }
 
 // stopAndFlush stops the ticker (waiting for an in-flight flush) and writes the
-// summaries of everything buffered. It is idempotent: a second call flushes an
-// empty buffer and emits nothing. The wait happens outside runMu so a concurrent
-// emitLog that starts a new ticker is never blocked behind it.
+// summaries of everything buffered, regardless of session generation. It is
+// used at shutdown (SetLogger(nil)) and by tests. The wait happens outside
+// runMu so a concurrent emitLog that starts a new ticker is never blocked.
 func (a *aggregator) stopAndFlush() {
 	if a == nil {
 		return
@@ -300,6 +398,8 @@ func (a *aggregator) flush() {
 		}
 		return entries[i].key < entries[j].key
 	})
+	// window_ms is the configured aggregation window, not the first->last
+	// span; first_ts/last_ts carry the actual observed span for a key.
 	windowMS := a.window.Milliseconds()
 	for i := range entries {
 		e := &entries[i]
@@ -312,7 +412,11 @@ func (a *aggregator) flush() {
 		if i == 0 && evicted > 0 {
 			fields["suppressed"] = evicted
 		}
-		emitAggregatedRecord(e.component, e.event, e.message, e.key, fields)
+		summaryConn := ""
+		if !e.mixed {
+			summaryConn = e.connID
+		}
+		emitAggregatedRecord(e.component, e.event, e.message, e.key, summaryConn, fields)
 	}
 }
 
@@ -322,9 +426,9 @@ func (a *aggregator) flush() {
 //
 // key is a schema field of the summary, not a credential, so it is added after
 // SanitizeValue (whose sensitive-name list would otherwise turn it into
-// [REDACTED]). Its value is built from an already-masked message or an
+// [REDACTED]). Its value is built from an already-masked message or a sanitized
 // outbound tag and passes SanitizeText one last time.
-func emitAggregatedRecord(component, event, message, key string, fields map[string]any) {
+func emitAggregatedRecord(component, event, message, key, connID string, fields map[string]any) {
 	sink := loadSink()
 	if sink == nil || levelRank("DEBUG") < logLevel.Load() {
 		return
@@ -333,7 +437,7 @@ func emitAggregatedRecord(component, event, message, key string, fields map[stri
 	for k, v := range fields {
 		all[k] = v
 	}
-	all["conn_id"] = ""
+	all["conn_id"] = connID
 	sanitized := sanitizeFields(all)
 	sanitized["key"] = logging.SanitizeText(key)
 	ctx := "{}"

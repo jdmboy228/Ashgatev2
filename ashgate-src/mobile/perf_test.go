@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"runtime"
+	"sync"
 	"testing"
 	"time"
 
@@ -96,6 +97,78 @@ func TestPerfSamplerNoGoroutineLeak(t *testing.T) {
 	}
 	if got := runtime.NumGoroutine(); got > baseline {
 		t.Fatalf("goroutines after 20 cycles = %d, baseline %d", got, baseline)
+	}
+}
+
+// A detach for an old generation must leave the newer session's sampler alone.
+func TestPerfOldDetachKeepsNewSampler(t *testing.T) {
+	p := newPerfSampler(time.Hour)
+	p.startFor(2)
+	p.runMu.Lock()
+	running, gen := p.stop != nil, p.gen
+	p.runMu.Unlock()
+	if !running || gen != 2 {
+		t.Fatalf("sampler state: running=%v gen=%d, want true/2", running, gen)
+	}
+
+	// A newer Start replaces the sampler (in production its first step stops
+	// the previous one, then the successful start tags the new generation).
+	p.stopSampler()
+	p.startFor(3)
+	if p.detachFor(2) {
+		t.Fatal("detachFor(2) stopped the gen-3 sampler")
+	}
+	p.runMu.Lock()
+	running, gen = p.stop != nil, p.gen
+	p.runMu.Unlock()
+	if !running || gen != 3 {
+		t.Fatalf("after old detach: running=%v gen=%d, want true/3", running, gen)
+	}
+
+	p.stopSampler()
+	p.runMu.Lock()
+	running = p.stop != nil
+	p.runMu.Unlock()
+	if running {
+		t.Fatal("sampler still running after stopSampler")
+	}
+}
+
+// Concurrent stops serialize: every caller returns only after the loop has
+// exited, and no snapshot lands after the last of them returns.
+func TestPerfConcurrentStopsWaitForSampler(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("INFO")
+
+	p := newPerfSampler(time.Millisecond)
+	p.start()
+	time.Sleep(5 * time.Millisecond) // let a few samples run
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			p.stopSampler()
+		}()
+	}
+	wg.Wait()
+
+	if n := countEvents(sink.events(), logging.EventPerfSnapshot); n == 0 {
+		t.Fatal("sampler wrote no perf.snapshot before stopping")
+	}
+	afterStop := countEvents(sink.events(), logging.EventPerfSnapshot)
+	time.Sleep(30 * time.Millisecond)
+	if got := countEvents(sink.events(), logging.EventPerfSnapshot); got != afterStop {
+		t.Fatalf("snapshot after concurrent stops: %d -> %d", afterStop, got)
+	}
+	p.runMu.Lock()
+	running := p.stop != nil
+	p.runMu.Unlock()
+	if running {
+		t.Fatal("sampler still running after concurrent stops")
 	}
 }
 

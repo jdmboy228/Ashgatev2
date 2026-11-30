@@ -179,6 +179,10 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 
 	bootCtx, bootCancel := context.WithCancel(context.Background())
 	mu.Lock()
+	// prevGen is the generation of the session this Start replaces (if any);
+	// myGen is the new attempt. Capturing both lets the old session's sampler
+	// and noise buffer be ended without touching a newer one.
+	prevGen := gen
 	gen++
 	myGen := gen
 	prev := running
@@ -208,10 +212,12 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	if prev != nil {
 		_ = prev.Close()
 	}
-	// The previous session's sampler must not outlive this attempt: if the new
-	// Start fails, no sampler may be left behind. A successful Start starts a
-	// fresh one below.
+	// The previous session's sampler and noise ticker must not outlive this
+	// attempt: if the new Start fails, neither may be left behind. A successful
+	// Start starts fresh ones below. endSession(prevGen) is generation-checked,
+	// so a Stop already handling the old session is not fought over.
 	perf.stopSampler()
+	noise.endSession(prevGen)
 
 	mu.Lock()
 	if gen != myGen {
@@ -292,12 +298,11 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		return errors.New("Подключение отменено")
 	}
 	// The session is active: start the resource sampler and resume noise
-	// aggregation (a previous Stop disabled it). Starting them under mu makes
-	// the handover with Stop atomic: Stop either invalidates this generation
-	// before the start (and nothing is created) or sees the session and stops
-	// them itself.
-	noise.resume()
-	perf.start()
+	// aggregation, both bound to this generation. Starting them under mu makes
+	// the handover with Stop atomic, and the generation tag lets a late Stop of
+	// an older session recognise that it no longer owns them.
+	noise.beginSession(myGen)
+	perf.startFor(myGen)
 	mu.Unlock()
 	// Success is one record, tunnel.connect.end from Kotlin ("tunnel up").
 	return nil
@@ -395,6 +400,10 @@ func emitCheckEnd(opID string, p mobilecfg.Profile, started time.Time, result st
 // Безопасен при вызове в остановленном состоянии и не блокируется на запуске Xray.
 func Stop() {
 	mu.Lock()
+	// The session this Stop is ending owns the current generation; the
+	// increment below only invalidates in-progress Starts. Capturing the value
+	// first lets the sampler/aggregator stop only what belongs to this session.
+	stoppedGen := gen
 	gen++
 	r := running
 	running = nil
@@ -423,11 +432,10 @@ func Stop() {
 	}
 	if r == nil {
 		// No running instance: a repeated or early Stop is silent about the
-		// session, but it still flushes buffered summaries and stops the
-		// samplers so no goroutine survives a shutdown.
-		perf.stopSampler()
-		noise.pause()
-		noise.stopAndFlush()
+		// session, but it still stops the sampler and flushes summaries that
+		// belong to no newer session.
+		perf.detachFor(stoppedGen)
+		noise.endSession(stoppedGen)
 		return
 	}
 	// Emit before Close: a hanging or panicking close must not lose the fact
@@ -435,11 +443,12 @@ func Stop() {
 	// so a concurrent or repeated Stop stays silent. The record keeps the id
 	// of the session that just ended.
 	emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", nil, connID)
-	// Stop sampling while the session tears down, then close, then flush the
-	// noise buffers. Flushing after Close captures the records Xray emits
-	// while shutting down, and stopping the ticker last leaves no goroutine.
-	perf.stopSampler()
+	// Stop only this generation's sampler before Close: if a newer Start
+	// already completed, detachFor leaves its sampler running. Then close, then
+	// pause/flush the noise buffer for this generation (endSession checks the
+	// generation too, so an old Stop cannot disable a new session). Flushing
+	// after Close captures the records Xray emits while shutting down.
+	perf.detachFor(stoppedGen)
 	_ = r.Close()
-	noise.pause()
-	noise.stopAndFlush()
+	noise.endSession(stoppedGen)
 }
