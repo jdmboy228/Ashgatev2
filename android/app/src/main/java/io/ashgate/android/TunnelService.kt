@@ -154,6 +154,19 @@ class TunnelService : VpnService() {
             }
         }
 
+        /**
+         * Tells the core which Kotlin session its events belong to, so a DNS
+         * failure from a replaced session does not inherit the next session's
+         * id. A preview build without the bound library keeps working.
+         */
+        private fun setCoreConnId(id: String) {
+            try {
+                Mobile.setConnID(id)
+            } catch (_: Throwable) {
+                // The core is not bound in this process.
+            }
+        }
+
         private fun onWorker(block: () -> Unit) {
             worker.execute {
                 try {
@@ -282,6 +295,9 @@ class TunnelService : VpnService() {
 
     /** Short id of the profile the tunnel was last brought up with. */
     private var activeProfileId: String? = null
+
+    /** Masked host:port of the profile in use, for reconnect records. */
+    private var activeServer: String = ""
 
     /** Выставляется ТОЛЬКО в onDestroy(): запланированные задачи этого инстанса больше не выполняются. */
     private var destroyed = false
@@ -412,11 +428,14 @@ class TunnelService : VpnService() {
     }
 
     override fun onTrimMemory(level: Int) {
-        AppLog.w(
-            LogComponent.DIAG,
-            LogEvents.SYS_MEMORY_TRIM,
-            "system trim memory",
-            mapOf("trim_level" to level, "state" to state.name),
+        // UI_HIDDEN and routine background trims are INFO; only critical
+        // pressure is an ERROR (sys.memory.low).
+        AppLog.log(
+            level = MemoryTrim.levelFor(level),
+            component = LogComponent.DIAG,
+            event = MemoryTrim.eventFor(level),
+            msg = "system trim memory",
+            fields = mapOf("trim_level" to level, "state" to state.name),
         )
         super.onTrimMemory(level)
     }
@@ -541,6 +560,7 @@ class TunnelService : VpnService() {
         cancelBlockedRetry()
         // New id first, so even the STARTING record belongs to this connection.
         val cid = AppLog.newConnectionId()
+        setCoreConnId(cid)
         set(State.STARTING, reason = reason)
         // Переводим сервис в foreground сразу, не дожидаясь Mobile.start (Verify может занять до ~19 с).
         foreground(NoteMode.STARTING)
@@ -684,6 +704,7 @@ class TunnelService : VpnService() {
         cancelBlockedRetry()
         // New id first, so even the STARTING record belongs to this connection.
         val cid = AppLog.newConnectionId()
+        setCoreConnId(cid)
         set(State.STARTING, reason = reason)
         foreground(NoteMode.STARTING)
         AppLog.i(
@@ -779,7 +800,10 @@ class TunnelService : VpnService() {
     /** Profile fields that are safe to write: no link, no user, no uuid; the host is masked. */
     private fun profileContext(profile: JSONObject): Map<String, Any?> = mapOf(
         "profile_id" to profileId(profile),
-        "profile_name" to profile.optString("name"),
+        "profile_name" to maskProfileName(
+            profile.optString("name"),
+            profile.optString("host"),
+        ),
         "profile_kind" to profile.optString("kind"),
         "server" to serverAddress(profile),
     )
@@ -795,6 +819,7 @@ class TunnelService : VpnService() {
         val id = profileId(profile)
         val previous = activeProfileId
         activeProfileId = id
+        activeServer = serverAddress(profile)
         val ctx = HashMap<String, Any?>(profileContext(profile))
         ctx["reason"] = reason
         ctx["attempt"] = attempt
@@ -1143,14 +1168,18 @@ class TunnelService : VpnService() {
         val delayMs = BLOCKED_RETRY_MS[idx]
         blockedAttempt++
         val attempt = blockedAttempt
-        AppLog.i(
+        // phase=scheduled is DEBUG: only an executed attempt counts as a
+        // reconnect in the summary.
+        AppLog.d(
             LogComponent.FAILOVER,
             LogEvents.FAILOVER_RECONNECT_ATTEMPT,
             "blocked reconnect scheduled",
-            mapOf(
-                "attempt" to attempt,
-                "delay_ms" to delayMs,
-                "max_delay_ms" to BLOCKED_RETRY_MS.last(),
+            reconnectFields(
+                attempt = attempt,
+                delayMs = delayMs,
+                phase = "scheduled",
+                full = false,
+                includeMaxDelay = true,
             ),
         )
         blockedRetry = worker.schedule(
@@ -1166,7 +1195,13 @@ class TunnelService : VpnService() {
                     LogComponent.FAILOVER,
                     LogEvents.FAILOVER_RECONNECT_ATTEMPT,
                     "blocked reconnect attempt",
-                    mapOf("attempt" to attempt, "delay_ms" to delayMs, "full" to full),
+                    reconnectFields(
+                        attempt = attempt,
+                        delayMs = delayMs,
+                        phase = "executed",
+                        full = full,
+                        includeMaxDelay = false,
+                    ),
                 )
                 if (full) {
                     start(seq, TunnelLogRules.BLOCKED_RETRY, attempt, delayMs)
@@ -1182,6 +1217,29 @@ class TunnelService : VpnService() {
     private fun cancelBlockedRetry() {
         blockedRetry?.cancel(false)
         blockedRetry = null
+    }
+
+    /**
+     * Fields of `failover.reconnect.attempt`. `phase` separates the scheduled
+     * plan (DEBUG) from the attempt that actually ran (INFO); the summary
+     * counts only executed ones. `server` is the masked host:port of the
+     * profile so the record is not grouped under «(unknown)».
+     */
+    private fun reconnectFields(
+        attempt: Int,
+        delayMs: Long,
+        phase: String,
+        full: Boolean,
+        includeMaxDelay: Boolean,
+    ): Map<String, Any?> {
+        val fields = LinkedHashMap<String, Any?>()
+        fields["attempt"] = attempt
+        fields["delay_ms"] = delayMs
+        fields["phase"] = phase
+        if (includeMaxDelay) fields["max_delay_ms"] = BLOCKED_RETRY_MS.last()
+        if (phase == "executed") fields["full"] = full
+        if (activeServer.isNotEmpty()) fields["server"] = activeServer
+        return fields
     }
 
     /**

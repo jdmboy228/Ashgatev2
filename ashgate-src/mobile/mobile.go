@@ -383,13 +383,19 @@ func Stop() {
 	if boot != nil {
 		boot()
 	}
+	// Take the id even when nothing runs: a cancelled Start must not leave its
+	// id behind for the next session. Clearing it before Close means a DNS
+	// record emitted during shutdown carries no id (and so cannot be bound to
+	// the next session by the Kotlin sink).
+	connID := takeLogConnID()
 	if r == nil {
 		// No running instance: a repeated or early Stop is a no-op and silent.
 		return
 	}
 	// Emit before Close: a hanging or panicking close must not lose the fact
 	// that this running session ended. running was already cleared under mu,
-	// so a concurrent or repeated Stop stays silent.
-	emitLog("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", nil)
+	// so a concurrent or repeated Stop stays silent. The record keeps the id
+	// of the session that just ended.
+	emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", nil, connID)
 	_ = r.Close()
 }

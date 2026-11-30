@@ -23,6 +23,11 @@ type fakeCore struct{}
 
 func (fakeCore) Close() error { return nil }
 
+// closeFunc lets a test observe what happens while the core is being closed.
+type closeFunc func() error
+
+func (f closeFunc) Close() error { return f() }
+
 // countEvents returns how many captured records carry event.
 func countEvents(events []capturedLog, event string) int {
 	n := 0
@@ -86,6 +91,7 @@ func resetLogger(t *testing.T) {
 	t.Cleanup(func() {
 		SetLogger(nil)
 		SetLogLevel("INFO")
+		SetConnID("")
 		mu.Lock()
 		activeProfile = mobilecfg.Profile{}
 		logProfile = mobilecfg.Profile{}
@@ -142,8 +148,8 @@ func TestLoggerLevelFilteringAndSchema(t *testing.T) {
 	if got[0].component != "net" || got[0].event != logging.EventNetLost {
 		t.Fatalf("schema fields = %+v", got[0])
 	}
-	if got[0].ctx != `{"n":1}` {
-		t.Errorf("ctx = %q, want %q (number must stay a number)", got[0].ctx, `{"n":1}`)
+	if got[0].ctx != `{"conn_id":"","n":1}` {
+		t.Errorf("ctx = %q, want %q (number must stay a number, conn_id always emitted)", got[0].ctx, `{"conn_id":"","n":1}`)
 	}
 
 	// VERBOSE is an alias of DEBUG, both on the filter and on the wire.
@@ -562,6 +568,90 @@ func TestStopEmitsSessionStopOnlyForRunningInstance(t *testing.T) {
 	Stop()
 	if n := countEvents(sink.events(), logging.EventTunnelSessionStop); n != 1 {
 		t.Fatalf("session.stop after three Stops = %d, want 1", n)
+	}
+}
+
+// Every event names its session: an explicit id when one runs, an empty
+// conn_id when none does. An empty value is information, not a missing key.
+func TestEmitLogAlwaysCarriesConnID(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+
+	emitLog("INFO", "tunnel", logging.EventTunnelConnectStart, "no session", nil)
+	SetConnID("conn-1")
+	emitLog("INFO", "tunnel", logging.EventTunnelConnectStart, "session", nil)
+	SetConnID("")
+	emitLog("INFO", "tunnel", logging.EventTunnelConnectStart, "cleared", nil)
+
+	events := sink.events()
+	if len(events) != 3 {
+		t.Fatalf("got %d events, want 3", len(events))
+	}
+	want := []any{"", "conn-1", ""}
+	for i, ev := range events {
+		if got := decodeCtx(t, ev.ctx)["conn_id"]; got != want[i] {
+			t.Fatalf("event %d conn_id = %v, want %q", i, got, want[i])
+		}
+	}
+}
+
+// Stop emits session.stop with the id of the session that just ended and
+// clears it before Close, so a late DNS record cannot inherit that id.
+func TestStopEmitsSessionStopWithOldConnIDThenClears(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	SetConnID("conn-old")
+	mu.Lock()
+	running = closeFunc(func() error {
+		// A log emitted by Xray while it is closing.
+		emitLog("DEBUG", "dns", logging.EventDNSQueryFailed, "late", nil)
+		return nil
+	})
+	mu.Unlock()
+	sink.reset()
+
+	Stop()
+
+	events := sink.events()
+	session := findEvent(t, events, logging.EventTunnelSessionStop)
+	if got := decodeCtx(t, session.ctx)["conn_id"]; got != "conn-old" {
+		t.Fatalf("session.stop conn_id = %v, want conn-old", got)
+	}
+	if n := countEvents(events, logging.EventTunnelSessionStop); n != 1 {
+		t.Fatalf("session.stop = %d, want 1", n)
+	}
+	late := findEvent(t, events, logging.EventDNSQueryFailed)
+	if got := decodeCtx(t, late.ctx)["conn_id"]; got != "" {
+		t.Fatalf("late dns conn_id = %v, want empty", got)
+	}
+	// session.stop is written before the close begins.
+	stopAt, lateAt := -1, -1
+	for i, ev := range events {
+		if ev.event == logging.EventTunnelSessionStop {
+			stopAt = i
+		}
+		if ev.event == logging.EventDNSQueryFailed {
+			lateAt = i
+		}
+	}
+	if stopAt < 0 || lateAt < 0 || stopAt > lateAt {
+		t.Fatalf("order stop=%d late=%d, want session.stop first", stopAt, lateAt)
+	}
+	// A later Stop is silent and leaves no id behind.
+	sink.reset()
+	SetConnID("conn-new")
+	Stop()
+	if n := countEvents(sink.events(), logging.EventTunnelSessionStop); n != 0 {
+		t.Fatalf("second session.stop = %d, want 0", n)
+	}
+	if got := currentLogConnID(); got != "" {
+		t.Fatalf("logConnID after Stop = %q, want empty", got)
 	}
 }
 

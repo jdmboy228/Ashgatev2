@@ -351,7 +351,13 @@ object AppLog {
         val store = logStore ?: return
         val extra = LinkedHashMap<String, Any?>(LogFormatter.parseSimpleJsonObject(ctxJson))
         val opId = (extra.remove("op_id") as? String)?.takeIf { it.isNotEmpty() }
-        val connId = (extra.remove("conn_id") as? String)?.takeIf { it.isNotEmpty() } ?: currentConnectionId
+        // The core writes conn_id on every event, empty once its session is
+        // gone. An explicit key is authoritative: an empty one must not be
+        // replaced by the next session's id. Only an old core without the key
+        // falls back to the current connection.
+        val connIdPresent = extra.containsKey("conn_id")
+        val explicitConnId = extra.remove("conn_id") as? String
+        val connId = ConnIdDecision.resolve(connIdPresent, explicitConnId, currentConnectionId)
         val parentId = (extra.remove("parent_id") as? String)?.takeIf { it.isNotEmpty() }
         val durationMs = removeLong(extra, "duration_ms")
         val result = (extra.remove("result") as? String)?.takeIf { it.isNotEmpty() }

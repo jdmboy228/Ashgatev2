@@ -243,6 +243,11 @@ func observeDNS(l *xraylog.DNSLog) {
 	if obs == nil {
 		return
 	}
+	// A query cancelled because the session is going away is not a DNS
+	// failure: no WARN, and no record to inherit a later session's conn_id.
+	if isCanceledDNS(l.Error) {
+		return
+	}
 	sup, ok := logRates.allow(rateDNS)
 	if !ok {
 		return
@@ -273,6 +278,28 @@ func observeDNS(l *xraylog.DNSLog) {
 	}
 	putSuppressed(fields, sup)
 	callObserver(obs, level, "dns", event, "dns query", fields)
+}
+
+// isCanceledDNS reports a DNS error that is only the tunnel being torn down
+// (Stop or a replaced session). It is not a server fault.
+func isCanceledDNS(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return isCanceledText(err.Error())
+}
+
+// isCanceledText matches the cancellation spellings Xray and its transports
+// produce on different platforms.
+func isCanceledText(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "context canceled") ||
+		strings.Contains(low, "context cancelled") ||
+		strings.Contains(low, "operation was canceled") ||
+		strings.Contains(low, "operation was cancelled")
 }
 
 // observeGeneral emits an Xray message that the ring buffer keeps as well:
@@ -310,6 +337,11 @@ func observeGeneral(sev xraylog.Severity, s string) {
 	if strings.Contains(low, "app/dns") {
 		component = "dns"
 		if sev == xraylog.Severity_Error || sev == xraylog.Severity_Warning {
+			// The same session shutdown also surfaces here as an app/dns
+			// warning; it is not a failed lookup.
+			if isCanceledText(s) {
+				return
+			}
 			level = "WARN"
 			event = logging.EventDNSQueryFailed
 		}

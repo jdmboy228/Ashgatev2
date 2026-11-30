@@ -439,6 +439,54 @@ func TestObserveDNSMarksError(t *testing.T) {
 	}
 }
 
+// TestObserveDNSSkipsCancellation keeps a session shutdown out of the log:
+// context cancellations are not failed lookups and must not become WARN.
+func TestObserveDNSSkipsCancellation(t *testing.T) {
+	logRates.mu.Lock()
+	logRates.b = [rateBuckets]rateBucket{}
+	logRates.mu.Unlock()
+
+	var got int
+	SetLogObserver(func(_, _, _, _ string, _ map[string]any) { got++ })
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	for _, err := range []error{
+		context.Canceled,
+		errors.New("lookup example.com: context canceled"),
+		errors.New("operation was canceled"),
+	} {
+		got = 0
+		observeDNS(&xraylog.DNSLog{
+			Server: "DOH//dns.example.com",
+			Domain: "api.example.com.",
+			Status: xraylog.DNSQueried,
+			Error:  err,
+		})
+		if got != 0 {
+			t.Fatalf("observeDNS(%v) emitted %d events, want 0", err, got)
+		}
+	}
+
+	// The same cancellation surfaces as an app/dns warning on some transports.
+	got = 0
+	observeGeneral(xraylog.Severity_Warning, "[Warning] app/dns: failed to lookup ip for domain example.com: context canceled")
+	if got != 0 {
+		t.Fatalf("observeGeneral(cancelled app/dns) emitted %d events, want 0", got)
+	}
+
+	// A real failure still reaches the log.
+	got = 0
+	observeDNS(&xraylog.DNSLog{
+		Server: "DOH//dns.example.com",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+		Error:  errors.New("dial tcp 203.0.113.10:443: i/o timeout"),
+	})
+	if got != 1 {
+		t.Fatalf("observeDNS(timeout) emitted %d events, want 1", got)
+	}
+}
+
 // TestObserveGeneralAppDNS pins the app/dns classification: Warning/Error
 // become dns.query.failed at WARN, Info stays a masked vless.xray.log DEBUG,
 // and a genuine transport error keeps ERROR vless.bridge.failed.

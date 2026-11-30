@@ -36,6 +36,11 @@ var (
 	// logSink is read on every event, so it lives in an atomic pointer.
 	logSink  atomic.Pointer[LogSink]
 	logLevel atomic.Int32
+
+	// logConnID is the Kotlin connection id every core event belongs to; empty
+	// when no session runs. Stop takes it before closing Xray, so a DNS record
+	// emitted during shutdown carries no id instead of a later session's.
+	logConnID atomic.Pointer[string]
 )
 
 func init() { logLevel.Store(levelInfo) }
@@ -53,6 +58,30 @@ func SetLogger(sink LogSink) {
 	vless.SetLogObserver(func(level, component, event, message string, fields map[string]any) {
 		emitLog(level, component, event, message, fields)
 	})
+}
+
+// SetConnID records the Kotlin session id the core's events belong to. Kotlin
+// calls it when it opens a connection and Stop clears it before closing Xray.
+// An empty id means no session: events are emitted with an empty conn_id
+// rather than inheriting the next session's id on the Kotlin side.
+func SetConnID(id string) {
+	logConnID.Store(&id)
+}
+
+// currentLogConnID is the id stamped on an event emitted right now.
+func currentLogConnID() string {
+	if p := logConnID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// takeLogConnID returns the current id and clears it atomically.
+func takeLogConnID() string {
+	if p := logConnID.Swap(nil); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // SetLogLevel sets the lowest level that reaches the sink: VERBOSE, DEBUG,
@@ -102,23 +131,38 @@ func levelRank(level string) int32 {
 	}
 }
 
-// emitLog delivers one Schema v1 event to the sink. It returns before masking,
-// marshalling or crossing into Java unless a sink is set and the level passes.
-// The message and every field value are masked with the active (or starting)
-// profile's secrets, and fields are sanitized with logging.SanitizeValue; a
-// panic in the app's callback never reaches the core.
+// emitLog delivers one Schema v1 event with the current session's conn_id.
 func emitLog(level, component, event, message string, fields map[string]any) {
+	emitLogWithConn(level, component, event, message, fields, currentLogConnID())
+}
+
+// emitLogWithConn delivers one Schema v1 event with an explicit conn_id. It
+// returns before masking, marshalling or crossing into Java unless a sink is
+// set and the level passes. The message and every field value are masked with
+// the active (or starting) profile's secrets, and fields are sanitized with
+// logging.SanitizeValue; a panic in the app's callback never reaches the core.
+//
+// conn_id is always emitted, even when empty: the Kotlin side must be able to
+// tell "this event belongs to no session" from "an old core sent no id".
+func emitLogWithConn(level, component, event, message string, fields map[string]any, connID string) {
 	sink := loadSink()
 	if sink == nil || levelRank(level) < logLevel.Load() {
 		return
 	}
 	lvl := normalizeLevel(level)
 	message = sanitizeWithActiveProfile(message)
+	all := make(map[string]any, len(fields)+1)
+	for k, v := range fields {
+		all[k] = v
+	}
+	all["conn_id"] = connID
 	ctx := "{}"
-	if len(fields) > 0 {
-		if raw, err := json.Marshal(sanitizeFields(fields)); err == nil {
-			ctx = string(raw)
-		}
+	if raw, err := json.Marshal(sanitizeFields(all)); err == nil {
+		ctx = string(raw)
+	} else if raw, err := json.Marshal(map[string]any{"conn_id": connID}); err == nil {
+		// A field that cannot be marshalled must not hide the conn_id: the
+		// Kotlin side would then fall back to the next session's id.
+		ctx = string(raw)
 	}
 	safeOnLog(sink, lvl, component, event, message, ctx)
 }

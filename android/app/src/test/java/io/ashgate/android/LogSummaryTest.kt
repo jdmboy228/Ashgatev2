@@ -241,6 +241,109 @@ class LogSummaryTest {
     }
 
     @Test
+    fun countsOneFailurePerConnection() {
+        val records = listOf(
+            // One session: the connect failure and the failed probe are the
+            // same fact.
+            rec(
+                ts(0), LogLevel.ERROR, LogEvents.TUNNEL_CONNECT_FAILED,
+                LogComponent.TUNNEL.wireName,
+                connId = "conn-a",
+                result = "error",
+                fields = mapOf("server" to "203.0.113.10:443"),
+            ),
+            rec(
+                ts(1), LogLevel.WARN, LogEvents.FAILOVER_CHECK_END,
+                LogComponent.FAILOVER.wireName,
+                connId = "conn-a",
+                result = "timeout",
+                fields = mapOf("server" to "203.0.113.10:443"),
+            ),
+            // A second session is a second failure.
+            rec(
+                ts(2), LogLevel.ERROR, LogEvents.TUNNEL_CONNECT_FAILED,
+                LogComponent.TUNNEL.wireName,
+                connId = "conn-b",
+                result = "error",
+                fields = mapOf("server" to "203.0.113.10:443"),
+            ),
+        )
+
+        val markdown = LogSummary.generateFromRecords(records, meta).markdown
+
+        assertTrue(
+            markdown.contains("| 203.0.*.*:443 | 0 | 0 | 2 | 0 |"),
+        )
+    }
+
+    @Test
+    fun countsOnlyExecutedReconnects() {
+        val records = listOf(
+            rec(
+                ts(0), LogLevel.DEBUG, LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                LogComponent.FAILOVER.wireName,
+                msg = "scheduled",
+                fields = mapOf(
+                    "server" to "vpn-node1.example.com:443",
+                    "phase" to "scheduled",
+                ),
+            ),
+            rec(
+                ts(1), LogLevel.INFO, LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                LogComponent.FAILOVER.wireName,
+                msg = "executed",
+                fields = mapOf(
+                    "server" to "vpn-node1.example.com:443",
+                    "phase" to "executed",
+                ),
+            ),
+            // An old record without phase is an executed attempt.
+            rec(
+                ts(2), LogLevel.INFO, LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                LogComponent.FAILOVER.wireName,
+                msg = "old",
+                fields = mapOf("server" to "vpn-node1.example.com:443"),
+            ),
+        )
+
+        val markdown = LogSummary.generateFromRecords(records, meta).markdown
+
+        assertTrue(
+            markdown.contains("| v***.example.com:443 | 0 | 2 | 0 | 0 |"),
+        )
+    }
+
+    @Test
+    fun groupsFailoverByServerAndUsesUnknownOnlyWhenAbsent() {
+        val records = listOf(
+            rec(
+                ts(0), LogLevel.INFO, LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                LogComponent.FAILOVER.wireName,
+                msg = "with server",
+                fields = mapOf(
+                    "server" to "vpn-node1.example.com:443",
+                    "phase" to "executed",
+                ),
+            ),
+            rec(
+                ts(1), LogLevel.INFO, LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                LogComponent.FAILOVER.wireName,
+                msg = "no server",
+                fields = mapOf("phase" to "executed"),
+            ),
+        )
+
+        val markdown = LogSummary.generateFromRecords(records, meta).markdown
+
+        assertTrue(
+            markdown.contains("| v***.example.com:443 | 0 | 1 | 0 | 0 |"),
+        )
+        assertTrue(
+            markdown.contains("| (unknown) | 0 | 1 | 0 | 0 |"),
+        )
+    }
+
+    @Test
     fun readsFilesAndCountsCorruptLines() {
         val first = File(tmp.root, "ashgate.1.jsonl")
         first.writeText(
