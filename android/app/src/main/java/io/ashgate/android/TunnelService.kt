@@ -256,8 +256,11 @@ class TunnelService : VpnService() {
     /** Consecutive failed probes; reset by a successful check or a fresh start. */
     private var healthFailures = 0
 
-    /** Consecutive deferred probes (no usable network yet); never escalates. */
+    /** Consecutive deferred probes; bounded by the policy's deferral cap. */
     private var healthDeferrals = 0
+
+    /** elapsedRealtime() of the first DEFER in the current run; null when none. */
+    private var healthFirstDeferralAt: Long? = null
 
     /** elapsedRealtime() moment the scheduled check was due, for late_ms. */
     private var healthDueAtMs: Long? = null
@@ -516,6 +519,7 @@ class TunnelService : VpnService() {
         // A rebuild starts a new health history; the old probe counters belong to the old tunnel.
         healthFailures = 0
         healthDeferrals = 0
+        healthFirstDeferralAt = null
         guarded(opId) { bringUp(seq, reason, attempt, delayMs, opId) }
     }
 
@@ -720,6 +724,7 @@ class TunnelService : VpnService() {
         healthOkStreak = 0
         healthFailures = 0
         healthDeferrals = 0
+        healthFirstDeferralAt = null
         cancelBlockedRetry()
         watch()
         foreground(NoteMode.ON, profile.optString("name"))
@@ -826,6 +831,8 @@ class TunnelService : VpnService() {
         inDoze: Boolean,
         ignoringBattery: Boolean,
         trackerAvailable: Boolean,
+        deferralAgeMs: Long,
+        deferralLimitReached: Boolean,
     ): Map<String, Any?> = mapOf(
         "attempt" to attempt,
         "late_ms" to lateMs,
@@ -837,6 +844,8 @@ class TunnelService : VpnService() {
         "in_doze" to inDoze,
         "ignoring_battery" to ignoringBattery,
         "tracker_available" to trackerAvailable,
+        "deferral_age_ms" to deferralAgeMs,
+        "deferral_limit_reached" to deferralLimitReached,
     )
 
     /** A probe was skipped because the snapshot or a pending restart made it pointless. */
@@ -902,6 +911,9 @@ class TunnelService : VpnService() {
                 val tunDead = tun == null
                 val tracker = netTracker
                 val snapshot = tracker?.snapshot()
+                val deferralAgeMs = healthFirstDeferralAt?.let {
+                    (now - it).coerceAtLeast(0L)
+                } ?: 0L
                 // A missing tracker is "unknown", not "no network": falling
                 // back to the pre-tracker behaviour avoids deferring forever
                 // when registration failed.
@@ -911,6 +923,7 @@ class TunnelService : VpnService() {
                         deferrals = healthDeferrals,
                         lateMs = lateMs,
                         inDoze = inDoze,
+                        deferralAgeMs = deferralAgeMs,
                         tunDead = tunDead,
                     )
                 } else {
@@ -918,6 +931,7 @@ class TunnelService : VpnService() {
                     HealthContext(
                         failures = healthFailures,
                         deferrals = healthDeferrals,
+                        deferralAgeMs = deferralAgeMs,
                         lateMs = lateMs,
                         physicalKnown = known,
                         physicalValidated = known && (snapshot?.validated ?: false),
@@ -940,6 +954,8 @@ class TunnelService : VpnService() {
                     inDoze = inDoze,
                     ignoringBattery = ignoringBattery,
                     trackerAvailable = tracker != null,
+                    deferralAgeMs = deferralAgeMs,
+                    deferralLimitReached = healthPolicy.deferralLimitReached(context),
                 )
                 // The network monitor is already replacing Xray; probing the
                 // tunnel it is about to tear down would only add noise.
@@ -961,6 +977,7 @@ class TunnelService : VpnService() {
                 val preflight = healthPolicy.preflightDefer(context)
                 if (preflight != null) {
                     healthDeferrals++
+                    if (healthFirstDeferralAt == null) healthFirstDeferralAt = now
                     logDeferredHealthCheck(preflight, fields)
                     // Idle keeps the 180 s cadence; a returning network is
                     // handled by the network monitor, not by this probe.
@@ -1045,10 +1062,15 @@ class TunnelService : VpnService() {
                     when (decision.action) {
                         HealthDecision.Action.RETRY -> {
                             healthFailures++
+                            // A retry is a non-DEFER decision: the consecutive
+                            // deferral run (count and age) is over.
+                            healthDeferrals = 0
+                            healthFirstDeferralAt = null
                             scheduleHealthCheck(seq, decision.delayMs)
                         }
                         HealthDecision.Action.DEFER -> {
                             healthDeferrals++
+                            if (healthFirstDeferralAt == null) healthFirstDeferralAt = now
                             val deferDelay = if (isInteractive()) decision.delayMs else HEALTH_IDLE_INTERVAL_MS
                             scheduleHealthCheck(seq, deferDelay)
                         }
@@ -1057,6 +1079,7 @@ class TunnelService : VpnService() {
                             // proves the tunnel, and a failed one goes to fail().
                             healthFailures = 0
                             healthDeferrals = 0
+                            healthFirstDeferralAt = null
                             try {
                                 restartXray(seq, decision.reason, attempt)
                             } catch (re: Exception) {
@@ -1068,6 +1091,7 @@ class TunnelService : VpnService() {
                         HealthDecision.Action.FULL_RESTART -> {
                             healthFailures = 0
                             healthDeferrals = 0
+                            healthFirstDeferralAt = null
                             start(seq, decision.reason, attempt)
                         }
                     }
@@ -1077,6 +1101,7 @@ class TunnelService : VpnService() {
                     healthOkStreak++
                     healthFailures = 0
                     healthDeferrals = 0
+                    healthFirstDeferralAt = null
                     checkOp.end(
                         fields = fields + mapOf("streak" to healthOkStreak),
                         result = "ok",
@@ -1180,6 +1205,7 @@ class TunnelService : VpnService() {
         blockedAttempt = 0
         healthFailures = 0
         healthDeferrals = 0
+        healthFirstDeferralAt = null
         healthOkStreak = 0
         cancelRestart()
         cancelHealthCheck()

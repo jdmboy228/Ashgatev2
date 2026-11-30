@@ -43,6 +43,8 @@ data class HealthDecision(
 data class HealthContext(
     val failures: Int = 0,
     val deferrals: Int = 0,
+    /** Milliseconds since the first consecutive DEFER; 0 when there has been none. */
+    val deferralAgeMs: Long = 0L,
     val lateMs: Long = 0L,
     val physicalKnown: Boolean = true,
     val physicalValidated: Boolean = true,
@@ -61,10 +63,12 @@ data class HealthContext(
  * on the returned [HealthDecision], so the whole state machine is covered by
  * plain JVM tests.
  *
- * Deferrals never escalate: a network that is missing, unvalidated or still
- * settling keeps returning DEFER for as long as it takes. Only a real check
- * failure while the physical path is usable reaches RETRY and, after
- * [maxRetries] probes, SOFT_RESTART.
+ * Deferrals are bounded. A network that is missing, unvalidated or still
+ * settling normally keeps returning DEFER, but after [deferralCountLimit]
+ * consecutive deferrals, or [deferralAgeLimitMs] without a decision, the
+ * policy treats the physical path as usable again: it probes, and a failure
+ * then reaches RETRY and SOFT_RESTART. Without that cap a network Android
+ * never validates (or a broken tracker) could keep a dead tunnel ON forever.
  */
 class HealthCheckPolicy(
     private val settleMs: Long = DEFAULT_SETTLE_MS,
@@ -72,7 +76,16 @@ class HealthCheckPolicy(
     private val retryDelayMs: Long = DEFAULT_RETRY_DELAY_MS,
     private val deferDelayMs: Long = DEFAULT_DEFER_DELAY_MS,
     private val dozeLateMs: Long = DEFAULT_DOZE_LATE_MS,
+    private val deferralCountLimit: Int = DEFAULT_DEFERRAL_COUNT_LIMIT,
+    private val deferralAgeLimitMs: Long = DEFAULT_DEFERRAL_AGE_LIMIT_MS,
 ) {
+    /**
+     * True once the consecutive DEFERs are no longer allowed to hide the
+     * tunnel state. The caller must then probe or restart, not defer.
+     */
+    fun deferralLimitReached(ctx: HealthContext): Boolean =
+        ctx.deferrals >= deferralCountLimit || ctx.deferralAgeMs > deferralAgeLimitMs
+
     /**
      * A decision that needs no probe: while the physical path is missing,
      * still settling or not validated, deferring is the whole answer. The
@@ -84,6 +97,10 @@ class HealthCheckPolicy(
      */
     fun preflightDefer(ctx: HealthContext): HealthDecision? {
         if (ctx.tunDead || ctx.coreDead) return null
+        // The cap lets the probe run even when the snapshot still looks
+        // unusable, so a permanently unvalidated network cannot hide a dead
+        // tunnel forever.
+        if (deferralLimitReached(ctx)) return null
         if (!ctx.physicalKnown) {
             return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_NO_PHYSICAL)
         }
@@ -107,11 +124,13 @@ class HealthCheckPolicy(
         deferrals: Int,
         lateMs: Long,
         inDoze: Boolean,
+        deferralAgeMs: Long = 0L,
         tunDead: Boolean = false,
         coreDead: Boolean = false,
     ): HealthContext = HealthContext(
         failures = failures,
         deferrals = deferrals,
+        deferralAgeMs = deferralAgeMs,
         lateMs = lateMs,
         physicalKnown = true,
         physicalValidated = true,
@@ -131,28 +150,35 @@ class HealthCheckPolicy(
         if (ctx.coreDead) {
             return HealthDecision(HealthDecision.Action.SOFT_RESTART, 0L, REASON_CORE_DEAD)
         }
+        // Once the deferral budget is spent, the remaining network reasons are
+        // no longer allowed to hide the tunnel: fall through to the ordinary
+        // probe/restart branch as if the physical path were usable.
+        val capped = deferralLimitReached(ctx)
         // Nothing physical to send traffic over: never blame the server.
-        if (!ctx.physicalKnown) {
+        if (!capped && !ctx.physicalKnown) {
             return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_NO_PHYSICAL)
         }
         // A switch or DHCP change is still settling; the network monitor will
         // restart Xray itself, so this check must not race it.
-        if (ctx.sinceChangeMs < settleMs) {
+        if (!capped && ctx.sinceChangeMs < settleMs) {
             return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_JUST_CHANGED)
         }
         // A check that ran tens of seconds late means the process was
         // suspended (Doze) or the radio was asleep. The connection usually
         // needs a fresh Xray, not a BLOCKED state.
         if (ctx.lateMs > dozeLateMs) {
-            return if (ctx.physicalValidated) {
-                HealthDecision(HealthDecision.Action.SOFT_RESTART, 0L, REASON_DOZE_RESUME)
-            } else {
-                HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_DOZE)
+            // The cap must override the Doze-without-validation DEFER too;
+            // otherwise Doze could extend the deferral indefinitely.
+            if (ctx.physicalValidated) {
+                return HealthDecision(HealthDecision.Action.SOFT_RESTART, 0L, REASON_DOZE_RESUME)
+            }
+            if (!capped) {
+                return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_DOZE)
             }
         }
         // Android has not validated the network yet; a failure now is not the
-        // server's fault.
-        if (!ctx.physicalValidated) {
+        // server's fault — unless the deferral cap has been reached.
+        if (!capped && !ctx.physicalValidated) {
             return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_NOT_VALIDATED)
         }
         if (ctx.failures < maxRetries) {
@@ -206,6 +232,12 @@ class HealthCheckPolicy(
 
         /** A check this late means the process was suspended. */
         const val DEFAULT_DOZE_LATE_MS = 60_000L
+
+        /** Consecutive DEFERs after which the probe must run anyway. */
+        const val DEFAULT_DEFERRAL_COUNT_LIMIT = 6
+
+        /** Time after which the probe must run even if the network still looks unusable. */
+        const val DEFAULT_DEFERRAL_AGE_LIMIT_MS = 60_000L
 
         private const val MAX_DEPTH = 16
 

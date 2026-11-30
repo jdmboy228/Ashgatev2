@@ -1,7 +1,6 @@
 package io.ashgate.android
 
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -21,6 +20,7 @@ class HealthCheckPolicyTest {
     private fun context(
         failures: Int = 0,
         deferrals: Int = 0,
+        deferralAgeMs: Long = 0L,
         lateMs: Long = 0L,
         physicalKnown: Boolean = true,
         physicalValidated: Boolean = true,
@@ -31,6 +31,7 @@ class HealthCheckPolicyTest {
     ) = HealthContext(
         failures = failures,
         deferrals = deferrals,
+        deferralAgeMs = deferralAgeMs,
         lateMs = lateMs,
         physicalKnown = physicalKnown,
         physicalValidated = physicalValidated,
@@ -50,9 +51,9 @@ class HealthCheckPolicyTest {
     }
 
     @Test
-    fun noPhysicalNetworkDefersAndNeverBlocks() {
+    fun noPhysicalNetworkDefersUnderTheCapAndNeverBlocks() {
         val d = policy.decide(
-            context(failures = 99, deferrals = 99, physicalKnown = false),
+            context(failures = 99, deferrals = 5, physicalKnown = false),
         )
 
         assertEquals(HealthDecision.Action.DEFER, d.action)
@@ -126,15 +127,80 @@ class HealthCheckPolicyTest {
     }
 
     @Test
-    fun deferralsNeverEscalateNoMatterHowMany() {
-        val d = policy.decide(
-            context(failures = 1_000, deferrals = 1_000, physicalValidated = false),
-        )
+    fun fiveDeferralsStillDeferAndTheSixthProbes() {
+        val under = context(deferrals = 5, physicalKnown = false)
+        assertEquals(HealthDecision.Action.DEFER, policy.decide(under).action)
+        assertEquals(HealthDecision.Action.DEFER, policy.preflightDefer(under)?.action)
 
-        assertEquals(HealthDecision.Action.DEFER, d.action)
-        assertEquals(HealthCheckPolicy.REASON_NOT_VALIDATED, d.reason)
-        assertFalse(d.action == HealthDecision.Action.SOFT_RESTART)
-        assertFalse(d.action == HealthDecision.Action.FULL_RESTART)
+        val capped = context(deferrals = 6, physicalKnown = false)
+        assertNull(policy.preflightDefer(capped))
+        val d = policy.decide(capped)
+        assertEquals(HealthDecision.Action.RETRY, d.action)
+        assertEquals(HealthCheckPolicy.REASON_HEALTH_CHECK, d.reason)
+    }
+
+    @Test
+    fun deferralAgeSixtySecondsStillDefersAndSixtyOneProbes() {
+        val atLimit = context(deferralAgeMs = 60_000L, physicalKnown = false)
+        assertEquals(HealthDecision.Action.DEFER, policy.decide(atLimit).action)
+        assertEquals(HealthDecision.Action.DEFER, policy.preflightDefer(atLimit)?.action)
+
+        val overLimit = context(deferralAgeMs = 60_001L, physicalKnown = false)
+        assertNull(policy.preflightDefer(overLimit))
+        assertEquals(HealthDecision.Action.RETRY, policy.decide(overLimit).action)
+    }
+
+    @Test
+    fun deferralCapBypassesEveryNetworkDeferReason() {
+        val noPhysical = context(deferrals = 6, physicalKnown = false)
+        assertNull(policy.preflightDefer(noPhysical))
+        assertEquals(HealthCheckPolicy.REASON_HEALTH_CHECK, policy.decide(noPhysical).reason)
+
+        val notValidated = context(deferrals = 6, physicalValidated = false)
+        assertNull(policy.preflightDefer(notValidated))
+        assertEquals(HealthCheckPolicy.REASON_HEALTH_CHECK, policy.decide(notValidated).reason)
+
+        val justChanged = context(deferrals = 6, settledMs = 5_000L)
+        assertNull(policy.preflightDefer(justChanged))
+        assertEquals(HealthCheckPolicy.REASON_HEALTH_CHECK, policy.decide(justChanged).reason)
+    }
+
+    @Test
+    fun deferralCapBypassesDozeWithoutValidation() {
+        val capped = context(deferrals = 6, lateMs = 61_000L, physicalValidated = false)
+        assertEquals(HealthDecision.Action.RETRY, policy.decide(capped).action)
+
+        val aged = context(deferralAgeMs = 60_001L, lateMs = 61_000L, physicalValidated = false)
+        assertEquals(HealthDecision.Action.RETRY, policy.decide(aged).action)
+
+        // Under the cap, Doze without validation still defers.
+        val under = context(deferrals = 5, lateMs = 61_000L, physicalValidated = false)
+        assertEquals(HealthCheckPolicy.REASON_DOZE, policy.decide(under).reason)
+    }
+
+    @Test
+    fun deadTunAndCoreIgnoreTheDeferralCap() {
+        val tun = policy.decide(
+            context(tunDead = true, deferrals = 100, physicalKnown = false),
+        )
+        assertEquals(HealthDecision.Action.FULL_RESTART, tun.action)
+        assertEquals(HealthCheckPolicy.REASON_TUN_DEAD, tun.reason)
+
+        val core = policy.decide(
+            context(coreDead = true, deferrals = 100, physicalValidated = false),
+        )
+        assertEquals(HealthDecision.Action.SOFT_RESTART, core.action)
+        assertEquals(HealthCheckPolicy.REASON_CORE_DEAD, core.reason)
+    }
+
+    @Test
+    fun freshCountersDeferAgainAfterAReset() {
+        // The service resets both counters after success or a non-DEFER
+        // decision; a fresh context is deferrable again.
+        val fresh = context(deferrals = 0, deferralAgeMs = 0L, physicalKnown = false)
+
+        assertEquals(HealthDecision.Action.DEFER, policy.decide(fresh).action)
+        assertEquals(HealthDecision.Action.DEFER, policy.preflightDefer(fresh)?.action)
     }
 
     @Test
@@ -170,6 +236,8 @@ class HealthCheckPolicyTest {
         assertEquals(5_000L, HealthCheckPolicy.DEFAULT_RETRY_DELAY_MS)
         assertEquals(5_000L, HealthCheckPolicy.DEFAULT_DEFER_DELAY_MS)
         assertEquals(60_000L, HealthCheckPolicy.DEFAULT_DOZE_LATE_MS)
+        assertEquals(6, HealthCheckPolicy.DEFAULT_DEFERRAL_COUNT_LIMIT)
+        assertEquals(60_000L, HealthCheckPolicy.DEFAULT_DEFERRAL_AGE_LIMIT_MS)
     }
 
     // ---- Boundaries ----
