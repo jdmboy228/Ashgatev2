@@ -101,7 +101,11 @@ class MainActivity : Activity() {
                 mapOf("button" to "toggle", "action" to action, "vpn_state" to TunnelService.state.name),
                 opId = opId,
             )
-            if (TunnelService.state == State.OFF) connect(opId) else TunnelService.disconnect(this, opId)
+            if (TunnelService.state == State.OFF) {
+                connect(opId)
+            } else {
+                TunnelService.disconnect(this, opId, TunnelLogRules.USER_DISCONNECT)
+            }
         }
         findViewById<View>(R.id.row_profile).onClick {
             AppLog.d(
@@ -395,9 +399,10 @@ class MainActivity : Activity() {
         }
         if (notice != null) {
             val reason = if (Store.selected(this) == null) "need_profile" else "need_apps"
+            // Not an operation end: no tunnel.connect.start exists for this tap.
             AppLog.i(
                 LogComponent.TUNNEL,
-                LogEvents.TUNNEL_CONNECT_END,
+                LogEvents.LOG_MESSAGE,
                 "connect refused",
                 mapOf("reason" to reason),
                 opId = opId,
@@ -451,7 +456,7 @@ class MainActivity : Activity() {
             // Requested only after VPN consent is settled so two system dialogs never race.
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
         }
-        TunnelService.connect(this, opId)
+        TunnelService.connect(this, opId, TunnelLogRules.USER_CONNECT)
     }
 
     override fun onRequestPermissionsResult(

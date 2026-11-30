@@ -72,7 +72,7 @@ class ProfilesActivity : Activity() {
                 animate().alpha(1f).setDuration(200).start()
             }
             // A running tunnel moves to the new profile.
-            if (reconnecting) TunnelService.connect(this, opId)
+            if (reconnecting) TunnelService.connect(this, opId, TunnelLogRules.PROFILE_SWITCH)
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
             // A tap on «Назад» or «Добавить» right before would open two screens.

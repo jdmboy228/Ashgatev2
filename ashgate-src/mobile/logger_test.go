@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -16,6 +17,33 @@ import (
 	"ashgate/internal/mobilecfg"
 	"ashgate/internal/vless"
 )
+
+// fakeCore stands in for a running Xray instance in tests that must not start it.
+type fakeCore struct{}
+
+func (fakeCore) Close() error { return nil }
+
+// countEvents returns how many captured records carry event.
+func countEvents(events []capturedLog, event string) int {
+	n := 0
+	for _, e := range events {
+		if e.event == event {
+			n++
+		}
+	}
+	return n
+}
+
+func findEvent(t *testing.T, events []capturedLog, event string) capturedLog {
+	t.Helper()
+	for _, e := range events {
+		if e.event == event {
+			return e
+		}
+	}
+	t.Fatalf("no %s record in %d events", event, len(events))
+	return capturedLog{}
+}
 
 type capturedLog struct {
 	level     string
@@ -506,5 +534,172 @@ func TestSanitizeFieldsDoesNotDoubleMask(t *testing.T) {
 		if m[key] != want {
 			t.Fatalf("%s = %v, want %q", key, m[key], want)
 		}
+	}
+}
+
+// Stop is silent when no session runs, and writes exactly one
+// tunnel.session.stop when one does, even if Stop is called repeatedly.
+func TestStopEmitsSessionStopOnlyForRunningInstance(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	Stop()
+	sink.reset()
+	Stop()
+	if n := countEvents(sink.events(), logging.EventTunnelSessionStop); n != 0 {
+		t.Fatalf("session.stop while stopped = %d, want 0", n)
+	}
+
+	mu.Lock()
+	running = fakeCore{}
+	mu.Unlock()
+	sink.reset()
+	Stop()
+	Stop()
+	Stop()
+	if n := countEvents(sink.events(), logging.EventTunnelSessionStop); n != 1 {
+		t.Fatalf("session.stop after three Stops = %d, want 1", n)
+	}
+}
+
+// A failed Start owns the single tunnel.connect.failed record: fields carry
+// the masked server, attempt and reason, and the cause lives in err_code.
+func TestStartFailureWritesOneRecord(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	oldStart, oldVerify := startCore, verifyCore
+	t.Cleanup(func() {
+		startCore = oldStart
+		verifyCore = oldVerify
+	})
+	startCore = func([]byte) (io.Closer, error) { return fakeCore{}, nil }
+	verifyCore = func(io.Closer) error {
+		return fmt.Errorf("verify: %w", context.DeadlineExceeded)
+	}
+
+	p, err := mobilecfg.Proxy("socks5", "test", "203.0.113.10", 1080, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := Start(string(raw), 0, "", "user_connect", 2); err == nil {
+		t.Fatal("Start succeeded, want a verification failure")
+	}
+
+	events := sink.events()
+	if n := countEvents(events, logging.EventTunnelConnectFailed); n != 1 {
+		t.Fatalf("tunnel.connect.failed = %d, want 1", n)
+	}
+	if n := countEvents(events, logging.EventVLESSBridgeFailed); n != 0 {
+		t.Fatalf("vless.bridge.failed = %d, want 0 for a Start error", n)
+	}
+	if n := countEvents(events, logging.EventTunnelConnectEnd); n != 0 {
+		t.Fatalf("tunnel.connect.end = %d, want 0 (Kotlin owns success)", n)
+	}
+
+	rec := findEvent(t, events, logging.EventTunnelConnectFailed)
+	if rec.level != "ERROR" {
+		t.Fatalf("level = %s, want ERROR", rec.level)
+	}
+	m := decodeCtx(t, rec.ctx)
+	if got, _ := m["server"].(string); got != "203.0.*.*:1080" {
+		t.Fatalf("server = %v, want 203.0.*.*:1080", m["server"])
+	}
+	for key, want := range map[string]any{
+		"port":     float64(1080),
+		"kind":     "socks5",
+		"attempt":  float64(2),
+		"reason":   "user_connect",
+		"err_code": "ctx:deadline",
+		"result":   "timeout",
+	} {
+		if m[key] != want {
+			t.Fatalf("%s = %v, want %v", key, m[key], want)
+		}
+	}
+	if chain, ok := m["err_chain"].([]any); !ok || len(chain) == 0 {
+		t.Fatalf("err_chain = %v, want a non-empty array", m["err_chain"])
+	}
+}
+
+// Check writes one end record per completed call, with the operation id; a
+// cancelled check writes nothing.
+func TestCheckWritesOneEndAndNothingOnCancel(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	oldCheck := checkCore
+	t.Cleanup(func() { checkCore = oldCheck })
+
+	Stop()
+	sink.reset()
+	if err := Check("op0000000001"); err == nil {
+		t.Fatal("Check succeeded while stopped")
+	}
+	events := sink.events()
+	if n := countEvents(events, logging.EventFailoverCheckEnd); n != 1 {
+		t.Fatalf("failover.check.end while stopped = %d, want 1", n)
+	}
+	rec := findEvent(t, events, logging.EventFailoverCheckEnd)
+	if rec.level != "WARN" {
+		t.Fatalf("level = %s, want WARN", rec.level)
+	}
+	m := decodeCtx(t, rec.ctx)
+	if m["op_id"] != "op0000000001" || m["result"] != "error" {
+		t.Fatalf("ctx = %v, want op_id and result=error", m)
+	}
+
+	p, err := mobilecfg.Proxy("socks5", "test", "203.0.113.10", 1080, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	running = fakeCore{}
+	activeProfile = p
+	mu.Unlock()
+	checkCore = func(io.Closer) error { return nil }
+	sink.reset()
+	if err := Check("op0000000002"); err != nil {
+		t.Fatal(err)
+	}
+	events = sink.events()
+	if n := countEvents(events, logging.EventFailoverCheckEnd); n != 1 {
+		t.Fatalf("failover.check.end after success = %d, want 1", n)
+	}
+	rec = findEvent(t, events, logging.EventFailoverCheckEnd)
+	if rec.level != "DEBUG" {
+		t.Fatalf("level = %s, want DEBUG", rec.level)
+	}
+	m = decodeCtx(t, rec.ctx)
+	for key, want := range map[string]any{
+		"op_id":  "op0000000002",
+		"result": "ok",
+		"server": "203.0.*.*:1080",
+	} {
+		if m[key] != want {
+			t.Fatalf("%s = %v, want %v", key, m[key], want)
+		}
+	}
+
+	checkCore = func(io.Closer) error { return context.Canceled }
+	sink.reset()
+	if err := Check("op0000000003"); err == nil || err.Error() != "Подключение отменено" {
+		t.Fatalf("cancelled Check = %v, want Подключение отменено", err)
+	}
+	if n := countEvents(sink.events(), logging.EventFailoverCheckEnd); n != 0 {
+		t.Fatalf("failover.check.end on cancel = %d, want 0", n)
 	}
 }
