@@ -225,21 +225,16 @@ class TunnelService : VpnService() {
     /** The VPN interface; touched only on [worker], like the fields below. */
     private var tun: ParcelFileDescriptor? = null
 
-    /** The physical-network monitor: its callback, thread, token and tracker. */
-    @Volatile
-    private var watching: ConnectivityManager.NetworkCallback? = null
-
-    /** Marks one registration; callbacks from a previous one are dropped. */
-    @Volatile
-    private var watchToken: Any? = null
+    /**
+     * Single-registration / unregister-once bookkeeping for the network
+     * callback. Its methods are synchronized, so queued callback posts can
+     * check [NetworkWatchLifecycle.isCurrent] from the network thread.
+     */
+    private val watchLifecycle = NetworkWatchLifecycle()
 
     /** Thread-safe state machine; read by [flushPendingNetworkRestart] on [worker]. */
     @Volatile
     private var netTracker: NetworkChangeTracker? = null
-
-    /** `best_matching` or `network_callback`, for the net.watch records. */
-    @Volatile
-    private var watchApi: String? = null
 
     private var netThread: HandlerThread? = null
     private var netHandler: Handler? = null
@@ -1340,15 +1335,66 @@ class TunnelService : VpnService() {
      * [watchInstalls]).
      */
     private fun watch() {
+        // One live registration is enough: a second watch() must never put a
+        // second callback on top of the first one.
+        if (watchLifecycle.isRegistered()) {
+            watchInstalls()
+            return
+        }
+        // Clean anything a failed earlier attempt left behind (a started
+        // HandlerThread, a stale token) before creating a new one.
+        unwatch()
         watchInstalls()
-        if (watching != null) return
-        val manager = getSystemService(ConnectivityManager::class.java) ?: return
-        val token = Any()
-        watchToken = token
-        val thread = HandlerThread("ashgate-net")
-        thread.start()
-        val handler = Handler(thread.looper)
         val sdkInt = Build.VERSION.SDK_INT
+        val api = if (sdkInt >= 31) "best_matching" else "network_callback"
+        val manager = try {
+            getSystemService(ConnectivityManager::class.java)
+        } catch (_: Exception) {
+            null
+        }
+        if (manager == null) {
+            AppLog.w(
+                LogComponent.NETWORK,
+                LogEvents.NET_WATCH,
+                "physical network watch registration failed",
+                mapOf(
+                    "op" to "register",
+                    "api" to api,
+                    "sdk_int" to sdkInt,
+                    "reason" to "no_connectivity_manager",
+                ),
+                result = "error",
+            )
+            return
+        }
+        val token = watchLifecycle.begin() ?: return
+        val thread = HandlerThread("ashgate-net")
+        val handler = try {
+            thread.start()
+            watchLifecycle.threadStarted()
+            Handler(thread.looper)
+        } catch (e: Exception) {
+            watchLifecycle.end()
+            try {
+                thread.quitSafely()
+            } catch (_: Exception) {
+                // The thread never started.
+            }
+            AppLog.w(
+                LogComponent.NETWORK,
+                LogEvents.NET_WATCH,
+                "physical network watch registration failed",
+                mapOf(
+                    "op" to "register",
+                    "api" to api,
+                    "sdk_int" to sdkInt,
+                    "reason" to "thread_start",
+                ),
+                throwable = e,
+                result = "error",
+            )
+            return
+        }
         val tracker = NetworkChangeTracker(
             clock = { SystemClock.elapsedRealtime() },
             // API 24-30 registerNetworkCallback reports every matching
@@ -1358,8 +1404,6 @@ class TunnelService : VpnService() {
         netThread = thread
         netHandler = handler
         netTracker = tracker
-        val api = if (sdkInt >= 31) "best_matching" else "network_callback"
-        watchApi = api
 
         /** Drops a VPN callback with a rate-limited DEBUG record, before any state change. */
         fun vpnIgnored(op: String, n: Network) {
@@ -1374,7 +1418,7 @@ class TunnelService : VpnService() {
 
         /** Runs [block] on the network thread unless this registration has been dropped. */
         fun post(block: () -> Unit) {
-            handler.post { if (watchToken === token) block() }
+            handler.post { if (watchLifecycle.isCurrent(token)) block() }
         }
 
         /** Schedules the one restart a network decision asks for, on [worker]. */
@@ -1512,7 +1556,7 @@ class TunnelService : VpnService() {
         }
 
         tick = Runnable {
-            if (watchToken !== token) return@Runnable
+            if (!watchLifecycle.isCurrent(token)) return@Runnable
             val decision = tracker.tick() ?: return@Runnable
             onDecision(decision, "", null, fromTick = true)
         }
@@ -1660,7 +1704,9 @@ class TunnelService : VpnService() {
                 // API 24-25: system handler; each callback re-posts to ours.
                 else -> manager.registerNetworkCallback(request, callback)
             }
-            watching = callback
+            // Recorded only after the platform accepted the callback, so a
+            // failure below (or a later retry) can never unregister twice.
+            watchLifecycle.registered(callback, api)
             AppLog.i(
                 LogComponent.NETWORK,
                 LogEvents.NET_WATCH,
@@ -1676,12 +1722,30 @@ class TunnelService : VpnService() {
             )
         } catch (e: Exception) {
             // Too many callbacks registered system-wide; the tunnel works without it.
-            watchToken = null
+            val ended = watchLifecycle.end()
             netTracker = null
-            watchApi = null
             netHandler = null
             netThread = null
-            thread.quitSafely()
+            try {
+                handler.removeCallbacksAndMessages(null)
+            } catch (_: Exception) {
+                // The thread is going away; queued callbacks die with it.
+            }
+            // If the platform did register before the failure, undo it now:
+            // otherwise the callback and this HandlerThread would leak.
+            val registered = ended?.callback as? ConnectivityManager.NetworkCallback
+            if (registered != null) {
+                try {
+                    manager.unregisterNetworkCallback(registered)
+                } catch (_: Exception) {
+                    // Already gone; nothing else to do.
+                }
+            }
+            try {
+                thread.quitSafely()
+            } catch (_: Exception) {
+                // Already stopped.
+            }
             AppLog.w(
                 LogComponent.NETWORK,
                 LogEvents.NET_WATCH,
@@ -1756,57 +1820,117 @@ class TunnelService : VpnService() {
         }
     }
 
+    /**
+     * Unregisters the physical-network callback and stops `ashgate-net`.
+     *
+     * Idempotent: [NetworkWatchLifecycle.end] hands the callback back at most
+     * once, so `stop()`, `onDestroy()` and the defensive call at the start of
+     * `watch()` cannot unregister it twice or leave the thread running. Every
+     * step is guarded: a failing receiver/manager/unregister call never
+     * prevents the thread from being stopped.
+     */
     private fun unwatch() {
-        installs?.let { unregisterReceiver(it) }
-        installs = null
-        val callback = watching
-        watching = null
-        watchToken = null
+        try {
+            installs?.let { unregisterReceiver(it) }
+        } catch (e: Exception) {
+            AppLog.w(
+                LogComponent.ROUTING,
+                LogEvents.ROUTING_PACKAGE_CHANGE,
+                "package receiver unregistration failed",
+                throwable = e,
+            )
+        } finally {
+            installs = null
+        }
+        val ended = watchLifecycle.end()
         val tracker = netTracker
         netTracker = null
-        val api = watchApi ?: "network_callback"
-        watchApi = null
         val handler = netHandler
         netHandler = null
         val thread = netThread
         netThread = null
-        handler?.removeCallbacksAndMessages(null)
-        val snapshot = tracker?.snapshot()
-        tracker?.reset()
-        if (callback == null) {
-            thread?.quitSafely()
-            return
-        }
         try {
-            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
-            AppLog.i(
-                LogComponent.NETWORK,
-                LogEvents.NET_WATCH,
-                "physical network watch unregistered",
-                mapOf(
-                    "op" to "unregister",
-                    "api" to api,
-                    "sdk_int" to Build.VERSION.SDK_INT,
-                    "net_id" to (snapshot?.netId ?: ""),
-                    "ifname" to (snapshot?.ifname ?: ""),
-                ),
-                result = "ok",
-            )
+            try {
+                handler?.removeCallbacksAndMessages(null)
+            } catch (_: Exception) {
+                // The thread is about to stop; queued callbacks die with it.
+            }
+            val snapshot = tracker?.snapshot()
+            tracker?.reset()
+            val callback = ended?.callback as? ConnectivityManager.NetworkCallback
+            val api = ended?.api ?: "network_callback"
+            if (callback != null) {
+                val manager = try {
+                    getSystemService(ConnectivityManager::class.java)
+                } catch (_: Exception) {
+                    null
+                }
+                if (manager == null) {
+                    // The callback may still be registered: report intent vs
+                    // fact honestly, then stop the thread anyway.
+                    AppLog.w(
+                        LogComponent.NETWORK,
+                        LogEvents.NET_WATCH,
+                        "physical network watch unregistration failed",
+                        mapOf(
+                            "op" to "unregister",
+                            "api" to api,
+                            "sdk_int" to Build.VERSION.SDK_INT,
+                            "reason" to "no_connectivity_manager",
+                        ),
+                        result = "error",
+                    )
+                } else {
+                    try {
+                        manager.unregisterNetworkCallback(callback)
+                        AppLog.i(
+                            LogComponent.NETWORK,
+                            LogEvents.NET_WATCH,
+                            "physical network watch unregistered",
+                            mapOf(
+                                "op" to "unregister",
+                                "api" to api,
+                                "sdk_int" to Build.VERSION.SDK_INT,
+                                "net_id" to (snapshot?.netId ?: ""),
+                                "ifname" to (snapshot?.ifname ?: ""),
+                            ),
+                            result = "ok",
+                        )
+                    } catch (e: Exception) {
+                        AppLog.w(
+                            LogComponent.NETWORK,
+                            LogEvents.NET_WATCH,
+                            "physical network watch unregistration failed",
+                            mapOf(
+                                "op" to "unregister",
+                                "api" to api,
+                                "sdk_int" to Build.VERSION.SDK_INT,
+                            ),
+                            throwable = e,
+                            result = "error",
+                        )
+                    }
+                }
+            }
         } catch (e: Exception) {
+            // Cleanup must never take the service down with it.
             AppLog.w(
                 LogComponent.NETWORK,
                 LogEvents.NET_WATCH,
-                "physical network watch unregistration failed",
-                mapOf(
-                    "op" to "unregister",
-                    "api" to api,
-                    "sdk_int" to Build.VERSION.SDK_INT,
-                ),
+                "physical network watch cleanup failed",
+                mapOf("op" to "unregister", "sdk_int" to Build.VERSION.SDK_INT),
                 throwable = e,
                 result = "error",
             )
+        } finally {
+            // The thread is stopped even when the manager or logging failed.
+            try {
+                thread?.quitSafely()
+            } catch (_: Exception) {
+                // Nothing else can be done; the process is ending or the
+                // thread was never started.
+            }
         }
-        thread?.quitSafely()
     }
 
     /**
