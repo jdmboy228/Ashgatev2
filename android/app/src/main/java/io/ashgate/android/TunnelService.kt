@@ -1354,7 +1354,7 @@ class TunnelService : VpnService() {
      */
     private fun addressSignature(linkProperties: LinkProperties): String {
         val parts = ArrayList<String>()
-        for (link in linkProperties.addresses) {
+        for (link in linkProperties.linkAddresses) {
             val host = link.address?.hostAddress ?: continue
             parts.add(host + "/" + link.prefixLength)
         }
