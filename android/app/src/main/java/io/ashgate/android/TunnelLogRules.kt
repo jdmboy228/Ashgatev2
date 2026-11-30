@@ -11,11 +11,14 @@ package io.ashgate.android
  * - `system_start` — the system started or restarted the service;
  * - `user_retry` — the «Повторить» action;
  * - `blocked_retry` — the internal backoff from BLOCKED;
- * - `network_change`, `network_validated`, `package_added`, `package_removed` —
- *   internal restarts after the network or the app set changed;
- * - `tun_dead`, `core_dead`, `doze_resume`, `doze`, `health_check`,
- *   `no_physical`, `just_changed`, `not_validated` — reasons a health check
- *   chooses for a restart; they reach `mobile.Start` unchanged.
+ * - `network_change`, `network_change_unvalidated` (from NetworkChangeTracker),
+ *   `network_validated`, `package_added`, `package_removed` — internal restarts
+ *   after the network or the app set changed;
+ * - `tun_dead`, `core_dead`, `doze_resume`, `health_check` — health-check
+ *   decisions that rebuild or restart Xray; they reach `mobile.Start` unchanged;
+ * - `doze`, `no_physical`, `just_changed`, `not_validated` — DEFER-only reasons
+ *   of the same health check: they are logged as a deferred check and never
+ *   reach `mobile.Start`.
  *
  * Disconnect reasons:
  * - `user_disconnect` — a manual stop;

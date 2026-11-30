@@ -9,9 +9,12 @@
   собственного TUN отбрасывается как `net.vpn.ignored` и не выглядит сменой
   сети. На API 31+ используется `registerBestMatchingNetworkCallback`, на
   24–30 трекер сам выбирает лучшую сеть (validated → ETHERNET/WIFI/CELLULAR →
-  netId). Смена сети, потеря активной и смена локального IP перезапускают Xray
-  с причиной `network_change`; settle/cooldown сдерживают пакет событий одной
-  смены. Регистрация, снятие и выбранная сеть пишутся `net.watch`.
+  netId). Смена выбранной сети и смена локального IP перезапускают Xray с
+  причиной `network_change`; потеря выбранной сети сама перезапуска не даёт —
+  он происходит на заменившей её сети (тоже `network_change`), а потеря
+  пишется как `net.lost`. Если сеть не подтвердилась за таймаут, перезапуск
+  идёт с `network_change_unvalidated`. Settle/cooldown сдерживают пакет
+  событий одной смены. Регистрация, снятие и выбранная сеть пишутся `net.watch`.
 - A2. Health-check. При отсутствии физической сети, невалидированной сети или
   сразу после смены проверка откладывается (DEFER), а не считается сбоем
   сервера; в записи есть `late_ms`, `deferrals`, `deferral_age_ms`. Откладывания
@@ -31,15 +34,17 @@
 - C. Маскировка и DNS. Хосты маскируются и в свободном тексте Xray
   (`MaskHostsInText`): IPv4, IPv6 в скобках и без, домены; `DOH//…`, `TCP//…`,
   `udp://…` сводятся к хосту, IPv6-назначение больше не даёт `[[…]]`. Ошибка
-  DNS несёт `status="error"`; Warning/Error Xray с префиксом `app/dns` идут как
-  `dns.query.failed` (component `dns`, WARN), а отменённые при остановке
-  запросы не пишутся.
+  DNS из DNS-пути несёт `status="error"`; Warning/Error Xray с префиксом
+  `app/dns` тоже идут как `dns.query.failed` (component `dns`, WARN), но без
+  поля `status`. Отменённые при остановке запросы не пишутся.
 - D. Один факт — одна запись. `tunnel.connect.start` — DEBUG с `reason` и
-  `attempt`, успешный `tunnel.connect.end` один (Kotlin), `tunnel.connect.failed`
+  `attempt`, успешный `tunnel.connect.end` один (Kotlin), а отменённый
+  `tunnel.connect.end` из Go идёт без `reason`; `tunnel.connect.failed`
   пишет только Go. `tunnel.session.stop` пишется до закрытия Xray и только при
   живом экземпляре; `tunnel.disconnect` несёт `reason` и `was_up` (true только
-  для состояния `ON`). Причины старта и остановки — коды `TunnelLogRules`
-  (`user_connect`, `network_change`, `profile_switch`, `vpn_revoked`, …);
+  для состояния `ON`). Причины старта и остановки — коды `TunnelLogRules` и
+  `NetworkChangeTracker` (`user_connect`, `network_change`,
+  `network_change_unvalidated`, `profile_switch`, `vpn_revoked`, …);
   `profile_name`, похожее на адрес, маскируется. `sys.memory.trim` — INFO/WARN/
   ERROR по `trim_level`, критическое давление — `sys.memory.low`; Doze и
   энергосбережение пишутся только при изменении. Сводка failover считает сбой

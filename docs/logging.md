@@ -170,17 +170,20 @@ Android называется `thread` (имя потока или корутин
 
 Сеть и DNS (0.1.4). `net.watch` (INFO) — регистрация или снятие монитора
 физической сети и выбранная сеть; `net.vpn.ignored` (DEBUG) — колбэк
-собственного TUN отброшен, чтобы не выглядеть сменой сети. Ошибка DNS от Xray
-с префиксом `app/dns` (Warning/Error) идёт событием `dns.query.failed`
-(component `dns`, WARN) и несёт `status="error"`; отменённый при остановке
-запрос не пишется. Сервер DNS из `DOH//…`, `TCP//…` или `udp://…` логируется
-только хостом, а IPv6-назначение — как `[2001:db8:*:*]:443`, без двойных
-скобок.
+собственного TUN отброшен, чтобы не выглядеть сменой сети. Ошибка DNS из
+DNS-пути (`DNSLog`) идёт событием `dns.query.failed` (component `dns`, WARN) и
+несёт `status="error"`; общие Warning/Error Xray с префиксом `app/dns` тоже
+идут как `dns.query.failed` (component `dns`, WARN), но без поля `status`.
+Отменённый при остановке запрос не пишется. Сервер DNS из `DOH//…`, `TCP//…`
+или `udp://…` логируется только хостом, а IPv6-назначение — как
+`[2001:db8:*:*]:443`, без двойных скобок.
 
 Агрегация DEBUG (0.1.4). `vless.xray.log` и `routing.decision` сворачиваются
 в одну запись на ключ за 30-секундное окно (тот же `event` и `component`).
-Поля сводки: `key`, `count`, `first_ts`, `last_ts`, `window_ms`; `suppressed`
-несёт события, подавленные ограничителем частоты или вытесненные из окна.
+Поля сводки: `key`, `count`, `first_ts`, `last_ts`, `window_ms`. `count`
+включает и события, подавленные ограничителем частоты (они вливаются в
+счётчик); `suppressed` несёт только события ключей, вытесненных из окна при
+переполнении (128 ключей), и появляется в первой записи окна.
 `conn_id` остаётся пустым, если в окне были разные сессии. WARN и ERROR не
 агрегируются и пишутся сразу; при уровне выше DEBUG сводки не выдаются.
 
@@ -190,13 +193,16 @@ Android называется `thread` (имя потока или корутин
 `log_queue_len` и `log_dropped` на Android отсутствуют; при уровне выше INFO
 снимок не пишется.
 
-Причины старта и остановки. `tunnel.connect.start` (DEBUG) и
-`tunnel.connect.end` несут `reason`; `tunnel.disconnect` — `reason` и `was_up`
-(`true` только если состояние было `ON`). Стартовые коды: `user_connect`,
-`profile_switch`, `rules_changed`, `system_start`, `user_retry`,
-`blocked_retry`, `network_change`, `network_validated`, `package_added`,
-`package_removed`, `tun_dead`, `core_dead`, `doze_resume`, `doze`,
-`health_check`, `no_physical`, `just_changed`, `not_validated`. Коды
+Причины старта и остановки. `tunnel.connect.start` (DEBUG) несёт `reason` и
+`attempt`; успешный `tunnel.connect.end` (Kotlin) — `reason`, а отменённый
+`tunnel.connect.end` из Go (`result="cancelled"`) причины не несёт.
+`tunnel.disconnect` — `reason` и `was_up` (`true` только если состояние было
+`ON`). Стартовые коды: `user_connect`, `profile_switch`, `rules_changed`,
+`system_start`, `user_retry`, `blocked_retry`, `network_change`,
+`network_change_unvalidated`, `network_validated`, `package_added`,
+`package_removed`, `tun_dead`, `core_dead`, `doze_resume`, `health_check`.
+Причины DEFER `no_physical`, `just_changed`, `not_validated` и `doze` до
+`mobile.Start` не доходят: они пишутся в отложенной проверке. Коды
 остановки: `user_disconnect`, `profile_switch`, `rules_changed`,
 `vpn_revoked`, `no_vpn_permission`, `package_removed`, `start_failed`,
 `tun_establish_failed`, `restart_failed`, `need_profile`, `need_apps`,
@@ -230,8 +236,9 @@ legacy-строки 0.1.2: `lvl` → `level`, `cat` → `component` (алиас�
 ## 2. Каталог event-кодов
 
 Полный машинный список — переменная `Catalog` в
-`ashgate-src/internal/logging/events.go`. Android-специфичные коды добавляет
-`ashgate-src/internal/logging/events_android_catalog.go` (§2.7). Таблицы ниже —
+`ashgate-src/internal/logging/events.go`. Android-специфичные коды добавляют
+`ashgate-src/internal/logging/events_android_catalog.go` и
+`events_android_net.go` (§2.7). Таблицы ниже —
 их человеческое описание; при расхождении прав код. Общие коды живут в
 `events.go`, поэтому любой код ищется по вызову одной командой:
 
@@ -355,9 +362,9 @@ rg "tunnel.connect.failed" ashgate-src
 | `sys.winapi.error` | `diag` | WARN | Вызов Windows API завершился ошибкой. | `call`, `err`, `err_code` |
 
 На Android Warning/Error Xray с префиксом `app/dns` маршрутизируются в
-`dns.query.failed` (component `dns`, WARN); поле `status` тогда `"error"`, даже
-если Xray пишет «got answer:». Отменённые при остановке DNS-запросы не
-пишутся.
+`dns.query.failed` (component `dns`, WARN) и не несут поля `status`.
+`status="error"` ставит только DNS-путь `DNSLog` (даже если Xray пишет «got
+answer:»). Отменённые при остановке DNS-запросы не пишутся.
 
 ### 2.6. Ошибки, watchdog, производительность, хранилище и диагностика
 
@@ -388,18 +395,20 @@ rg "tunnel.connect.failed" ashgate-src
 ### 2.7. События Android
 
 Android использует общий каталог `ashgate-src/internal/logging/events.go` и
-дополнительный список Android-специфичных кодов в
-`ashgate-src/internal/logging/events_android_catalog.go`. `init()` этого файла
-дописывает их в общий `Catalog` и `eventIndex`, поэтому поиск по коду, уровень
-по умолчанию и проверка схемы работают одинаково на обеих платформах.
+дополнительные списки Android-специфичных кодов в
+`ashgate-src/internal/logging/events_android_catalog.go` и
+`events_android_net.go`. Их `init()` дописывает коды в общий `Catalog` и
+`eventIndex`, поэтому поиск по коду, уровень по умолчанию и проверка схемы
+работают одинаково на обеих платформах.
 Kotlin-зеркало кодов — `android/app/src/main/java/io/ashgate/android/LogEvents.kt`.
 
-Файл назван без суффикса `_android.go` намеренно: в Go суффикс `_android.go`
+Файлы названы без суффикса `_android.go` намеренно: в Go суффикс `_android.go`
 означает build tag `GOOS=android`, и такой файл не попал бы в desktop-сборку и
-в обычные тесты. Суффикс `_catalog` оставляет его в общей сборке.
+в обычные тесты. Суффикс `_catalog`/`_net` оставляет их в общей сборке.
 
 Таблица — все Android-специфичные коды каталога. Уровень — значение по
-умолчанию из `AndroidCatalog`, его можно переопределить на месте вызова.
+умолчанию из `AndroidCatalog` и `androidNetCatalog`, его можно переопределить
+на месте вызова.
 
 | event | component | level | Описание |
 | --- | --- | --- | --- |
@@ -863,7 +872,8 @@ VLESS-ссылок и адресов подписок, а адреса серв�
 Ссылки:
 
 - `ashgate-src/internal/logging/events.go` — общие коды событий и их уровни по
-  умолчанию; `events_android_catalog.go` — Android-специфичные коды (§2.7);
+  умолчанию; `events_android_catalog.go` и `events_android_net.go` —
+  Android-специфичные коды (§2.7);
 - `android/app/src/main/java/io/ashgate/android/LogEvents.kt` — Kotlin-зеркало
   общих и Android-специфичных кодов;
 - `ashgate-src/internal/logging/logging_test.go`,
