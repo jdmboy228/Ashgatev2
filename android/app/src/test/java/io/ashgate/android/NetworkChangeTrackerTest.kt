@@ -66,7 +66,7 @@ class NetworkChangeTrackerTest {
     @Test
     fun lateCallbacksOfAnotherNetworkDoNotLookLikeASwitch() {
         val t = tracker()
-        t.onAvailable("net-1", validated = true, ifname = "wlan0", addressSignature = "wlan0|10.255.0.2/24")
+        t.onAvailable("net-1", validated = true, ifname = "wlan0", addressSignature = "wlan0|203.0.113.2/24")
 
         val caps = t.onCapabilitiesChanged("net-2", validated = true)
         assertEquals(NetworkChangeTracker.Kind.SAME, caps.kind)
@@ -75,7 +75,7 @@ class NetworkChangeTrackerTest {
         val link = t.onLinkPropertiesChanged(
             "net-2",
             ifname = "rmnet0",
-            addressSignature = "rmnet0|10.255.0.3/24",
+            addressSignature = "rmnet0|203.0.113.3/24",
         )
         assertEquals(NetworkChangeTracker.Kind.SAME, link.kind)
         assertFalse(link.restart)
@@ -145,14 +145,14 @@ class NetworkChangeTrackerTest {
             "net-1",
             validated = true,
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.2/24",
+            addressSignature = "wlan0|203.0.113.2/24",
         )
 
         now = 10
         val d = t.onLinkPropertiesChanged(
             "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.3/24",
+            addressSignature = "wlan0|203.0.113.3/24",
         )
 
         assertEquals(NetworkChangeTracker.Kind.ADDRESS_CHANGED, d.kind)
@@ -170,12 +170,12 @@ class NetworkChangeTrackerTest {
         val d = t.onLinkPropertiesChanged(
             "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.2/24",
+            addressSignature = "wlan0|203.0.113.2/24",
         )
 
         assertEquals(NetworkChangeTracker.Kind.SAME, d.kind)
         assertFalse(d.restart)
-        assertEquals("wlan0|10.255.0.2/24", d.snapshot.addressSignature)
+        assertEquals("wlan0|203.0.113.2/24", d.snapshot.addressSignature)
     }
 
     @Test
@@ -214,14 +214,14 @@ class NetworkChangeTrackerTest {
             "net-1",
             validated = true,
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.2/24",
+            addressSignature = "wlan0|203.0.113.2/24",
         )
 
         now = 100
         val first = t.onLinkPropertiesChanged(
             "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.3/24",
+            addressSignature = "wlan0|203.0.113.3/24",
         )
         assertTrue(first.restart)
         assertNotNull(t.takePendingRestart())
@@ -230,7 +230,7 @@ class NetworkChangeTrackerTest {
         val second = t.onLinkPropertiesChanged(
             "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.4/24",
+            addressSignature = "wlan0|203.0.113.4/24",
         )
         assertFalse(second.restart)
         assertTrue(second.pendingRestart)
@@ -341,7 +341,7 @@ class NetworkChangeTrackerTest {
         val link = t.onLinkPropertiesChanged(
             "net-wifi",
             ifname = "wlan0",
-            addressSignature = "wlan0|10.255.0.9/24",
+            addressSignature = "wlan0|203.0.113.9/24",
             validated = true,
             transport = "WIFI",
         )

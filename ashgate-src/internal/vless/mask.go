@@ -13,11 +13,11 @@ import (
 // maskedHostPort renders host and port as "host:port" for
 // logging.MaskServerAddr, stripping IPv6 brackets first so JoinHostPort adds
 // exactly one pair. Xray's net.Address.String() already returns an IPv6
-// address bracketed ("[2a00:1450:...]:443" used to become "[[...]]:443").
+// address bracketed ("[2001:db8::...]:443" used to become "[[...]]:443").
 //
-//	maskedHostPort("2a00:1450:4001:80f::200e", 443)
-//	  -> "[2a00:1450:4001:80f::200e]:443"
-//	maskedHostPort("[2a00:1450:4001:80f::200e]", 443) -> the same
+//	maskedHostPort("2001:db8::1", 443)
+//	  -> "[2001:db8::1]:443"
+//	maskedHostPort("[2001:db8::1]", 443) -> the same
 //	maskedHostPort("203.0.113.10", 0) -> "203.0.113.10"
 func maskedHostPort(host string, port uint16) string {
 	host = strings.Trim(strings.TrimSpace(host), "[]")
@@ -36,7 +36,7 @@ func maskedHostPort(host string, port uint16) string {
 //
 //	DOH//dns.example.com          -> dns.example.com
 //	DOHL//dns.example.com:443     -> dns.example.com
-//	TCP//198.51.100.53:53         -> 198.51.100.53
+//	TCP//203.0.113.53:53          -> 203.0.113.53
 //	TCPL//[2001:db8::1]:53        -> 2001:db8::1
 //	UDP:100.64.1.2:53             -> 100.64.1.2
 //	udp://100.64.1.2:53           -> 100.64.1.2

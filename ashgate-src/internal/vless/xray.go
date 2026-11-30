@@ -224,7 +224,7 @@ func observeAccess(m *xraylog.AccessMessage) {
 // maskedDestination formats a connection's target with its host partially
 // masked, or "" when there is nothing to show. maskedHostPort strips the
 // brackets Xray already puts around an IPv6 address, so the result keeps one
-// pair: [2a00:1450:*:*]:443.
+// pair: [2001:db8:*:*]:443.
 func maskedDestination(to any) string {
 	d, ok := to.(xnet.Destination)
 	if !ok || d.Address == nil {

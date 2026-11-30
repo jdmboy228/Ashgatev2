@@ -1,5 +1,57 @@
 # История изменений
 
+## Android 0.1.4
+
+Сеть, health-check и журнал: меньше ложных перезапусков и одна запись на факт.
+
+- A1. Физическая сеть. `TunnelService` следит только за физической сетью:
+  запрос с `NOT_VPN` на API 28+, фильтр `TRANSPORT_VPN` на 24–27; колбэк
+  собственного TUN отбрасывается как `net.vpn.ignored` и не выглядит сменой
+  сети. На API 31+ используется `registerBestMatchingNetworkCallback`, на
+  24–30 трекер сам выбирает лучшую сеть (validated → ETHERNET/WIFI/CELLULAR →
+  netId). Смена сети, потеря активной и смена локального IP перезапускают Xray
+  с причиной `network_change`; settle/cooldown сдерживают пакет событий одной
+  смены. Регистрация, снятие и выбранная сеть пишутся `net.watch`.
+- A2. Health-check. При отсутствии физической сети, невалидированной сети или
+  сразу после смены проверка откладывается (DEFER), а не считается сбоем
+  сервера; в записи есть `late_ms`, `deferrals`, `deferral_age_ms`. Откладывания
+  ограничены (6 подряд или 60 с), после чего проверка идёт всё равно. Поздняя
+  проверка после Doze (`late_ms` > 60 с) на валидированной сети делает мягкий
+  перезапуск Xray (`doze_resume`) вместо BLOCKED. Один сбой — WARN и повтор (до
+  трёх повторов), затем мягкий перезапуск; мёртвый TUN пересоздаётся, мёртвое
+  ядро перезапускается. Автоповтор из BLOCKED разделён на `phase=scheduled`
+  (план, DEBUG) и `phase=executed` (попытка, INFO). Добавлена одноразовая
+  подсказка об оптимизации батареи.
+- B. Ошибки сохраняют причину. `ExplainedError` отдаёт понятный текст, но
+  `Unwrap` и `errors.Is/As` ведут к исходной ошибке; `err_chain` идёт от
+  внешней ошибки к причине (сначала объяснение, затем `dial tcp`/errno),
+  `err_code` — `errno:N`, `ctx:canceled`, `ctx:deadline` или `net:timeout`.
+  Нет сети (`ENETUNREACH`/`EHOSTUNREACH`) — отдельное сообщение «VLESS: нет
+  подключения к сети», не «сервер отклонил соединение».
+- C. Маскировка и DNS. Хосты маскируются и в свободном тексте Xray
+  (`MaskHostsInText`): IPv4, IPv6 в скобках и без, домены; `DOH//…`, `TCP//…`,
+  `udp://…` сводятся к хосту, IPv6-назначение больше не даёт `[[…]]`. Ошибка
+  DNS несёт `status="error"`; Warning/Error Xray с префиксом `app/dns` идут как
+  `dns.query.failed` (component `dns`, WARN), а отменённые при остановке
+  запросы не пишутся.
+- D. Один факт — одна запись. `tunnel.connect.start` — DEBUG с `reason` и
+  `attempt`, успешный `tunnel.connect.end` один (Kotlin), `tunnel.connect.failed`
+  пишет только Go. `tunnel.session.stop` пишется до закрытия Xray и только при
+  живом экземпляре; `tunnel.disconnect` несёт `reason` и `was_up` (true только
+  для состояния `ON`). Причины старта и остановки — коды `TunnelLogRules`
+  (`user_connect`, `network_change`, `profile_switch`, `vpn_revoked`, …);
+  `profile_name`, похожее на адрес, маскируется. `sys.memory.trim` — INFO/WARN/
+  ERROR по `trim_level`, критическое давление — `sys.memory.low`; Doze и
+  энергосбережение пишутся только при изменении. Сводка failover считает сбой
+  один раз на `conn_id`, пропускает `phase=scheduled` и берёт `server` из
+  записей переподключения. DEBUG `vless.xray.log` и `routing.decision`
+  агрегируются за 30 с с полями `key`, `count`, `first_ts`, `last_ts`,
+  `window_ms`, `suppressed`; WARN и ERROR идут сразу. `perf.snapshot` раз в 60 с:
+  `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
+  `num_gc`.
+- `versionName` — 0.1.4; `versionCode` по-прежнему берётся из
+  `github.run_number`. UI и сценарии проверяются в CI и на устройстве.
+
 ## Android 0.1.3
 
 Единая схема логирования Schema v1, общая с desktop-версией:

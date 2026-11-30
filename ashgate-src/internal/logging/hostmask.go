@@ -67,7 +67,7 @@ var (
 // Known limitations: an unbracketed "v6:port" is ambiguous and only a bare
 // IPv6 address is masked; a bare IPv6 directly preceded by a hex digit or a
 // dot is not matched; a four-part version that is itself a valid IPv4
-// address (1.2.3.4) is masked; a domain whose real TLD doubles as a file
+// address (203.0.113.4) is masked; a domain whose real TLD doubles as a file
 // extension is left alone; and the domain pass also masks import-style
 // tokens such as github.com.
 //
