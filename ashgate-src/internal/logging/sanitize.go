@@ -162,7 +162,10 @@ func MaskServerAddr(addr string) string {
 		if len(parts) == 4 && parts[2] == "*" && parts[3] == "*" {
 			return isDecimal(parts[0]) && isDecimal(parts[1])
 		}
-		if parts[0] != "*" && !(len(parts[0]) >= 4 && strings.HasSuffix(parts[0], "***")) {
+		// A first label of exactly "***" is maskLabel's degenerate output for
+		// U+FFFD or invalid UTF-8; without it, masking such a host twice turns
+		// "***.example.com" into "*".
+		if parts[0] != "*" && !(len(parts[0]) >= 3 && strings.HasSuffix(parts[0], "***")) {
 			return false
 		}
 		for _, p := range parts[1:] {

@@ -26,6 +26,9 @@ func TestMaskServerAddr(t *testing.T) {
 		{"myvps.ru:443", "m***.ru:443"},
 		{"myhost:443", "m***:443"},
 		{"example.com", "e***.com"},
+		// maskLabel's degenerate "***" for U+FFFD is a mask shape of its own.
+		{"�.example.com:443", "***.example.com:443"},
+		{"�:443", "***:443"},
 	}
 	for _, c := range cases {
 		if got := MaskServerAddr(c.in); got != c.want {
@@ -621,6 +624,9 @@ func TestMaskServerAddrIdempotent(t *testing.T) {
 		"203.0.113.5*:443",
 		"http://203.0.113.5*/sub/abc123?token=xyz",
 		"http://[2001:db8::1]*",
+		// U+FFFD masks to the degenerate label "***", which is itself a mask.
+		"�.example.com:443",
+		"�:443",
 	}
 	for _, in := range inputs {
 		once := MaskServerAddr(in)
