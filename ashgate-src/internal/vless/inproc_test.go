@@ -473,6 +473,19 @@ func TestObserveDNSSkipsCancellation(t *testing.T) {
 	if got != 0 {
 		t.Fatalf("observeGeneral(cancelled app/dns) emitted %d events, want 0", got)
 	}
+	// A cancellation must not consume the NET budget or count as suppressed,
+	// or it would hide a real warning behind it.
+	logRates.mu.Lock()
+	bucket := logRates.b[rateNet]
+	logRates.mu.Unlock()
+	if bucket.n != 0 || bucket.sup != 0 {
+		t.Fatalf("cancelled app/dns touched the NET bucket: n=%d sup=%d", bucket.n, bucket.sup)
+	}
+	got = 0
+	observeGeneral(xraylog.Severity_Warning, "[Warning] app/dns: failed to lookup ip for domain example.com: i/o timeout")
+	if got != 1 {
+		t.Fatalf("app/dns warning after a cancellation = %d, want 1", got)
+	}
 
 	// A real failure still reaches the log.
 	got = 0

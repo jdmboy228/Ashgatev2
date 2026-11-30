@@ -95,6 +95,7 @@ func resetLogger(t *testing.T) {
 		mu.Lock()
 		activeProfile = mobilecfg.Profile{}
 		logProfile = mobilecfg.Profile{}
+		runningConnID = ""
 		mu.Unlock()
 	})
 }
@@ -559,8 +560,10 @@ func TestStopEmitsSessionStopOnlyForRunningInstance(t *testing.T) {
 		t.Fatalf("session.stop while stopped = %d, want 0", n)
 	}
 
+	SetConnID("conn-count")
 	mu.Lock()
 	running = fakeCore{}
+	runningConnID = "conn-count"
 	mu.Unlock()
 	sink.reset()
 	Stop()
@@ -613,6 +616,7 @@ func TestStopEmitsSessionStopWithOldConnIDThenClears(t *testing.T) {
 		emitLog("DEBUG", "dns", logging.EventDNSQueryFailed, "late", nil)
 		return nil
 	})
+	runningConnID = "conn-old"
 	mu.Unlock()
 	sink.reset()
 
@@ -643,15 +647,122 @@ func TestStopEmitsSessionStopWithOldConnIDThenClears(t *testing.T) {
 	if stopAt < 0 || lateAt < 0 || stopAt > lateAt {
 		t.Fatalf("order stop=%d late=%d, want session.stop first", stopAt, lateAt)
 	}
-	// A later Stop is silent and leaves no id behind.
+	// A later Stop finds no instance: it is silent and must not clear the id
+	// a newer Start has already installed.
 	sink.reset()
 	SetConnID("conn-new")
 	Stop()
 	if n := countEvents(sink.events(), logging.EventTunnelSessionStop); n != 0 {
 		t.Fatalf("second session.stop = %d, want 0", n)
 	}
+	if got := currentLogConnID(); got != "conn-new" {
+		t.Fatalf("logConnID after empty Stop = %q, want conn-new", got)
+	}
+}
+
+// Two concurrent Stops must produce one session.stop carrying the id of the
+// session that ended; the loser is silent and must not clear that id first.
+func TestConcurrentStopEmitsSessionStopOnce(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	SetConnID("conn-old")
+	mu.Lock()
+	running = fakeCore{}
+	runningConnID = "conn-old"
+	mu.Unlock()
+	sink.reset()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			Stop()
+		}()
+	}
+	wg.Wait()
+
+	events := sink.events()
+	if n := countEvents(events, logging.EventTunnelSessionStop); n != 1 {
+		t.Fatalf("session.stop = %d, want 1", n)
+	}
+	session := findEvent(t, events, logging.EventTunnelSessionStop)
+	if got := decodeCtx(t, session.ctx)["conn_id"]; got != "conn-old" {
+		t.Fatalf("session.stop conn_id = %v, want conn-old", got)
+	}
+}
+
+// A Stop for the old session must leave the id of a newer Start untouched,
+// whether that Start is still in progress or has already published running.
+func TestStopKeepsNewerStartConnID(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	// Session A runs; Kotlin has already installed the id of session B before
+	// calling Start for it. The aborter's Stop for A races with that Start.
+	SetConnID("conn-old")
+	mu.Lock()
+	running = fakeCore{}
+	runningConnID = "conn-old"
+	mu.Unlock()
+	SetConnID("conn-new")
+
+	Stop()
+
+	if got := currentLogConnID(); got != "conn-new" {
+		t.Fatalf("logConnID after stopping the old session = %q, want conn-new", got)
+	}
+	session := findEvent(t, sink.events(), logging.EventTunnelSessionStop)
+	if got := decodeCtx(t, session.ctx)["conn_id"]; got != "conn-old" {
+		t.Fatalf("session.stop conn_id = %v, want conn-old", got)
+	}
+
+	// Session B is now running: its id is still the current one, and Stop of
+	// B emits it and clears it.
+	mu.Lock()
+	running = fakeCore{}
+	runningConnID = "conn-new"
+	mu.Unlock()
+	sink.reset()
+	Stop()
+	session = findEvent(t, sink.events(), logging.EventTunnelSessionStop)
+	if got := decodeCtx(t, session.ctx)["conn_id"]; got != "conn-new" {
+		t.Fatalf("session B stop conn_id = %v, want conn-new", got)
+	}
 	if got := currentLogConnID(); got != "" {
-		t.Fatalf("logConnID after Stop = %q, want empty", got)
+		t.Fatalf("logConnID after stopping session B = %q, want empty", got)
+	}
+}
+
+// A Stop that finds no instance must not clear an id that a Start in progress
+// has installed but not yet published.
+func TestStopWithNoInstanceKeepsStartInProgressConnID(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	SetConnID("conn-running-start")
+	mu.Lock()
+	running = nil
+	runningConnID = ""
+	mu.Unlock()
+
+	Stop()
+
+	if got := currentLogConnID(); got != "conn-running-start" {
+		t.Fatalf("logConnID after empty Stop = %q, want conn-running-start", got)
+	}
+	if n := countEvents(sink.events(), logging.EventTunnelSessionStop); n != 0 {
+		t.Fatalf("session.stop with no instance = %d, want 0", n)
 	}
 }
 

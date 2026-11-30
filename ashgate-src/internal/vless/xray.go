@@ -310,6 +310,15 @@ func observeGeneral(sev xraylog.Severity, s string) {
 	if obs == nil {
 		return
 	}
+	low := strings.ToLower(s)
+	// The same session shutdown surfaces as an app/dns warning; it is not a
+	// failed lookup. Check before the rate limiter so a cancellation neither
+	// consumes the budget nor inflates `suppressed` and hides a real WARN.
+	if strings.Contains(low, "app/dns") &&
+		(sev == xraylog.Severity_Error || sev == xraylog.Severity_Warning) &&
+		isCanceledText(s) {
+		return
+	}
 	sup, ok := logRates.allow(rateNet)
 	if !ok {
 		return
@@ -321,7 +330,6 @@ func observeGeneral(sev xraylog.Severity, s string) {
 	case xraylog.Severity_Warning:
 		level = "WARN"
 	}
-	low := strings.ToLower(s)
 	component := "network"
 	if strings.Contains(low, "[tun]") || strings.Contains(low, "reality") || strings.Contains(low, "splithttp") {
 		component = "tunnel"
@@ -337,11 +345,6 @@ func observeGeneral(sev xraylog.Severity, s string) {
 	if strings.Contains(low, "app/dns") {
 		component = "dns"
 		if sev == xraylog.Severity_Error || sev == xraylog.Severity_Warning {
-			// The same session shutdown also surfaces here as an app/dns
-			// warning; it is not a failed lookup.
-			if isCanceledText(s) {
-				return
-			}
 			level = "WARN"
 			event = logging.EventDNSQueryFailed
 		}

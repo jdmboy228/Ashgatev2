@@ -268,8 +268,12 @@ object LogSummary {
                 (stringField(record, "phase") ?: "").lowercase(Locale.ROOT) == "scheduled"
             if (scheduled) continue
             if (!failed && !attempt && !switched && !returned) continue
+            val uniqueFailure = failed && seenFailures.add(failureKey(record))
+            // A duplicate failure with a different or absent server must not
+            // create a zero-count row: skip it unless it adds another counter.
+            if (!uniqueFailure && !attempt && !switched && !returned) continue
             val row = failoverRow(rows, record)
-            if (failed && seenFailures.add(failureKey(record))) row.failures++
+            if (uniqueFailure) row.failures++
             if (attempt) row.attempts++
             if (switched) row.switches++
             if (returned) row.returns++

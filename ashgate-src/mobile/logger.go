@@ -64,8 +64,14 @@ func SetLogger(sink LogSink) {
 // calls it when it opens a connection and Stop clears it before closing Xray.
 // An empty id means no session: events are emitted with an empty conn_id
 // rather than inheriting the next session's id on the Kotlin side.
+//
+// The write is serialized by mu with Stop, which takes running and the id
+// together; that is what keeps a Stop for an old session from clearing the id
+// a newer Start has already installed.
 func SetConnID(id string) {
+	mu.Lock()
 	logConnID.Store(&id)
+	mu.Unlock()
 }
 
 // currentLogConnID is the id stamped on an event emitted right now.

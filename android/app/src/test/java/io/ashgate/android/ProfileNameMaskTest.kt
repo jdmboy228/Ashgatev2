@@ -35,6 +35,12 @@ class ProfileNameMaskTest {
         )
         assertEquals("v***.example.com", maskProfileName("vpn.example.com", ""))
         assertEquals("2001:db8:*:*", maskProfileName("2001:db8::1", ""))
+        // The masked value is stable regardless of the profile name's case.
+        assertEquals("v***.example.com", maskProfileName("VPN.EXAMPLE.COM", ""))
+        assertEquals(
+            "v***.example.com:443",
+            maskProfileName("VPN.Example.Com:443", ""),
+        )
     }
 
     @Test

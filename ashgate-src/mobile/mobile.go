@@ -64,8 +64,12 @@ var (
 	startMu sync.Mutex
 	// mu защищает только лёгкие поля состояния; блокирующие I/O и Close выполняются вне mu,
 	// чтобы Stop() никогда не ждал запуска Xray.
-	mu            sync.Mutex
-	running       io.Closer
+	mu      sync.Mutex
+	running io.Closer
+	// runningConnID is the id of the session behind running. Stop takes it
+	// under mu together with running, so a Stop that finds no instance cannot
+	// clear the id of a newer Start that is still in progress.
+	runningConnID string
 	activeProfile mobilecfg.Profile
 	// logProfile — профиль текущей попытки Start: им маскируются секреты в логах,
 	// пока activeProfile ещё пуст (резолв адреса идёт до запуска ядра).
@@ -179,6 +183,11 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	myGen := gen
 	prev := running
 	running = nil
+	runningConnID = ""
+	// The id belongs to this attempt: Kotlin sets it before calling Start.
+	// Capture it now so a later SetConnID for a newer attempt cannot rename
+	// this session.
+	sessionConnID := currentLogConnID()
 	activeProfile = mobilecfg.Profile{}
 	logProfile = p
 	oldBoot := cancelBoot
@@ -247,6 +256,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		return errors.New("Подключение отменено")
 	}
 	running = inst
+	runningConnID = sessionConnID
 	activeProfile = p
 	mu.Unlock()
 
@@ -257,6 +267,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		cancelled := gen != myGen
 		if running == inst {
 			running = nil
+			runningConnID = ""
 			activeProfile = mobilecfg.Profile{}
 		}
 		mu.Unlock()
@@ -376,6 +387,22 @@ func Stop() {
 	gen++
 	r := running
 	running = nil
+	var connID string
+	if r != nil {
+		// Take running and its id together: a concurrent Stop then sees
+		// r == nil and stays silent. Clearing the id under mu too means the
+		// aborter's Stop cannot wipe the id that a newer Start has already
+		// installed; it clears it only while it is still this session's id.
+		connID = runningConnID
+		runningConnID = ""
+		if connID != "" {
+			if p := logConnID.Load(); p != nil && *p == connID {
+				takeLogConnID()
+			}
+		}
+	}
+	// A Stop that finds no instance must not clear another Start's id: that
+	// Start may be in progress and has not published its own runningConnID yet.
 	activeProfile = mobilecfg.Profile{}
 	boot := cancelBoot
 	cancelBoot = nil
@@ -383,11 +410,6 @@ func Stop() {
 	if boot != nil {
 		boot()
 	}
-	// Take the id even when nothing runs: a cancelled Start must not leave its
-	// id behind for the next session. Clearing it before Close means a DNS
-	// record emitted during shutdown carries no id (and so cannot be bound to
-	// the next session by the Kotlin sink).
-	connID := takeLogConnID()
 	if r == nil {
 		// No running instance: a repeated or early Stop is a no-op and silent.
 		return

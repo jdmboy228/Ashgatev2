@@ -436,6 +436,7 @@ class TunnelService : VpnService() {
             event = MemoryTrim.eventFor(level),
             msg = "system trim memory",
             fields = mapOf("trim_level" to level, "state" to state.name),
+            rateLimitKey = "memory_trim",
         )
         super.onTrimMemory(level)
     }
