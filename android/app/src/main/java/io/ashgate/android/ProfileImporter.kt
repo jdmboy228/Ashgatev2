@@ -184,7 +184,7 @@ object ProfileImporter {
 
     fun reconnectIfNeeded(ctx: Context, changedIds: Set<String>, opId: String? = null) {
         if (TunnelService.state != TunnelService.State.OFF && Store.selectedId(ctx)?.let { it in changedIds } == true) {
-            TunnelService.connect(ctx, opId)
+            TunnelService.connect(ctx, opId, TunnelLogRules.PROFILE_SWITCH)
         }
     }
 

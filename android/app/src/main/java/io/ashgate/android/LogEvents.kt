@@ -3,9 +3,10 @@ package io.ashgate.android
 /**
  * Stable, machine-readable event codes of Schema v1.
  *
- * Every value matches a constant in `ashgate-src/internal/logging/events.go`
- * or `events_android_catalog.go` and must not be renamed without a schema version
- * bump: dashboards, tests and support tooling match on them.
+ * Every value matches a constant in `ashgate-src/internal/logging/events.go`,
+ * `events_android_catalog.go` or `events_android_net.go` and must not be renamed
+ * without a schema version bump: dashboards, tests and support tooling match on
+ * them.
  *
  * Pure Kotlin: no `android.*` imports, so it runs in plain JVM tests.
  */
@@ -117,6 +118,8 @@ object LogEvents {
     const val NET_CAPABILITIES_CHANGE = "net.capabilities.change"
     const val NET_DNS_CHANGE = "net.dns.change"
     const val NET_LOST = "net.lost"
+    const val NET_WATCH = "net.watch"
+    const val NET_VPN_IGNORED = "net.vpn.ignored"
 
     // System and permissions.
     const val SYS_MEMORY_TRIM = "sys.memory.trim"

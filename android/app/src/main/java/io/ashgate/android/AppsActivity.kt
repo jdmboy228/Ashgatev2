@@ -216,7 +216,11 @@ class AppsActivity : Activity() {
         before = now
         // Пересобираем запущенный туннель с новым списком приложений.
         if (!tunnelOff) {
-            if (now.isEmpty()) TunnelService.disconnect(this, opId) else TunnelService.connect(this, opId)
+            if (now.isEmpty()) {
+                TunnelService.disconnect(this, opId, TunnelLogRules.RULES_CHANGED)
+            } else {
+                TunnelService.connect(this, opId, TunnelLogRules.RULES_CHANGED)
+            }
         }
     }
 

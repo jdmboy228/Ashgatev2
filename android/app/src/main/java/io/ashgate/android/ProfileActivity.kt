@@ -321,9 +321,9 @@ class ProfileActivity : Activity() {
     private fun reconnect(opId: String? = null) {
         if (TunnelService.state == State.OFF) return
         if (Store.selectedId(this) == null) {
-            TunnelService.disconnect(this, opId)
+            TunnelService.disconnect(this, opId, TunnelLogRules.PROFILE_SWITCH)
         } else {
-            TunnelService.connect(this, opId)
+            TunnelService.connect(this, opId, TunnelLogRules.PROFILE_SWITCH)
         }
     }
 }

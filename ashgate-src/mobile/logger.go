@@ -36,6 +36,11 @@ var (
 	// logSink is read on every event, so it lives in an atomic pointer.
 	logSink  atomic.Pointer[LogSink]
 	logLevel atomic.Int32
+
+	// logConnID is the Kotlin connection id every core event belongs to; empty
+	// when no session runs. Stop takes it before closing Xray, so a DNS record
+	// emitted during shutdown carries no id instead of a later session's.
+	logConnID atomic.Pointer[string]
 )
 
 func init() { logLevel.Store(levelInfo) }
@@ -45,14 +50,51 @@ func init() { logLevel.Store(levelInfo) }
 // assembled. Safe to call at any time.
 func SetLogger(sink LogSink) {
 	if sink == nil {
+		// Shutdown: stop accepting new aggregated events, flush buffered
+		// summaries while the sink is still installed, then stop the noise
+		// ticker and the performance sampler.
+		noise.uninstall()
+		noise.stopAndFlush()
+		perf.stopSampler()
 		logSink.Store(nil)
 		vless.SetLogObserver(nil)
 		return
 	}
+	noise.install()
 	logSink.Store(&sink)
 	vless.SetLogObserver(func(level, component, event, message string, fields map[string]any) {
 		emitLog(level, component, event, message, fields)
 	})
+}
+
+// SetConnID records the Kotlin session id the core's events belong to. Kotlin
+// calls it when it opens a connection and Stop clears it before closing Xray.
+// An empty id means no session: events are emitted with an empty conn_id
+// rather than inheriting the next session's id on the Kotlin side.
+//
+// The write is serialized by mu with Stop, which takes running and the id
+// together; that is what keeps a Stop for an old session from clearing the id
+// a newer Start has already installed.
+func SetConnID(id string) {
+	mu.Lock()
+	logConnID.Store(&id)
+	mu.Unlock()
+}
+
+// currentLogConnID is the id stamped on an event emitted right now.
+func currentLogConnID() string {
+	if p := logConnID.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+// takeLogConnID returns the current id and clears it atomically.
+func takeLogConnID() string {
+	if p := logConnID.Swap(nil); p != nil {
+		return *p
+	}
+	return ""
 }
 
 // SetLogLevel sets the lowest level that reaches the sink: VERBOSE, DEBUG,
@@ -102,23 +144,51 @@ func levelRank(level string) int32 {
 	}
 }
 
-// emitLog delivers one Schema v1 event to the sink. It returns before masking,
-// marshalling or crossing into Java unless a sink is set and the level passes.
-// The message and every field value are masked with the active (or starting)
-// profile's secrets, and fields are sanitized with logging.SanitizeValue; a
-// panic in the app's callback never reaches the core.
+// emitLog delivers one Schema v1 event with the current session's conn_id.
 func emitLog(level, component, event, message string, fields map[string]any) {
+	emitLogWithConn(level, component, event, message, fields, currentLogConnID())
+}
+
+// emitLogWithConn delivers one Schema v1 event with an explicit conn_id. It
+// returns before masking, marshalling or crossing into Java unless a sink is
+// set and the level passes. The message and every field value are masked with
+// the active (or starting) profile's secrets, and fields are sanitized with
+// logging.SanitizeValue; a panic in the app's callback never reaches the core.
+//
+// DEBUG vless.xray.log and routing.decision are folded into per-window
+// summaries by the aggregator; everything else (including every WARN and ERROR)
+// passes through immediately and unchanged.
+//
+// conn_id is always emitted, even when empty: the Kotlin side must be able to
+// tell "this event belongs to no session" from "an old core sent no id".
+func emitLogWithConn(level, component, event, message string, fields map[string]any, connID string) {
 	sink := loadSink()
 	if sink == nil || levelRank(level) < logLevel.Load() {
 		return
 	}
 	lvl := normalizeLevel(level)
 	message = sanitizeWithActiveProfile(message)
+	if lvl == "DEBUG" && noise.record(lvl, component, event, message, fields, connID) {
+		return
+	}
+	deliver(sink, lvl, component, event, message, fields, connID)
+}
+
+// deliver masks the fields, adds conn_id and crosses into the app. It is the
+// single emission path for both immediate records and aggregated summaries.
+func deliver(sink LogSink, lvl, component, event, message string, fields map[string]any, connID string) {
+	all := make(map[string]any, len(fields)+1)
+	for k, v := range fields {
+		all[k] = v
+	}
+	all["conn_id"] = connID
 	ctx := "{}"
-	if len(fields) > 0 {
-		if raw, err := json.Marshal(sanitizeFields(fields)); err == nil {
-			ctx = string(raw)
-		}
+	if raw, err := json.Marshal(sanitizeFields(all)); err == nil {
+		ctx = string(raw)
+	} else if raw, err := json.Marshal(map[string]any{"conn_id": connID}); err == nil {
+		// A field that cannot be marshalled must not hide the conn_id: the
+		// Kotlin side would then fall back to the next session's id.
+		ctx = string(raw)
 	}
 	safeOnLog(sink, lvl, component, event, message, ctx)
 }
@@ -251,7 +321,11 @@ func errorFields(err error) map[string]any {
 	if err == nil {
 		return nil
 	}
-	f := map[string]any{"err": sanitizeWithActiveProfile(err.Error())}
+	// Wrapped errors keep raw dial addresses in their text, and block B put
+	// the unwrapped causes (with their addresses) into err_chain. Mask hosts
+	// after the profile's secrets and the shared sanitizer, so neither err
+	// nor any err_chain entry carries an IP or domain.
+	f := map[string]any{"err": logging.MaskHostsInText(sanitizeWithActiveProfile(err.Error()))}
 	if typ := errorTypeName(err); typ != "" {
 		f["err_type"] = typ
 	}
@@ -261,7 +335,7 @@ func errorFields(err error) map[string]any {
 	if chain := errorChain(err); len(chain) > 0 {
 		masked := make([]string, len(chain))
 		for i, s := range chain {
-			masked[i] = sanitizeWithActiveProfile(s)
+			masked[i] = logging.MaskHostsInText(sanitizeWithActiveProfile(s))
 		}
 		f["err_chain"] = masked
 	}
@@ -295,6 +369,13 @@ func errorTypeName(err error) string {
 				return name
 			}
 		}
+	case "*logging.ExplainedError":
+		// The explanation replaces the cause's message, so report the
+		// cause's type; an explanation without a cause has no type.
+		for _, next := range unwrapped(err) {
+			return errorTypeName(next)
+		}
+		return ""
 	}
 	return t.String()
 }

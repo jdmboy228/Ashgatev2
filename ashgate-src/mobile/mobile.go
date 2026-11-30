@@ -64,14 +64,24 @@ var (
 	startMu sync.Mutex
 	// mu защищает только лёгкие поля состояния; блокирующие I/O и Close выполняются вне mu,
 	// чтобы Stop() никогда не ждал запуска Xray.
-	mu            sync.Mutex
-	running       io.Closer
+	mu      sync.Mutex
+	running io.Closer
+	// runningConnID is the id of the session behind running. Stop takes it
+	// under mu together with running, so a Stop that finds no instance cannot
+	// clear the id of a newer Start that is still in progress.
+	runningConnID string
 	activeProfile mobilecfg.Profile
 	// logProfile — профиль текущей попытки Start: им маскируются секреты в логах,
 	// пока activeProfile ещё пуст (резолв адреса идёт до запуска ядра).
 	logProfile mobilecfg.Profile
 	gen        uint64
 	cancelBoot context.CancelFunc
+
+	// Core entry points, variables so tests can inject a fake failure without
+	// starting Xray. Production code always uses the vless implementations.
+	startCore  = vless.Run
+	verifyCore = vless.Verify
+	checkCore  = vless.Check
 )
 
 // resolveServerIP резолвит доменное имя сервера через DoH по IP (internal/bootstrap),
@@ -141,20 +151,27 @@ func formatError(p mobilecfg.Profile, err error) error {
 // Start запускает Xray для профиля на дескрипторе TUN fd и проверяет, что
 // соединение через прокси-сервер поднялось и стабильно. Xray дублирует fd,
 // поэтому вызывающая сторона продолжает владеть им и закрывает его сама.
-func Start(profileJSON string, fd int, assetDir string) error {
+//
+// Start — единственный владелец записи tunnel.connect.failed: reason (действие
+// пользователя) и attempt (номер попытки) приходят из UI и попадают в неё.
+func Start(profileJSON string, fd int, assetDir, reason string, attempt int) error {
+	started := time.Now()
 	var p mobilecfg.Profile
 	if err := json.Unmarshal([]byte(profileJSON), &p); err != nil {
+		emitStartFailed(p, reason, attempt, started, err)
 		return errors.New("Профиль повреждён")
 	}
 	host, err := mobilecfg.ServerHost(p)
 	if err != nil {
+		emitStartFailed(p, reason, attempt, started, err)
 		return err
 	}
-	started := time.Now()
-	emitLog("INFO", "tunnel", logging.EventTunnelConnectStart, "tunnel connect start", map[string]any{
-		"kind":   p.Kind,
-		"server": host,
-		"port":   p.Port,
+	emitLog("DEBUG", "tunnel", logging.EventTunnelConnectStart, "tunnel connect start", map[string]any{
+		"kind":    p.Kind,
+		"server":  host,
+		"port":    p.Port,
+		"reason":  reason,
+		"attempt": attempt,
 	})
 
 	startMu.Lock()
@@ -162,10 +179,19 @@ func Start(profileJSON string, fd int, assetDir string) error {
 
 	bootCtx, bootCancel := context.WithCancel(context.Background())
 	mu.Lock()
+	// prevGen is the generation of the session this Start replaces (if any);
+	// myGen is the new attempt. Capturing both lets the old session's sampler
+	// and noise buffer be ended without touching a newer one.
+	prevGen := gen
 	gen++
 	myGen := gen
 	prev := running
 	running = nil
+	runningConnID = ""
+	// The id belongs to this attempt: Kotlin sets it before calling Start.
+	// Capture it now so a later SetConnID for a newer attempt cannot rename
+	// this session.
+	sessionConnID := currentLogConnID()
 	activeProfile = mobilecfg.Profile{}
 	logProfile = p
 	oldBoot := cancelBoot
@@ -186,6 +212,12 @@ func Start(profileJSON string, fd int, assetDir string) error {
 	if prev != nil {
 		_ = prev.Close()
 	}
+	// The previous session's sampler and noise ticker must not outlive this
+	// attempt: if the new Start fails, neither may be left behind. A successful
+	// Start starts fresh ones below. endSession(prevGen) is generation-checked,
+	// so a Stop already handling the old session is not fought over.
+	perf.stopSampler()
+	noise.endSession(prevGen)
 
 	mu.Lock()
 	if gen != myGen {
@@ -197,14 +229,16 @@ func Start(profileJSON string, fd int, assetDir string) error {
 
 	resolvedIP, err := resolveServerIP(bootCtx, host, assetDir)
 	if err != nil {
+		if bootCtx.Err() != nil || errors.Is(err, context.Canceled) {
+			logTunnelCancelled(started)
+			return errors.New("Подключение отменено")
+		}
+		emitStartFailed(p, reason, attempt, started, err)
 		return formatError(p, err)
 	}
 	raw, err := mobilecfg.XrayJSONWithAddress(p, resolvedIP)
 	if err != nil {
-		emitLog("ERROR", "vless", logging.EventVLESSBridgeFailed, "config build failed", addErrorFields(map[string]any{
-			"duration_ms": time.Since(started).Milliseconds(),
-			"result":      "error",
-		}, err))
+		emitStartFailed(p, reason, attempt, started, err)
 		return err
 	}
 
@@ -218,12 +252,9 @@ func Start(profileJSON string, fd int, assetDir string) error {
 
 	os.Setenv("xray.location.asset", assetDir)
 	os.Setenv("xray.tun.fd", strconv.Itoa(fd))
-	inst, err := vless.Run(raw)
+	inst, err := startCore(raw)
 	if err != nil {
-		emitLog("ERROR", "vless", logging.EventVLESSBridgeFailed, "xray failed to start", addErrorFields(map[string]any{
-			"duration_ms": time.Since(started).Milliseconds(),
-			"result":      "error",
-		}, err))
+		emitStartFailed(p, reason, attempt, started, err)
 		return errors.New("Не удалось запустить Xray: " + p.Mask(err.Error()))
 	}
 
@@ -235,16 +266,18 @@ func Start(profileJSON string, fd int, assetDir string) error {
 		return errors.New("Подключение отменено")
 	}
 	running = inst
+	runningConnID = sessionConnID
 	activeProfile = p
 	mu.Unlock()
 
-	if err := vless.Verify(inst); err != nil {
+	if err := verifyCore(inst); err != nil {
 		// Сначала убираем инстанс из глобального состояния под замком,
 		// чтобы параллельный Check не получил уже закрываемый инстанс.
 		mu.Lock()
 		cancelled := gen != myGen
 		if running == inst {
 			running = nil
+			runningConnID = ""
 			activeProfile = mobilecfg.Profile{}
 		}
 		mu.Unlock()
@@ -254,10 +287,7 @@ func Start(profileJSON string, fd int, assetDir string) error {
 			return errors.New("Подключение отменено")
 		}
 		ferr := formatError(p, err)
-		emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "tunnel connect failed", addErrorFields(map[string]any{
-			"duration_ms": time.Since(started).Milliseconds(),
-			"result":      logging.ClassifyResult(err),
-		}, err))
+		emitStartFailed(p, reason, attempt, started, err)
 		return ferr
 	}
 	mu.Lock()
@@ -267,12 +297,43 @@ func Start(profileJSON string, fd int, assetDir string) error {
 		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
+	// The session is active: start the resource sampler and resume noise
+	// aggregation, both bound to this generation. Starting them under mu makes
+	// the handover with Stop atomic, and the generation tag lets a late Stop of
+	// an older session recognise that it no longer owns them.
+	noise.beginSession(myGen)
+	perf.startFor(myGen)
 	mu.Unlock()
-	emitLog("INFO", "tunnel", logging.EventTunnelConnectEnd, "tunnel connect end", map[string]any{
-		"duration_ms": time.Since(started).Milliseconds(),
-		"result":      "ok",
-	})
+	// Success is one record, tunnel.connect.end from Kotlin ("tunnel up").
 	return nil
+}
+
+// profileServer is the masked host:port of a profile for log fields. Masking
+// happens here too, so the value is right even if a sink skips SanitizeValue.
+func profileServer(p mobilecfg.Profile) string {
+	host, err := mobilecfg.ServerHost(p)
+	if err != nil || host == "" {
+		return ""
+	}
+	return logging.MaskServerAddr(net.JoinHostPort(host, strconv.Itoa(p.Port)))
+}
+
+// emitStartFailed writes the one ERROR of a failed Start. The cause (config,
+// run or verification) goes into err/err_code/err_chain; a bridge failure is
+// no longer logged as a second vless.bridge.failed.
+func emitStartFailed(p mobilecfg.Profile, reason string, attempt int, started time.Time, err error) {
+	fields := map[string]any{
+		"duration_ms": time.Since(started).Milliseconds(),
+		"result":      logging.ClassifyResult(err),
+		"kind":        p.Kind,
+		"port":        p.Port,
+		"attempt":     attempt,
+		"reason":      reason,
+	}
+	if server := profileServer(p); server != "" {
+		fields["server"] = server
+	}
+	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "tunnel connect failed", addErrorFields(fields, err))
 }
 
 // logTunnelCancelled reports a Start that lost the race to a newer Start or to
@@ -286,7 +347,11 @@ func logTunnelCancelled(started time.Time) {
 
 // Check проверяет, что запущенный туннель продолжает пропускать трафик через
 // прокси-сервер. Возвращает ошибку, если туннель не запущен или сервер перестал отвечать.
-func Check() error {
+//
+// opID correlates the record with the UI operation. Check is the single writer
+// of failover.check.end: DEBUG on success, WARN on failure, nothing when the
+// check was cancelled (the caller then closes its own start record).
+func Check(opID string) error {
 	started := time.Now()
 	mu.Lock()
 	inst := running
@@ -294,9 +359,11 @@ func Check() error {
 	myGen := gen
 	mu.Unlock()
 	if inst == nil {
-		return errors.New("Туннель не запущен")
+		err := errors.New("Туннель не запущен")
+		emitCheckEnd(opID, p, started, logging.ClassifyResult(err), err)
+		return err
 	}
-	if err := vless.Check(inst); err != nil {
+	if err := checkCore(inst); err != nil {
 		mu.Lock()
 		stale := gen != myGen || running != inst
 		mu.Unlock()
@@ -304,35 +371,84 @@ func Check() error {
 			return errors.New("Подключение отменено")
 		}
 		ferr := formatError(p, err)
-		emitLog("WARN", "failover", logging.EventFailoverCheckEnd, "failover check end", addErrorFields(map[string]any{
-			"duration_ms": time.Since(started).Milliseconds(),
-			"result":      logging.ClassifyResult(err),
-		}, err))
+		emitCheckEnd(opID, p, started, logging.ClassifyResult(err), err)
 		return ferr
 	}
-	emitLog("DEBUG", "failover", logging.EventFailoverCheckEnd, "failover check end", map[string]any{
-		"duration_ms": time.Since(started).Milliseconds(),
-		"result":      "ok",
-	})
+	emitCheckEnd(opID, p, started, "ok", nil)
 	return nil
+}
+
+// emitCheckEnd writes the one end record of a health check.
+func emitCheckEnd(opID string, p mobilecfg.Profile, started time.Time, result string, err error) {
+	level := "DEBUG"
+	fields := map[string]any{
+		"duration_ms": time.Since(started).Milliseconds(),
+		"result":      result,
+		"op_id":       opID,
+	}
+	if server := profileServer(p); server != "" {
+		fields["server"] = server
+	}
+	if err != nil {
+		level = "WARN"
+		fields = addErrorFields(fields, err)
+	}
+	emitLog(level, "failover", logging.EventFailoverCheckEnd, "failover check end", fields)
 }
 
 // Stop останавливает Xray и прерывает любые текущие Start или Check.
 // Безопасен при вызове в остановленном состоянии и не блокируется на запуске Xray.
 func Stop() {
 	mu.Lock()
+	// The session this Stop is ending owns the current generation; the
+	// increment below only invalidates in-progress Starts. Capturing the value
+	// first lets the sampler/aggregator stop only what belongs to this session.
+	stoppedGen := gen
 	gen++
 	r := running
 	running = nil
+	var connID string
+	if r != nil {
+		// Take running and its id together: a concurrent Stop then sees
+		// r == nil and stays silent. Clearing the id under mu too means the
+		// aborter's Stop cannot wipe the id that a newer Start has already
+		// installed; it clears it only while it is still this session's id.
+		connID = runningConnID
+		runningConnID = ""
+		if connID != "" {
+			if p := logConnID.Load(); p != nil && *p == connID {
+				takeLogConnID()
+			}
+		}
+	}
+	// A Stop that finds no instance must not clear another Start's id: that
+	// Start may be in progress and has not published its own runningConnID yet.
 	activeProfile = mobilecfg.Profile{}
 	boot := cancelBoot
 	cancelBoot = nil
 	mu.Unlock()
-	emitLog("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", map[string]any{"was_running": r != nil})
 	if boot != nil {
 		boot()
 	}
-	if r != nil {
-		_ = r.Close()
+	if r == nil {
+		// No running instance: a repeated or early Stop is silent about the
+		// session, but it still stops the sampler and flushes summaries that
+		// belong to no newer session.
+		perf.detachFor(stoppedGen)
+		noise.endSession(stoppedGen)
+		return
 	}
+	// Emit before Close: a hanging or panicking close must not lose the fact
+	// that this running session ended. running was already cleared under mu,
+	// so a concurrent or repeated Stop stays silent. The record keeps the id
+	// of the session that just ended.
+	emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", nil, connID)
+	// Stop only this generation's sampler before Close: if a newer Start
+	// already completed, detachFor leaves its sampler running. Then close, then
+	// pause/flush the noise buffer for this generation (endSession checks the
+	// generation too, so an old Stop cannot disable a new session). Flushing
+	// after Close captures the records Xray emits while shutting down.
+	perf.detachFor(stoppedGen)
+	_ = r.Close()
+	noise.endSession(stoppedGen)
 }

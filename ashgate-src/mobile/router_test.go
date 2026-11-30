@@ -143,7 +143,7 @@ func TestRouter(t *testing.T) {
 
 func TestFormatErrorAndCheckNotRunning(t *testing.T) {
 	Stop()
-	if err := Check(); err == nil {
+	if err := Check(""); err == nil {
 		t.Fatal("Check succeeded when nothing runs")
 	}
 	v, err := mobilecfg.FromLink(fakeLink)
@@ -175,7 +175,7 @@ func TestStopDoesNotBlockOnCheckAndIdempotent(t *testing.T) {
 		defer close(done)
 		for i := 0; i < 50; i++ {
 			Stop()
-			if err := Check(); err == nil {
+			if err := Check(""); err == nil {
 				t.Errorf("Check succeeded while stopped")
 			}
 		}

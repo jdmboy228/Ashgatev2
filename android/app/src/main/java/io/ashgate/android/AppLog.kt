@@ -139,6 +139,7 @@ object AppLog {
         errChain: List<String>? = null,
         rateLimitKey: String? = null,
         force: Boolean = false,
+        includeStack: Boolean = true,
     ) {
         val store = logStore ?: return
         val line = try {
@@ -161,6 +162,7 @@ object AppLog {
                 stack = null,
                 rateLimitKey = rateLimitKey,
                 force = force,
+                includeStack = includeStack,
             )
         } catch (_: RuntimeException) {
             // A logger that throws is worse than a lost record.
@@ -325,6 +327,7 @@ object AppLog {
                 stack = null,
                 rateLimitKey = null,
                 force = true,
+                includeStack = true,
             ) ?: return
             store.appendLine(line)
         } catch (_: Throwable) {
@@ -348,7 +351,13 @@ object AppLog {
         val store = logStore ?: return
         val extra = LinkedHashMap<String, Any?>(LogFormatter.parseSimpleJsonObject(ctxJson))
         val opId = (extra.remove("op_id") as? String)?.takeIf { it.isNotEmpty() }
-        val connId = (extra.remove("conn_id") as? String)?.takeIf { it.isNotEmpty() } ?: currentConnectionId
+        // The core writes conn_id on every event, empty once its session is
+        // gone. An explicit key is authoritative: an empty one must not be
+        // replaced by the next session's id. Only an old core without the key
+        // falls back to the current connection.
+        val connIdPresent = extra.containsKey("conn_id")
+        val explicitConnId = extra.remove("conn_id") as? String
+        val connId = ConnIdDecision.resolve(connIdPresent, explicitConnId, currentConnectionId)
         val parentId = (extra.remove("parent_id") as? String)?.takeIf { it.isNotEmpty() }
         val durationMs = removeLong(extra, "duration_ms")
         val result = (extra.remove("result") as? String)?.takeIf { it.isNotEmpty() }
@@ -379,6 +388,7 @@ object AppLog {
                 stack = stack,
                 rateLimitKey = null,
                 force = false,
+                includeStack = true,
             )
         } catch (_: RuntimeException) {
             dropped.incrementAndGet()
@@ -429,24 +439,30 @@ object AppLog {
         )
 
         /**
-         * Finishes the operation. The level follows the result: [startLevel]
-         * for `ok`, WARN for `cancelled`/`timeout`, ERROR otherwise.
+         * Finishes the operation. By default the level follows the result:
+         * [startLevel] for `ok`, WARN for `cancelled`/`timeout`, ERROR
+         * otherwise. Callers may override it (for example, a failed probe
+         * that is only retried is a WARN, not an ERROR) and may suppress the
+         * Java stack while keeping the error fields.
          */
         fun end(
             throwable: Throwable? = null,
             result: String? = null,
             fields: Map<String, Any?> = emptyMap(),
+            level: LogLevel? = null,
+            includeStack: Boolean = true,
+            rateLimitKey: String? = null,
         ) {
             if (!ended.compareAndSet(false, true)) return
             val durationMs = maxOf(0L, (System.nanoTime() - startNanos) / 1_000_000L)
             val resolvedResult = result ?: LogError.classifyResult(throwable)
-            val level = when (resolvedResult) {
+            val resolvedLevel = level ?: when (resolvedResult) {
                 "ok" -> startLevel
                 "cancelled", "timeout" -> LogLevel.WARN
                 else -> LogLevel.ERROR
             }
             AppLog.log(
-                level = level,
+                level = resolvedLevel,
                 component = component,
                 event = event + ".end",
                 msg = message,
@@ -457,6 +473,8 @@ object AppLog {
                 parentId = parentId,
                 durationMs = durationMs,
                 result = resolvedResult,
+                includeStack = includeStack,
+                rateLimitKey = rateLimitKey,
             )
         }
     }
@@ -476,6 +494,7 @@ object AppLog {
         parentId: String? = null,
         connId: String? = currentConnectionId,
         opId: String? = null,
+        rateLimitKey: String? = null,
     ): LogOp {
         val id = opId?.takeIf { it.isNotEmpty() } ?: newId()
         val op = LogOp(component, eventBase, msg, id, System.nanoTime(), level, parentId, connId)
@@ -488,6 +507,7 @@ object AppLog {
             opId = id,
             connId = connId,
             parentId = parentId,
+            rateLimitKey = rateLimitKey,
         )
         return op
     }
@@ -589,6 +609,7 @@ object AppLog {
         stack: String?,
         rateLimitKey: String?,
         force: Boolean,
+        includeStack: Boolean,
     ): String? {
         if (!force && level.priority < minLevel.priority) return null
         val decision = if (rateLimitKey != null) {
@@ -601,7 +622,7 @@ object AppLog {
         if (decision != null && decision.suppressedSinceLast > 0) {
             extra["suppressed"] = decision.suppressedSinceLast
         }
-        val details = throwable?.let { LogError.describe(it) }
+        val details = throwable?.let { LogError.describe(it, includeStack) }
         val now = System.currentTimeMillis()
         val record = LogRecord(
             ts = LogFormatter.formatTimestamp(now),

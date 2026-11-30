@@ -8,9 +8,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
-	"net"
 	"net/http"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -224,17 +222,15 @@ func observeAccess(m *xraylog.AccessMessage) {
 }
 
 // maskedDestination formats a connection's target with its host partially
-// masked, or "" when there is nothing to show.
+// masked, or "" when there is nothing to show. maskedHostPort strips the
+// brackets Xray already puts around an IPv6 address, so the result keeps one
+// pair: [2001:db8:*:*]:443.
 func maskedDestination(to any) string {
 	d, ok := to.(xnet.Destination)
 	if !ok || d.Address == nil {
 		return ""
 	}
-	addr := d.Address.String()
-	if port := d.Port.Value(); port > 0 {
-		addr = net.JoinHostPort(addr, strconv.Itoa(int(port)))
-	}
-	return logging.MaskServerAddr(addr)
+	return logging.MaskServerAddr(maskedHostPort(d.Address.String(), d.Port.Value()))
 }
 
 // observeDNS emits one DNS answer: status, masked server and domain, and the
@@ -247,18 +243,30 @@ func observeDNS(l *xraylog.DNSLog) {
 	if obs == nil {
 		return
 	}
+	// A query cancelled because the session is going away is not a DNS
+	// failure: no WARN, and no record to inherit a later session's conn_id.
+	if isCanceledDNS(l.Error) {
+		return
+	}
 	sup, ok := logRates.allow(rateDNS)
 	if !ok {
 		return
 	}
 	fields := make(map[string]any, 6)
-	fields["status"] = string(l.Status)
+	if l.Error != nil {
+		// Xray fills Status with "got answer:" even when the query failed.
+		fields["status"] = "error"
+	} else {
+		fields["status"] = string(l.Status)
+	}
 	if l.Domain != "" {
 		fields["name"] = logging.MaskServerAddr(strings.TrimSuffix(l.Domain, "."))
 	}
 	fields["ip_count"] = len(l.Result)
 	if l.Server != "" {
-		fields["server"] = logging.MaskServerAddr(hostOnly(l.Server))
+		if host := hostFromServerName(l.Server); host != "" {
+			fields["server"] = logging.MaskServerAddr(host)
+		}
 	}
 	if l.Elapsed > 0 {
 		fields["duration_ms"] = l.Elapsed.Milliseconds()
@@ -266,10 +274,32 @@ func observeDNS(l *xraylog.DNSLog) {
 	level, event := "DEBUG", logging.EventDNSQueryProxy
 	if l.Error != nil {
 		level, event = "WARN", logging.EventDNSQueryFailed
-		fields["err"] = logging.SanitizeText(l.Error.Error())
+		fields["err"] = logging.MaskHostsInText(logging.SanitizeText(l.Error.Error()))
 	}
 	putSuppressed(fields, sup)
 	callObserver(obs, level, "dns", event, "dns query", fields)
+}
+
+// isCanceledDNS reports a DNS error that is only the tunnel being torn down
+// (Stop or a replaced session). It is not a server fault.
+func isCanceledDNS(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	return isCanceledText(err.Error())
+}
+
+// isCanceledText matches the cancellation spellings Xray and its transports
+// produce on different platforms.
+func isCanceledText(s string) bool {
+	low := strings.ToLower(s)
+	return strings.Contains(low, "context canceled") ||
+		strings.Contains(low, "context cancelled") ||
+		strings.Contains(low, "operation was canceled") ||
+		strings.Contains(low, "operation was cancelled")
 }
 
 // observeGeneral emits an Xray message that the ring buffer keeps as well:
@@ -278,6 +308,15 @@ func observeDNS(l *xraylog.DNSLog) {
 func observeGeneral(sev xraylog.Severity, s string) {
 	obs := getLogObserver()
 	if obs == nil {
+		return
+	}
+	low := strings.ToLower(s)
+	// The same session shutdown surfaces as an app/dns warning; it is not a
+	// failed lookup. Check before the rate limiter so a cancellation neither
+	// consumes the budget nor inflates `suppressed` and hides a real WARN.
+	if strings.Contains(low, "app/dns") &&
+		(sev == xraylog.Severity_Error || sev == xraylog.Severity_Warning) &&
+		isCanceledText(s) {
 		return
 	}
 	sup, ok := logRates.allow(rateNet)
@@ -292,7 +331,6 @@ func observeGeneral(sev xraylog.Severity, s string) {
 		level = "WARN"
 	}
 	component := "network"
-	low := strings.ToLower(s)
 	if strings.Contains(low, "[tun]") || strings.Contains(low, "reality") || strings.Contains(low, "splithttp") {
 		component = "tunnel"
 	}
@@ -300,9 +338,21 @@ func observeGeneral(sev xraylog.Severity, s string) {
 	if sev == xraylog.Severity_Error {
 		event = logging.EventVLESSBridgeFailed
 	}
+	// Xray logs a failed DNS lookup (and often a successful one) at Info
+	// severity under "app/dns". Warning and Error are a real DNS failure and
+	// belong to dns.query.failed; Info stays a vless.xray.log DEBUG line.
+	// Genuine transport errors elsewhere keep ERROR vless.bridge.failed.
+	if strings.Contains(low, "app/dns") {
+		component = "dns"
+		if sev == xraylog.Severity_Error || sev == xraylog.Severity_Warning {
+			level = "WARN"
+			event = logging.EventDNSQueryFailed
+		}
+	}
 	fields := make(map[string]any, 1)
 	putSuppressed(fields, sup)
-	callObserver(obs, level, component, event, logging.SanitizeText(strings.TrimSpace(s)), fields)
+	text := logging.MaskHostsInText(logging.SanitizeText(strings.TrimSpace(s)))
+	callObserver(obs, level, component, event, text, fields)
 }
 
 func putSuppressed(fields map[string]any, n int) {
@@ -315,21 +365,6 @@ func putSuppressed(fields map[string]any, n int) {
 func callObserver(obs LogObserver, level, component, event, message string, fields map[string]any) {
 	defer func() { _ = recover() }()
 	obs(level, component, event, message, fields)
-}
-
-// hostOnly strips a scheme, a path and a port from a resolver address, so a
-// DoH URL does not leak its full form into the log.
-func hostOnly(s string) string {
-	if i := strings.Index(s, "://"); i >= 0 {
-		s = s[i+3:]
-	}
-	if i := strings.IndexByte(s, '/'); i >= 0 {
-		s = s[:i]
-	}
-	if h, _, err := net.SplitHostPort(s); err == nil {
-		s = h
-	}
-	return s
 }
 
 func loadAndStart(raw []byte) (*instance, error) {
@@ -459,7 +494,7 @@ func probeOnce(parent context.Context, inst *instance, attempt int) error {
 }
 
 // isHardFailure reports errors that cannot recover on an immediate retry
-// (handshake/key/cert/path/DNS/refused or a full probe timeout).
+// (handshake/key/cert/path/DNS/refused/no-network or a full probe timeout).
 func isHardFailure(err error) bool {
 	if err == nil {
 		return false
@@ -469,6 +504,7 @@ func isHardFailure(err error) bool {
 		s == certFailed ||
 		strings.Contains(s, "отклонил") ||
 		strings.Contains(s, "отклонена авторизация") ||
+		strings.Contains(s, noNetwork) ||
 		strings.Contains(s, "не удалось найти адрес") ||
 		strings.Contains(s, "(таймаут)")
 }
@@ -519,7 +555,7 @@ func Verify(c io.Closer) error {
 	if lastErr != nil {
 		return lastErr
 	}
-	return errors.New("VLESS: сервер не ответил. Проверьте адрес и порт сервера, UUID и ключи")
+	return logging.NewExplainedError(nil, notAnswered)
 }
 
 // Check probes a running instance to verify that the tunnel is still alive.

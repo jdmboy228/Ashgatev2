@@ -5,7 +5,6 @@ import android.app.Activity
 import android.app.ActivityManager
 import android.app.Application
 import android.content.BroadcastReceiver
-import android.content.ComponentCallbacks2
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -93,9 +92,8 @@ class AshgateApp : Application() {
     @Suppress("DEPRECATION")
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
-        val critical = level == ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL ||
-            level == ComponentCallbacks2.TRIM_MEMORY_COMPLETE
-        if (critical) {
+        val mapped = MemoryTrim.levelFor(level)
+        if (mapped == LogLevel.ERROR) {
             AppLog.e(
                 LogComponent.DIAG,
                 LogEvents.SYS_MEMORY_LOW,
@@ -104,11 +102,13 @@ class AshgateApp : Application() {
             )
         } else {
             // Ordinary trims come in bursts; one line per window is enough.
-            AppLog.w(
-                LogComponent.DIAG,
-                LogEvents.SYS_MEMORY_TRIM,
-                "memory trim",
-                memoryContext("trim_level" to level),
+            // A hidden UI or a background trim is INFO, not WARN.
+            AppLog.log(
+                level = mapped,
+                component = LogComponent.DIAG,
+                event = LogEvents.SYS_MEMORY_TRIM,
+                msg = "memory trim",
+                fields = memoryContext("trim_level" to level),
                 rateLimitKey = "memory_trim",
             )
         }
@@ -405,24 +405,30 @@ class AshgateApp : Application() {
                     when (intent.action) {
                         PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED -> {
                             val now = pm.isDeviceIdleMode
-                            AppLog.i(
-                                LogComponent.DIAG,
-                                LogEvents.SYS_POWER_IDLE,
-                                "device idle mode changed",
-                                mapOf("old" to lastIdleMode, "new" to now),
-                            )
-                            lastIdleMode = now
+                            // The broadcast can repeat the old value; a record
+                            // with old == new says nothing.
+                            if (lastIdleMode != now) {
+                                AppLog.i(
+                                    LogComponent.DIAG,
+                                    LogEvents.SYS_POWER_IDLE,
+                                    "device idle mode changed",
+                                    mapOf("old" to lastIdleMode, "new" to now),
+                                )
+                                lastIdleMode = now
+                            }
                         }
 
                         PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
                             val now = pm.isPowerSaveMode
-                            AppLog.i(
-                                LogComponent.DIAG,
-                                LogEvents.SYS_POWER_SAVE,
-                                "power save mode changed",
-                                mapOf("old" to lastPowerSaveMode, "new" to now),
-                            )
-                            lastPowerSaveMode = now
+                            if (lastPowerSaveMode != now) {
+                                AppLog.i(
+                                    LogComponent.DIAG,
+                                    LogEvents.SYS_POWER_SAVE,
+                                    "power save mode changed",
+                                    mapOf("old" to lastPowerSaveMode, "new" to now),
+                                )
+                                lastPowerSaveMode = now
+                            }
                         }
                     }
                 } catch (_: Throwable) {

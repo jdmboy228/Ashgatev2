@@ -41,4 +41,8 @@
     <string name="tunnel_down_note">Выбранные приложения идут мимо туннеля</string>
     <string name="channel">Подключение</string>
     <string name="channel_alerts">Предупреждения</string>
+    <string name="channel_battery">Энергосбережение</string>
+    <string name="battery_hint_title">Android может остановить туннель</string>
+    <string name="battery_hint_text">Разрешите Ashgate работать в фоне, иначе система может отключить туннель. Нажмите, чтобы открыть настройки.</string>
+    <string name="battery_hint_open">Настройки</string>
 </resources>

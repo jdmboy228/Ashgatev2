@@ -251,6 +251,10 @@ object LogSummary {
     private fun writeFailoverTable(out: StringBuilder, records: List<LogRecord>) {
         out.append("## Failover and reconnects by server\n\n")
         val rows = LinkedHashMap<String, FailoverCount>()
+        // A failed health check and a connect failure of the same session are
+        // one fact, not two: count a failure once per conn_id. Records without
+        // one (old logs) keep their own event|op_id|ts identity.
+        val seenFailures = HashSet<String>()
         for (record in records) {
             val failedByCheck = record.event == LogEvents.FAILOVER_CHECK_END &&
                 (record.result ?: "").lowercase(Locale.ROOT) in FAILOVER_FAILURE_RESULTS
@@ -258,9 +262,18 @@ object LogSummary {
             val attempt = record.event == LogEvents.FAILOVER_RECONNECT_ATTEMPT
             val switched = record.event == LogEvents.FAILOVER_SERVER_SWITCH
             val returned = record.event == LogEvents.FAILOVER_SERVER_RETURN
+            // phase=scheduled is the plan; only the executed attempt is a
+            // reconnect. A record without phase is an old, executed one.
+            val scheduled = attempt &&
+                (stringField(record, "phase") ?: "").lowercase(Locale.ROOT) == "scheduled"
+            if (scheduled) continue
             if (!failed && !attempt && !switched && !returned) continue
+            val uniqueFailure = failed && seenFailures.add(failureKey(record))
+            // A duplicate failure with a different or absent server must not
+            // create a zero-count row: skip it unless it adds another counter.
+            if (!uniqueFailure && !attempt && !switched && !returned) continue
             val row = failoverRow(rows, record)
-            if (failed) row.failures++
+            if (uniqueFailure) row.failures++
             if (attempt) row.attempts++
             if (switched) row.switches++
             if (returned) row.returns++
@@ -288,6 +301,13 @@ object LogSummary {
     private fun failoverRow(rows: MutableMap<String, FailoverCount>, record: LogRecord): FailoverCount {
         val server = serverOf(record)
         return rows.getOrPut(server) { FailoverCount(server) }
+    }
+
+    /** Identity of one failure: its session, or the record itself without one. */
+    private fun failureKey(record: LogRecord): String {
+        val conn = record.connId
+        if (!conn.isNullOrEmpty()) return "conn:" + conn
+        return record.event + "|" + (record.opId ?: "") + "|" + record.ts
     }
 
     // -----------------------------------------------------------------------
