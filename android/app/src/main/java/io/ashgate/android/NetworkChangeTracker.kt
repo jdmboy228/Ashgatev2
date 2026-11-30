@@ -10,6 +10,26 @@ package io.ashgate.android
  * whether the physical network really changed and whether Xray must be
  * restarted, and why.
  *
+ * Two selection modes exist because the platform's callbacks differ:
+ *
+ * - API 31+ uses `registerBestMatchingNetworkCallback`: the system already
+ *   reports exactly one network, so [selectBest] is false and every
+ *   `onAvailable` is the selection.
+ * - API 24-30 uses `registerNetworkCallback`, which reports **all** matching
+ *   physical networks (Wi-Fi and cellular together). [selectBest] is true:
+ *   the tracker keeps the set of available networks and picks the best one
+ *   deterministically, instead of letting arrival order decide. A lower
+ *   priority network coming or going without changing the selection never
+ *   restarts the tunnel; only a change of the selected network (or its local
+ *   address signature) does. When the selected network is lost, the best
+ *   remaining one is promoted and restarted with [REASON_NETWORK_CHANGE].
+ *
+ * Selection order: validated first, then transport
+ * ETHERNET > WIFI > CELLULAR > other, then netId (stable tie-break). Selection
+ * changes during the first [settleMs] after seeding are treated as startup
+ * discovery, not as a switch, so two networks arriving together do not cause a
+ * spurious restart.
+ *
  * Two things are easy to get wrong and are handled here:
  *
  * - The VPN interface is itself a `Network`. Its callbacks are dropped
@@ -18,7 +38,13 @@ package io.ashgate.android
  *   does not produce `onAvailable`; only the link-properties address
  *   signature reveals it ([Kind.ADDRESS_CHANGED]).
  *
- * A switch is only recommended once the new network is validated, or once
+ * A network that is not in the set is adopted from a capabilities or link
+ * properties callback only when it is validated, or when nothing is selected
+ * (its `onAvailable` may have been dropped because capabilities were null).
+ * A just-lost network stays in a short tombstone ([tombstoneMs]) so late
+ * callbacks from it cannot become current again.
+ *
+ * A switch is only recommended once the selected network is validated, or once
  * [validationTimeoutMs] has passed without validation (Android sometimes never
  * sets `NET_CAPABILITY_VALIDATED` on captive portals). A local address change
  * restarts at once: the path is already the new one. [settleMs] is a short
@@ -37,6 +63,10 @@ class NetworkChangeTracker(
     private val settleMs: Long = DEFAULT_SETTLE_MS,
     private val validationTimeoutMs: Long = DEFAULT_VALIDATION_TIMEOUT_MS,
     private val cooldownMs: Long = DEFAULT_COOLDOWN_MS,
+    /** True for API < 31, where the callback reports every matching network. */
+    private val selectBest: Boolean = false,
+    /** How long a just-lost network is kept out of the fallback adoption. */
+    private val tombstoneMs: Long = DEFAULT_TOMBSTONE_MS,
     private val clock: () -> Long = { System.nanoTime() / 1_000_000L },
 ) {
     /** Outcome of one input; the caller logs it and acts on [restart]. */
@@ -50,26 +80,26 @@ class NetworkChangeTracker(
         /** Same physical network, same address signature, validation unchanged. */
         SAME,
 
-        /** A different physical network became current. */
+        /** A different physical network became selected. */
         SWITCHED,
 
-        /** The current physical network became validated. */
+        /** The selected physical network became validated. */
         VALIDATED,
 
         /** Same physical network, but its local addresses or interface name changed. */
         ADDRESS_CHANGED,
 
-        /** The active physical network disappeared. */
+        /** The selected physical network disappeared and nothing replaced it. */
         LOST_ACTIVE,
 
-        /** Some other network (VPN, or a non-active physical one) disappeared. */
+        /** Some other network (VPN, or a non-selected physical one) disappeared. */
         LOST_OTHER,
     }
 
     /**
-     * The current physical network, if any. [sinceChangeMs] is the clock time
+     * The selected physical network, if any. [sinceChangeMs] is the clock time
      * at which this network (or, after [Kind.ADDRESS_CHANGED], its address
-     * set) became current; it is what the settle and validation windows are
+     * set) became selected; it is what the settle and validation windows are
      * measured against.
      */
     data class PhysicalSnapshot(
@@ -106,60 +136,94 @@ class NetworkChangeTracker(
         val kind: Kind,
         val sinceMs: Long,
         val netId: String?,
+        /** Set when the change must not wait for validation (promotion after a loss). */
+        val forcedReason: String? = null,
         var emitted: Boolean = false,
         var emittedReason: String? = null,
     )
 
+    /** One network in the available set (API < 31 mode). */
+    private class NetEntry(
+        val netId: String,
+        var transport: String,
+        var validated: Boolean,
+        var ifname: String,
+        var addressSignature: String,
+    )
+
     private var seeded = false
+    private var seededAtMs = 0L
     private var current = PhysicalSnapshot()
+    private var currentTransport = ""
     private var pending: Pending? = null
     private var lastRestartMs: Long? = null
+
+    /** Available physical networks, API < 31 mode only. */
+    private val available = LinkedHashMap<String, NetEntry>()
+
+    /** netId -> time of loss; suppresses late callbacks from a just-lost network. */
+    private val lostAt = HashMap<String, Long>()
 
     /** Drops all state; called when the monitor is unregistered. */
     @Synchronized
     fun reset() {
         seeded = false
+        seededAtMs = 0L
         current = PhysicalSnapshot()
+        currentTransport = ""
         pending = null
         lastRestartMs = null
+        available.clear()
+        lostAt.clear()
     }
 
-    /** The current physical snapshot; safe to read from any thread. */
+    /** The selected physical snapshot; safe to read from any thread. */
     @Synchronized
     fun snapshot(): PhysicalSnapshot = current
 
-    /** `onAvailable`: a network became available. */
+    /** Transport of the selected network (`WIFI`, `CELLULAR`, ...), or "". */
+    @Synchronized
+    fun selectedTransport(): String = currentTransport
+
+    /** `onAvailable`: a network became available (or was re-selected). */
     @Synchronized
     fun onAvailable(
         netId: String,
         validated: Boolean,
         ifname: String = "",
         addressSignature: String = "",
+        transport: String = "",
         vpn: Boolean = false,
     ): Decision {
         val now = clock()
         if (vpn) return ignored()
-        return enter(now, netId, validated, ifname, addressSignature)
+        lostAt.remove(netId)
+        return if (selectBest) {
+            setOnAvailable(now, netId, validated, ifname, addressSignature, transport)
+        } else {
+            enter(now, netId, validated, ifname, addressSignature, transport)
+        }
     }
 
-    /** `onCapabilitiesChanged`: validation and transport of a known network changed. */
+    /** `onCapabilitiesChanged`: validation and transport of a network changed. */
     @Synchronized
     fun onCapabilitiesChanged(
         netId: String,
         validated: Boolean,
+        transport: String = "",
         vpn: Boolean = false,
     ): Decision {
         val now = clock()
         if (vpn) return ignored()
-        if (!seeded) return enter(now, netId, validated, "", "")
+        if (selectBest) return setOnCapabilities(now, netId, validated, transport)
+        if (!seeded) return enter(now, netId, validated, "", "", transport)
         if (current.known && current.netId == netId) {
-            return sameNetwork(now, validated, "", "")
+            return sameNetwork(now, validated, "", "", transport)
         }
-        // A capability change for a network that is not current is a late
-        // callback of the network we just left; `onAvailable` is the switch
-        // signal. After a loss there is no current network, so adopt it here
-        // in case `onAvailable` was dropped (caps == null).
-        if (!current.known) return enter(now, netId, validated, "", "")
+        if (tombstoned(netId, now)) return decision(Kind.SAME)
+        // A network whose onAvailable was dropped: adopt it only when it is
+        // validated, or when nothing is selected.
+        if (!current.known) return enter(now, netId, validated, "", "", transport)
         return decision(Kind.SAME)
     }
 
@@ -176,16 +240,21 @@ class NetworkChangeTracker(
         addressSignature: String,
         vpn: Boolean = false,
         validated: Boolean? = null,
+        transport: String = "",
     ): Decision {
         val now = clock()
         if (vpn) return ignored()
-        if (!seeded) return enter(now, netId, validated ?: false, ifname, addressSignature)
-        if (current.known && current.netId == netId) {
-            return sameNetwork(now, validated ?: current.validated, ifname, addressSignature)
+        if (selectBest) {
+            return setOnLinkProperties(now, netId, ifname, addressSignature, validated, transport)
         }
-        // Link properties of a network we already left are a late callback;
-        // only `onAvailable` switches, or an unknown state after a loss.
-        if (!current.known) return enter(now, netId, validated ?: false, ifname, addressSignature)
+        if (!seeded) return enter(now, netId, validated ?: false, ifname, addressSignature, transport)
+        if (current.known && current.netId == netId) {
+            return sameNetwork(now, validated ?: current.validated, ifname, addressSignature, transport)
+        }
+        if (tombstoned(netId, now)) return decision(Kind.SAME)
+        if (!current.known) {
+            return enter(now, netId, validated ?: false, ifname, addressSignature, transport)
+        }
         return decision(Kind.SAME)
     }
 
@@ -194,8 +263,11 @@ class NetworkChangeTracker(
     fun onLost(netId: String, vpn: Boolean = false): Decision {
         val now = clock()
         if (vpn) return decision(Kind.LOST_OTHER)
+        if (selectBest) return setOnLost(now, netId)
+        lostAt[netId] = now
         if (seeded && current.known && current.netId == netId) {
             current = current.copy(known = false, sinceChangeMs = now)
+            currentTransport = ""
             // A change that was waiting for this network no longer applies.
             pending = null
             return decision(Kind.LOST_ACTIVE)
@@ -226,6 +298,7 @@ class NetworkChangeTracker(
         if (p.emitted || !current.known) return null
         val elapsed = (now - p.sinceMs).coerceAtLeast(0L)
         val target = when {
+            p.forcedReason != null -> 0L
             p.kind == Kind.ADDRESS_CHANGED -> 0L
             current.validated -> settleMs
             else -> validationTimeoutMs
@@ -255,7 +328,7 @@ class NetworkChangeTracker(
     }
 
     // -----------------------------------------------------------------------
-    // Internals
+    // Single-network mode (API 31+, registerBestMatchingNetworkCallback)
     // -----------------------------------------------------------------------
 
     private fun enter(
@@ -264,9 +337,11 @@ class NetworkChangeTracker(
         validated: Boolean,
         ifname: String,
         addressSignature: String,
+        transport: String,
     ): Decision {
         if (!seeded) {
             seeded = true
+            seededAtMs = now
             current = PhysicalSnapshot(
                 known = true,
                 validated = validated,
@@ -275,11 +350,12 @@ class NetworkChangeTracker(
                 ifname = ifname,
                 addressSignature = addressSignature,
             )
+            currentTransport = transport
             pending = null
             return decision(Kind.SEEDED)
         }
         if (current.known && current.netId == netId) {
-            return sameNetwork(now, validated, ifname, addressSignature)
+            return sameNetwork(now, validated, ifname, addressSignature, transport)
         }
         current = PhysicalSnapshot(
             known = true,
@@ -289,6 +365,7 @@ class NetworkChangeTracker(
             ifname = ifname,
             addressSignature = addressSignature,
         )
+        if (transport.isNotEmpty()) currentTransport = transport
         val p = Pending(Kind.SWITCHED, now, netId)
         pending = p
         return maybeEmit(p, Kind.SWITCHED, now)
@@ -299,6 +376,7 @@ class NetworkChangeTracker(
         validated: Boolean,
         ifname: String,
         addressSignature: String,
+        transport: String,
     ): Decision {
         val old = current
         val signatureChanged = old.addressSignature.isNotEmpty() &&
@@ -309,6 +387,7 @@ class NetworkChangeTracker(
             ifname = if (ifname.isNotEmpty()) ifname else old.ifname,
             addressSignature = if (addressSignature.isNotEmpty()) addressSignature else old.addressSignature,
         )
+        if (transport.isNotEmpty()) currentTransport = transport
         if (signatureChanged) {
             current = updated.copy(sinceChangeMs = now)
             val p = Pending(Kind.ADDRESS_CHANGED, now, old.netId)
@@ -320,6 +399,213 @@ class NetworkChangeTracker(
         val p = pending ?: return decision(kind)
         return maybeEmit(p, kind, now)
     }
+
+    // -----------------------------------------------------------------------
+    // Set mode (API 24-30, registerNetworkCallback reports every network)
+    // -----------------------------------------------------------------------
+
+    private fun setOnAvailable(
+        now: Long,
+        netId: String,
+        validated: Boolean,
+        ifname: String,
+        addressSignature: String,
+        transport: String,
+    ): Decision {
+        val existing = available[netId]
+        if (existing == null) {
+            available[netId] = NetEntry(netId, transport, validated, ifname, addressSignature)
+        } else {
+            if (transport.isNotEmpty()) existing.transport = transport
+            existing.validated = validated
+            if (ifname.isNotEmpty()) existing.ifname = ifname
+            if (addressSignature.isNotEmpty()) existing.addressSignature = addressSignature
+        }
+        if (!seeded) {
+            seedFromBest(now)
+            return decision(Kind.SEEDED)
+        }
+        return reselect(now, Kind.SAME)
+    }
+
+    private fun setOnCapabilities(
+        now: Long,
+        netId: String,
+        validated: Boolean,
+        transport: String,
+    ): Decision {
+        val entry = available[netId]
+        if (entry != null) {
+            entry.validated = validated
+            if (transport.isNotEmpty()) entry.transport = transport
+            return reselect(now, Kind.SAME)
+        }
+        if (tombstoned(netId, now)) return decision(Kind.SAME)
+        // The network's onAvailable was dropped: adopt it only when it is
+        // validated, or when nothing is selected.
+        if (!validated && current.known) return decision(Kind.SAME)
+        available[netId] = NetEntry(netId, transport, validated, "", "")
+        if (!seeded) {
+            seedFromBest(now)
+            return decision(Kind.SEEDED)
+        }
+        return reselect(now, Kind.SAME)
+    }
+
+    private fun setOnLinkProperties(
+        now: Long,
+        netId: String,
+        ifname: String,
+        addressSignature: String,
+        validated: Boolean?,
+        transport: String,
+    ): Decision {
+        val entry = available[netId]
+        if (entry != null) {
+            if (ifname.isNotEmpty()) entry.ifname = ifname
+            if (addressSignature.isNotEmpty()) entry.addressSignature = addressSignature
+            if (transport.isNotEmpty()) entry.transport = transport
+            if (validated != null) entry.validated = validated
+            return reselect(now, Kind.SAME)
+        }
+        if (tombstoned(netId, now)) return decision(Kind.SAME)
+        if (validated != true && current.known) return decision(Kind.SAME)
+        available[netId] = NetEntry(netId, transport, validated ?: false, ifname, addressSignature)
+        if (!seeded) {
+            seedFromBest(now)
+            return decision(Kind.SEEDED)
+        }
+        return reselect(now, Kind.SAME)
+    }
+
+    private fun setOnLost(now: Long, netId: String): Decision {
+        val entry = available.remove(netId)
+        lostAt[netId] = now
+        if (entry == null) return decision(Kind.LOST_OTHER)
+        val wasSelected = current.known && current.netId == netId
+        // Removing a network that was not selected cannot change the selection.
+        if (!wasSelected) return decision(Kind.LOST_OTHER)
+        val best = bestEntry()
+        if (best == null) {
+            current = current.copy(known = false, sinceChangeMs = now)
+            currentTransport = ""
+            pending = null
+            return decision(Kind.LOST_ACTIVE)
+        }
+        current = snapshotOf(best, now)
+        currentTransport = best.transport
+        val p = Pending(Kind.SWITCHED, now, best.netId, forcedReason = REASON_NETWORK_CHANGE)
+        pending = p
+        return maybeEmit(p, Kind.SWITCHED, now)
+    }
+
+    /**
+     * Refreshes the selection after the set changed and derives the decision.
+     * [unchangedKind] is returned when the selection and its address signature
+     * did not change.
+     */
+    private fun reselect(now: Long, unchangedKind: Kind): Decision {
+        val best = bestEntry()
+        if (best == null) {
+            if (current.known) {
+                current = current.copy(known = false, sinceChangeMs = now)
+                currentTransport = ""
+            }
+            pending = null
+            return decision(unchangedKind)
+        }
+        if (!current.known || current.netId != best.netId) {
+            val hadSelection = current.known
+            // The first burst may deliver several networks in any order; that
+            // is the selection settling, not a switch. A network that appears
+            // after a total loss is a real switch, not startup discovery.
+            val startupDiscovery = hadSelection && now - seededAtMs <= settleMs
+            current = snapshotOf(best, now)
+            currentTransport = best.transport
+            if (startupDiscovery) {
+                pending = null
+                return decision(Kind.SEEDED)
+            }
+            val p = Pending(Kind.SWITCHED, now, best.netId)
+            pending = p
+            return maybeEmit(p, Kind.SWITCHED, now)
+        }
+        val oldValidated = current.validated
+        val oldSignature = current.addressSignature
+        current = current.copy(
+            validated = best.validated,
+            ifname = best.ifname,
+            addressSignature = best.addressSignature,
+        )
+        currentTransport = best.transport
+        if (best.addressSignature.isNotEmpty() &&
+            oldSignature.isNotEmpty() &&
+            best.addressSignature != oldSignature
+        ) {
+            current = current.copy(sinceChangeMs = now)
+            val p = Pending(Kind.ADDRESS_CHANGED, now, best.netId)
+            pending = p
+            return maybeEmit(p, Kind.ADDRESS_CHANGED, now)
+        }
+        val kind = if (best.validated && !oldValidated) Kind.VALIDATED else unchangedKind
+        val p = pending ?: return decision(kind)
+        return maybeEmit(p, kind, now)
+    }
+
+    private fun seedFromBest(now: Long) {
+        seeded = true
+        seededAtMs = now
+        val best = bestEntry()
+        current = if (best == null) PhysicalSnapshot() else snapshotOf(best, now)
+        currentTransport = best?.transport ?: ""
+        pending = null
+    }
+
+    private fun snapshotOf(entry: NetEntry, sinceMs: Long): PhysicalSnapshot = PhysicalSnapshot(
+        known = true,
+        validated = entry.validated,
+        sinceChangeMs = sinceMs,
+        netId = entry.netId,
+        ifname = entry.ifname,
+        addressSignature = entry.addressSignature,
+    )
+
+    private fun bestEntry(): NetEntry? {
+        var best: NetEntry? = null
+        for (entry in available.values) {
+            if (best == null || isBetter(entry, best)) best = entry
+        }
+        return best
+    }
+
+    /** Validated first, then transport preference, then stable netId order. */
+    private fun isBetter(candidate: NetEntry, incumbent: NetEntry): Boolean {
+        if (candidate.validated != incumbent.validated) return candidate.validated
+        val candidateRank = transportRank(candidate.transport)
+        val incumbentRank = transportRank(incumbent.transport)
+        if (candidateRank != incumbentRank) return candidateRank < incumbentRank
+        return candidate.netId < incumbent.netId
+    }
+
+    private fun transportRank(transport: String): Int = when (transport.uppercase()) {
+        "ETHERNET" -> 0
+        "WIFI" -> 1
+        "CELLULAR" -> 2
+        else -> 3
+    }
+
+    private fun tombstoned(netId: String, now: Long): Boolean {
+        val at = lostAt[netId] ?: return false
+        if (now - at >= tombstoneMs) {
+            lostAt.remove(netId)
+            return false
+        }
+        return true
+    }
+
+    // -----------------------------------------------------------------------
+    // Shared decisions
+    // -----------------------------------------------------------------------
 
     private fun maybeEmit(p: Pending, kind: Kind, now: Long): Decision {
         if (p.emitted) return decision(kind, pendingRestart = true)
@@ -337,8 +623,9 @@ class NetworkChangeTracker(
     }
 
     private fun reasonFor(p: Pending, now: Long): String? {
-        // A local address change is a real change of the physical path even
-        // when Android keeps the network validated; it does not wait.
+        // A promotion after a loss or a local address change is a real change
+        // of the physical path; it does not wait for validation.
+        p.forcedReason?.let { return it }
         if (p.kind == Kind.ADDRESS_CHANGED) return REASON_NETWORK_CHANGE
         val elapsed = now - p.sinceMs
         if (current.validated && elapsed >= settleMs) return REASON_NETWORK_CHANGE
@@ -381,10 +668,13 @@ class NetworkChangeTracker(
         /** Grace period that coalesces the callback burst of one switch. */
         const val DEFAULT_SETTLE_MS = 1000L
 
-        /** How long an unvalidated network may stay current before a restart anyway. */
+        /** How long an unvalidated network may stay selected before a restart anyway. */
         const val DEFAULT_VALIDATION_TIMEOUT_MS = 5000L
 
         /** Minimum time between two restart recommendations. */
         const val DEFAULT_COOLDOWN_MS = 5000L
+
+        /** How long a lost network is kept out of fallback adoption. */
+        const val DEFAULT_TOMBSTONE_MS = 2000L
     }
 }

@@ -70,6 +70,8 @@ func TestExplainNetworkErrors(t *testing.T) {
 		{"ehostunreach", fmt.Errorf("dial tcp 203.0.113.10:443: %w", syscall.EHOSTUNREACH), noNetwork},
 		{"text network is unreachable", errors.New("connect: network is unreachable"), noNetwork},
 		{"text network unreachable", errors.New("network unreachable"), noNetwork},
+		{"wsa unreachable network", errors.New("A socket operation was attempted to an unreachable network."), noNetwork},
+		{"wsa unreachable host", errors.New("A socket operation was attempted to an unreachable host."), noNetwork},
 		{"text no route to host", errors.New("connect: no route to host"), noNetwork},
 		{"text host unreachable", errors.New("host unreachable"), noNetwork},
 	}

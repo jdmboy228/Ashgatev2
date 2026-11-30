@@ -445,6 +445,7 @@ object AppLog {
             fields: Map<String, Any?> = emptyMap(),
             level: LogLevel? = null,
             includeStack: Boolean = true,
+            rateLimitKey: String? = null,
         ) {
             if (!ended.compareAndSet(false, true)) return
             val durationMs = maxOf(0L, (System.nanoTime() - startNanos) / 1_000_000L)
@@ -467,6 +468,7 @@ object AppLog {
                 durationMs = durationMs,
                 result = resolvedResult,
                 includeStack = includeStack,
+                rateLimitKey = rateLimitKey,
             )
         }
     }
@@ -486,6 +488,7 @@ object AppLog {
         parentId: String? = null,
         connId: String? = currentConnectionId,
         opId: String? = null,
+        rateLimitKey: String? = null,
     ): LogOp {
         val id = opId?.takeIf { it.isNotEmpty() } ?: newId()
         val op = LogOp(component, eventBase, msg, id, System.nanoTime(), level, parentId, connId)
@@ -498,6 +501,7 @@ object AppLog {
             opId = id,
             connId = connId,
             parentId = parentId,
+            rateLimitKey = rateLimitKey,
         )
         return op
     }

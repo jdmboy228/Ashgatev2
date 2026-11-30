@@ -49,6 +49,8 @@ data class HealthContext(
     val sinceChangeMs: Long = 60_000L,
     val inDoze: Boolean = false,
     val tunDead: Boolean = false,
+    /** `Mobile.check` said the core is not running while the TUN still exists. */
+    val coreDead: Boolean = false,
 )
 
 /**
@@ -71,10 +73,63 @@ class HealthCheckPolicy(
     private val deferDelayMs: Long = DEFAULT_DEFER_DELAY_MS,
     private val dozeLateMs: Long = DEFAULT_DOZE_LATE_MS,
 ) {
+    /**
+     * A decision that needs no probe: while the physical path is missing,
+     * still settling or not validated, deferring is the whole answer. The
+     * caller must not call `Mobile.check()` in that state — a probe would
+     * fail for a reason that is not the tunnel's.
+     *
+     * Returns null when the caller should probe (or when the TUN/core itself
+     * is known to be dead and only a restart can help).
+     */
+    fun preflightDefer(ctx: HealthContext): HealthDecision? {
+        if (ctx.tunDead || ctx.coreDead) return null
+        if (!ctx.physicalKnown) {
+            return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_NO_PHYSICAL)
+        }
+        if (ctx.sinceChangeMs < settleMs) {
+            return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_JUST_CHANGED)
+        }
+        if (!ctx.physicalValidated) {
+            return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_NOT_VALIDATED)
+        }
+        return null
+    }
+
+    /**
+     * Context for a process where the physical-network monitor is missing
+     * (registration failed) or has not been started. Unknown must not look
+     * like a lost network: treat the path as usable and fall back to the
+     * pre-tracker probe/retry behaviour instead of deferring forever.
+     */
+    fun trackerUnavailableContext(
+        failures: Int,
+        deferrals: Int,
+        lateMs: Long,
+        inDoze: Boolean,
+        tunDead: Boolean = false,
+        coreDead: Boolean = false,
+    ): HealthContext = HealthContext(
+        failures = failures,
+        deferrals = deferrals,
+        lateMs = lateMs,
+        physicalKnown = true,
+        physicalValidated = true,
+        sinceChangeMs = settleMs,
+        inDoze = inDoze,
+        tunDead = tunDead,
+        coreDead = coreDead,
+    )
+
     fun decide(ctx: HealthContext): HealthDecision {
         // No TUN behind the running vpn interface: only a rebuild can help.
         if (ctx.tunDead) {
             return HealthDecision(HealthDecision.Action.FULL_RESTART, 0L, REASON_TUN_DEAD)
+        }
+        // The TUN is there but the core is not: a local failure that a probe
+        // would keep reporting. Restart it before blaming the network.
+        if (ctx.coreDead) {
+            return HealthDecision(HealthDecision.Action.SOFT_RESTART, 0L, REASON_CORE_DEAD)
         }
         // Nothing physical to send traffic over: never blame the server.
         if (!ctx.physicalKnown) {
@@ -115,6 +170,9 @@ class HealthCheckPolicy(
     companion object {
         /** A TUN descriptor is gone; rebuild the interface. */
         const val REASON_TUN_DEAD = "tun_dead"
+
+        /** The TUN exists but the core reports it is not running. */
+        const val REASON_CORE_DEAD = "core_dead"
 
         /** No physical network at all; wait. */
         const val REASON_NO_PHYSICAL = "no_physical"

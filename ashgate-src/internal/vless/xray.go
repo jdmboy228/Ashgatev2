@@ -459,7 +459,7 @@ func probeOnce(parent context.Context, inst *instance, attempt int) error {
 }
 
 // isHardFailure reports errors that cannot recover on an immediate retry
-// (handshake/key/cert/path/DNS/refused or a full probe timeout).
+// (handshake/key/cert/path/DNS/refused/no-network or a full probe timeout).
 func isHardFailure(err error) bool {
 	if err == nil {
 		return false

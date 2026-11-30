@@ -3,6 +3,8 @@ package io.ashgate.android
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -25,6 +27,7 @@ class HealthCheckPolicyTest {
         settledMs: Long = 60_000L,
         inDoze: Boolean = false,
         tunDead: Boolean = false,
+        coreDead: Boolean = false,
     ) = HealthContext(
         failures = failures,
         deferrals = deferrals,
@@ -34,6 +37,7 @@ class HealthCheckPolicyTest {
         sinceChangeMs = settledMs,
         inDoze = inDoze,
         tunDead = tunDead,
+        coreDead = coreDead,
     )
 
     @Test
@@ -166,6 +170,104 @@ class HealthCheckPolicyTest {
         assertEquals(5_000L, HealthCheckPolicy.DEFAULT_RETRY_DELAY_MS)
         assertEquals(5_000L, HealthCheckPolicy.DEFAULT_DEFER_DELAY_MS)
         assertEquals(60_000L, HealthCheckPolicy.DEFAULT_DOZE_LATE_MS)
+    }
+
+    // ---- Boundaries ----
+
+    @Test
+    fun settleWindowBoundaryIsAlreadySettled() {
+        // sinceChange == settle is settled; only strictly less defers.
+        assertNull(policy.preflightDefer(context(settledMs = 10_000L)))
+        assertEquals(HealthDecision.Action.RETRY, policy.decide(context(settledMs = 10_000L)).action)
+    }
+
+    @Test
+    fun oneMillisecondBeforeTheSettleBoundaryStillDefers() {
+        val d = policy.decide(context(settledMs = 9_999L))
+
+        assertEquals(HealthDecision.Action.DEFER, d.action)
+        assertEquals(HealthCheckPolicy.REASON_JUST_CHANGED, d.reason)
+    }
+
+    @Test
+    fun dozeThresholdIsStrictlyMoreThanSixtySeconds() {
+        // 60 000 is an ordinary failed probe; 60 001 is a suspended process.
+        assertEquals(HealthDecision.Action.RETRY, policy.decide(context(lateMs = 60_000L)).action)
+
+        val late = policy.decide(context(lateMs = 60_001L))
+        assertEquals(HealthDecision.Action.SOFT_RESTART, late.action)
+        assertEquals(HealthCheckPolicy.REASON_DOZE_RESUME, late.reason)
+    }
+
+    // ---- Local failure and unknown-tracker fallbacks ----
+
+    @Test
+    fun deadCoreSoftRestartsEvenWithoutAValidatedNetwork() {
+        val d = policy.decide(
+            context(coreDead = true, physicalValidated = false, lateMs = 100_000L),
+        )
+
+        assertEquals(HealthDecision.Action.SOFT_RESTART, d.action)
+        assertEquals(HealthCheckPolicy.REASON_CORE_DEAD, d.reason)
+        assertEquals(0L, d.delayMs)
+    }
+
+    @Test
+    fun tunDeadBeatsCoreDeadAndAMissingNetwork() {
+        val d = policy.decide(
+            context(
+                tunDead = true,
+                coreDead = true,
+                physicalKnown = false,
+                physicalValidated = false,
+            ),
+        )
+
+        assertEquals(HealthDecision.Action.FULL_RESTART, d.action)
+        assertEquals(HealthCheckPolicy.REASON_TUN_DEAD, d.reason)
+    }
+
+    @Test
+    fun preflightDefersFromTheSnapshotWithoutAProbe() {
+        assertEquals(
+            HealthCheckPolicy.REASON_NO_PHYSICAL,
+            policy.preflightDefer(context(physicalKnown = false))?.reason,
+        )
+        assertEquals(
+            HealthCheckPolicy.REASON_JUST_CHANGED,
+            policy.preflightDefer(context(settledMs = 5_000L))?.reason,
+        )
+        assertEquals(
+            HealthCheckPolicy.REASON_NOT_VALIDATED,
+            policy.preflightDefer(context(physicalValidated = false))?.reason,
+        )
+    }
+
+    @Test
+    fun preflightLetsTheCallerProbeOnAUsableOrLocalFailurePath() {
+        assertNull(policy.preflightDefer(context()))
+        // Dead TUN/core is a restart, not a network deferral.
+        assertNull(policy.preflightDefer(context(tunDead = true, physicalKnown = false)))
+        assertNull(policy.preflightDefer(context(coreDead = true, physicalKnown = false)))
+    }
+
+    @Test
+    fun trackerUnavailableFallsBackToLegacyProbing() {
+        // netTracker == null must not look like a lost physical network, or
+        // the service would stay ON with a dead core and never restart it.
+        val ctx = policy.trackerUnavailableContext(
+            failures = 0,
+            deferrals = 500,
+            lateMs = 0L,
+            inDoze = false,
+        )
+
+        assertTrue(ctx.physicalKnown)
+        assertTrue(ctx.physicalValidated)
+        assertNull(policy.preflightDefer(ctx))
+        val d = policy.decide(ctx)
+        assertEquals(HealthDecision.Action.RETRY, d.action)
+        assertEquals(HealthCheckPolicy.REASON_HEALTH_CHECK, d.reason)
     }
 
     // ---- Failure classification ----

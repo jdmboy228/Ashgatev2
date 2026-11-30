@@ -68,6 +68,7 @@ class TunnelService : VpnService() {
 
         /** A health check waits while a network restart is already on its way. */
         private const val HEALTH_RESTART_PENDING_MS = 2_000L
+        private const val HEALTH_REASON_RESTART_PENDING = "restart_pending"
 
         /** Адаптивные интервалы проверки живого туннеля для экономии батареи и радиомодуля. */
         private const val HEALTH_INTERVAL_MS = 60_000L
@@ -723,7 +724,17 @@ class TunnelService : VpnService() {
         watch()
         foreground(NoteMode.ON, profile.optString("name"))
         set(State.ON)
-        maybeShowBatteryHint()
+        // A hint must never turn a successful ON into BLOCKED.
+        try {
+            maybeShowBatteryHint()
+        } catch (e: Exception) {
+            AppLog.w(
+                LogComponent.DIAG,
+                LogEvents.SYS_PRIVILEGE_DENIED,
+                "battery hint failed",
+                throwable = e,
+            )
+        }
         // A network change seen while STARTING could not restart the tunnel;
         // replay it now that Xray is up.
         flushPendingNetworkRestart()
@@ -814,6 +825,7 @@ class TunnelService : VpnService() {
         physicalValidated: Boolean,
         inDoze: Boolean,
         ignoringBattery: Boolean,
+        trackerAvailable: Boolean,
     ): Map<String, Any?> = mapOf(
         "attempt" to attempt,
         "late_ms" to lateMs,
@@ -824,7 +836,26 @@ class TunnelService : VpnService() {
         "since_change_ms" to sinceChangeMs,
         "in_doze" to inDoze,
         "ignoring_battery" to ignoringBattery,
+        "tracker_available" to trackerAvailable,
     )
+
+    /** A probe was skipped because the snapshot or a pending restart made it pointless. */
+    private fun logDeferredHealthCheck(decision: HealthDecision, fields: Map<String, Any?>) {
+        AppLog.d(
+            LogComponent.FAILOVER,
+            LogEvents.LOG_MESSAGE,
+            "health check deferred",
+            fields + mapOf(
+                "action" to "defer",
+                "reason" to decision.reason,
+                "delay_ms" to decision.delayMs,
+                "failures" to healthFailures,
+                "deferrals" to healthDeferrals,
+            ),
+            result = "cancelled",
+            rateLimitKey = "health_defer",
+        )
+    }
 
     /**
      * Schedules one live-tunnel probe. [delayMs] overrides the adaptive
@@ -868,25 +899,75 @@ class TunnelService : VpnService() {
                 } catch (_: Exception) {
                     false
                 }
-                val snapshot = netTracker?.snapshot()
-                val physicalKnown = snapshot?.known ?: false
-                val physicalValidated = snapshot?.validated ?: false
-                val sinceChangeMs = if (snapshot != null && snapshot.known) {
-                    (now - snapshot.sinceChangeMs).coerceAtLeast(0L)
-                } else {
-                    0L
-                }
                 val tunDead = tun == null
+                val tracker = netTracker
+                val snapshot = tracker?.snapshot()
+                // A missing tracker is "unknown", not "no network": falling
+                // back to the pre-tracker behaviour avoids deferring forever
+                // when registration failed.
+                val context = if (tracker == null) {
+                    healthPolicy.trackerUnavailableContext(
+                        failures = healthFailures,
+                        deferrals = healthDeferrals,
+                        lateMs = lateMs,
+                        inDoze = inDoze,
+                        tunDead = tunDead,
+                    )
+                } else {
+                    val known = snapshot?.known ?: false
+                    HealthContext(
+                        failures = healthFailures,
+                        deferrals = healthDeferrals,
+                        lateMs = lateMs,
+                        physicalKnown = known,
+                        physicalValidated = known && (snapshot?.validated ?: false),
+                        sinceChangeMs = if (known && snapshot != null) {
+                            (now - snapshot.sinceChangeMs).coerceAtLeast(0L)
+                        } else {
+                            0L
+                        },
+                        inDoze = inDoze,
+                        tunDead = tunDead,
+                    )
+                }
                 val attempt = healthFailures + 1
                 val fields = healthFields(
                     attempt = attempt,
                     lateMs = lateMs,
-                    sinceChangeMs = sinceChangeMs,
-                    physicalKnown = physicalKnown,
-                    physicalValidated = physicalValidated,
+                    sinceChangeMs = context.sinceChangeMs,
+                    physicalKnown = context.physicalKnown,
+                    physicalValidated = context.physicalValidated,
                     inDoze = inDoze,
                     ignoringBattery = ignoringBattery,
+                    trackerAvailable = tracker != null,
                 )
+                // The network monitor is already replacing Xray; probing the
+                // tunnel it is about to tear down would only add noise.
+                if (restart != null) {
+                    logDeferredHealthCheck(
+                        HealthDecision(
+                            HealthDecision.Action.DEFER,
+                            HEALTH_RESTART_PENDING_MS,
+                            HEALTH_REASON_RESTART_PENDING,
+                        ),
+                        fields,
+                    )
+                    scheduleHealthCheck(seq, HEALTH_RESTART_PENDING_MS)
+                    return@Runnable
+                }
+                // Decide from the snapshot first: while there is no usable
+                // path, Mobile.check() would fail for a reason that is not
+                // the tunnel's, and every probe would add a WARN.
+                val preflight = healthPolicy.preflightDefer(context)
+                if (preflight != null) {
+                    healthDeferrals++
+                    logDeferredHealthCheck(preflight, fields)
+                    // Idle keeps the 180 s cadence; a returning network is
+                    // handled by the network monitor, not by this probe.
+                    val delay = if (isInteractive()) preflight.delayMs else HEALTH_IDLE_INTERVAL_MS
+                    scheduleHealthCheck(seq, delay)
+                    return@Runnable
+                }
                 val cid = AppLog.currentConnectionId
                 val checkOp = AppLog.startOp(
                     LogComponent.FAILOVER,
@@ -895,22 +976,8 @@ class TunnelService : VpnService() {
                     level = LogLevel.DEBUG,
                     fields = fields,
                     connId = cid,
+                    rateLimitKey = "health_probe",
                 )
-                // The network monitor is already replacing Xray; probing the
-                // tunnel it is about to tear down would only add noise.
-                if (restart != null) {
-                    checkOp.end(
-                        fields = fields + mapOf(
-                            "reason" to "restart_pending",
-                            "action" to "defer",
-                            "delay_ms" to HEALTH_RESTART_PENDING_MS,
-                        ),
-                        result = "cancelled",
-                        level = LogLevel.DEBUG,
-                    )
-                    scheduleHealthCheck(seq, HEALTH_RESTART_PENDING_MS)
-                    return@Runnable
-                }
                 try {
                     Mobile.check()
                 } catch (e: Throwable) {
@@ -934,22 +1001,20 @@ class TunnelService : VpnService() {
                         }
                         return@Runnable
                     }
-                    val decision = healthPolicy.decide(
-                        HealthContext(
-                            failures = healthFailures,
-                            deferrals = healthDeferrals,
-                            lateMs = lateMs,
-                            physicalKnown = physicalKnown,
-                            physicalValidated = physicalValidated,
-                            sinceChangeMs = sinceChangeMs,
-                            inDoze = inDoze,
-                            tunDead = tunDead,
-                        ),
-                    )
+                    // "The core is not running" is a local failure; it must
+                    // restart the core instead of being deferred as a network
+                    // problem.
+                    val failureContext = if (failure == FailureClass.TUN) {
+                        context.copy(coreDead = true)
+                    } else {
+                        context
+                    }
+                    val decision = healthPolicy.decide(failureContext)
                     val suspect = fields + mapOf(
                         "action" to decision.action.name.lowercase(),
                         "reason" to decision.reason,
                         "failure_class" to failure.wireName,
+                        "core_dead" to failureContext.coreDead,
                         "delay_ms" to decision.delayMs,
                         "failures" to healthFailures,
                         "deferrals" to healthDeferrals,
@@ -966,6 +1031,7 @@ class TunnelService : VpnService() {
                         opId = checkOp.id,
                         connId = cid,
                         includeStack = false,
+                        rateLimitKey = "health_fail_suspect",
                     )
                     val resultValue = if (failure == FailureClass.TIMEOUT) "timeout" else "error"
                     checkOp.end(
@@ -974,6 +1040,7 @@ class TunnelService : VpnService() {
                         fields = suspect,
                         level = LogLevel.WARN,
                         includeStack = false,
+                        rateLimitKey = "health_fail_end",
                     )
                     when (decision.action) {
                         HealthDecision.Action.RETRY -> {
@@ -982,7 +1049,8 @@ class TunnelService : VpnService() {
                         }
                         HealthDecision.Action.DEFER -> {
                             healthDeferrals++
-                            scheduleHealthCheck(seq, decision.delayMs)
+                            val deferDelay = if (isInteractive()) decision.delayMs else HEALTH_IDLE_INTERVAL_MS
+                            scheduleHealthCheck(seq, deferDelay)
                         }
                         HealthDecision.Action.SOFT_RESTART -> {
                             // Reset before the restart: a successful start
@@ -1131,6 +1199,9 @@ class TunnelService : VpnService() {
         )
         set(State.OFF, reason)
         stopForeground(STOP_FOREGROUND_REMOVE)
+        // foreground() cancels only the "down" note; the battery hint belongs to
+        // the session that just ended.
+        getSystemService(NotificationManager::class.java).cancel(NOTE_BATTERY)
         if (reason != null && wasUp) notifyDown()
         stopSelf(lastStartId)
     }
@@ -1229,10 +1300,13 @@ class TunnelService : VpnService() {
      * it can touch state. On API 24-27 the request lacks `NOT_VPN`; the
      * callbacks filter `TRANSPORT_VPN` themselves.
      *
-     * The callback runs on a dedicated `ashgate-net` thread, never on [worker]:
-     * [worker] runs blocking `Mobile.check()` and would delay or lose network
-     * callbacks. State lives in [NetworkChangeTracker]; the callback only maps
-     * Android values into it and logs the decision.
+     * Callback processing runs on a dedicated `ashgate-net` thread, never on
+     * [worker], which runs blocking `Mobile.check()` and would delay or lose
+     * network callbacks. On API 26+ the callback is delivered there directly;
+     * on API 24-25 the platform's two-argument overload delivers it on the
+     * system handler and each callback immediately re-posts to `ashgate-net`.
+     * State lives in [NetworkChangeTracker]; the callback only maps Android
+     * values into it and logs the decision.
      *
      * A switch or a local-IP change restarts Xray through [restartSoon] so the
      * tunnel leaves the old network; the interface is kept, so nothing leaks.
@@ -1248,11 +1322,16 @@ class TunnelService : VpnService() {
         val thread = HandlerThread("ashgate-net")
         thread.start()
         val handler = Handler(thread.looper)
-        val tracker = NetworkChangeTracker(clock = { SystemClock.elapsedRealtime() })
+        val sdkInt = Build.VERSION.SDK_INT
+        val tracker = NetworkChangeTracker(
+            clock = { SystemClock.elapsedRealtime() },
+            // API 24-30 registerNetworkCallback reports every matching
+            // physical network; the tracker must pick one itself.
+            selectBest = sdkInt < 31,
+        )
         netThread = thread
         netHandler = handler
         netTracker = tracker
-        val sdkInt = Build.VERSION.SDK_INT
         val api = if (sdkInt >= 31) "best_matching" else "network_callback"
         watchApi = api
 
@@ -1312,7 +1391,17 @@ class TunnelService : VpnService() {
             n: Network?,
             fromTick: Boolean = false,
         ) {
-            val netId = decision.snapshot.netId ?: n?.toString() ?: ""
+            // A loss record is about the lost network; everything else is
+            // about the selected one.
+            val netId = when (decision.kind) {
+                NetworkChangeTracker.Kind.LOST_ACTIVE,
+                NetworkChangeTracker.Kind.LOST_OTHER -> n?.toString() ?: decision.snapshot.netId ?: ""
+
+                else -> decision.snapshot.netId ?: n?.toString() ?: ""
+            }
+            // A promotion after a loss carries no callback transport; ask the
+            // tracker for the newly selected network's transport.
+            val chosenTransport = transport.ifEmpty { tracker.selectedTransport() }
             if (!fromTick) {
                 when (decision.kind) {
                     NetworkChangeTracker.Kind.SEEDED -> AppLog.i(
@@ -1325,7 +1414,7 @@ class TunnelService : VpnService() {
                             "sdk_int" to sdkInt,
                             "net_id" to netId,
                             "ifname" to decision.snapshot.ifname,
-                            "transport" to transport,
+                            "transport" to chosenTransport,
                         ),
                         result = "ok",
                     )
@@ -1337,11 +1426,11 @@ class TunnelService : VpnService() {
                         mapOf(
                             "op" to "switch",
                             "change" to "switch",
-                            "adapter" to transport,
+                            "adapter" to chosenTransport,
                             "api" to api,
                             "sdk_int" to sdkInt,
                             "net_id" to netId,
-                            "transport" to transport,
+                            "transport" to chosenTransport,
                             "validated" to decision.snapshot.validated,
                             "ifname" to decision.snapshot.ifname,
                         ),
@@ -1354,10 +1443,11 @@ class TunnelService : VpnService() {
                         mapOf(
                             "op" to "address_change",
                             "change" to "address",
-                            "adapter" to decision.snapshot.ifname,
+                            "adapter" to chosenTransport,
                             "api" to api,
                             "sdk_int" to sdkInt,
                             "net_id" to netId,
+                            "transport" to chosenTransport,
                             "ifname" to decision.snapshot.ifname,
                         ),
                     )
@@ -1422,7 +1512,11 @@ class TunnelService : VpnService() {
                 val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
                 val transport = describeNetwork(caps).transport
                 post {
-                    onDecision(tracker.onAvailable(n.toString(), validated), transport, n)
+                    onDecision(
+                        tracker.onAvailable(n.toString(), validated, transport = transport),
+                        transport,
+                        n,
+                    )
                 }
             }
 
@@ -1455,7 +1549,11 @@ class TunnelService : VpnService() {
                 val validated = snapshot.validated
                 val transport = snapshot.transport
                 post {
-                    val decision = tracker.onCapabilitiesChanged(n.toString(), validated)
+                    val decision = tracker.onCapabilitiesChanged(
+                        n.toString(),
+                        validated,
+                        transport = transport,
+                    )
                     onDecision(decision, transport, n)
                     // The pre-tracker behaviour: a validated network unblocks a
                     // BLOCKED tunnel. When the tracker already has a restart
@@ -1507,6 +1605,7 @@ class TunnelService : VpnService() {
                             ifname = ifname,
                             addressSignature = addrSignature,
                             validated = validated,
+                            transport = transport,
                         ),
                         transport,
                         n,
@@ -1788,6 +1887,12 @@ class TunnelService : VpnService() {
         // Notifications are off (or POST_NOTIFICATIONS was refused): the hint
         // cannot be seen, so do not spend the one-time flag on it.
         if (!manager.areNotificationsEnabled()) return
+        // The user may have blocked our channel alone while app notifications
+        // stay enabled; an invisible hint must not burn the flag either.
+        if (Build.VERSION.SDK_INT >= 26) {
+            val channel = manager.getNotificationChannel(BATTERY_CHANNEL)
+            if (channel != null && channel.importance == NotificationManager.IMPORTANCE_NONE) return
+        }
         val open = PendingIntent.getActivity(
             this,
             NOTE_BATTERY,

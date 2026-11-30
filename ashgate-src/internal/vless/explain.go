@@ -122,7 +122,8 @@ func explainSince(err error, since time.Time) error {
 		return logging.NewExplainedError(err, "VLESS: сервер отклонил соединение")
 	case errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
 		strings.Contains(low, "network is unreachable") || strings.Contains(low, "network unreachable") ||
-		strings.Contains(low, "host unreachable") || strings.Contains(low, "no route to host"):
+		strings.Contains(low, "unreachable network") || strings.Contains(low, "host unreachable") ||
+		strings.Contains(low, "unreachable host") || strings.Contains(low, "no route to host"):
 		return logging.NewExplainedError(err, noNetwork)
 	default:
 		return nil

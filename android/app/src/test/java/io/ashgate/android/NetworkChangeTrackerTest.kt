@@ -21,6 +21,21 @@ class NetworkChangeTrackerTest {
         clock = { now },
     )
 
+    /** API 24-30 mode: every matching physical network is reported. */
+    private fun setTracker(
+        settleMs: Long = 1000L,
+        validationTimeoutMs: Long = 5000L,
+        cooldownMs: Long = 5000L,
+        tombstoneMs: Long = 2000L,
+    ) = NetworkChangeTracker(
+        settleMs = settleMs,
+        validationTimeoutMs = validationTimeoutMs,
+        cooldownMs = cooldownMs,
+        selectBest = true,
+        tombstoneMs = tombstoneMs,
+        clock = { now },
+    )
+
     @Test
     fun firstPhysicalNetworkSeedsWithoutRestart() {
         val t = tracker()
@@ -245,6 +260,190 @@ class NetworkChangeTrackerTest {
         assertEquals(NetworkChangeTracker.Kind.SWITCHED, pending.kind)
         assertEquals("net-2", pending.netId)
 
+        assertNull(t.takePendingRestart())
+    }
+
+    // -----------------------------------------------------------------------
+    // API 24-30 mode: every matching physical network is reported
+    // -----------------------------------------------------------------------
+
+    @Test
+    fun setModePrefersWifiRegardlessOfArrivalOrder() {
+        // Cellular first, Wi-Fi last: both are part of the startup burst, so
+        // the better transport wins and there is no restart.
+        val cellFirst = setTracker()
+        val seed = cellFirst.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+        assertEquals(NetworkChangeTracker.Kind.SEEDED, seed.kind)
+        val switched = cellFirst.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        assertFalse(switched.restart)
+        assertEquals("net-wifi", cellFirst.snapshot().netId)
+        assertEquals("WIFI", cellFirst.selectedTransport())
+
+        // Wi-Fi first, cellular last: the lower-priority arrival changes nothing.
+        val wifiFirst = setTracker()
+        wifiFirst.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        val same = wifiFirst.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+        assertEquals(NetworkChangeTracker.Kind.SAME, same.kind)
+        assertFalse(same.restart)
+        assertEquals("net-wifi", wifiFirst.snapshot().netId)
+    }
+
+    @Test
+    fun setModeCellularLossWithWifiUpDoesNotRestart() {
+        val t = setTracker()
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        t.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+
+        now = 2000
+        val d = t.onLost("net-cell")
+
+        assertEquals(NetworkChangeTracker.Kind.LOST_OTHER, d.kind)
+        assertFalse(d.restart)
+        assertEquals("net-wifi", t.snapshot().netId)
+        assertEquals("WIFI", t.selectedTransport())
+    }
+
+    @Test
+    fun setModeWifiLossPromotesCellularAndRestarts() {
+        val t = setTracker()
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        t.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+
+        now = 2000
+        val d = t.onLost("net-wifi")
+
+        assertEquals(NetworkChangeTracker.Kind.SWITCHED, d.kind)
+        assertTrue(d.restart)
+        assertEquals(NetworkChangeTracker.REASON_NETWORK_CHANGE, d.restartReason)
+        assertEquals("net-cell", d.snapshot.netId)
+        assertEquals("CELLULAR", t.selectedTransport())
+
+        val pending = requireNotNull(t.takePendingRestart())
+        assertEquals(NetworkChangeTracker.REASON_NETWORK_CHANGE, pending.reason)
+        assertEquals("net-cell", pending.netId)
+    }
+
+    @Test
+    fun setModeLateCallbacksFromLostNetworkAreIgnored() {
+        val t = setTracker()
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        t.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+
+        now = 2000
+        t.onLost("net-wifi")
+        assertNotNull(t.takePendingRestart())
+
+        val caps = t.onCapabilitiesChanged("net-wifi", validated = true, transport = "WIFI")
+        assertEquals(NetworkChangeTracker.Kind.SAME, caps.kind)
+        assertFalse(caps.restart)
+        assertEquals("net-cell", t.snapshot().netId)
+
+        val link = t.onLinkPropertiesChanged(
+            "net-wifi",
+            ifname = "wlan0",
+            addressSignature = "wlan0|10.255.0.9/24",
+            validated = true,
+            transport = "WIFI",
+        )
+        assertEquals(NetworkChangeTracker.Kind.SAME, link.kind)
+        assertFalse(link.restart)
+        assertEquals("net-cell", t.snapshot().netId)
+        assertNull(t.takePendingRestart())
+    }
+
+    @Test
+    fun setModeAdoptsValidatedNetworkWhoseAvailableWasDropped() {
+        val t = setTracker()
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+
+        now = 2000
+        // No onAvailable for the ethernet network (caps were null then); a
+        // validated capability callback adopts it and it wins the selection.
+        val adopted = t.onCapabilitiesChanged("net-eth", validated = true, transport = "ETHERNET")
+        assertEquals("net-eth", adopted.snapshot.netId)
+        assertTrue(adopted.pendingRestart)
+        assertEquals("ETHERNET", t.selectedTransport())
+
+        // An unvalidated unknown network is not adopted while one is selected.
+        val ignored = t.onCapabilitiesChanged("net-cell", validated = false, transport = "CELLULAR")
+        assertEquals(NetworkChangeTracker.Kind.SAME, ignored.kind)
+        assertEquals("net-eth", t.snapshot().netId)
+    }
+
+    @Test
+    fun setModeResetForgetsSelectionAndSet() {
+        val t = setTracker()
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        t.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+
+        t.reset()
+
+        assertFalse(t.snapshot().known)
+        assertEquals("", t.selectedTransport())
+
+        val d = t.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+        assertEquals(NetworkChangeTracker.Kind.SEEDED, d.kind)
+        assertFalse(d.restart)
+        assertEquals("net-cell", d.snapshot.netId)
+        assertEquals("CELLULAR", t.selectedTransport())
+    }
+
+    @Test
+    fun setModeNextCheckInMsHonoursValidationTimeout() {
+        val t = setTracker(settleMs = 1000L, validationTimeoutMs = 5000L)
+        t.onAvailable("net-cell", validated = false, transport = "CELLULAR")
+
+        now = 2000
+        val switched = t.onAvailable("net-wifi", validated = false, transport = "WIFI")
+        assertEquals(NetworkChangeTracker.Kind.SWITCHED, switched.kind)
+        assertFalse(switched.restart)
+        assertEquals(5000L, requireNotNull(t.nextCheckInMs()))
+
+        now = 7000
+        val timedOut = requireNotNull(t.tick())
+        assertTrue(timedOut.restart)
+        assertEquals(NetworkChangeTracker.REASON_NETWORK_CHANGE_UNVALIDATED, timedOut.restartReason)
+    }
+
+    @Test
+    fun setModeCooldownSuppressesSwitchRestart() {
+        val t = setTracker(settleMs = 100L, validationTimeoutMs = 5000L, cooldownMs = 5000L)
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+        t.onAvailable("net-cell", validated = true, transport = "CELLULAR")
+
+        now = 200
+        val promoted = t.onLost("net-wifi")
+        assertTrue(promoted.restart)
+        assertNotNull(t.takePendingRestart())
+
+        // A better network arrives while the promotion restart is cooling down.
+        now = 1000
+        val switched = t.onAvailable("net-eth", validated = true, transport = "ETHERNET")
+        assertEquals("net-eth", switched.snapshot.netId)
+        assertFalse(switched.restart)
+        assertTrue(switched.pendingRestart)
+        assertEquals(4200L, requireNotNull(t.nextCheckInMs()))
+
+        now = 5200
+        val afterCooldown = requireNotNull(t.tick())
+        assertTrue(afterCooldown.restart)
+        assertEquals(NetworkChangeTracker.REASON_NETWORK_CHANGE, afterCooldown.restartReason)
+    }
+
+    @Test
+    fun setModeConsumedPendingDoesNotEmitAgain() {
+        val t = setTracker(settleMs = 0L)
+        t.onAvailable("net-wifi", validated = true, transport = "WIFI")
+
+        now = 2000
+        val switched = t.onAvailable("net-eth", validated = true, transport = "ETHERNET")
+        assertTrue(switched.restart)
+        assertNotNull(t.takePendingRestart())
+
+        val again = t.onCapabilitiesChanged("net-eth", validated = true, transport = "ETHERNET")
+        assertEquals(NetworkChangeTracker.Kind.SAME, again.kind)
+        assertFalse(again.restart)
+        assertFalse(again.pendingRestart)
         assertNull(t.takePendingRestart())
     }
 }
