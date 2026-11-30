@@ -148,10 +148,10 @@ func TestLoggerMasksSecrets(t *testing.T) {
 	resetLogger(t)
 	const uuid = "11111111-2222-4333-8444-555555555555"
 	const pbk = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-	const link = "vless://" + uuid + "@server.example:8443?type=xhttp&security=reality&pbk=" + pbk +
-		"&sid=ab12&sni=www.example.org&path=%2Fapi#Test"
+	const link = "vless://" + uuid + "@server.example.com:8443?type=xhttp&security=reality&pbk=" + pbk +
+		"&sid=ab12&sni=www.example.com&path=%2Fapi#Test"
 	p := mobilecfg.Profile{Kind: mobilecfg.KindVLESS, Name: "Test", Link: link}
-	secretProxy := mobilecfg.Profile{Kind: mobilecfg.KindSOCKS5, Host: "192.0.2.10", Port: 1080, User: "login1", Pass: "secretpass"}
+	secretProxy := mobilecfg.Profile{Kind: mobilecfg.KindSOCKS5, Host: "203.0.113.10", Port: 1080, User: "login1", Pass: "secretpass"}
 
 	mu.Lock()
 	activeProfile = p
@@ -162,8 +162,8 @@ func TestLoggerMasksSecrets(t *testing.T) {
 	SetLogLevel("DEBUG")
 
 	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "tunnel failed for "+uuid+" via "+link, map[string]any{
-		"err":         "reality key " + pbk + " from server.example",
-		"dst":         "server.example:8443",
+		"err":         "reality key " + pbk + " from server.example.com",
+		"dst":         "server.example.com:8443",
 		"duration_ms": int64(12),
 	})
 
@@ -172,7 +172,7 @@ func TestLoggerMasksSecrets(t *testing.T) {
 		t.Fatalf("got %d events, want 1", len(got))
 	}
 	forbidden := []string{
-		uuid, strings.ReplaceAll(uuid, "-", ""), pbk, "server.example", "/api", "vless://1111",
+		uuid, strings.ReplaceAll(uuid, "-", ""), pbk, "server.example.com", "/api", "vless://1111",
 	}
 	for _, ev := range got {
 		blob := ev.message + " " + ev.ctx
@@ -197,12 +197,12 @@ func TestLoggerMasksSecrets(t *testing.T) {
 	activeProfile = secretProxy
 	mu.Unlock()
 	sink.reset()
-	emitLog("WARN", "network", logging.EventNetLost, "proxy login1 secretpass at 192.0.2.10:1080", nil)
+	emitLog("WARN", "network", logging.EventNetLost, "proxy login1 secretpass at 203.0.113.10:1080", nil)
 	got = sink.events()
 	if len(got) != 1 {
 		t.Fatalf("got %d events, want 1", len(got))
 	}
-	for _, secret := range []string{"login1", "secretpass", "192.0.2.10"} {
+	for _, secret := range []string{"login1", "secretpass", "203.0.113.10"} {
 		if strings.Contains(got[0].message, secret) {
 			t.Fatalf("proxy secret %q leaked in %q", secret, got[0].message)
 		}

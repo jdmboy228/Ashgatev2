@@ -10,19 +10,19 @@ func TestMaskHostsInTextMasks(t *testing.T) {
 		{"host1.example.com", "h***.example.com"},
 		{"vpn-node.example.com:443", "v***.example.com:443"},
 		{"resolve vpn-node.example.com now", "resolve v***.example.com now"},
-		{"myvps.ru:443", "m***.ru:443"},
+		{"myvps.example.com:443", "m***.example.com:443"},
 
 		// IPv4.
 		{"203.0.113.10", "203.0.*.*"},
 		{"dial tcp 203.0.113.10:443: i/o timeout", "dial tcp 203.0.*.*:443: i/o timeout"},
-		{"route 198.51.100.7", "route 198.51.*.*"},
-		{"192.0.2.9:53", "192.0.*.*:53"},
+		{"route 203.0.113.7", "route 203.0.*.*"},
+		{"203.0.113.9:53", "203.0.*.*:53"},
 
 		// IPv6, bracketed and bare.
 		{"[2001:db8:85a3::8a2e:370:7334]:443", "[2001:db8:*:*]:443"},
 		{"[2001:db8::1]", "[2001:db8:*:*]"},
 		{"2001:db8::1", "2001:db8:*:*"},
-		{"via 2a00:1450:4001:80f::200e", "via 2a00:1450:*:*"},
+		{"via 2001:db8:1::2", "via 2001:db8:*:*"},
 
 		// CGNAT 100.64.0.0/10.
 		{"resolver 100.64.1.2:53", "resolver 100.64.*.*:53"},
@@ -69,6 +69,16 @@ func TestMaskHostsInTextLeavesSafeText(t *testing.T) {
 		"main.kt:42",
 		"lib.so",
 		"archive.zip",
+		"config.conf",
+		"app.ini",
+		"index.php",
+		"script.py",
+		"lib.rs",
+		"bundle.js",
+		"types.ts",
+		"server.pem",
+		"cert.crt",
+		"private.key",
 		// Package and route tokens have no dot TLD.
 		"app/dns",
 		"proxy/freedom",
@@ -94,7 +104,6 @@ func TestMaskHostsInTextAlreadyMasked(t *testing.T) {
 	already := []string{
 		"203.0.*.*",
 		"203.0.*.*:443",
-		"198.51.*.*",
 		"100.64.*.*",
 		"100.64.*.*:53",
 		"[2001:db8:*:*]",

@@ -174,7 +174,7 @@ func TestHandshakeGate(t *testing.T) {
 	}
 
 	// Another destination is not gated.
-	other := xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443)
+	other := xnet.TCPDestination(xnet.ParseAddress("203.0.113.1"), 443)
 	for i := 0; i < gateHigh+2; i++ {
 		c, err := d.Dial(context.Background(), nil, other, nil)
 		if err != nil {
@@ -314,7 +314,7 @@ func TestRunTrackerClosesLiveSockets(t *testing.T) {
 
 	pd := &pipeDialer{}
 	d := gateDialer{base: pd}
-	dest := xnet.TCPDestination(xnet.ParseAddress("198.51.100.20"), 443)
+	dest := xnet.TCPDestination(xnet.ParseAddress("203.0.113.20"), 443)
 	tcpConn, err := d.Dial(context.Background(), nil, dest, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -385,7 +385,7 @@ func TestMaskedDestinationIPv6(t *testing.T) {
 		port xnet.Port
 		want string
 	}{
-		{"2a00:1450:4001:80f::200e", 443, "[2a00:1450:*:*]:443"},
+		{"2001:db8::1", 443, "[2001:db8:*:*]:443"},
 		{"203.0.113.10", 443, "203.0.*.*:443"},
 		{"example.com", 443, "e***.com:443"},
 	}
@@ -404,6 +404,11 @@ func TestMaskedDestinationIPv6(t *testing.T) {
 // (not Xray's "got answer:"), the event is dns.query.failed at WARN, and the
 // server host, name and error text are masked.
 func TestObserveDNSMarksError(t *testing.T) {
+	// A fresh bucket, so a preceding test cannot suppress the event.
+	logRates.mu.Lock()
+	logRates.b = [rateBuckets]rateBucket{}
+	logRates.mu.Unlock()
+
 	var level, component, event string
 	var fields map[string]any
 	SetLogObserver(func(l, c, e, _ string, f map[string]any) {
@@ -438,6 +443,12 @@ func TestObserveDNSMarksError(t *testing.T) {
 // become dns.query.failed at WARN, Info stays a masked vless.xray.log DEBUG,
 // and a genuine transport error keeps ERROR vless.bridge.failed.
 func TestObserveGeneralAppDNS(t *testing.T) {
+	// Four events below would stay under logRateMax anyway; resetting the
+	// bucket keeps a preceding test from suppressing one of them.
+	logRates.mu.Lock()
+	logRates.b = [rateBuckets]rateBucket{}
+	logRates.mu.Unlock()
+
 	type captured struct {
 		level, component, event, message string
 	}
@@ -456,6 +467,15 @@ func TestObserveGeneralAppDNS(t *testing.T) {
 	}
 	if g := got[0]; g.level != "WARN" || g.component != "dns" || g.event != logging.EventDNSQueryFailed || g.message != masked {
 		t.Fatalf("app/dns Error = %+v, want WARN dns dns.query.failed with masked text", g)
+	}
+
+	got = nil
+	observeGeneral(xraylog.Severity_Warning, "[Warning] app/dns: failed to lookup ip for domain example.com at server DOH//dns.example.com")
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if g := got[0]; g.level != "WARN" || g.component != "dns" || g.event != logging.EventDNSQueryFailed {
+		t.Fatalf("app/dns Warning = %+v, want WARN dns dns.query.failed", g)
 	}
 
 	got = nil

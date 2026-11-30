@@ -7,12 +7,15 @@ import (
 )
 
 // deniedDomainTLDs lists file extensions that look like a domain's top-level
-// label but are not. They keep xray.go:123, sanitize.go, foo.json, bar.log
-// and baz.md readable in error text; a ".go:" suffix is covered by "go".
+// label but are not. They keep xray.go:123, sanitize.go, foo.json, bar.log,
+// baz.md, config.conf, lib.so and private.key readable in error text; a
+// ".go:" suffix is covered by "go".
 var deniedDomainTLDs = map[string]struct{}{
 	"go": {}, "mod": {}, "sum": {}, "json": {}, "log": {}, "txt": {},
 	"kt": {}, "java": {}, "sh": {}, "ps1": {}, "exe": {}, "dll": {},
 	"so": {}, "bin": {}, "yml": {}, "yaml": {}, "md": {}, "html": {}, "zip": {},
+	"conf": {}, "ini": {}, "php": {}, "py": {}, "rs": {}, "js": {}, "ts": {},
+	"pem": {}, "crt": {}, "key": {},
 }
 
 var (
@@ -53,6 +56,20 @@ var (
 // rules for domains) so Go identifiers, source locations, file names, route
 // tokens and version numbers are not masked. The function is idempotent: an
 // already masked value does not match any pass again.
+//
+// Deliberate choices:
+//   - a domain TLD must be lower-case letters only, otherwise Go type names
+//     such as context.Canceled, net.OpError and io.EOF would be masked;
+//   - real TLDs that collide with file extensions (.sh, .so, .md, .zip, .js,
+//     .ts, .py, .key, ...) are treated as files and stay readable, because a
+//     diagnostic log usually means a source or archive file there.
+//
+// Known limitations: an unbracketed "v6:port" is ambiguous and only a bare
+// IPv6 address is masked; a bare IPv6 directly preceded by a hex digit or a
+// dot is not matched; a four-part version that is itself a valid IPv4
+// address (1.2.3.4) is masked; a domain whose real TLD doubles as a file
+// extension is left alone; and the domain pass also masks import-style
+// tokens such as github.com.
 //
 // Call it after SanitizeText: MaskHostsInText handles addresses, SanitizeText
 // handles credentials.
