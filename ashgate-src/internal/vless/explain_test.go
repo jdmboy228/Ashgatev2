@@ -88,6 +88,40 @@ func TestExplainNetworkErrors(t *testing.T) {
 	}
 }
 
+// An XHTTP dial to a dead server fails inside the transport: the VLESS
+// outbound then reads a closed pipe. The refusal is only in Xray's log, so
+// explainSince must classify it from there.
+func TestExplainXHTTPDeadServerRefusal(t *testing.T) {
+	clearLog()
+	pushLog("[Info] splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: connect: connection refused")
+	err := errors.New("connection ends > failed to decode response header > io: read/write on closed pipe")
+	got := Explain(err)
+	if got.Error() != "VLESS: сервер отклонил соединение" {
+		t.Fatalf("Explain(xhttp dead server) = %q", got.Error())
+	}
+	if !errors.Is(got, err) {
+		t.Fatal("Explain(xhttp dead server) lost the original cause")
+	}
+}
+
+// Without a refusal in the log the same closed pipe means the server gave no
+// answer (a wrong UUID does the same), so it must stay generic rather than
+// borrow the refused text.
+func TestExplainClosedPipeWithoutRefusalIsUnknown(t *testing.T) {
+	clearLog()
+	err := errors.New("connection ends > failed to decode response header > io: read/write on closed pipe")
+	if got := Explain(err); got != err {
+		t.Fatalf("Explain(closed pipe, no log) = %q, want the original error", got)
+	}
+	got := TunnelError(time.Now(), err)
+	if got.Error() != notAnswered {
+		t.Fatalf("TunnelError(closed pipe, no log) = %q, want %q", got.Error(), notAnswered)
+	}
+	if !errors.Is(got, err) {
+		t.Fatal("TunnelError(closed pipe, no log) lost the original cause")
+	}
+}
+
 func TestExplainUnknownAndTunnelErrorPreserveCause(t *testing.T) {
 	clearLog()
 	unknown := errors.New("some unexpected failure")

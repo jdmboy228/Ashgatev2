@@ -118,7 +118,9 @@ func explainSince(err error, since time.Time) error {
 		return logging.NewExplainedError(err, "VLESS: не удалось найти адрес сервера")
 	case strings.Contains(low, "timeout") || strings.Contains(low, "deadline") || strings.Contains(low, "i/o timeout"):
 		return logging.NewExplainedError(err, "VLESS: нет ответа от сервера (таймаут)")
-	case errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(low, "connection refused") || strings.Contains(low, "general failure") || strings.Contains(low, "actively refused"):
+	case errors.Is(err, syscall.ECONNREFUSED) || strings.Contains(blob, "connection refused") || strings.Contains(blob, "general failure") || strings.Contains(blob, "actively refused"):
+		// XHTTP dials inside the transport, so the outbound only sees a closed
+		// pipe; a refused server shows up in the Xray log (blob), not in err.
 		return logging.NewExplainedError(err, "VLESS: сервер отклонил соединение")
 	case errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
 		strings.Contains(low, "network is unreachable") || strings.Contains(low, "network unreachable") ||
