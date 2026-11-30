@@ -12,7 +12,10 @@ package io.ashgate.android
  * - `user_retry` — the «Повторить» action;
  * - `blocked_retry` — the internal backoff from BLOCKED;
  * - `network_change`, `network_validated`, `package_added`, `package_removed` —
- *   internal restarts after the network or the app set changed.
+ *   internal restarts after the network or the app set changed;
+ * - `tun_dead`, `core_dead`, `doze_resume`, `doze`, `health_check`,
+ *   `no_physical`, `just_changed`, `not_validated` — reasons a health check
+ *   chooses for a restart; they reach `mobile.Start` unchanged.
  *
  * Disconnect reasons:
  * - `user_disconnect` — a manual stop;
@@ -37,6 +40,19 @@ object TunnelLogRules {
     const val VPN_REVOKED = "vpn_revoked"
     const val NO_VPN_PERMISSION = "no_vpn_permission"
     const val PACKAGE_REMOVED = "package_removed"
+    const val PACKAGE_ADDED = "package_added"
+
+    // Network restarts and health-check decisions that reach mobile.Start.
+    const val NETWORK_CHANGE = "network_change"
+    const val NETWORK_VALIDATED = "network_validated"
+    const val TUN_DEAD = "tun_dead"
+    const val CORE_DEAD = "core_dead"
+    const val DOZE_RESUME = "doze_resume"
+    const val DOZE = "doze"
+    const val HEALTH_CHECK = "health_check"
+    const val NO_PHYSICAL = "no_physical"
+    const val JUST_CHANGED = "just_changed"
+    const val NOT_VALIDATED = "not_validated"
 
     const val START_FAILED = "start_failed"
     const val TUN_ESTABLISH_FAILED = "tun_establish_failed"

@@ -1081,6 +1081,28 @@ class TunnelService : VpnService() {
                                 restartXray(seq, decision.reason, attempt)
                             } catch (re: Exception) {
                                 if (!destroyed && active === this && seq == commandSeq.get()) {
+                                    // Keep the cause (e.g. Store.Unavailable or a
+                                    // Keystore failure) that would otherwise be
+                                    // reduced to state.change reason=restart_failed.
+                                    // This is not a connection failure, so it is
+                                    // not tunnel.connect.failed.
+                                    AppLog.log(
+                                        level = LogLevel.WARN,
+                                        component = LogComponent.TUNNEL,
+                                        event = LogEvents.LOG_MESSAGE,
+                                        msg = "xray restart failed",
+                                        fields = mapOf(
+                                            "reason" to decision.reason,
+                                            "action" to "soft_restart",
+                                            "attempt" to attempt,
+                                            "failure_code" to TunnelLogRules.RESTART_FAILED,
+                                        ),
+                                        throwable = re,
+                                        opId = checkOp.id,
+                                        connId = cid,
+                                        includeStack = false,
+                                        result = "error",
+                                    )
                                     fail(re.message ?: re.javaClass.simpleName, TunnelLogRules.RESTART_FAILED)
                                 }
                             }
@@ -1147,9 +1169,9 @@ class TunnelService : VpnService() {
                     mapOf("attempt" to attempt, "delay_ms" to delayMs, "full" to full),
                 )
                 if (full) {
-                    start(seq, "blocked_retry", attempt, delayMs)
+                    start(seq, TunnelLogRules.BLOCKED_RETRY, attempt, delayMs)
                 } else {
-                    guarded(null) { restartXray(seq, "blocked_retry", attempt, delayMs) }
+                    guarded(null) { restartXray(seq, TunnelLogRules.BLOCKED_RETRY, attempt, delayMs) }
                 }
             },
             delayMs,
@@ -1551,7 +1573,9 @@ class TunnelService : VpnService() {
                     NetworkChangeTracker.Kind.IGNORED_VPN -> Unit
                 }
             }
-            if (decision.restart) requestRestart(decision.restartReason ?: "network_change")
+            if (decision.restart) {
+                requestRestart(decision.restartReason ?: TunnelLogRules.NETWORK_CHANGE)
+            }
             scheduleTick()
         }
 
@@ -1633,7 +1657,7 @@ class TunnelService : VpnService() {
                         later {
                             if (!destroyed && active === this@TunnelService && state == State.BLOCKED) {
                                 blockedAttempt = 0
-                                restartSoon(full = false, reason = "network_validated")
+                                restartSoon(full = false, reason = TunnelLogRules.NETWORK_VALIDATED)
                             }
                         }
                     }
@@ -1791,12 +1815,12 @@ class TunnelService : VpnService() {
                                     logReason = TunnelLogRules.PACKAGE_REMOVED,
                                 )
                             } else {
-                                start(commandSeq.get(), "package_removed")
+                                start(commandSeq.get(), TunnelLogRules.PACKAGE_REMOVED)
                             }
                         }
                     } else if (tun != null) {
                         cancelRestart()
-                        start(commandSeq.get(), "package_added")
+                        start(commandSeq.get(), TunnelLogRules.PACKAGE_ADDED)
                     }
                 }
             }

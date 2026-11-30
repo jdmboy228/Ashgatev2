@@ -398,7 +398,11 @@ class MainActivity : Activity() {
             else -> null
         }
         if (notice != null) {
-            val reason = if (Store.selected(this) == null) "need_profile" else "need_apps"
+            val reason = if (Store.selected(this) == null) {
+                TunnelLogRules.NEED_PROFILE
+            } else {
+                TunnelLogRules.NEED_APPS
+            }
             // Not an operation end: no tunnel.connect.start exists for this tap.
             AppLog.i(
                 LogComponent.TUNNEL,

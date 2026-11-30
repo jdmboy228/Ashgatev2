@@ -387,6 +387,9 @@ func Stop() {
 		// No running instance: a repeated or early Stop is a no-op and silent.
 		return
 	}
-	_ = r.Close()
+	// Emit before Close: a hanging or panicking close must not lose the fact
+	// that this running session ended. running was already cleared under mu,
+	// so a concurrent or repeated Stop stays silent.
 	emitLog("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", nil)
+	_ = r.Close()
 }
