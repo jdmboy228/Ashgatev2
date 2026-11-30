@@ -3,6 +3,7 @@ package mobile
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -328,8 +329,9 @@ func TestErrorFieldsExplainedError(t *testing.T) {
 	if !strings.Contains(chain[0], "VLESS: сервер отклонил соединение") {
 		t.Fatalf("err_chain[0] = %q", chain[0])
 	}
-	if !strings.Contains(chain[1], cause.Error()) {
-		t.Fatalf("err_chain[1] = %q, want the dial error %q", chain[1], cause.Error())
+	// Block C masks hosts in err_chain: the dial address is partially hidden.
+	if want := logging.MaskHostsInText(cause.Error()); !strings.Contains(chain[1], want) {
+		t.Fatalf("err_chain[1] = %q, want the masked dial error %q", chain[1], want)
 	}
 
 	deadline := vless.Explain(fmt.Errorf("dial: %w", context.DeadlineExceeded))
@@ -361,6 +363,106 @@ type timeoutError struct{}
 func (timeoutError) Error() string   { return "i/o timeout" }
 func (timeoutError) Timeout() bool   { return true }
 func (timeoutError) Temporary() bool { return true }
+
+// TestErrorFieldsMasksHostsInText checks that err and every err_chain entry
+// are host-masked: block B keeps the unwrapped causes (and their raw dial
+// addresses) in err_chain, so that field needs MaskHostsInText too.
+func TestErrorFieldsMasksHostsInText(t *testing.T) {
+	resetLogger(t)
+	cause := &net.OpError{
+		Op:   "dial",
+		Net:  "tcp",
+		Addr: &net.TCPAddr{IP: net.ParseIP("203.0.113.10"), Port: 443},
+		Err:  syscall.ECONNREFUSED,
+	}
+	outer := fmt.Errorf("lookup vpn-node.example.com: %w", cause)
+	fields := errorFields(outer)
+
+	errText, _ := fields["err"].(string)
+	for _, raw := range []string{"203.0.113.10", "vpn-node.example.com"} {
+		if strings.Contains(errText, raw) {
+			t.Fatalf("err leaked %q: %q", raw, errText)
+		}
+	}
+	if !strings.Contains(errText, "203.0.*.*:443") || !strings.Contains(errText, "v***.example.com") {
+		t.Fatalf("err not host-masked: %q", errText)
+	}
+
+	chain, ok := fields["err_chain"].([]string)
+	if !ok || len(chain) < 2 {
+		t.Fatalf("err_chain = %#v, want at least 2 entries", fields["err_chain"])
+	}
+	joined := strings.Join(chain, "\n")
+	for _, raw := range []string{"203.0.113.10", "vpn-node.example.com"} {
+		if strings.Contains(joined, raw) {
+			t.Fatalf("err_chain leaked %q: %q", raw, joined)
+		}
+	}
+	if !strings.Contains(joined, "203.0.*.*:443") {
+		t.Fatalf("err_chain not host-masked: %q", joined)
+	}
+}
+
+// TestErrorFieldsDoesNotDoubleMaskHosts keeps an already masked address and
+// domain intact through errorFields.
+func TestErrorFieldsDoesNotDoubleMaskHosts(t *testing.T) {
+	resetLogger(t)
+	const text = "already 203.0.*.*:443 and v***.example.com"
+	fields := errorFields(errors.New(text))
+	if got := fields["err"]; got != text {
+		t.Fatalf("err = %q, want unchanged %q", got, text)
+	}
+	for _, entry := range fields["err_chain"].([]string) {
+		if entry != text {
+			t.Fatalf("err_chain entry = %q, want unchanged %q", entry, text)
+		}
+	}
+}
+
+// TestLoggerErrChainMaskedThroughEmitLog runs the whole bridge path: the
+// masked err and err_chain must survive sanitizeFields unchanged (no second
+// pass that would turn 203.0.*.* into 2***.0.*.*).
+func TestLoggerErrChainMaskedThroughEmitLog(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+
+	cause := fmt.Errorf("dial tcp 203.0.113.10:443: i/o timeout")
+	outer := fmt.Errorf("lookup vpn-node.example.com: %w", cause)
+	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "failed", errorFields(outer))
+
+	got := sink.events()
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	m := decodeCtx(t, got[0].ctx)
+	errText, _ := m["err"].(string)
+	if strings.Contains(errText, "203.0.113.10") || strings.Contains(errText, "vpn-node.example.com") {
+		t.Fatalf("err leaked an address: %q", errText)
+	}
+	if !strings.Contains(errText, "203.0.*.*:443") {
+		t.Fatalf("err = %q, want 203.0.*.*:443", errText)
+	}
+
+	chain, ok := m["err_chain"].([]any)
+	if !ok || len(chain) < 2 {
+		t.Fatalf("err_chain = %#v, want at least 2 entries", m["err_chain"])
+	}
+	var entries []string
+	for _, e := range chain {
+		entries = append(entries, fmt.Sprint(e))
+	}
+	joined := strings.Join(entries, "\n")
+	for _, raw := range []string{"203.0.113.10", "vpn-node.example.com", "2***.0"} {
+		if strings.Contains(joined, raw) {
+			t.Fatalf("err_chain has %q: %q", raw, joined)
+		}
+	}
+	if !strings.Contains(joined, "203.0.*.*:443") {
+		t.Fatalf("err_chain = %q, want 203.0.*.*:443", joined)
+	}
+}
 
 func TestLoggerWithoutSink(t *testing.T) {
 	resetLogger(t)

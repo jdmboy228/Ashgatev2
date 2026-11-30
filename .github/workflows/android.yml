@@ -90,7 +90,7 @@ jobs:
           go vet ./mobile/ ./internal/mobilecfg/ ./internal/logging/ ./internal/vless/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
           go test -race ./internal/mobilecfg/ ./internal/logging/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
           go test -v ./mobile/
-          go test ./internal/vless/ -run 'Parse|ClientJSON|Outbound|TLSPinned|Fingerprint|Normalize|UnknownType|TestExplain|TestRunTrackerClosesLiveSockets|TestLogHookMarksTunDead|TestVerifyAndCheckXHTTPReality'
+          go test ./internal/vless/ -run 'Parse|ClientJSON|Outbound|TLSPinned|Fingerprint|Normalize|UnknownType|TestExplain|TestRunTrackerClosesLiveSockets|TestLogHookMarksTunDead|TestVerifyAndCheckXHTTPReality|TestMask|TestHost|TestObserveDNS|TestObserveGeneral'
 
       - name: Go core (AAR)
         working-directory: ashgate-src

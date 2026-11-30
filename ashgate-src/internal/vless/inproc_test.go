@@ -8,15 +8,17 @@ import (
 	"testing"
 	"time"
 
+	xraylog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
-	xraylog "github.com/xtls/xray-core/common/log"
 	"github.com/xtls/xray-core/core"
 	"github.com/xtls/xray-core/features/policy"
 	"github.com/xtls/xray-core/features/routing"
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/pipe"
+
+	"ashgate/internal/logging"
 )
 
 // pipeDialer hands out in-memory connections and keeps their far ends,
@@ -372,6 +374,103 @@ func TestLogHookMarksTunDead(t *testing.T) {
 	logHook{}.Handle(&xraylog.GeneralMessage{Severity: xraylog.Severity_Info, Content: "proxy/tun: processing from 10.0.0.1:1234 to example.com:443"})
 	if got := RecentLog(since); got != "" {
 		t.Fatalf("routine TUN info line was stored in diagnostic ring: %q", got)
+	}
+}
+
+// TestMaskedDestinationIPv6 keeps one pair of brackets around an IPv6 target
+// and preserves the port.
+func TestMaskedDestinationIPv6(t *testing.T) {
+	cases := []struct {
+		addr string
+		port xnet.Port
+		want string
+	}{
+		{"2a00:1450:4001:80f::200e", 443, "[2a00:1450:*:*]:443"},
+		{"203.0.113.10", 443, "203.0.*.*:443"},
+		{"example.com", 443, "e***.com:443"},
+	}
+	for _, c := range cases {
+		d := xnet.TCPDestination(xnet.ParseAddress(c.addr), c.port)
+		if got := maskedDestination(d); got != c.want {
+			t.Errorf("maskedDestination(%s) = %q, want %q", c.addr, got, c.want)
+		}
+	}
+	if got := maskedDestination(nil); got != "" {
+		t.Errorf("maskedDestination(nil) = %q, want empty", got)
+	}
+}
+
+// TestObserveDNSMarksError checks a failed DNS log line: status is "error"
+// (not Xray's "got answer:"), the event is dns.query.failed at WARN, and the
+// server host, name and error text are masked.
+func TestObserveDNSMarksError(t *testing.T) {
+	var level, component, event string
+	var fields map[string]any
+	SetLogObserver(func(l, c, e, _ string, f map[string]any) {
+		level, component, event, fields = l, c, e, f
+	})
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	observeDNS(&xraylog.DNSLog{
+		Server: "DOH//dns.example.com",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+		Error:  errors.New("dial tcp 203.0.113.10:443: i/o timeout"),
+	})
+	if level != "WARN" || component != "dns" || event != logging.EventDNSQueryFailed {
+		t.Fatalf("level/component/event = %s/%s/%s", level, component, event)
+	}
+	if got := fields["status"]; got != "error" {
+		t.Errorf("status = %v, want error (not got answer:)", got)
+	}
+	if got := fields["server"]; got != "d***.example.com" {
+		t.Errorf("server = %v, want d***.example.com", got)
+	}
+	if got := fields["name"]; got != "a***.example.com" {
+		t.Errorf("name = %v, want a***.example.com", got)
+	}
+	if got := fields["err"]; got != "dial tcp 203.0.*.*:443: i/o timeout" {
+		t.Errorf("err = %v, want the masked dial error", got)
+	}
+}
+
+// TestObserveGeneralAppDNS pins the app/dns classification: Warning/Error
+// become dns.query.failed at WARN, Info stays a masked vless.xray.log DEBUG,
+// and a genuine transport error keeps ERROR vless.bridge.failed.
+func TestObserveGeneralAppDNS(t *testing.T) {
+	type captured struct {
+		level, component, event, message string
+	}
+	var got []captured
+	SetLogObserver(func(l, c, e, m string, _ map[string]any) {
+		got = append(got, captured{l, c, e, m})
+	})
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	const msg = "[Error] app/dns: failed to lookup ip for domain example.com at server DOH//dns.example.com"
+	const masked = "[Error] app/dns: failed to lookup ip for domain e***.com at server DOH//d***.example.com"
+
+	observeGeneral(xraylog.Severity_Error, msg)
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if g := got[0]; g.level != "WARN" || g.component != "dns" || g.event != logging.EventDNSQueryFailed || g.message != masked {
+		t.Fatalf("app/dns Error = %+v, want WARN dns dns.query.failed with masked text", g)
+	}
+
+	got = nil
+	observeGeneral(xraylog.Severity_Info, "[Info] app/dns: failed to lookup ip for domain example.com at server DOH//dns.example.com")
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if g := got[0]; g.level != "DEBUG" || g.component != "dns" || g.event != logging.EventVLESSXrayLog {
+		t.Fatalf("app/dns Info = %+v, want DEBUG dns vless.xray.log", g)
+	}
+
+	got = nil
+	observeGeneral(xraylog.Severity_Error, "[Error] proxy/vless/outbound: failed to dial")
+	if len(got) != 1 || got[0].level != "ERROR" || got[0].event != logging.EventVLESSBridgeFailed {
+		t.Fatalf("transport error = %+v, want ERROR vless.bridge.failed", got)
 	}
 }
 

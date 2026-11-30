@@ -251,7 +251,11 @@ func errorFields(err error) map[string]any {
 	if err == nil {
 		return nil
 	}
-	f := map[string]any{"err": sanitizeWithActiveProfile(err.Error())}
+	// Wrapped errors keep raw dial addresses in their text, and block B put
+	// the unwrapped causes (with their addresses) into err_chain. Mask hosts
+	// after the profile's secrets and the shared sanitizer, so neither err
+	// nor any err_chain entry carries an IP or domain.
+	f := map[string]any{"err": logging.MaskHostsInText(sanitizeWithActiveProfile(err.Error()))}
 	if typ := errorTypeName(err); typ != "" {
 		f["err_type"] = typ
 	}
@@ -261,7 +265,7 @@ func errorFields(err error) map[string]any {
 	if chain := errorChain(err); len(chain) > 0 {
 		masked := make([]string, len(chain))
 		for i, s := range chain {
-			masked[i] = sanitizeWithActiveProfile(s)
+			masked[i] = logging.MaskHostsInText(sanitizeWithActiveProfile(s))
 		}
 		f["err_chain"] = masked
 	}
