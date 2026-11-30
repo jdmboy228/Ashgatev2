@@ -14,8 +14,11 @@ import android.net.ConnectivityManager
 import android.net.LinkProperties
 import android.net.Network
 import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
 import android.os.ParcelFileDescriptor
 import android.os.PowerManager
 import android.os.SystemClock
@@ -213,9 +216,25 @@ class TunnelService : VpnService() {
     /** The VPN interface; touched only on [worker], like the fields below. */
     private var tun: ParcelFileDescriptor? = null
 
-    /** The real network Ashgate (outside the tunnel) uses; a change restarts Xray. */
-    private var network: Network? = null
+    /** The physical-network monitor: its callback, thread, token and tracker. */
+    @Volatile
     private var watching: ConnectivityManager.NetworkCallback? = null
+
+    /** Marks one registration; callbacks from a previous one are dropped. */
+    @Volatile
+    private var watchToken: Any? = null
+
+    /** Thread-safe state machine; read by [flushPendingNetworkRestart] on [worker]. */
+    @Volatile
+    private var netTracker: NetworkChangeTracker? = null
+
+    /** `best_matching` or `network_callback`, for the net.watch records. */
+    @Volatile
+    private var watchApi: String? = null
+
+    private var netThread: HandlerThread? = null
+    private var netHandler: Handler? = null
+
     private var installs: BroadcastReceiver? = null
 
     /** The restart waiting to run, whether it must rebuild the interface, and why. */
@@ -675,6 +694,9 @@ class TunnelService : VpnService() {
         watch()
         foreground(NoteMode.ON, profile.optString("name"))
         set(State.ON)
+        // A network change seen while STARTING could not restart the tunnel;
+        // replay it now that Xray is up.
+        flushPendingNetworkRestart()
         AppLog.i(
             LogComponent.TUNNEL,
             LogEvents.TUNNEL_CONNECT_END,
@@ -933,28 +955,235 @@ class TunnelService : VpnService() {
         )
     }
 
-    private fun transportOf(n: Network, manager: ConnectivityManager): String {
-        val caps = try {
-            manager.getNetworkCapabilities(n)
-        } catch (e: Exception) {
-            null
+    /**
+     * Identity of the local address set of a network: the interface name and
+     * the sorted addresses with their prefix lengths. When it changes under
+     * the same `Network`, the physical IP changed even though Android sent no
+     * `onAvailable`. An empty list yields "", which never counts as a change.
+     */
+    private fun addressSignature(linkProperties: LinkProperties): String {
+        val parts = ArrayList<String>()
+        for (link in linkProperties.addresses) {
+            val host = link.address?.hostAddress ?: continue
+            parts.add(host + "/" + link.prefixLength)
         }
-        return describeNetwork(caps).transport
+        if (parts.isEmpty()) return ""
+        parts.sort()
+        val ifname = linkProperties.interfaceName ?: ""
+        return ifname + "|" + parts.joinToString(",")
+    }
+
+    /** Host addresses of the link's DNS servers, sorted; used for change detection only. */
+    private fun dnsServers(linkProperties: LinkProperties): List<String> {
+        val parts = ArrayList<String>(linkProperties.dnsServers.size)
+        for (address in linkProperties.dnsServers) {
+            address.hostAddress?.let { parts.add(it) }
+        }
+        parts.sort()
+        return parts
+    }
+
+    private fun logDnsChange(n: Network, dns: List<String>) {
+        var ipv4 = 0
+        var ipv6 = 0
+        for (host in dns) {
+            if (host.contains(':')) ipv6++ else ipv4++
+        }
+        AppLog.i(
+            LogComponent.NETWORK,
+            LogEvents.NET_DNS_CHANGE,
+            "network dns changed",
+            mapOf(
+                "net_id" to n.toString(),
+                "dns_count" to dns.size,
+                "ipv4" to ipv4,
+                "ipv6" to ipv6,
+                "dns" to dns.joinToString(",") { LogSanitizer.maskServerAddr(it) },
+            ),
+            rateLimitKey = "link_props",
+        )
     }
 
     /**
-     * Restarts Xray when the real network changes (Wi-Fi to mobile data and
-     * back): connections of the old network would hang until they time out.
-     * The restart keeps the interface (see [restartXray]), so nothing leaks.
-     * It also rebuilds the tunnel when a picked app is installed: the
-     * interface admits apps by uid, and a new install has a new one.
+     * Watches the PHYSICAL network only. Android exposes the app's own VPN
+     * interface as another `Network`, so the callback is registered for a
+     * request with `NOT_VPN` (API 28+) and every VPN callback is dropped before
+     * it can touch state. On API 24-27 the request lacks `NOT_VPN`; the
+     * callbacks filter `TRANSPORT_VPN` themselves.
+     *
+     * The callback runs on a dedicated `ashgate-net` thread, never on [worker]:
+     * [worker] runs blocking `Mobile.check()` and would delay or lose network
+     * callbacks. State lives in [NetworkChangeTracker]; the callback only maps
+     * Android values into it and logs the decision.
+     *
+     * A switch or a local-IP change restarts Xray through [restartSoon] so the
+     * tunnel leaves the old network; the interface is kept, so nothing leaks.
+     * This also rebuilds the tunnel when a picked app is installed (see
+     * [watchInstalls]).
      */
     private fun watch() {
         watchInstalls()
         if (watching != null) return
-        val manager = getSystemService(ConnectivityManager::class.java)
+        val manager = getSystemService(ConnectivityManager::class.java) ?: return
+        val token = Any()
+        watchToken = token
+        val thread = HandlerThread("ashgate-net")
+        thread.start()
+        val handler = Handler(thread.looper)
+        val tracker = NetworkChangeTracker(clock = { SystemClock.elapsedRealtime() })
+        netThread = thread
+        netHandler = handler
+        netTracker = tracker
+        val sdkInt = Build.VERSION.SDK_INT
+        val api = if (sdkInt >= 31) "best_matching" else "network_callback"
+        watchApi = api
+
+        /** Drops a VPN callback with a rate-limited DEBUG record, before any state change. */
+        fun vpnIgnored(op: String, n: Network) {
+            AppLog.d(
+                LogComponent.NETWORK,
+                LogEvents.NET_VPN_IGNORED,
+                "vpn network ignored",
+                mapOf("op" to op, "net_id" to n.toString(), "reason" to "vpn", "sdk_int" to sdkInt),
+                rateLimitKey = "net_vpn_ignored",
+            )
+        }
+
+        /** Runs [block] on the network thread unless this registration has been dropped. */
+        fun post(block: () -> Unit) {
+            handler.post { if (watchToken === token) block() }
+        }
+
+        /** Schedules the one restart a network decision asks for, on [worker]. */
+        fun requestRestart(reason: String) {
+            later {
+                if (destroyed || active !== this) return@later
+                when (state) {
+                    State.STARTING -> return@later // Keep it pending; flush after set(ON).
+                    State.OFF -> {
+                        tracker.takePendingRestart()
+                        return@later
+                    }
+                    else -> {
+                        blockedAttempt = 0
+                        restartSoon(full = false, reason = reason)
+                        tracker.takePendingRestart()
+                    }
+                }
+            }
+        }
+
+        var tick: Runnable? = null
+
+        /** One delayed [NetworkChangeTracker.tick], e.g. for the validation timeout. */
+        fun scheduleTick() {
+            val runnable = tick ?: return
+            handler.removeCallbacks(runnable)
+            val delay = tracker.nextCheckInMs() ?: return
+            handler.postDelayed(runnable, delay.coerceAtLeast(1L))
+        }
+
+        /**
+         * Logs and acts on one tracker decision; called on the network thread.
+         * [fromTick] suppresses the switch/address log a delayed decision
+         * would otherwise repeat after the callback that first reported it.
+         */
+        fun onDecision(
+            decision: NetworkChangeTracker.Decision,
+            transport: String,
+            n: Network?,
+            fromTick: Boolean = false,
+        ) {
+            val netId = decision.snapshot.netId ?: n?.toString() ?: ""
+            if (!fromTick) {
+                when (decision.kind) {
+                    NetworkChangeTracker.Kind.SEEDED -> AppLog.i(
+                        LogComponent.NETWORK,
+                        LogEvents.NET_WATCH,
+                        "physical network selected",
+                        mapOf(
+                            "op" to "select",
+                            "api" to api,
+                            "sdk_int" to sdkInt,
+                            "net_id" to netId,
+                            "ifname" to decision.snapshot.ifname,
+                            "transport" to transport,
+                        ),
+                        result = "ok",
+                    )
+
+                    NetworkChangeTracker.Kind.SWITCHED -> AppLog.i(
+                        LogComponent.NETWORK,
+                        LogEvents.NET_ADAPTER_CHANGE,
+                        "physical network switched",
+                        mapOf(
+                            "op" to "switch",
+                            "change" to "switch",
+                            "adapter" to transport,
+                            "api" to api,
+                            "sdk_int" to sdkInt,
+                            "net_id" to netId,
+                            "transport" to transport,
+                            "validated" to decision.snapshot.validated,
+                            "ifname" to decision.snapshot.ifname,
+                        ),
+                    )
+
+                    NetworkChangeTracker.Kind.ADDRESS_CHANGED -> AppLog.i(
+                        LogComponent.NETWORK,
+                        LogEvents.NET_ADAPTER_CHANGE,
+                        "physical address changed",
+                        mapOf(
+                            "op" to "address_change",
+                            "change" to "address",
+                            "adapter" to decision.snapshot.ifname,
+                            "api" to api,
+                            "sdk_int" to sdkInt,
+                            "net_id" to netId,
+                            "ifname" to decision.snapshot.ifname,
+                        ),
+                    )
+
+                    NetworkChangeTracker.Kind.LOST_ACTIVE -> AppLog.i(
+                        LogComponent.NETWORK,
+                        LogEvents.NET_LOST,
+                        "physical network lost",
+                        mapOf(
+                            "was_active" to true,
+                            "api" to api,
+                            "sdk_int" to sdkInt,
+                            "net_id" to netId,
+                        ),
+                    )
+
+                    NetworkChangeTracker.Kind.LOST_OTHER -> AppLog.d(
+                        LogComponent.NETWORK,
+                        LogEvents.NET_LOST,
+                        "network lost",
+                        mapOf(
+                            "was_active" to false,
+                            "api" to api,
+                            "sdk_int" to sdkInt,
+                            "net_id" to netId,
+                        ),
+                    )
+
+                    NetworkChangeTracker.Kind.VALIDATED,
+                    NetworkChangeTracker.Kind.SAME,
+                    NetworkChangeTracker.Kind.IGNORED_VPN -> Unit
+                }
+            }
+            if (decision.restart) requestRestart(decision.restartReason ?: "network_change")
+            scheduleTick()
+        }
+
+        tick = Runnable {
+            if (watchToken !== token) return@Runnable
+            val decision = tracker.tick() ?: return@Runnable
+            onDecision(decision, "", null, fromTick = true)
+        }
+
         val callback = object : ConnectivityManager.NetworkCallback() {
-            private var seeded = false
             private var lastTransport: String? = null
             private var lastValidated: Boolean? = null
             private var lastMetered: Boolean? = null
@@ -966,67 +1195,24 @@ class TunnelService : VpnService() {
                 } catch (e: Exception) {
                     null
                 }
-                // Ignore our own VPN interface: only physical network switches count.
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                val snapshot = describeNetwork(caps)
-                later {
-                    if (watching !== this) return@later
-                    val previous = network
-                    val changed = previous != n
-                    val switched = previous != null && changed
-                    val oldTransport = if (previous != null) transportOf(previous, manager) else "NONE"
-                    AppLog.i(
-                        LogComponent.NETWORK,
-                        LogEvents.NET_ADAPTER_CHANGE,
-                        "network available",
-                        mapOf(
-                            "net_id" to n.toString(),
-                            "transport" to snapshot.transport,
-                            "validated" to snapshot.validated,
-                            "seeded" to seeded,
-                            "changed" to changed,
-                        ),
-                    )
-                    network = n
-                    if (switched) {
-                        AppLog.i(
-                            LogComponent.NETWORK,
-                            LogEvents.NET_ADAPTER_CHANGE,
-                            "network switched",
-                            mapOf(
-                                "old_net" to previous?.toString(),
-                                "new_net" to n.toString(),
-                                "old_transport" to oldTransport,
-                                "new_transport" to snapshot.transport,
-                            ),
-                        )
-                    }
-                    if (!seeded) {
-                        // The first delivery on registration reports the current network, which is no change.
-                        seeded = true
-                        return@later
-                    }
-                    if (changed && state != State.OFF) {
-                        blockedAttempt = 0
-                        restartSoon(full = false, reason = "network_change")
-                    }
+                // A null caps (or our own VPN) is dropped before any state change.
+                if (caps == null) return
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnIgnored("onAvailable", n)
+                    return
                 }
-            }
-
-            override fun onLost(n: Network) {
-                later {
-                    if (watching !== this) return@later
-                    AppLog.w(
-                        LogComponent.NETWORK,
-                        LogEvents.NET_LOST,
-                        "network lost",
-                        mapOf("net_id" to n.toString(), "was_active" to (network == n)),
-                    )
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                val transport = describeNetwork(caps).transport
+                post {
+                    onDecision(tracker.onAvailable(n.toString(), validated), transport, n)
                 }
             }
 
             override fun onCapabilitiesChanged(n: Network, caps: NetworkCapabilities) {
-                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
+                    vpnIgnored("onCapabilitiesChanged", n)
+                    return
+                }
                 val snapshot = describeNetwork(caps)
                 val metered = !snapshot.notMetered
                 // RSSI and bandwidth change all the time; only transport, validation and metering matter.
@@ -1048,13 +1234,31 @@ class TunnelService : VpnService() {
                         rateLimitKey = "net_caps",
                     )
                 }
-                if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)) return
-                later {
-                    if (watching !== this) return@later
-                    if (state == State.BLOCKED) {
-                        blockedAttempt = 0
-                        restartSoon(full = false, reason = "network_validated")
+                val validated = snapshot.validated
+                val transport = snapshot.transport
+                post {
+                    val decision = tracker.onCapabilitiesChanged(n.toString(), validated)
+                    onDecision(decision, transport, n)
+                    // The pre-tracker behaviour: a validated network unblocks a
+                    // BLOCKED tunnel. When the tracker already has a restart
+                    // pending, let it own the decision so the two paths never
+                    // schedule two restarts.
+                    if (validated && !decision.restart && !decision.pendingRestart) {
+                        later {
+                            if (!destroyed && active === this@TunnelService && state == State.BLOCKED) {
+                                blockedAttempt = 0
+                                restartSoon(full = false, reason = "network_validated")
+                            }
+                        }
                     }
+                }
+            }
+
+            override fun onLost(n: Network) {
+                // The tracker knows whether this was the active physical
+                // network; VPN and non-active losses are only DEBUG.
+                post {
+                    onDecision(tracker.onLost(n.toString()), "", n)
                 }
             }
 
@@ -1065,44 +1269,83 @@ class TunnelService : VpnService() {
                 } catch (e: Exception) {
                     null
                 }
-                if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
-                val raw = ArrayList<String>(linkProperties.dnsServers.size)
-                for (address in linkProperties.dnsServers) {
-                    address.hostAddress?.let { raw.add(it) }
+                if (caps == null || caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
+                val ifname = linkProperties.interfaceName ?: ""
+                val addrSignature = addressSignature(linkProperties)
+                val dns = dnsServers(linkProperties)
+                val dnsSignature = dns.joinToString(",")
+                val transport = describeNetwork(caps).transport
+                val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+                post {
+                    if (dnsSignature != lastDns) {
+                        lastDns = dnsSignature
+                        logDnsChange(n, dns)
+                    }
+                    // An address change under the same Network (DHCP renewal,
+                    // new IPv6 prefix) only shows up here.
+                    onDecision(
+                        tracker.onLinkPropertiesChanged(
+                            netId = n.toString(),
+                            ifname = ifname,
+                            addressSignature = addrSignature,
+                            validated = validated,
+                        ),
+                        transport,
+                        n,
+                    )
                 }
-                val signature = raw.joinToString(",")
-                if (signature == lastDns) return
-                lastDns = signature
-                var ipv4 = 0
-                var ipv6 = 0
-                for (host in raw) {
-                    if (host.contains(':')) ipv6++ else ipv4++
-                }
-                AppLog.i(
-                    LogComponent.NETWORK,
-                    LogEvents.NET_DNS_CHANGE,
-                    "network dns changed",
-                    mapOf(
-                        "net_id" to n.toString(),
-                        "dns_count" to raw.size,
-                        "ipv4" to ipv4,
-                        "ipv6" to ipv6,
-                        "dns" to raw.joinToString(",") { LogSanitizer.maskServerAddr(it) },
-                    ),
-                    rateLimitKey = "link_props",
-                )
             }
         }
+
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .apply {
+                if (Build.VERSION.SDK_INT >= 28) {
+                    addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+                }
+            }
+            .build()
         try {
-            manager.registerDefaultNetworkCallback(callback)
+            when {
+                // The best-matching request follows the system's preferred
+                // physical network, which is the one Xray should ride on.
+                Build.VERSION.SDK_INT >= 31 ->
+                    manager.registerBestMatchingNetworkCallback(request, callback, handler)
+                // The Handler overload exists from API 26.
+                Build.VERSION.SDK_INT >= 26 ->
+                    manager.registerNetworkCallback(request, callback, handler)
+                // API 24-25: system handler; each callback re-posts to ours.
+                else -> manager.registerNetworkCallback(request, callback)
+            }
             watching = callback
+            AppLog.i(
+                LogComponent.NETWORK,
+                LogEvents.NET_WATCH,
+                "physical network watch registered",
+                mapOf(
+                    "op" to "register",
+                    "api" to api,
+                    "sdk_int" to sdkInt,
+                    "net_id" to "",
+                    "ifname" to "",
+                ),
+                result = "ok",
+            )
         } catch (e: Exception) {
             // Too many callbacks registered system-wide; the tunnel works without it.
+            watchToken = null
+            netTracker = null
+            watchApi = null
+            netHandler = null
+            netThread = null
+            thread.quitSafely()
             AppLog.w(
                 LogComponent.NETWORK,
-                LogEvents.NET_ADAPTER_CHANGE,
-                "network callback registration failed",
+                LogEvents.NET_WATCH,
+                "physical network watch registration failed",
+                mapOf("op" to "register", "api" to api, "sdk_int" to sdkInt),
                 throwable = e,
+                result = "error",
             )
         }
     }
@@ -1173,19 +1416,66 @@ class TunnelService : VpnService() {
     private fun unwatch() {
         installs?.let { unregisterReceiver(it) }
         installs = null
-        val callback = watching ?: return
+        val callback = watching
         watching = null
-        network = null
+        watchToken = null
+        val tracker = netTracker
+        netTracker = null
+        val api = watchApi ?: "network_callback"
+        watchApi = null
+        val handler = netHandler
+        netHandler = null
+        val thread = netThread
+        netThread = null
+        handler?.removeCallbacksAndMessages(null)
+        val snapshot = tracker?.snapshot()
+        tracker?.reset()
+        if (callback == null) {
+            thread?.quitSafely()
+            return
+        }
         try {
-            getSystemService(ConnectivityManager::class.java).unregisterNetworkCallback(callback)
+            getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback)
+            AppLog.i(
+                LogComponent.NETWORK,
+                LogEvents.NET_WATCH,
+                "physical network watch unregistered",
+                mapOf(
+                    "op" to "unregister",
+                    "api" to api,
+                    "sdk_int" to Build.VERSION.SDK_INT,
+                    "net_id" to (snapshot?.netId ?: ""),
+                    "ifname" to (snapshot?.ifname ?: ""),
+                ),
+                result = "ok",
+            )
         } catch (e: Exception) {
             AppLog.w(
                 LogComponent.NETWORK,
-                LogEvents.NET_ADAPTER_CHANGE,
-                "network callback unregistration failed",
+                LogEvents.NET_WATCH,
+                "physical network watch unregistration failed",
+                mapOf(
+                    "op" to "unregister",
+                    "api" to api,
+                    "sdk_int" to Build.VERSION.SDK_INT,
+                ),
                 throwable = e,
+                result = "error",
             )
         }
+        thread?.quitSafely()
+    }
+
+    /**
+     * Replays a restart that [NetworkChangeTracker] recommended while the
+     * tunnel was `STARTING` (and therefore could not restart yet). Runs on
+     * [worker] right after the tunnel reaches `ON`.
+     */
+    private fun flushPendingNetworkRestart() {
+        if (destroyed || active !== this || state != State.ON) return
+        val pending = netTracker?.takePendingRestart() ?: return
+        blockedAttempt = 0
+        restartSoon(full = false, reason = pending.reason)
     }
 
     /** Copies geosite.dat out of the APK once per installed build. */

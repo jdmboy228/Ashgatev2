@@ -117,6 +117,8 @@ object LogEvents {
     const val NET_CAPABILITIES_CHANGE = "net.capabilities.change"
     const val NET_DNS_CHANGE = "net.dns.change"
     const val NET_LOST = "net.lost"
+    const val NET_WATCH = "net.watch"
+    const val NET_VPN_IGNORED = "net.vpn.ignored"
 
     // System and permissions.
     const val SYS_MEMORY_TRIM = "sys.memory.trim"
