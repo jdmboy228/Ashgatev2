@@ -80,8 +80,15 @@ func Export(ctx context.Context, opts ExportOptions) (string, error) {
 	if logDir == "" {
 		logDir = logging.LogDir()
 	}
-	ctx, op := logging.StartOp(ctx, "diag", "diag.export", "exporting diagnostic bundle",
-		"log_dir", logDir)
+	// The GUI already opened this operation for the HTTP request; starting a
+	// second one with the same op_id would duplicate diag.export.start. The CLI
+	// passes a plain context and still gets exactly one start and end. End is
+	// nil-safe, so the reused-op case simply skips it.
+	var op *logging.Op
+	if logging.OpIDFrom(ctx) == "" {
+		ctx, op = logging.StartOp(ctx, "diag", "diag.export", "exporting diagnostic bundle",
+			"log_dir", logDir)
+	}
 	dest, err := export(ctx, opts, logDir)
 	op.End(err, "path", dest)
 	return dest, err

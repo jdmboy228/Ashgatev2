@@ -119,8 +119,11 @@ func (c *controller) syncKill() {
 	defer c.ksMu.Unlock()
 	c.mu.Lock()
 	cfg := cloneCfg(c.cfg)
-	// A failed session still tears down (Running) but captures nothing.
-	running := c.sess != nil && c.sess.Running() && !c.stopping && !closed(c.sess.Failed())
+	// A failed session still tears down (Running) but captures nothing. A
+	// closing controller never lifts the block: a start() that slipped past
+	// the closed check before publishing sess must not unblock either.
+	shuttingDown := c.closed
+	running := c.sess != nil && c.sess.Running() && !c.stopping && !shuttingDown && !closed(c.sess.Failed())
 	c.mu.Unlock()
 
 	var err error

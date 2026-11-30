@@ -923,3 +923,22 @@ func TestRuleIndexIsOriginalPosition(t *testing.T) {
 		t.Fatalf("exact first: %+v", d)
 	}
 }
+
+// NoRule is the decision for traffic no rule covers. RuleIndex -1 keeps it out
+// of the per-rule statistics and leaves rule_key empty in the routing log
+// instead of pointing at the first rule.
+func TestNoRule(t *testing.T) {
+	d := NoRule("socks")
+	if d.RuleIndex != -1 {
+		t.Fatalf("RuleIndex = %d, want -1", d.RuleIndex)
+	}
+	if d.Proxy != "socks" {
+		t.Fatalf("Proxy = %q, want socks", d.Proxy)
+	}
+	if d.Action != "" || d.MatchKind != "" || d.Parent != "" {
+		t.Fatalf("NoRule names a rule: %+v", d)
+	}
+	if got := NoRule(""); got.Proxy != "" || got.RuleIndex != -1 {
+		t.Fatalf("NoRule(\"\") = %+v", got)
+	}
+}

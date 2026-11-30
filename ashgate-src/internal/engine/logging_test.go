@@ -260,22 +260,22 @@ func TestRoutingChildAndCompanionEvents(t *testing.T) {
 	}
 }
 
-// TestConfigApplyLogging: every Apply reports the active rule set.
+// TestConfigApplyLogging: applying the same config twice reports it once; a
+// changed config is reported again. The window starts a session (engine.New
+// applies the config) and then applies the session config, which was the
+// duplicate this guards.
 func TestConfigApplyLogging(t *testing.T) {
 	dir := initTestLogging(t, slog.LevelInfo)
 	cfg := testConfig()
 	e, _ := newEngine(t, cfg, fixedRes{}, &fakeDial{}, nil)
 	t.Cleanup(e.Close)
 
-	if err := e.Apply(cfg); err != nil {
-		t.Fatal(err)
+	// New applied the config once.
+	applies := findByEvent(readLogs(t, dir), logging.EventRoutingConfigApply)
+	if len(applies) != 1 {
+		t.Fatalf("after New: routing.config.apply records = %d, want 1", len(applies))
 	}
-	lines := readLogs(t, dir)
-	applies := findByEvent(lines, logging.EventRoutingConfigApply)
-	if len(applies) < 2 {
-		t.Fatalf("routing.config.apply records = %d, want at least 2", len(applies))
-	}
-	m := applies[len(applies)-1]
+	m := applies[0]
 	if got := num(t, m, "rules_count"); got != 3 {
 		t.Fatalf("rules_count = %v", got)
 	}
@@ -293,6 +293,132 @@ func TestConfigApplyLogging(t *testing.T) {
 	}
 	if got, ok := m["kill_switch"].(bool); !ok || got {
 		t.Fatalf("kill_switch = %v", m["kill_switch"])
+	}
+
+	// The same config again: applied, but not logged a second time.
+	if err := e.Apply(cfg); err != nil {
+		t.Fatal(err)
+	}
+	applies = findByEvent(readLogs(t, dir), logging.EventRoutingConfigApply)
+	if len(applies) != 1 {
+		t.Fatalf("after identical Apply: routing.config.apply records = %d, want 1", len(applies))
+	}
+
+	// A changed config is applied and reported.
+	changed := *cfg
+	changed.DNS.SystemResolver = "direct"
+	if err := e.Apply(&changed); err != nil {
+		t.Fatal(err)
+	}
+	applies = findByEvent(readLogs(t, dir), logging.EventRoutingConfigApply)
+	if len(applies) != 2 {
+		t.Fatalf("after changed Apply: routing.config.apply records = %d, want 2", len(applies))
+	}
+}
+
+// TestRulelessDecisionHasEmptyRuleKey: traffic no rule covers (system DNS, own
+// traffic) must not borrow the first rule's key. A covered process still
+// reports its own rule.
+func TestRulelessDecisionHasEmptyRuleKey(t *testing.T) {
+	dir := initTestLogging(t, slog.LevelDebug)
+
+	// System DNS: Windows reports svchost (here PID 4) as the owner of the DNS
+	// client's socket, and the config's first rule is curl.exe.
+	dnsProc := rules.Process{PID: 4, Name: "svchost.exe", Path: `C:\Windows\System32\svchost.exe`}
+	e, _ := newEngine(t, testConfig(), fixedRes{p: dnsProc, ok: true}, &fakeDial{}, nil)
+	t.Cleanup(e.Close)
+	dnsPkt, err := packet.BuildUDP(packet.V4(203, 0, 113, 10, 5353), packet.V4(203, 0, 113, 53, 53), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.HandlePacket(dnsPkt, Meta{}, true)
+
+	// Own traffic goes direct without a rule.
+	ownProc := rules.Process{PID: 4242, Name: "ashgate.exe", Path: `C:\Program Files\Ashgate\ashgate.exe`}
+	e2, _ := newEngine(t, testConfig(), fixedRes{p: ownProc, ok: true}, &fakeDial{}, nil)
+	t.Cleanup(e2.Close)
+	e2.selfPID = ownProc.PID
+	ownPkt, err := packet.BuildTCP(packet.V4(203, 0, 113, 11, 5151), packet.V4(203, 0, 113, 20, 443), 0x02)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e2.HandlePacket(ownPkt, Meta{}, true)
+
+	// A covered process keeps its rule key: the fix must not blank every
+	// decision.
+	ruleProc := rules.Process{PID: 4343, Name: "direct.exe", Path: `C:\Apps\direct.exe`}
+	e3, _ := newEngine(t, testConfig(), fixedRes{p: ruleProc, ok: true}, &fakeDial{}, nil)
+	t.Cleanup(e3.Close)
+	rulePkt, err := packet.BuildTCP(packet.V4(203, 0, 113, 12, 5252), packet.V4(203, 0, 113, 21, 443), 0x02)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e3.HandlePacket(rulePkt, Meta{}, true)
+
+	decisions := findByEvent(readLogs(t, dir), logging.EventRoutingDecision)
+	withReason := func(reason string) map[string]any {
+		t.Helper()
+		for _, d := range decisions {
+			if got, _ := d["reason"].(string); got == reason {
+				return d
+			}
+		}
+		t.Fatalf("no routing.decision with reason %q", reason)
+		return nil
+	}
+	if got := str(t, withReason("system DNS"), "rule_key"); got != "" {
+		t.Fatalf("system DNS rule_key = %q, want empty", got)
+	}
+	if got := str(t, withReason("own traffic"), "rule_key"); got != "" {
+		t.Fatalf("own traffic rule_key = %q, want empty", got)
+	}
+	if got := str(t, withReason("rule direct"), "rule_key"); got != RuleKey("direct.exe") {
+		t.Fatalf("rule direct rule_key = %q, want %q", got, RuleKey("direct.exe"))
+	}
+}
+
+// TestUnknownDropLogLevel: a stray unknown-process drop is noise and logs at
+// INFO; a burst within one window is a WARN. The 10-second rate limit and the
+// count are unchanged.
+func TestUnknownDropLogLevel(t *testing.T) {
+	dir := initTestLogging(t, slog.LevelDebug)
+	e, _ := newEngine(t, testConfig(), fixedRes{}, &fakeDial{}, nil)
+	t.Cleanup(e.Close)
+
+	t0 := time.Unix(1700000000, 0)
+	now := t0
+	e.now = func() time.Time { return now }
+
+	// One drop in a fresh window: info.
+	e.unknownDrops = 0
+	e.unknownLogAt = time.Time{}
+	e.unknownDropLocked()
+
+	// A burst inside the next window: still quiet until the window ends, then
+	// the count crosses the warn threshold.
+	e.unknownDrops = 0
+	e.unknownLogAt = t0
+	for i := 0; i < unknownDropWarnAt-1; i++ {
+		e.unknownDropLocked()
+	}
+	now = t0.Add(unknownLogEvery)
+	e.unknownDropLocked()
+
+	lines := findByEvent(readLogs(t, dir), logging.EventProcessUnknownDrop)
+	if len(lines) != 2 {
+		t.Fatalf("process.unknown.drop records = %d, want 2", len(lines))
+	}
+	if got := str(t, lines[0], "level"); got != "INFO" {
+		t.Fatalf("single drop level = %q, want INFO", got)
+	}
+	if got := num(t, lines[0], "dropped_count"); got != 1 {
+		t.Fatalf("single drop count = %v, want 1", got)
+	}
+	if got := str(t, lines[1], "level"); got != "WARN" {
+		t.Fatalf("burst level = %q, want WARN", got)
+	}
+	if got := num(t, lines[1], "dropped_count"); got != float64(unknownDropWarnAt) {
+		t.Fatalf("burst count = %v, want %d", got, unknownDropWarnAt)
 	}
 }
 

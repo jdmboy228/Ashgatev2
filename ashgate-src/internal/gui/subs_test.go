@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"encoding/base64"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +19,7 @@ import (
 	"ashgate/internal/engine"
 	"ashgate/internal/failover"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/subs"
 	"ashgate/internal/testkit"
 	"ashgate/internal/vless"
@@ -753,7 +755,7 @@ func TestStaleHealthCheckIgnoredAfterSubApply(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		r.c.healthCheck(rigSub)
+		r.c.healthCheck(rigSub, "suspect")
 	}()
 	<-inCheck
 
@@ -789,6 +791,56 @@ func TestStaleHealthCheckIgnoredAfterSubApply(t *testing.T) {
 	for _, e := range r.logs.Snapshot() {
 		if strings.Contains(e.Error, "Переключение сервера") {
 			t.Fatalf("stale healthCheck logged a switch: %+v", e)
+		}
+	}
+}
+
+// A check that resolves a suspicion is recorded at INFO with trigger=suspect,
+// so the WARN failover.suspect never stands alone; a routine check before an
+// update stays at DEBUG with trigger=ready.
+func TestHealthCheckAfterSuspectLogsInfo(t *testing.T) {
+	dir := initTestLogging(t)
+	r := newFoRig(t, fastFo())
+
+	check := func(trigger string) {
+		r.c.mu.Lock()
+		r.g.checking = true
+		r.g.fo.Begin(time.Now())
+		r.c.mu.Unlock()
+		r.c.healthCheck(rigSub, trigger)
+	}
+	find := func(recs []map[string]any, event, trigger string) map[string]any {
+		for _, rec := range recs {
+			if rec["event"] == event && rec["trigger"] == trigger {
+				return rec
+			}
+		}
+		return nil
+	}
+
+	check("suspect")
+	recs := readLogRecords(t, dir)
+	for _, event := range []string{logging.EventFailoverCheckStart, logging.EventFailoverCheckEnd} {
+		rec := find(recs, event, "suspect")
+		if rec == nil {
+			t.Fatalf("no %s record with trigger=suspect:\n%v", event, recs)
+		}
+		if rec["level"] != "INFO" {
+			t.Errorf("%s level %v, want INFO", event, rec["level"])
+		}
+	}
+
+	// A routine check is visibility for DEBUG only.
+	logging.Levels().SetLevel(slog.LevelDebug)
+	check("ready")
+	recs = readLogRecords(t, dir)
+	for _, event := range []string{logging.EventFailoverCheckStart, logging.EventFailoverCheckEnd} {
+		rec := find(recs, event, "ready")
+		if rec == nil {
+			t.Fatalf("no %s record with trigger=ready:\n%v", event, recs)
+		}
+		if rec["level"] != "DEBUG" {
+			t.Errorf("%s level %v, want DEBUG", event, rec["level"])
 		}
 	}
 }

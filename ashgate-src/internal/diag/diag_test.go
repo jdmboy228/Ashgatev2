@@ -54,6 +54,8 @@ func TestGenerateSummary(t *testing.T) {
 	for i := 0; i < 2; i++ {
 		l.Warn(ctx, "tunnel", logging.EventTunnelTimeout, "connect timed out")
 	}
+	l.Warn(ctx, "failover", logging.EventFailoverSuspect, "server suspected unhealthy",
+		"proxy", "vpn-a", "active_server", "203.0.113.10:443", "reason", "stall")
 	l.Warn(ctx, "failover", logging.EventFailoverServerSwitch, "switched server",
 		"to", "203.0.113.10:443", "server", "203.0.113.10:443", "proxy", "vpn-a")
 	l.Warn(ctx, "failover", logging.EventFailoverReconnectAttempt, "reconnect attempt",
@@ -67,6 +69,9 @@ func TestGenerateSummary(t *testing.T) {
 		"duration_ms", 1500, "result", "ok")
 	l.Info(ctx, "tunnel", logging.EventTunnelConnectEnd, "connected slowly",
 		"duration_ms", 4200, "result", "ok")
+	// A connection that lived a minute: lifetime, not a slow operation.
+	l.Info(ctx, "tunnel", logging.EventTunnelDisconnect, "disconnected",
+		"duration_ms", 60000, "result", "ok")
 
 	l.Warn(ctx, "perf", logging.EventPerfAnomaly, "resource usage anomaly", "anomaly", "goroutines")
 	l.Warn(ctx, "diag", logging.EventLogBufferDropped, "log records dropped", "dropped_count", 7)
@@ -104,7 +109,7 @@ func TestGenerateSummary(t *testing.T) {
 		"| tunnel.connect.failed | tunnel | 3 | 0 | 3 |",
 		"| tunnel.timeout | tunnel | 0 | 2 | 2 |",
 		"op-err-1", "conn-err-1",
-		"203.0.*.*:443", "| 203.0.*.*:443 | vpn-a | 1 | 1 | 1 | 1 |",
+		"203.0.*.*:443", "| 203.0.*.*:443 | vpn-a | 1 | 1 | 1 | 1 | 1 |",
 		"worker.goroutine", "boom",
 		"4200", "1500",
 		"perf.anomaly", "log.buffer.dropped", "goroutines",
@@ -116,6 +121,11 @@ func TestGenerateSummary(t *testing.T) {
 	}
 	if strings.Contains(md, "203.0.113.10") {
 		t.Errorf("summary leaked the unmasked server address:\n%s", md)
+	}
+	// tunnel.disconnect's duration is the connection's lifetime, not an
+	// operation's, so it must stay out of "Slowest operations".
+	if strings.Contains(md, "| 60000 |") {
+		t.Errorf("summary listed tunnel.disconnect as a slow operation:\n%s", md)
 	}
 }
 

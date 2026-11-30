@@ -128,6 +128,9 @@ type controller struct {
 	hintsGen   uint64
 	// startMu serializes start, stop, and shutdown.
 	startMu sync.Mutex
+	// shutdownDeadline bounds every wait of one shutdown; zero means the
+	// normal per-wait limits apply. Set by shutdownWithin, read under mu.
+	shutdownDeadline time.Time
 	// sessWg tracks session watcher goroutines launched by start.
 	sessWg sync.WaitGroup
 
@@ -239,6 +242,15 @@ func (c *controller) setNotice(text string) {
 // shutdown prevents any new capture session from starting, stops an active
 // capture session, stops background loops, and closes published VLESS bridges.
 func (c *controller) shutdown() {
+	c.shutdownUntil(time.Time{})
+}
+
+// shutdownUntil is the one implementation of shutdown. A zero deadline waits
+// for startMu without a limit, as a normal exit may. A non-zero deadline is
+// used by shutdownWithin: taking startMu then must not outlast it, or a
+// shutdown on the UI thread could hang behind an in-flight start or stop until
+// Windows kills the process.
+func (c *controller) shutdownUntil(deadline time.Time) {
 	if c == nil {
 		return
 	}
@@ -247,11 +259,21 @@ func (c *controller) shutdown() {
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
-	c.startMu.Lock()
+	if deadline.IsZero() {
+		c.startMu.Lock()
+	} else if !lockUntil(&c.startMu, deadline) {
+		// An in-flight start or stop still holds startMu past the budget.
+		// Leave its session and bridges alone rather than racing it: closed
+		// above already makes syncKill see the shutdown and keep the block
+		// (it never takes Unblock), so stopLocked need not run, and the
+		// caller still writes app.stop and flushes the log.
+		return
+	}
 	_ = c.stopLocked()
 	c.startMu.Unlock()
-	// Bound the watcher wait to match stopLocked's 8 s session stop limit so
-	// wmQuitDone is always posted even if driver teardown stalls.
+	// Bound the watcher wait to match stopLocked's session stop limit (or the
+	// shutdownWithin budget) so wmQuitDone is always posted even if driver
+	// teardown stalls.
 	wgDone := make(chan struct{})
 	go func() {
 		defer logging.Recover(c.baseCtx(), "gui.shutdown-wait")
@@ -260,7 +282,7 @@ func (c *controller) shutdown() {
 	}()
 	select {
 	case <-wgDone:
-	case <-time.After(8 * time.Second):
+	case <-time.After(c.waitLimit(8 * time.Second)):
 	}
 	if c.done != nil {
 		c.doneOnce.Do(func() { close(c.done) })
@@ -271,6 +293,63 @@ func (c *controller) shutdown() {
 	if c.bridges != nil {
 		c.bridges.Close()
 	}
+}
+
+// shutdownWithin stops the controller like shutdown, but bounds all of its
+// waits by limit together. WM_ENDSESSION uses it: Windows gives the process
+// only a few seconds before it is killed, so a slow driver teardown must not
+// turn the last app.stop record into a missing one.
+func (c *controller) shutdownWithin(limit time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.shutdownDeadline.IsZero() {
+		c.shutdownDeadline = time.Now().Add(limit)
+	}
+	deadline := c.shutdownDeadline
+	c.mu.Unlock()
+	c.shutdownUntil(deadline)
+}
+
+// lockUntil acquires mu before deadline, polling so a shutdown on the UI
+// thread can never wait forever behind an in-flight start or stop. It reports
+// false when the deadline passes first.
+func lockUntil(mu *sync.Mutex, deadline time.Time) bool {
+	for {
+		if mu.TryLock() {
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		pause := 10 * time.Millisecond
+		if left < pause {
+			pause = left
+		}
+		time.Sleep(pause)
+	}
+}
+
+// waitLimit caps one shutdown wait by the deadline set by shutdownWithin.
+// Without a deadline it returns fallback unchanged; once the deadline has
+// passed it returns 0, so the wait ends at once.
+func (c *controller) waitLimit(fallback time.Duration) time.Duration {
+	c.mu.Lock()
+	deadline := c.shutdownDeadline
+	c.mu.Unlock()
+	if deadline.IsZero() {
+		return fallback
+	}
+	left := time.Until(deadline)
+	if left <= 0 {
+		return 0
+	}
+	if left < fallback {
+		return left
+	}
+	return fallback
 }
 
 func (c *controller) Handler() http.Handler {
@@ -974,13 +1053,14 @@ func (c *controller) exportLogs(r *http.Request) (any, error) {
 		return nil, err
 	}
 	out, err := ExportLogsFunc(ctx, c.path, dest)
-	op.End(err)
 	if err != nil {
+		op.End(err)
 		return nil, err
 	}
 	if out == "" {
 		out = dest
 	}
+	op.End(nil, "path", out)
 	reveal := !usedDialog
 	if body.Reveal != nil {
 		reveal = *body.Reveal
@@ -1364,7 +1444,7 @@ func (c *controller) stopLocked() error {
 	sess.Stop()
 	select {
 	case <-sess.Done():
-	case <-time.After(8 * time.Second):
+	case <-time.After(c.waitLimit(8 * time.Second)):
 		return errors.New("движок не остановился за 8 секунд")
 	}
 	return nil
@@ -1493,6 +1573,16 @@ func applyLogLevels(cfg *config.Config) {
 // one save into a giant log record.
 const configDiffMax = 40
 
+// resolverMode normalizes dns.systemResolver for comparison. The field is
+// omitempty, so a stored default is "", while the UI sends "tunnel"; both mean
+// the same mode and the difference between them is noise, not a change.
+func resolverMode(v string) string {
+	if v == "" {
+		return "tunnel"
+	}
+	return v
+}
+
 // configDiffChanges describes the difference between two configs for the
 // config.diff record. It never emits proxy passwords, usernames, links, VLESS
 // UUIDs/REALITY keys or subscription secrets: credentials are reported as a
@@ -1519,8 +1609,8 @@ func configDiffChanges(old, next *config.Config) []string {
 	if !sameStrings(old.DNS.Servers, next.DNS.Servers) {
 		add("dns.servers: %s → %s", strings.Join(old.DNS.Servers, ", "), strings.Join(next.DNS.Servers, ", "))
 	}
-	if old.DNS.SystemResolver != next.DNS.SystemResolver {
-		add("dns.systemResolver: %s → %s", old.DNS.SystemResolver, next.DNS.SystemResolver)
+	if resolverMode(old.DNS.SystemResolver) != resolverMode(next.DNS.SystemResolver) {
+		add("dns.systemResolver: %s → %s", resolverMode(old.DNS.SystemResolver), resolverMode(next.DNS.SystemResolver))
 	}
 	if old.DNS.SystemResolverProxy != next.DNS.SystemResolverProxy {
 		add("dns.systemResolverProxy: %s → %s", old.DNS.SystemResolverProxy, next.DNS.SystemResolverProxy)

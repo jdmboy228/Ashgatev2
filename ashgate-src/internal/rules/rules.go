@@ -45,6 +45,14 @@ type Decision struct {
 	TCPOnly    bool
 }
 
+// NoRule is the decision for traffic that no rule covers: system DNS,
+// Ashgate's own traffic, multicast and bypassed destinations. RuleIndex -1
+// keeps it out of the per-rule statistics and leaves rule_key empty in the
+// routing log, instead of pointing at the first rule.
+func NoRule(proxy string) Decision {
+	return Decision{Proxy: proxy, RuleIndex: -1}
+}
+
 // MatchKind values; see Decision.MatchKind.
 const (
 	MatchExact     = "exact"
