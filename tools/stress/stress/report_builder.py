@@ -1,0 +1,630 @@
+"""Сборщик автономных отчётов (HTML, JSON, срезы логов) для Ashgate Stress Harness."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from html import escape
+from pathlib import Path
+from typing import Any
+
+from .logs_watcher import LogWatcher
+from .models import (
+    AnomalyFinding,
+    LeakFinding,
+    PerfSample,
+    RunMetadata,
+    ScenarioResult,
+    Status,
+    VisitRecord,
+)
+from .report_assets import REPORT_CSS, render_latency_svg, render_timeseries_svg
+from .sanitizer import SecretMasker
+
+__all__ = ["ReportBuilder"]
+
+
+def _fmt_bool_ru(value: bool | None) -> str:
+    if value is True:
+        return "Да"
+    if value is False:
+        return "Нет"
+    return "—"
+
+
+def _fmt_ms(value: float | None) -> str:
+    if value is None:
+        return "—"
+    return f"{value:.1f}"
+
+
+class ReportBuilder:
+    """Формирует self-contained HTML-отчёт, results.json и маскированные срезы логов."""
+
+    def __init__(self, reports_root: Path | str, masker: SecretMasker) -> None:
+        self.reports_root = Path(reports_root)
+        self.masker = masker
+
+    def _m(self, value: Any) -> str:
+        if value is None:
+            return ""
+        return self.masker.mask_text(str(value))
+
+    def _h(self, value: Any) -> str:
+        return escape(self._m(value), quote=True)
+
+    def _collect_anomalies(
+        self,
+        results: list[ScenarioResult],
+        fuzz_anomalies: list[AnomalyFinding] | None,
+    ) -> list[AnomalyFinding]:
+        combined: list[AnomalyFinding] = []
+        seen: set[tuple[Any, ...]] = set()
+        for src in ([an for r in results for an in r.anomalies], list(fuzz_anomalies or [])):
+            for an in src:
+                key = (
+                    an.scenario,
+                    an.kind,
+                    an.severity,
+                    an.message,
+                    an.ts,
+                    an.seed,
+                    an.step,
+                )
+                if key in seen:
+                    continue
+                seen.add(key)
+                combined.append(an)
+        return combined
+
+    def _verdict_banner(
+        self, meta: RunMetadata, results: list[ScenarioResult]
+    ) -> tuple[str, str]:
+        has_fail = any(r.status == Status.FAIL for r in results)
+        if meta.total_leaks > 0:
+            code = meta.exit_code if meta.exit_code else 2
+            return (
+                "fail",
+                f"НАЙДЕНО {meta.total_leaks} УТЕЧЕК РФ ЧЕРЕЗ МОСТ • Код выхода: {code}",
+            )
+        if has_fail or meta.exit_code != 0:
+            code = meta.exit_code if meta.exit_code else 1
+            return (
+                "warn",
+                f"УТЕЧЕК НЕТ, НО ЕСТЬ ОШИБКИ СЦЕНАРИЕВ • Код выхода: {code}",
+            )
+        return ("pass", f"УТЕЧЕК НЕТ • Код выхода: {meta.exit_code}")
+
+    def _render_capabilities_summary(self, capabilities: dict[str, Any]) -> str:
+        if not capabilities:
+            return ""
+        masked_caps = self.masker.mask_value(capabilities)
+        if not isinstance(masked_caps, dict):
+            return ""
+        parts: list[str] = []
+        if "running" in masked_caps:
+            parts.append(f"перехват={'ВКЛ' if masked_caps.get('running') else 'ВЫКЛ'}")
+        if "ru_protection" in masked_caps:
+            parts.append(f"ru_protection={'ВКЛ' if masked_caps.get('ru_protection') else 'ВЫКЛ'}")
+        if "driver" in masked_caps:
+            parts.append(f"драйвер={'OK' if masked_caps.get('driver') else 'НЕТ'}")
+        if masked_caps.get("active_proxy_type"):
+            parts.append(f"прокси={masked_caps['active_proxy_type']}")
+        if masked_caps.get("bridge_ip_masked"):
+            parts.append(f"мост={masked_caps['bridge_ip_masked']}")
+        if not parts:
+            return ""
+        return (
+            '<p class="muted small" style="margin: 10px 0 0;">'
+            f"Параметры среды: {self._h(' • '.join(parts))}</p>"
+        )
+
+    def _render_header_card(
+        self,
+        meta: RunMetadata,
+        results: list[ScenarioResult],
+        total_protected_delta: int,
+    ) -> str:
+        verdict_cls, verdict_title = self._verdict_banner(meta, results)
+        if meta.policy_rollback_ok is True:
+            rollback_html = '<span class="pill pass">Чисто</span>'
+        elif meta.policy_rollback_ok is False:
+            rollback_html = '<span class="pill fail">Ошибка отката</span>'
+        else:
+            rollback_html = '<span class="pill skip">Не применялось</span>'
+
+        leaks_style = "color: var(--fail);" if meta.total_leaks > 0 else "color: var(--pass);"
+        prot_str = f"{total_protected_delta:+d}" if total_protected_delta else "0"
+        caps_html = self._render_capabilities_summary(meta.capabilities)
+
+        return f"""
+<section class="card">
+  <h1>Отчёт стресс-теста и проверки утечек Ashgate</h1>
+  <p class="subtitle" style="margin: 0 0 14px;">
+    Прогон <span class="mono">{self._h(meta.run_id)}</span> •
+    Режим: <strong>{self._h(meta.mode)}</strong> •
+    Сценариев: <strong>{len(results)}</strong>
+  </p>
+  <div class="verdict {verdict_cls}">ВЕРДИКТ: {self._h(verdict_title)}</div>
+  <div class="grid" style="margin-top: 16px;">
+    <div class="metric">
+      <div class="label">Версия Ashgate</div>
+      <div class="value" style="font-size: 20px;">{self._h(meta.ashgate_version or '—')}</div>
+      <div class="muted small">сборка {self._h(meta.ashgate_build or '—')}</div>
+    </div>
+    <div class="metric">
+      <div class="label">Длительность</div>
+      <div class="value" style="font-size: 20px;">{meta.duration_sec:.2f} с</div>
+      <div class="muted small mono">{self._h(meta.started_at)} → {self._h(meta.finished_at)}</div>
+    </div>
+    <div class="metric">
+      <div class="label">Утечки РФ через мост</div>
+      <div class="value" style="{leaks_style}">{meta.total_leaks}</div>
+      <div class="muted small">целевой порог: 0</div>
+    </div>
+    <div class="metric">
+      <div class="label">Прирост protectedCount</div>
+      <div class="value">{self._h(prot_str)}</div>
+      <div class="muted small">сумма по сценариям</div>
+    </div>
+    <div class="metric">
+      <div class="label">Seed</div>
+      <div class="value" style="font-size: 20px;">{self._h(meta.seed)}</div>
+      <div class="muted small">воспроизводимость</div>
+    </div>
+    <div class="metric">
+      <div class="label">Откат политик HKLM</div>
+      <div class="value" style="font-size: 18px; margin-top: 4px;">{rollback_html}</div>
+      <div class="muted small">проверка после --launch</div>
+    </div>
+  </div>
+  <div style="margin-top: 14px;">
+    <span class="muted small">Команда повтора:</span>
+    <pre class="log" style="margin-top: 6px; padding: 8px 12px;">{self._h(meta.replay_cmd)}</pre>
+  </div>
+  {caps_html}
+</section>
+""".strip()
+
+    def _format_metrics_summary(self, result: ScenarioResult) -> str:
+        parts: list[str] = []
+        if result.apply_ms is not None:
+            parts.append(f"apply={result.apply_ms} мс")
+        for k, v in list(result.metrics.items())[:5]:
+            parts.append(f"{k}={v}")
+        return self._m(", ".join(parts)) if parts else "—"
+
+    def _render_scenarios_table(self, results: list[ScenarioResult]) -> str:
+        rows: list[str] = []
+        for r in results:
+            cls = r.status.value.lower()
+            lat = f"{_fmt_ms(r.p50_ms)} / {_fmt_ms(r.p95_ms)} / {_fmt_ms(r.p99_ms)}"
+            prot = f"{r.protected_delta:+d}" if r.protected_delta else "0"
+            ru_cls = ' style="color: var(--fail); font-weight: 700;"' if r.ru_via_proxy_delta > 0 else ""
+            err_cls = ' style="color: var(--fail); font-weight: 700;"' if r.errors_count > 0 else ""
+            rows.append(
+                "<tr>"
+                f"<td><strong>{self._h(r.title_ru or r.name)}</strong>"
+                f'<div class="muted small mono">{self._h(r.name)}</div></td>'
+                f'<td><span class="pill {cls}">{self._h(r.status.value)}</span></td>'
+                f"<td>{r.duration_sec:.2f} с</td>"
+                f"<td{ru_cls}>{r.ru_via_proxy_delta}</td>"
+                f"<td>{self._h(prot)}</td>"
+                f'<td class="mono">{self._h(lat)}</td>'
+                f"<td{err_cls}>{r.errors_count}</td>"
+                f'<td class="small">{self._h(self._format_metrics_summary(r))}</td>'
+                "</tr>"
+            )
+        body = "\n".join(rows) if rows else '<tr><td colspan="8" class="muted">Сценарии не запускались.</td></tr>'
+        return f"""
+<section class="card">
+  <h2>Сводка по сценариям</h2>
+  <div style="overflow-x: auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Сценарий</th>
+          <th>Статус</th>
+          <th>Время</th>
+          <th>ruViaProxy</th>
+          <th>protected</th>
+          <th>p50 / p95 / p99 (мс)</th>
+          <th>Ошибки</th>
+          <th>Ключевые цифры / apply_ms</th>
+        </tr>
+      </thead>
+      <tbody>
+        {body}
+      </tbody>
+    </table>
+  </div>
+</section>
+""".strip()
+
+    def _render_leaks_section(self, leaks: list[LeakFinding]) -> str:
+        if not leaks:
+            return """
+<section class="card">
+  <h2>Обнаруженные утечки РФ</h2>
+  <div class="verdict pass">Утечек российского трафика через зарубежный мост не обнаружено.</div>
+</section>
+""".strip()
+
+        rows: list[str] = []
+        for lk in leaks:
+            where = lk.domain
+            if lk.dest and lk.dest != lk.domain:
+                where = f"{lk.domain} ({lk.dest})" if lk.domain else lk.dest
+            rows.append(
+                "<tr>"
+                f"<td>{self._h(lk.scenario)}</td>"
+                f'<td class="mono">{self._h(lk.process)}</td>'
+                f'<td class="mono">{self._h(where)}</td>'
+                f'<td class="mono">{self._h(lk.proxy)}</td>'
+                f"<td>{self._h(lk.source)}</td>"
+                f"<td>{self._h(lk.reason)}</td>"
+                f'<td class="mono small">{self._h(lk.ts)}</td>'
+                f'<td class="mono small">{self._h(lk.raw_line or "—")}</td>'
+                "</tr>"
+            )
+        return f"""
+<section class="card" style="border-color: rgba(229, 83, 75, 0.7);">
+  <h2>Обнаруженные утечки РФ ({len(leaks)})</h2>
+  <div class="verdict fail" style="margin-bottom: 14px;">
+    ⚠ Зафиксирован выход российского трафика через мост! ТСПУ видит обращение зарубежного IP моста к российскому ресурсу — высокий риск блокировки IP моста.
+  </div>
+  <div style="overflow-x: auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Сценарий</th>
+          <th>Процесс</th>
+          <th>Домен / Назначение</th>
+          <th>Прокси</th>
+          <th>Источник</th>
+          <th>Причина</th>
+          <th>Время (UTC)</th>
+          <th>Сырая строка</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows)}
+      </tbody>
+    </table>
+  </div>
+</section>
+""".strip()
+
+    def _render_anomalies_section(self, anomalies: list[AnomalyFinding]) -> str:
+        if not anomalies:
+            return """
+<section class="card">
+  <h2>Расхождения классификации и аномалии</h2>
+  <p class="muted" style="margin: 0;">Расхождений классификации и аномалий не зафиксировано.</p>
+</section>
+""".strip()
+
+        rows: list[str] = []
+        for an in anomalies:
+            sev_upper = (an.severity or "WARN").upper()
+            pill_cls = "fail" if sev_upper in ("FAIL", "ERROR") else "warn"
+            seed_step = []
+            if an.seed is not None:
+                seed_step.append(f"seed={an.seed}")
+            if an.step is not None:
+                seed_step.append(f"шаг={an.step}")
+            seed_step_str = ", ".join(seed_step) if seed_step else "—"
+            details_str = (
+                self.masker.mask_json(an.details, ensure_ascii=False)
+                if an.details
+                else "—"
+            )
+            rows.append(
+                "<tr>"
+                f'<td><span class="pill {pill_cls}">{self._h(sev_upper)}</span></td>'
+                f"<td>{self._h(an.scenario)}</td>"
+                f'<td class="mono small">{self._h(an.kind)}</td>'
+                f'<td class="mono small">{self._h(seed_step_str)}</td>'
+                f'<td class="mono small">{self._h(an.event or "—")}</td>'
+                f"<td>{self._h(an.message)}</td>"
+                f'<td class="mono small">{escape(details_str, quote=True)}</td>'
+                f'<td class="mono small">{self._h(an.ts)}</td>'
+                "</tr>"
+            )
+
+        return f"""
+<section class="card">
+  <h2>Расхождения классификации и аномалии ({len(anomalies)})</h2>
+  <div style="overflow-x: auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Уровень</th>
+          <th>Сценарий</th>
+          <th>Тип</th>
+          <th>Seed / Шаг</th>
+          <th>Событие</th>
+          <th>Сообщение</th>
+          <th>Детали</th>
+          <th>Время (UTC)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows)}
+      </tbody>
+    </table>
+  </div>
+</section>
+""".strip()
+
+    def _render_charts_section(
+        self, results: list[ScenarioResult], perf_samples: list[PerfSample]
+    ) -> str:
+        latency_series = [
+            {
+                "scenario": self._m(r.title_ru or r.name),
+                "p50_ms": r.p50_ms,
+                "p95_ms": r.p95_ms,
+                "p99_ms": r.p99_ms,
+            }
+            for r in results
+        ]
+        latency_svg = render_latency_svg(latency_series)
+
+        masked_samples = [
+            self.masker.mask_value(ps.to_dict()) for ps in perf_samples
+        ]
+        ts_svg = render_timeseries_svg(masked_samples)
+
+        return f"""
+<section class="card">
+  <h2>Графики производительности и ресурсов</h2>
+  <div class="chart">{latency_svg}</div>
+  <div class="chart" style="margin-top: 18px;">{ts_svg}</div>
+</section>
+""".strip()
+
+    def _render_scenario_cards(self, results: list[ScenarioResult]) -> str:
+        if not results:
+            return ""
+        cards: list[str] = []
+        for r in results:
+            cls = r.status.value.lower()
+            is_issue = r.status in (Status.FAIL, Status.WARN)
+            open_attr = " open" if is_issue else ""
+
+            pills: list[str] = [
+                f'<span class="pill {"fail" if r.ru_via_proxy_delta > 0 else "pass"}">ruViaProxy Δ: {r.ru_via_proxy_delta}</span>',
+                f'<span class="pill skip">protected Δ: {r.protected_delta:+d}</span>',
+                f'<span class="pill {"fail" if r.errors_count > 0 else "skip"}">Ошибки: {r.errors_count}</span>',
+            ]
+            if r.p50_ms is not None or r.p95_ms is not None or r.p99_ms is not None:
+                pills.append(
+                    f'<span class="pill skip">p50/p95/p99: {self._h(_fmt_ms(r.p50_ms))}/'
+                    f'{self._h(_fmt_ms(r.p95_ms))}/{self._h(_fmt_ms(r.p99_ms))} мс</span>'
+                )
+            if r.apply_ms is not None:
+                pills.append(f'<span class="pill skip">apply_ms: {r.apply_ms} мс</span>')
+            for mk, mv in r.metrics.items():
+                pills.append(f'<span class="pill skip">{self._h(mk)}: {self._h(mv)}</span>')
+
+            log_block = ""
+            if is_issue or r.log_excerpt:
+                if r.log_excerpt:
+                    log_lines = "\n".join(self._m(line) for line in r.log_excerpt)
+                    log_block = (
+                        '<div style="margin-top: 12px;">'
+                        '<div class="muted small" style="margin-bottom: 6px;">Фрагмент лога Ashgate:</div>'
+                        f'<pre class="log">{escape(log_lines, quote=True)}</pre>'
+                        "</div>"
+                    )
+                else:
+                    log_block = (
+                        '<p class="muted small" style="margin: 12px 0 0;">'
+                        "Фрагмент лога Ashgate для этого сценария отсутствует.</p>"
+                    )
+
+            cards.append(
+                f'<details class="scenario"{open_attr}>'
+                "<summary>"
+                '<span class="chevron">▸</span>'
+                f'<span class="pill {cls}">{self._h(r.status.value)}</span>'
+                f'<span class="summary-title">{self._h(r.title_ru or r.name)} '
+                f'<span class="muted mono small">({self._h(r.name)})</span></span>'
+                f'<span class="summary-meta">{r.duration_sec:.2f} с • утечек: {len(r.leaks)} • ошибок: {r.errors_count}</span>'
+                "</summary>"
+                '<div class="scenario-body">'
+                f"<p><strong>Что делали:</strong> {self._h(r.what_done)}</p>"
+                f"<p><strong>Что ожидали:</strong> {self._h(r.expected)}</p>"
+                f"<p><strong>Что получили:</strong> {self._h(r.actual)}</p>"
+                f'<div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;">{"".join(pills)}</div>'
+                f"{log_block}"
+                "</div>"
+                "</details>"
+            )
+
+        return f"""
+<section class="card">
+  <h2>Детали по сценариям</h2>
+  {"".join(cards)}
+</section>
+""".strip()
+
+    def _render_visits_table(self, visits: list[tuple[str, VisitRecord]]) -> str:
+        if not visits:
+            return """
+<section class="card">
+  <h2>Проверенные цели</h2>
+  <p class="muted" style="margin: 0;">Записи посещённых целей отсутствуют.</p>
+</section>
+""".strip()
+
+        rows: list[str] = []
+        for _, v in visits:
+            target_label = self._h(v.target)
+            if v.ip_masked:
+                target_label += f' <span class="muted mono small">({self._h(v.ip_masked)})</span>'
+            if v.error:
+                target_label += f'<div class="small" style="color: var(--fail);">{self._h(v.error)}</div>'
+
+            disc_html = (
+                '<span class="pill warn">Да</span>'
+                if v.discrepancy
+                else '<span class="muted">Нет</span>'
+            )
+            code_str = str(v.status_code) if v.status_code is not None else "—"
+            lat_str = f"{v.latency_ms:.1f}" if v.latency_ms is not None else "—"
+
+            rows.append(
+                "<tr>"
+                f'<td class="mono small">{target_label}</td>'
+                f"<td>{self._h(v.source)}</td>"
+                f'<td class="mono small">{self._h(v.protocol)}</td>'
+                f"<td>{self._h(_fmt_bool_ru(v.expected_ru))}</td>"
+                f"<td>{self._h(_fmt_bool_ru(v.api_ru))}</td>"
+                f"<td>{self._h(_fmt_bool_ru(v.local_ru))}</td>"
+                f'<td class="mono small">{self._h(v.actual_route)}</td>'
+                f'<td class="mono">{self._h(code_str)}</td>'
+                f'<td class="mono">{self._h(lat_str)}</td>'
+                f"<td>{disc_html}</td>"
+                "</tr>"
+            )
+
+        return f"""
+<section class="card">
+  <h2>Проверенные цели ({len(visits)})</h2>
+  <div style="overflow-x: auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Домен / IP</th>
+          <th>Источник</th>
+          <th>Протокол</th>
+          <th>Ожидалось РФ</th>
+          <th>API /api/ru/classify</th>
+          <th>Локальный rubypass</th>
+          <th>Факт. маршрут</th>
+          <th>HTTP-код</th>
+          <th>Задержка мс</th>
+          <th>Расхождение</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows)}
+      </tbody>
+    </table>
+  </div>
+</section>
+""".strip()
+
+    def _render_html(
+        self,
+        *,
+        meta: RunMetadata,
+        results: list[ScenarioResult],
+        leaks: list[LeakFinding],
+        anomalies: list[AnomalyFinding],
+        perf_samples: list[PerfSample],
+        visits: list[tuple[str, VisitRecord]],
+    ) -> str:
+        total_protected_delta = sum(r.protected_delta for r in results)
+        sections = [
+            self._render_header_card(meta, results, total_protected_delta),
+            self._render_scenarios_table(results),
+            self._render_leaks_section(leaks),
+            self._render_anomalies_section(anomalies),
+            self._render_charts_section(results, perf_samples),
+            self._render_scenario_cards(results),
+            self._render_visits_table(visits),
+        ]
+        html_doc = (
+            "<!DOCTYPE html>\n"
+            '<html lang="ru">\n'
+            "<head>\n"
+            '  <meta charset="utf-8">\n'
+            '  <meta name="viewport" content="width=device-width, initial-scale=1">\n'
+            f"  <title>Ashgate Stress &amp; Leak Report — {self._h(meta.run_id)}</title>\n"
+            f"  <style>\n{REPORT_CSS}\n  </style>\n"
+            "</head>\n"
+            "<body>\n"
+            '  <main class="layout">\n'
+            + "\n".join(s for s in sections if s)
+            + "\n  </main>\n"
+            "</body>\n"
+            "</html>\n"
+        )
+        # Финальная страховка от случайного попадания зарегистрированных секретов/IP моста.
+        html_doc = self.masker._mask_registered_bridge_hosts(html_doc)
+        html_doc = self.masker._mask_registered_secrets(html_doc)
+        return html_doc
+
+    def build_report(
+        self,
+        *,
+        meta: RunMetadata,
+        results: list[ScenarioResult],
+        perf_samples: list[PerfSample],
+        action_log: list[str],
+        log_watcher: LogWatcher | None = None,
+        fuzz_anomalies: list[AnomalyFinding] | None = None,
+        run_dir_name: str | None = None,
+    ) -> dict[str, Path]:
+        """Создаёт каталог прогона и записывает 5 маскированных файлов отчёта."""
+        folder_name = run_dir_name or datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+        out_dir = self.reports_root / folder_name
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        all_leaks = [lk for r in results for lk in r.leaks]
+        all_anomalies = self._collect_anomalies(results, fuzz_anomalies)
+        all_visits = [(r.title_ru or r.name, v) for r in results for v in r.visits]
+
+        html_path = out_dir / "report.html"
+        html_content = self._render_html(
+            meta=meta,
+            results=results,
+            leaks=all_leaks,
+            anomalies=all_anomalies,
+            perf_samples=perf_samples,
+            visits=all_visits,
+        )
+        html_path.write_text(html_content, encoding="utf-8")
+
+        actions_path = out_dir / "actions.log"
+        masked_actions = [self._m(line) for line in action_log]
+        actions_path.write_text(
+            ("\n".join(masked_actions) + "\n") if masked_actions else "",
+            encoding="utf-8",
+        )
+
+        if log_watcher is not None:
+            jsonl_path, legacy_path = log_watcher.export_masked_slices(
+                out_dir, self.masker
+            )
+        else:
+            jsonl_path = out_dir / "ashgate-slice.jsonl"
+            legacy_path = out_dir / "ashgate-slice.log"
+            jsonl_path.write_text("", encoding="utf-8")
+            legacy_path.write_text(
+                self._m("# Автономный режим: срез ashgate.log не прикреплён.\n"),
+                encoding="utf-8",
+            )
+
+        json_path = out_dir / "results.json"
+        payload = {
+            "meta": meta.to_dict(),
+            "scenarios": [r.to_dict() for r in results],
+            "leaks": [lk.to_dict() for lk in all_leaks],
+            "anomalies": [an.to_dict() for an in all_anomalies],
+            "perf_samples": [ps.to_dict() for ps in perf_samples],
+            "visits": [v.to_dict() for _, v in all_visits],
+        }
+        json_text = self.masker.mask_json(payload, indent=2) + "\n"
+        json_path.write_text(json_text, encoding="utf-8")
+
+        return {
+            "dir": out_dir,
+            "html": html_path,
+            "actions_log": actions_path,
+            "jsonl_slice": jsonl_path,
+            "legacy_slice": legacy_path,
+            "results_json": json_path,
+        }

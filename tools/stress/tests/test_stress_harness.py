@@ -1,0 +1,1182 @@
+"""Offline, hermetic pytest suite for the Ashgate stress & leak-detection harness."""
+
+from __future__ import annotations
+
+import io
+import json
+import random
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from rich.console import Console
+
+STRESS_ROOT = Path(__file__).resolve().parents[1]
+if str(STRESS_ROOT) not in sys.path:
+    sys.path.insert(0, str(STRESS_ROOT))
+
+from stress import cli  # noqa: E402
+from stress.console_ui import ConsoleUI  # noqa: E402
+from stress.fixtures import (  # noqa: E402
+    FIXED_FOREIGN_CONTROL_DOMAINS,
+    FIXED_RU_CONTROL_DOMAINS,
+    FOREIGN_LOOKALIKE_DOMAINS,
+    PROCESS_CLASSIFY_CASES,
+    YANDEX_DOH_IPS,
+    is_stop_listed,
+)
+from stress.leak_detector import LeakDetector  # noqa: E402
+from stress.logs_watcher import LogWatcher  # noqa: E402
+from stress.models import (  # noqa: E402
+    AnomalyFinding,
+    Capabilities,
+    LeakFinding,
+    PerfSample,
+    RunMetadata,
+    ScenarioResult,
+    Status,
+    VisitRecord,
+)
+from stress.report_builder import ReportBuilder  # noqa: E402
+from stress.rubypass_local import RuBypassLocal  # noqa: E402
+from stress.sanitizer import (  # noqa: E402
+    REDACTED,
+    REDACTED_PROXY_LINK,
+    REDACTED_UUID,
+    SecretMasker,
+)
+from stress.scenarios import SCENARIO_ORDER, get_scenarios  # noqa: E402
+from stress.scenarios.base import RunContext  # noqa: E402
+from stress.scenarios.child_inherit import ChildInheritScenario  # noqa: E402
+from stress.scenarios.foreign_control import ForeignControlScenario  # noqa: E402
+from stress.scenarios.killswitch_test import KillSwitchScenario  # noqa: E402
+from stress.scenarios.published_proxy import PublishedProxyScenario  # noqa: E402
+from stress.scenarios.ru_classify import RuClassifyScenario  # noqa: E402
+from stress.scenarios.ru_traffic import RuTrafficScenario  # noqa: E402
+from stress.state_store import StateStore  # noqa: E402
+from stress.target_discovery import TargetDiscovery  # noqa: E402
+from stress.tranco import load_tranco_domains, parse_tranco_csv  # noqa: E402
+
+
+# ---------------------------------------------------------------------------
+# Offline test doubles
+# ---------------------------------------------------------------------------
+
+
+class _FakeAPIClient:
+    """Offline mock of AshgateAPIClient for deterministic scenario & detector tests."""
+
+    def __init__(
+        self,
+        *,
+        available: bool = True,
+        state: dict[str, Any] | None = None,
+        states_sequence: list[dict[str, Any]] | None = None,
+        rubypass: RuBypassLocal | None = None,
+        domain_overrides: dict[str, bool] | None = None,
+        ip_overrides: dict[str, tuple[bool, bool]] | None = None,
+        masker: SecretMasker | None = None,
+    ) -> None:
+        self.available = available
+        self.masker = masker or SecretMasker()
+        self.bridge_ips: list[str] = []
+        self.mechanism = "mock"
+        self.cdp_port = 9222
+        self.launched_exe = None
+        self._launched_proc = None
+        self.policy_rollback_ok = True
+        self._state = state or {"ruStats": {"ruViaProxy": 0, "protectedCount": 0}, "config": {}}
+        self._states_sequence = list(states_sequence) if states_sequence else []
+        self._rubypass = rubypass
+        self._domain_overrides = dict(domain_overrides or {})
+        self._ip_overrides = dict(ip_overrides or {})
+
+    def get_state(self, gen: int = 0) -> dict[str, Any]:
+        if self._states_sequence:
+            if len(self._states_sequence) > 1:
+                return self._states_sequence.pop(0)
+            return self._states_sequence[0]
+        return self._state
+
+    def extract_bridge_ips(self, state: dict[str, Any] | None) -> list[str]:
+        return list(self.bridge_ips)
+
+    def classify_ru(
+        self, *, process: str = "", domain: str = "", ip: str = ""
+    ) -> tuple[int, dict[str, Any] | None]:
+        if process:
+            for case in PROCESS_CLASSIFY_CASES:
+                if str(case["process"]).lower() == process.lower():
+                    return 200, {
+                        "russianApp": bool(case["russian_app"]),
+                        "webView2": bool(case["webview2"]),
+                        "browser": bool(case["browser"]),
+                    }
+            return 200, {"russianApp": False, "webView2": False, "browser": False}
+
+        resp: dict[str, Any] = {}
+        if domain:
+            if domain in self._domain_overrides:
+                resp["russianDomain"] = self._domain_overrides[domain]
+            elif self._rubypass is not None:
+                resp["russianDomain"] = self._rubypass.is_russian_domain(domain)
+            else:
+                resp["russianDomain"] = False
+        if ip:
+            if ip in self._ip_overrides:
+                ru_ip, yd_ip = self._ip_overrides[ip]
+                resp["russianIP"] = ru_ip
+                resp["yandexDNS"] = yd_ip
+            elif self._rubypass is not None:
+                resp["russianIP"] = self._rubypass.is_russian_ip(ip)
+                resp["yandexDNS"] = self._rubypass.is_yandex_dns_ip(ip)
+            else:
+                resp["russianIP"] = False
+                resp["yandexDNS"] = False
+        return 200, resp
+
+
+class _FakeConfigGuard:
+    """Minimal offline ConfigGuard stand-in."""
+
+    def add_temp_proxy_rule(self, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"ok": True}
+
+    def ensure_published_socks_port(self, *args: Any, **kwargs: Any) -> tuple[int, int, str, str]:
+        return 18080, 18081, "u", "p"
+
+    def restore(self, *args: Any, **kwargs: Any) -> bool:
+        return True
+
+
+class _FakeWorkerClient:
+    """Offline WorkerClient mock returning pre-configured responses without spawning processes."""
+
+    def __init__(
+        self,
+        *,
+        external_ip_resp: dict[str, Any] | None = None,
+        batch_route_ip: str | None = None,
+        batch_status: int = 200,
+    ) -> None:
+        self.external_ip_resp = external_ip_resp or {"ip": "198.51.100.77", "latency_ms": 25.0}
+        self.batch_route_ip = batch_route_ip
+        self.batch_status = batch_status
+        self.jobs: list[dict[str, Any]] = []
+
+    def prepare_client_exe(self, name: str = "ashgate_stress_client.exe") -> Path:
+        return Path(f"C:/mock_runtime/{name}")
+
+    def run_job(
+        self,
+        exe_path: Path,
+        job: dict[str, Any],
+        *,
+        timeout: float = 60.0,
+        on_pid: Any = None,
+    ) -> dict[str, Any]:
+        self.jobs.append(job)
+        mode = job.get("mode")
+        if mode == "external_ip":
+            return dict(self.external_ip_resp)
+        if mode == "batch_requests":
+            results = []
+            for req in job.get("requests", []):
+                results.append(
+                    {
+                        "host": req["host"],
+                        "ip": req.get("ip") or "93.184.216.34",
+                        "protocol": req.get("protocol", "h2"),
+                        "status_code": self.batch_status,
+                        "latency_ms": 30.0,
+                        "observed_ip": self.batch_route_ip,
+                        "bytes_read": 256,
+                        "error": None,
+                    }
+                )
+            return {"results": results}
+        return {}
+
+
+# ---------------------------------------------------------------------------
+# 1. SecretMasker & Zero-Leak Artifact Guarantee
+# ---------------------------------------------------------------------------
+
+
+def test_secret_masker_masks_all_sensitive_forms() -> None:
+    masker = SecretMasker()
+
+    bridge_raw = "198.51.100.77:443"
+    token_val = "tok-ashgate-super-secret-xyz987"
+    uuid_val = "123e4567-e89b-12d3-a456-426614174000"
+    vless_link = (
+        f"vless://{uuid_val}@198.51.100.77:443"
+        "?security=reality&pbk=PBK_TEST_SECRET_VALUE&sid=a1b2c3d4&spx=%2Fsecret-path#node1"
+    )
+    socks_cred_url = "socks5://proxyUser:superSocksPass99@127.0.0.1:18080"
+    local_pass_val = "local-pass-secret-9988"
+    dpapi_blob = "dpapi:AQAAANCMnd8BFdERjHoAwE_SEALED_SECRET_PAYLOAD"
+    pbk_val = "PBK_ONLY_SECRET_VALUE"
+    sid_val = "SID_ONLY_HEX_9988"
+    spx_val = "/spx-only-secret"
+    pcs_val = "PCS_CERT_SHA256_SECRET"
+
+    assert masker.register_bridge_ip(bridge_raw) == "198.51.*.*:443"
+    masker.register_secret(token_val)
+    masker.register_secret(local_pass_val)
+
+    # mask_text checks
+    assert masker.mask_text(f"connecting to {bridge_raw}") == "connecting to 198.51.*.*:443"
+    assert masker.mask_text("198.51.100.77") == "198.51.*.*"
+    assert token_val not in masker.mask_text(f"X-Ashgate-Token: {token_val}")
+    assert masker.mask_text(f"id={uuid_val}") == f"id={REDACTED_UUID}"
+    assert masker.mask_text(f"share={vless_link}") == f"share={REDACTED_PROXY_LINK}"
+    assert masker.mask_text(f"proxy={socks_cred_url}") == f"proxy={REDACTED_PROXY_LINK}"
+    assert masker.mask_text(f'localPass="{local_pass_val}"') == f'localPass="{REDACTED}"'
+    assert "AQAAANCMnd8BFdERjHoAwE_SEALED_SECRET_PAYLOAD" not in masker.mask_text(f"sealed={dpapi_blob}")
+    assert masker.mask_text(f"pbk={pbk_val} sid={sid_val} spx={spx_val} pcs={pcs_val}") == (
+        f"pbk={REDACTED} sid={REDACTED} spx={REDACTED} pcs={REDACTED}"
+    )
+
+    # mask_value checks
+    raw_obj = {
+        "address": bridge_raw,
+        "token": token_val,
+        "localPass": local_pass_val,
+        "vless": {
+            "uuid": uuid_val,
+            "pbk": pbk_val,
+            "sid": sid_val,
+            "spx": spx_val,
+            "pcs": pcs_val,
+        },
+        "subscription": {"sealed": dpapi_blob},
+        "freeform": f"link={vless_link} proxy={socks_cred_url} uid={uuid_val}",
+    }
+    masked_obj = masker.mask_value(raw_obj)
+    assert masked_obj["address"] == "198.51.*.*:443"
+    assert masked_obj["token"] == REDACTED
+    assert masked_obj["localPass"] == REDACTED
+    assert masked_obj["vless"] == {
+        "uuid": REDACTED,
+        "pbk": REDACTED,
+        "sid": REDACTED,
+        "spx": REDACTED,
+        "pcs": REDACTED,
+    }
+    assert masked_obj["subscription"]["sealed"] == REDACTED
+    assert REDACTED_PROXY_LINK in masked_obj["freeform"]
+    assert REDACTED_UUID in masked_obj["freeform"]
+
+    # mask_json checks
+    masked_json_str = masker.mask_json(raw_obj)
+    parsed = json.loads(masked_json_str)
+    assert parsed["address"] == "198.51.*.*:443"
+    for forbidden in (
+        "198.51.100.77",
+        token_val,
+        uuid_val,
+        "PBK_TEST_SECRET_VALUE",
+        "superSocksPass99",
+        local_pass_val,
+        "AQAAANCMnd8BFdERjHoAwE_SEALED_SECRET_PAYLOAD",
+        pbk_val,
+        sid_val,
+        spx_val,
+        pcs_val,
+    ):
+        assert forbidden not in masked_json_str
+
+
+def test_secret_masker_no_double_bracket_on_header_or_unquoted_kv() -> None:
+    """Reproduces sanitizer._RE_KV_PLAIN trailing-bracket bug on already-redacted values."""
+    masker = SecretMasker()
+    token_val = "tok-ashgate-super-secret-xyz987"
+    masker.register_secret(token_val)
+    assert masker.mask_text(f"X-Ashgate-Token: {token_val}") == f"X-Ashgate-Token: {REDACTED}"
+    assert masker.mask_text("sealed=dpapi:AQAAANCMnd8BFdERjHoAwE_SEALED") == f"sealed={REDACTED}"
+
+
+def test_zero_leak_across_five_report_files_and_console_ui(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    bridge_ip = "198.51.100.77"
+    bridge_addr = f"{bridge_ip}:443"
+    token_val = "ashgate-secret-token-abcdef123456"
+    uuid_val = "9b1deb4d-3b7d-4bad-9bdd-2b0d7b3dcb6d"
+    vless_link = (
+        f"vless://{uuid_val}@{bridge_addr}"
+        "?security=reality&pbk=RAW_PBK_SECRET_999&sid=DEADBEEF12&spx=%2Frawspx&pcs=RAW_PCS_HASH"
+    )
+    socks_url = "socks5://socksAdmin:socksSecretPass42@127.0.0.1:18080"
+    local_pass = "superSecretLocalPass77"
+    dpapi_payload = "AQAAANCMnd8BFdERjHoAwE_DPAPI_SECRET_987654"
+    dpapi_sealed = f"dpapi:{dpapi_payload}"
+    pbk_val = "PBK_DIRECT_VALUE_XYZ"
+    sid_val = "SID_DIRECT_1122"
+    spx_val = "/spx-direct-path"
+    pcs_val = "PCS_DIRECT_SHA256"
+
+    masker.register_bridge_ip(bridge_addr)
+    masker.register_secret(token_val)
+    masker.register_secret(local_pass)
+    masker.register_secret(pbk_val)
+    masker.register_secret(sid_val)
+    masker.register_secret(spx_val)
+    masker.register_secret(pcs_val)
+
+    # Setup LogWatcher with pre-existing line and injected secret lines after mark_start
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = log_dir / "ashgate.jsonl"
+    legacy_path = log_dir / "ashgate.log"
+    jsonl_path.write_text('{"ts":"2026-12-01T00:00:00Z","event":"old.init"}\n', encoding="utf-8")
+    legacy_path.write_text("old legacy line\n", encoding="utf-8")
+
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(log_dir))
+    watcher.mark_start()
+
+    jsonl_path.open("a", encoding="utf-8").write(
+        json.dumps(
+            {
+                "ts": "2026-12-01T12:00:00Z",
+                "level": "WARN",
+                "event": "routing.ru_via_proxy",
+                "dest": bridge_addr,
+                "proxy": socks_url,
+                "token": token_val,
+                "sealed": dpapi_sealed,
+                "link": vless_link,
+                "localPass": local_pass,
+                "pbk": pbk_val,
+                "sid": sid_val,
+                "spx": spx_val,
+                "pcs": pcs_val,
+            }
+        )
+        + "\n"
+    )
+    legacy_path.open("a", encoding="utf-8").write(
+        f"X-Ashgate-Token: {token_val} bridge={bridge_addr} uuid={uuid_val} "
+        f"{vless_link} {socks_url} localPass={local_pass} sealed={dpapi_sealed} "
+        f"pbk={pbk_val} sid={sid_val} spx={spx_val} pcs={pcs_val}\n"
+    )
+
+    leak = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        dest=bridge_addr,
+        domain="ya.ru",
+        proxy=socks_url,
+        reason=f"X-Ashgate-Token: {token_val} localPass={local_pass}",
+        source="jsonl",
+        ts="2026-12-01T12:00:00Z",
+        conn_id=uuid_val,
+        raw_line=f"{vless_link} sealed={dpapi_sealed}",
+    )
+    anomaly = AnomalyFinding(
+        scenario="ru_classify",
+        kind="classification_discrepancy",
+        severity="WARN",
+        message=f"leak in message {bridge_addr} {token_val} {vless_link}",
+        ts="2026-12-01T12:00:01Z",
+        details={
+            "address": bridge_addr,
+            "localPass": local_pass,
+            "sealed": dpapi_sealed,
+            "pbk": pbk_val,
+            "sid": sid_val,
+            "spx": spx_val,
+            "pcs": pcs_val,
+            "uuid": uuid_val,
+            "proxy": socks_url,
+        },
+    )
+    visit = VisitRecord(
+        target=f"https://ya.ru/?pbk={pbk_val}&sid={sid_val}&spx={spx_val}&pcs={pcs_val}",
+        ip_masked=bridge_ip,
+        source="control",
+        protocol="h2",
+        expected_ru=True,
+        api_ru=True,
+        local_ru=True,
+        actual_route="proxy",
+        status_code=200,
+        latency_ms=12.3,
+        error=f"auth={socks_url} tok={token_val}",
+        discrepancy=True,
+        ts="2026-12-01T12:00:02Z",
+    )
+    result = ScenarioResult(
+        name="ru_traffic",
+        title_ru=f"Тест {bridge_addr}",
+        status=Status.FAIL,
+        duration_sec=1.5,
+        what_done=f"Checked {vless_link}",
+        expected=f"No {token_val}",
+        actual=f"Saw {bridge_addr} and {local_pass}",
+        ru_via_proxy_delta=1,
+        protected_delta=2,
+        p50_ms=10.0,
+        p95_ms=20.0,
+        p99_ms=30.0,
+        errors_count=1,
+        leaks=[leak],
+        anomalies=[anomaly],
+        visits=[visit],
+        log_excerpt=[f"excerpt {bridge_addr} {dpapi_sealed} {uuid_val}"],
+        metrics={"bridge": bridge_addr, "token": token_val},
+    )
+    meta = RunMetadata(
+        run_id=f"run-{uuid_val}",
+        started_at="2026-12-01T12:00:00Z",
+        finished_at="2026-12-01T12:00:10Z",
+        duration_sec=10.0,
+        mode="run (all)",
+        seed=42,
+        replay_cmd=f"python -m stress run --api-token {token_val} --bridge {bridge_addr}",
+        scenarios_requested=["ru_traffic"],
+        ashgate_version="0.9.19",
+        ashgate_build="test",
+        capabilities={
+            "bridge_ip_masked": bridge_addr,
+            "token": token_val,
+            "localPass": local_pass,
+            "sealed": dpapi_sealed,
+        },
+        verdict="НАЙДЕНО УТЕЧЕК: 1",
+        total_leaks=1,
+        exit_code=2,
+        policy_rollback_ok=True,
+    )
+    perf_samples = [
+        PerfSample(
+            t_sec=0.0,
+            ts="2026-12-01T12:00:00Z",
+            cpu_pct=5.0,
+            rss_mb=50.0,
+            vms_mb=100.0,
+            handles=200,
+            goroutines=20,
+        )
+    ]
+    action_log = [
+        f"action bridge={bridge_addr} token={token_val} {vless_link} {socks_url} "
+        f"localPass={local_pass} sealed={dpapi_sealed} pbk={pbk_val} sid={sid_val} spx={spx_val} pcs={pcs_val}"
+    ]
+
+    reports_root = tmp_path / "reports"
+    paths = ReportBuilder(reports_root, masker).build_report(
+        meta=meta,
+        results=[result],
+        perf_samples=perf_samples,
+        action_log=action_log,
+        log_watcher=watcher,
+        fuzz_anomalies=[anomaly],
+        run_dir_name="zero-leak-check",
+    )
+
+    expected_files = [
+        paths["html"],
+        paths["actions_log"],
+        paths["jsonl_slice"],
+        paths["legacy_slice"],
+        paths["results_json"],
+    ]
+    assert [p.name for p in expected_files] == [
+        "report.html",
+        "actions.log",
+        "ashgate-slice.jsonl",
+        "ashgate-slice.log",
+        "results.json",
+    ]
+
+    # Exercise all ConsoleUI output paths into a captured buffer
+    buf = io.StringIO()
+    ui = ConsoleUI(masker=masker, console=Console(file=buf, width=260, no_color=True))
+    ui.print_header(
+        version="0.9.19",
+        build="test",
+        mode="run (all)",
+        seed=42,
+        replay_cmd=meta.replay_cmd,
+        running=True,
+        ru_protection=True,
+        bridge_ip_masked=bridge_addr,
+        targets_summary=f"target {vless_link}",
+    )
+    with ui.progress_context(1) as prog:
+        prog.update(1, 1, f"running {bridge_addr} {token_val}")
+        prog.print_scenario_status(result)
+        prog.advance(1)
+    ui.print_leak_alert(leak)
+    ui.print_anomaly_notice(anomaly)
+    ui.print_summary([result], meta, report_html_path=paths["html"])
+    console_out = buf.getvalue()
+
+    forbidden_secrets = [
+        bridge_ip,
+        token_val,
+        uuid_val,
+        "vless://",
+        "socks5://",
+        "socksSecretPass42",
+        local_pass,
+        dpapi_payload,
+        pbk_val,
+        sid_val,
+        spx_val,
+        pcs_val,
+        "RAW_PBK_SECRET_999",
+        "RAW_PCS_HASH",
+    ]
+    for fpath in expected_files:
+        assert fpath.is_file()
+        content = fpath.read_text(encoding="utf-8")
+        assert content.strip(), f"{fpath.name} should not be empty"
+        for secret in forbidden_secrets:
+            assert secret not in content, f"Secret {secret!r} leaked into {fpath.name}"
+
+    for secret in forbidden_secrets:
+        assert secret not in console_out, f"Secret {secret!r} leaked into ConsoleUI output"
+    assert "198.51.*.*" in paths["html"].read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------------------
+# 2. RuBypassLocal against real repo tables
+# ---------------------------------------------------------------------------
+
+
+def test_rubypass_local_real_tables() -> None:
+    rb = RuBypassLocal()
+    st = rb.stats()
+    assert st["v4_ranges"] > 1000
+    assert st["v6_ranges"] > 200
+    assert st["builtin_domains"] >= 90
+
+    # RU domains (zones, IDN, non-.ru CDNs)
+    for ru_dom in ("yandex.ru", "госуслуги.рф", "yastatic.net", "userapi.com", "mycdn.me"):
+        assert rb.is_russian_domain(ru_dom) is True, f"Expected RU domain: {ru_dom}"
+        assert rb.is_russian_domain(f"sub.{ru_dom}.") is True
+
+    # Foreign lookalikes & global domains
+    for foreign_dom in ("mail.com", "tele2.com", "rbc.com", "mts.com", "beeline.com", "example.com"):
+        assert rb.is_russian_domain(foreign_dom) is False, f"Expected non-RU domain: {foreign_dom}"
+
+    # IPs
+    assert rb.is_russian_ip("77.88.8.8") is True
+    assert rb.is_yandex_dns_ip("77.88.8.8") is True
+
+    assert rb.is_russian_ip("2a02:6b8::feed:0ff") is True
+    assert rb.is_yandex_dns_ip("2a02:6b8::feed:0ff") is True
+
+    assert rb.is_russian_ip("1.1.1.1") is False
+    assert rb.is_yandex_dns_ip("1.1.1.1") is False
+
+    assert rb.is_russian_ip("127.0.0.1") is False
+    assert rb.is_russian_ip("192.168.1.1") is False
+    assert rb.is_russian_ip("::1") is False
+
+    # Seeded deterministic sampling
+    s1 = rb.sample_random_ru_v4(random.Random(123), 10)
+    s2 = rb.sample_random_ru_v4(random.Random(123), 10)
+    assert len(s1) == 10
+    assert s1 == s2
+    assert all(rb.is_russian_ip(ip) for ip in s1)
+
+
+# ---------------------------------------------------------------------------
+# 3. Fixtures & Tranco parser
+# ---------------------------------------------------------------------------
+
+
+def test_fixtures_stop_list() -> None:
+    # Banks
+    for d in ("sberbank.ru", "online.vtb.ru", "tbank.ru"):
+        assert is_stop_listed(d) is True
+    # Gov
+    for d in ("gosuslugi.ru", "nalog.gov.ru", "mos.ru"):
+        assert is_stop_listed(d) is True
+    # Payments
+    for d in ("yookassa.ru", "mirpay.ru"):
+        assert is_stop_listed(d) is True
+    # Auth subdomains (including URL normalization)
+    for d in ("login.example.ru", "oauth.ya.ru", "https://Login.Example.RU./callback"):
+        assert is_stop_listed(d) is True
+    # Normal Runet
+    for d in ("habr.com", "ya.ru", "yastatic.net", "kinopoisk.ru", "ideal.ru"):
+        assert is_stop_listed(d) is False
+
+
+def test_parse_tranco_csv_and_offline_loader(tmp_path: Path) -> None:
+    csv_text = "\n".join(
+        [
+            "rank,domain",
+            "# comment line",
+            "1,ya.ru",
+            "2,YA.RU.",
+            "3,example.com",
+            "4,gosuslugi.ru",
+            "5,sberbank.ru",
+            "6,login.ya.ru",
+            "7,xn--d1acpjx3f.xn--p1ai",
+            "8,nic.su",
+            "9,yastatic.net",
+            "10,invalid domain",
+            "bad_rank,ignored.ru",
+            "11,bad/path.ru",
+        ]
+    )
+    ru, other = parse_tranco_csv(csv_text)
+    assert ru == ["ya.ru", "xn--d1acpjx3f.xn--p1ai", "nic.su"]
+    assert other == ["example.com", "yastatic.net"]
+
+    # Offline fallback when no cache exists
+    fb_ru, fb_other = load_tranco_domains(
+        tmp_path, random.Random(7), ru_limit=5, global_limit=4, allow_network=False
+    )
+    assert len(fb_ru) == 5
+    assert fb_other == FIXED_FOREIGN_CONTROL_DOMAINS[:4]
+    assert not any(is_stop_listed(d) for d in fb_ru + fb_other)
+
+
+# ---------------------------------------------------------------------------
+# 4. StateStore
+# ---------------------------------------------------------------------------
+
+
+def test_state_store_prioritization_sticky_regression_and_persistence(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    secret_tok = "tok-secret-in-source-98765"
+    masker.register_secret(secret_tok)
+
+    store = StateStore(tmp_path, masker=masker)
+    store.load()
+    assert store.stats() == {"total_seen": 0, "regression_count": 0}
+
+    store.record_visit("old.ru", source="control", protocol="h2")
+    store.record_visit("newer.ru", source="control", protocol="h2")
+
+    # Unseen items come first, shuffled deterministically; seen follow least-recently-seen
+    items = ["newer.ru", "unseen1.ru", "old.ru", "unseen2.ru", "unseen3.ru"]
+    ord1 = store.prioritize_unseen(items, random.Random(99))
+    ord2 = store.prioritize_unseen(items, random.Random(99))
+    assert ord1 == ord2
+    assert set(ord1[:3]) == {"unseen1.ru", "unseen2.ru", "unseen3.ru"}
+    assert ord1[3:] == ["old.ru", "newer.ru"]
+
+    # Sticky regression on leaked=True or discrepancy=True
+    store.record_visit("leak.ru", leaked=True, source=f"src-{secret_tok}", protocol="h2")
+    store.record_visit("leak.ru", leaked=False, discrepancy=False, source="control", protocol="h2")
+    store.record_visit("disc.ru", discrepancy=True, source="tranco", protocol="h1")
+
+    regs = {r["key"]: r for r in store.get_regression_targets()}
+    assert regs["leak.ru"]["reason"] == "leak"
+    assert regs["disc.ru"]["reason"] == "discrepancy"
+
+    # Persistence roundtrip with secret masking
+    store.save()
+    raw_saved = (tmp_path / "history.json").read_text(encoding="utf-8")
+    assert secret_tok not in raw_saved
+
+    reloaded = StateStore(tmp_path, masker=masker)
+    reloaded.load()
+    assert reloaded.is_seen("old.ru") is True
+    assert reloaded.is_seen("unseen1.ru") is False
+    assert reloaded.stats() == {"total_seen": 4, "regression_count": 2}
+    reloaded_regs = {r["key"]: r for r in reloaded.get_regression_targets()}
+    assert set(reloaded_regs.keys()) == {"leak.ru", "disc.ru"}
+
+
+# ---------------------------------------------------------------------------
+# 5. LogWatcher
+# ---------------------------------------------------------------------------
+
+
+def test_log_watcher_incremental_truncation_and_masked_slices(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    masker.register_bridge_ip("198.51.100.77:443")
+    masker.register_secret("secret-token-log-12345")
+
+    jsonl_path = tmp_path / "ashgate.jsonl"
+    legacy_path = tmp_path / "ashgate.log"
+    jsonl_path.write_text('{"event":"before.start","secret":"secret-token-log-12345"}\n', encoding="utf-8")
+    legacy_path.write_text("before start line\n", encoding="utf-8")
+
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(tmp_path))
+    watcher.mark_start()
+    assert watcher.read_new_jsonl_lines(advance=True) == []
+    assert watcher.read_new_legacy_lines(advance=True) == []
+
+    # Partial line without newline must not be returned yet
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write('{"event":"partial"')
+    assert watcher.read_new_jsonl_lines(advance=True) == []
+
+    # Complete the line and add another
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write(',"ip":"198.51.100.77:443"}\n{"event":"second","tok":"secret-token-log-12345"}\n')
+    with legacy_path.open("a", encoding="utf-8") as f:
+        f.write("after start legacy 198.51.100.77:443 secret-token-log-12345\n")
+
+    # Cursor-based incremental advance
+    lines1 = watcher.read_new_jsonl_lines(advance=True)
+    assert len(lines1) == 2
+    assert watcher.read_new_jsonl_lines(advance=True) == []
+
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write('{"event":"third"}\n')
+    lines2 = watcher.read_new_jsonl_lines(advance=True)
+    assert [json.loads(x)["event"] for x in lines2] == ["third"]
+
+    # Export masked slices: strictly lines appended after mark_start()
+    slice_dir = tmp_path / "slices"
+    sj, sl = watcher.export_masked_slices(slice_dir, masker=masker)
+    sj_text = sj.read_text(encoding="utf-8")
+    sl_text = sl.read_text(encoding="utf-8")
+    assert "before.start" not in sj_text
+    assert "before start line" not in sl_text
+    assert "partial" in sj_text and "third" in sj_text
+    assert "198.51.100.77" not in sj_text and "198.51.*.*:443" in sj_text
+    assert "secret-token-log-12345" not in sj_text and "secret-token-log-12345" not in sl_text
+    assert "198.51.100.77" not in sl_text and "198.51.*.*:443" in sl_text
+
+    # Truncation handling: smaller file resets offset to 0
+    jsonl_path.write_text('{"event":"after.truncate"}\n', encoding="utf-8")
+    trunc_records = watcher.read_new_jsonl(advance=True)
+    assert [r["event"] for r in trunc_records] == ["after.truncate"]
+
+
+# ---------------------------------------------------------------------------
+# 6. LeakDetector (all 3 layers + discrepancy + anomaly scanner)
+# ---------------------------------------------------------------------------
+
+
+def test_leak_detector_three_layers_discrepancy_and_anomalies(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    masker.register_bridge_ip("198.51.100.77:443")
+    rb = RuBypassLocal()
+
+    jsonl_path = tmp_path / "ashgate.jsonl"
+    legacy_path = tmp_path / "ashgate.log"
+    jsonl_path.write_text("", encoding="utf-8")
+    legacy_path.write_text("", encoding="utf-8")
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(tmp_path))
+
+    # Layer 1: JSONL routing.ru_via_proxy
+    api1 = _FakeAPIClient(
+        state={"ruStats": {"ruViaProxy": 0, "protectedCount": 10}, "config": {}},
+        masker=masker,
+    )
+    det1 = LeakDetector(api1, watcher, rb, masker=masker, bridge_ips=["198.51.100.77"])
+    snap1 = det1.begin_window()
+    jsonl_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-01T12:00:00Z",
+                "level": "WARN",
+                "event": "routing.ru_via_proxy",
+                "process": "client.exe",
+                "dest": "77.88.8.8:443",
+                "domain": "ya.ru",
+                "proxy": "vless-main",
+                "reason": "ru_via_proxy",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    v1 = det1.inspect_window("ru_traffic", snap1)
+    assert len(v1.leaks) == 1
+    assert v1.leaks[0].source == "jsonl"
+    assert v1.leaks[0].domain == "ya.ru"
+
+    # Layer 2: ruStats.ruViaProxy delta even without JSONL event
+    api2 = _FakeAPIClient(
+        states_sequence=[
+            {"ruStats": {"ruViaProxy": 1, "protectedCount": 10}, "config": {}},
+            {
+                "ruStats": {
+                    "ruViaProxy": 3,
+                    "protectedCount": 12,
+                    "lastLeak": {
+                        "process": "curl.exe",
+                        "dest": "77.88.8.8:443",
+                        "domain": "yandex.ru",
+                        "proxy": "vless-main",
+                        "reason": "stats_counter_leak",
+                    },
+                },
+                "config": {},
+            },
+        ],
+        masker=masker,
+    )
+    det2 = LeakDetector(api2, watcher, rb, masker=masker, bridge_ips=["198.51.100.77"])
+    snap2 = det2.begin_window()
+    v2 = det2.inspect_window("ru_traffic", snap2)
+    assert v2.ru_via_proxy_delta == 2
+    assert v2.protected_delta == 2
+    assert len(v2.leaks) == 1
+    assert v2.leaks[0].source == "ru_stats"
+
+    # Layer 3: external_ip matches bridge IP + classification discrepancy WARN
+    api3 = _FakeAPIClient(
+        state={"ruStats": {"ruViaProxy": 0, "protectedCount": 0}, "config": {}},
+        masker=masker,
+    )
+    det3 = LeakDetector(api3, watcher, rb, masker=masker, bridge_ips=["198.51.100.77"])
+    snap3 = det3.begin_window()
+    visits = [
+        VisitRecord(
+            target="yandex.ru",
+            ip_masked="77.88.*.*",
+            source="control",
+            protocol="h2",
+            expected_ru=True,
+            api_ru=False,
+            local_ru=True,
+            actual_route="direct",
+            ts="2026-12-01T12:01:00Z",
+        )
+    ]
+    v3 = det3.inspect_window(
+        "ru_traffic",
+        snap3,
+        visits=visits,
+        external_ru_ips_seen=[("ya.ru", "198.51.100.77")],
+    )
+    assert len(v3.leaks) == 1
+    assert v3.leaks[0].source == "external_ip"
+    assert v3.leaks[0].dest == "198.51.*.*"
+    assert any(
+        a.kind == "classification_discrepancy" and a.severity == "WARN"
+        for a in v3.anomalies
+    )
+
+    # Anomaly scanner
+    records = [
+        {"event": "runtime.panic", "level": "PANIC", "msg": "boom"},
+        {"event": "watchdog.goroutine.stalled", "level": "ERROR", "msg": "stalled"},
+        {"event": "perf.anomaly", "level": "WARN", "msg": "slow"},
+        {"event": "log.buffer.dropped", "level": "WARN", "msg": "dropped 5"},
+        {"event": "tunnel.connect.failed", "level": "ERROR", "msg": "dial failed"},
+    ]
+    anomalies = det3.scan_log_anomalies("load_stress", records)
+    kinds = {a.kind: a.severity for a in anomalies}
+    assert kinds == {
+        "runtime_panic": "FAIL",
+        "goroutine_stalled": "FAIL",
+        "perf_anomaly": "WARN",
+        "log_buffer_dropped": "WARN",
+        "tunnel_connect_failed": "ERROR",
+    }
+
+
+# ---------------------------------------------------------------------------
+# 7. Scenarios & 0.9.18 Compatibility
+# ---------------------------------------------------------------------------
+
+
+def _make_ctx(
+    tmp_path: Path,
+    *,
+    api_client: Any,
+    caps: Capabilities,
+    worker: Any = None,
+    options: dict[str, Any] | None = None,
+    bridge_ips: list[str] | None = None,
+    direct_external_ip: str | None = "203.0.113.9",
+) -> RunContext:
+    masker = getattr(api_client, "masker", None) or SecretMasker()
+    for bip in bridge_ips or []:
+        masker.register_bridge_ip(bip)
+    rb = RuBypassLocal()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = log_dir / "ashgate.jsonl"
+    legacy_path = log_dir / "ashgate.log"
+    if not jsonl_path.exists():
+        jsonl_path.write_text("", encoding="utf-8")
+    if not legacy_path.exists():
+        legacy_path.write_text("", encoding="utf-8")
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(log_dir))
+    store = StateStore(tmp_path / "state", masker=masker)
+    store.load()
+    rng = random.Random(42)
+    discovery = TargetDiscovery(
+        rng=rng,
+        rubypass=rb,
+        state_store=store,
+        state_dir=tmp_path / "state",
+        api_client=api_client if api_client.available else None,
+        masker=masker,
+        allow_network=False,
+    )
+    detector = LeakDetector(
+        api_client=api_client if api_client.available else None,
+        log_watcher=watcher,
+        rubypass_local=rb,
+        masker=masker,
+        bridge_ips=bridge_ips or [],
+    )
+    return RunContext(
+        seed=42,
+        rng=rng,
+        api_client=api_client,
+        config_guard=_FakeConfigGuard(),  # type: ignore[arg-type]
+        log_watcher=watcher,
+        rubypass=rb,
+        leak_detector=detector,
+        state_store=store,
+        discovery=discovery,
+        worker=worker or _FakeWorkerClient(),  # type: ignore[arg-type]
+        masker=masker,
+        capabilities=caps,
+        options=options or {},
+        client_exe=Path("C:/mock_runtime/ashgate_stress_client.exe"),
+        direct_external_ip=direct_external_ip,
+        bridge_ips=list(bridge_ips or []),
+    )
+
+
+def test_get_scenarios_ordering_and_shuffle() -> None:
+    s1 = [s.name for s in get_scenarios(["all"], random.Random(42))]
+    s2 = [s.name for s in get_scenarios(["all"], random.Random(42))]
+    assert s1 == s2
+    assert s1[0] == "preflight"
+    assert s1[-1] == "killswitch"
+    assert set(s1) == set(SCENARIO_ORDER)
+
+    unshuffled = [s.name for s in get_scenarios(["all"], random.Random(42), randomize_order=False)]
+    assert unshuffled == list(SCENARIO_ORDER)
+
+
+def test_0918_compatibility_returns_skip_not_fail(tmp_path: Path) -> None:
+    caps_0918 = Capabilities(
+        api_available=True,
+        version="0.9.18",
+        running=True,
+        has_ru_stats=False,
+        has_ru_classify_process=False,
+        has_ru_classify_domain_ip=False,
+        active_proxy_name="vless-main",
+        ru_protect_published=False,
+    )
+    api = _FakeAPIClient(available=True)
+    ctx = _make_ctx(tmp_path, api_client=api, caps=caps_0918)
+
+    for scenario in (
+        RuTrafficScenario(),
+        PublishedProxyScenario(),
+        ChildInheritScenario(),
+        RuClassifyScenario(),
+    ):
+        res = scenario.run(ctx)
+        assert res.status == Status.SKIP, f"{scenario.name} should SKIP on 0.9.18, got {res.status}"
+
+
+def test_killswitch_skips_when_disabled(tmp_path: Path) -> None:
+    caps = Capabilities(api_available=True, version="0.9.19", running=True, active_proxy_name="vless-main")
+    api = _FakeAPIClient(available=True)
+    ctx = _make_ctx(tmp_path, api_client=api, caps=caps, options={"killswitch": False})
+    res = KillSwitchScenario().run(ctx)
+    assert res.status == Status.SKIP
+
+
+def test_ru_classify_pass_and_discrepancy_warn(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("stress.scenarios.ru_classify.time.sleep", lambda _: None)
+    rb = RuBypassLocal()
+    caps = Capabilities(
+        api_available=True,
+        version="0.9.19",
+        running=True,
+        has_ru_stats=True,
+        has_ru_classify_process=True,
+        has_ru_classify_domain_ip=True,
+    )
+
+    # Matching API -> PASS
+    api_ok = _FakeAPIClient(available=True, rubypass=rb)
+    ctx_ok = _make_ctx(
+        tmp_path / "ok",
+        api_client=api_ok,
+        caps=caps,
+        worker=_FakeWorkerClient(batch_route_ip="198.51.100.77"),
+        bridge_ips=["198.51.100.77"],
+    )
+    res_ok = RuClassifyScenario().run(ctx_ok)
+    assert res_ok.status == Status.PASS
+    assert res_ok.metrics["dom_ip_discrepancies"] == 0
+
+    # Disagreeing API -> WARN with classification_discrepancy
+    api_bad = _FakeAPIClient(
+        available=True,
+        rubypass=rb,
+        domain_overrides={"yandex.ru": False},
+    )
+    ctx_bad = _make_ctx(
+        tmp_path / "bad",
+        api_client=api_bad,
+        caps=caps,
+        worker=_FakeWorkerClient(batch_route_ip="198.51.100.77"),
+        bridge_ips=["198.51.100.77"],
+    )
+    res_bad = RuClassifyScenario().run(ctx_bad)
+    assert res_bad.status == Status.WARN
+    assert res_bad.metrics["dom_ip_discrepancies"] >= 1
+    assert any(a.kind == "classification_discrepancy" and a.severity == "WARN" for a in res_bad.anomalies)
+
+
+def test_foreign_control_pass_and_fail(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("stress.scenarios.foreign_control.time.sleep", lambda _: None)
+    caps = Capabilities(
+        api_available=True,
+        version="0.9.19",
+        running=True,
+        bridge_ip_masked="198.51.*.*:443",
+    )
+    api = _FakeAPIClient(available=True)
+
+    # External IP matches bridge IP -> PASS
+    ctx_pass = _make_ctx(
+        tmp_path / "pass",
+        api_client=api,
+        caps=caps,
+        worker=_FakeWorkerClient(
+            external_ip_resp={"ip": "198.51.100.77", "latency_ms": 22.0},
+            batch_route_ip="198.51.100.77",
+        ),
+        bridge_ips=["198.51.100.77"],
+        direct_external_ip="203.0.113.9",
+        options={"foreign_count": 4},
+    )
+    res_pass = ForeignControlScenario().run(ctx_pass)
+    assert res_pass.status == Status.PASS
+    assert res_pass.metrics["matches_bridge"] is True
+    assert res_pass.metrics["observed_ip_masked"] == "198.51.*.*"
+    assert "198.51.100.77" not in json.dumps(res_pass.to_dict())
+
+    # External IP matches direct IP (not bridged) -> FAIL
+    ctx_fail = _make_ctx(
+        tmp_path / "fail",
+        api_client=api,
+        caps=caps,
+        worker=_FakeWorkerClient(
+            external_ip_resp={"ip": "203.0.113.9", "latency_ms": 15.0},
+            batch_route_ip="203.0.113.9",
+        ),
+        bridge_ips=["198.51.100.77"],
+        direct_external_ip="203.0.113.9",
+        options={"foreign_count": 4},
+    )
+    res_fail = ForeignControlScenario().run(ctx_fail)
+    assert res_fail.status == Status.FAIL
+    assert res_fail.metrics["matches_bridge"] is False
+
+
+# ---------------------------------------------------------------------------
+# 8. CLI (list-scenarios, sample-report, verdict & exit codes)
+# ---------------------------------------------------------------------------
+
+
+def test_cli_list_scenarios_and_sample_report(tmp_path: Path) -> None:
+    assert cli.main(["list-scenarios"]) == 0
+
+    rc = cli.main(["sample-report", "--out-dir", str(tmp_path), "--run-dir-name", "demo"])
+    assert rc == 0
+
+    demo_dir = tmp_path / "demo"
+    files = {
+        "report.html",
+        "actions.log",
+        "ashgate-slice.jsonl",
+        "ashgate-slice.log",
+        "results.json",
+    }
+    for fname in files:
+        assert (demo_dir / fname).is_file(), f"Missing {fname}"
+
+    html_text = (demo_dir / "report.html").read_text(encoding="utf-8")
+    assert "<svg" in html_text
+    assert "УТЕЧЕК НЕТ" in html_text
+
+    for fname in files:
+        content = (demo_dir / fname).read_text(encoding="utf-8")
+        for raw_secret in ("198.51.100.42", "demo-ephemeral-token", "demo-local-socks-pass"):
+            assert raw_secret not in content, f"Demo secret {raw_secret!r} leaked in {fname}"
+
+
+def test_compute_verdict_exit_codes() -> None:
+    pass_res = ScenarioResult(
+        name="preflight",
+        title_ru="Предпроверка",
+        status=Status.PASS,
+        duration_sec=0.1,
+        what_done="",
+        expected="",
+        actual="",
+    )
+    skip_res = ScenarioResult(
+        name="killswitch",
+        title_ru="Kill Switch",
+        status=Status.SKIP,
+        duration_sec=0.0,
+        what_done="",
+        expected="",
+        actual="",
+    )
+    fail_res = ScenarioResult(
+        name="foreign_control",
+        title_ru="Зарубежный",
+        status=Status.FAIL,
+        duration_sec=0.2,
+        what_done="",
+        expected="",
+        actual="",
+    )
+    leak = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        dest="77.88.*.*",
+        domain="ya.ru",
+        proxy="vless",
+        reason="ru_via_proxy",
+        source="jsonl",
+        ts="2026-12-01T00:00:00Z",
+    )
+    leak_res = ScenarioResult(
+        name="ru_traffic",
+        title_ru="РФ",
+        status=Status.FAIL,
+        duration_sec=0.2,
+        what_done="",
+        expected="",
+        actual="",
+        leaks=[leak],
+    )
+
+    # Clean pass/skip -> 0
+    _, leaks_clean, code_clean = cli._compute_verdict([pass_res, skip_res], policy_rollback_ok=True)
+    assert leaks_clean == 0
+    assert code_clean == 0
+
+    # FAIL scenario -> 1
+    _, leaks_fail, code_fail = cli._compute_verdict([pass_res, fail_res], policy_rollback_ok=True)
+    assert leaks_fail == 0
+    assert code_fail == 1
+
+    # policy_rollback_ok=False -> 1
+    _, leaks_rb, code_rb = cli._compute_verdict([pass_res], policy_rollback_ok=False)
+    assert leaks_rb == 0
+    assert code_rb == 1
+
+    # Leak in scenario or extra_leaks -> 2
+    _, leaks_cnt, code_leak = cli._compute_verdict([pass_res, leak_res], policy_rollback_ok=True)
+    assert leaks_cnt == 1
+    assert code_leak == 2
+
+    _, extra_cnt, code_extra = cli._compute_verdict([pass_res], extra_leaks=[leak])
+    assert extra_cnt == 1
+    assert code_extra == 2
