@@ -1374,7 +1374,7 @@ func (c *controller) start() error {
 	// blocked, and the window would already say "running". Persist targets
 	// before starting the failure watcher so blockNow has them on an early
 	// failure.
-	c.syncKill()
+	_ = c.syncKill()
 	c.sessWg.Add(1)
 	go func() {
 		defer c.sessWg.Done()
@@ -1395,7 +1395,7 @@ func (c *controller) start() error {
 		c.mu.Unlock()
 		if !closed {
 			// Capture ended, by Stop or by a failure: block proxied apps.
-			c.syncKill()
+			_ = c.syncKill()
 		}
 	}()
 	return nil
@@ -1427,7 +1427,17 @@ func (c *controller) stopLocked() error {
 		return nil
 	}
 	if !sess.Running() {
-		c.syncKill()
+		if err := c.syncKill(); err != nil {
+			c.mu.Lock()
+			closing := c.closed
+			c.mu.Unlock()
+			if closing {
+				logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+					"kill switch sync failed during shutdown", "err", err)
+				return nil
+			}
+			return fmt.Errorf("не удалось синхронизировать kill switch: %w", err)
+		}
 		return nil
 	}
 	// Block before capture stops, so there is no moment when proxied
@@ -1435,12 +1445,21 @@ func (c *controller) stopLocked() error {
 	c.mu.Lock()
 	c.stopping = true
 	c.mu.Unlock()
-	c.syncKill()
 	defer func() {
 		c.mu.Lock()
 		c.stopping = false
 		c.mu.Unlock()
 	}()
+	if err := c.syncKill(); err != nil {
+		c.mu.Lock()
+		closing := c.closed
+		c.mu.Unlock()
+		if !closing {
+			return fmt.Errorf("не удалось включить kill switch (%w) — перехват остаётся активным, чтобы избежать утечки трафика", err)
+		}
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch failed during shutdown; stopping capture anyway", "err", err)
+	}
 	sess.Stop()
 	select {
 	case <-sess.Done():

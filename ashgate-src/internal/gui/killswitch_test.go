@@ -1,14 +1,18 @@
 package gui
 
 import (
+	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"ashgate/internal/config"
 	"ashgate/internal/killswitch"
+	"ashgate/internal/logbuf"
 	"ashgate/internal/probe"
 	rt "ashgate/internal/runtime"
 	"ashgate/internal/vless"
@@ -70,9 +74,11 @@ func TestSyncKillUnblocksOrphanedRulesAndRetriesErrors(t *testing.T) {
 		hooks:    hooks{firewall: fw},
 	}
 
-	// First syncKill fails netsh: must record error and NOT mark ksClean.
+	// First syncKill fails netsh: must return error, record ksErr and NOT mark ksClean.
 	deleteErr = errors.New("netsh: exit status 1: access denied")
-	c.syncKill()
+	if err := c.syncKill(); err == nil || !strings.Contains(err.Error(), "access denied") {
+		t.Fatalf("first syncKill err = %v, want access denied", err)
+	}
 	if deleteCalls != 1 {
 		t.Fatalf("deleteCalls = %d, want 1", deleteCalls)
 	}
@@ -82,7 +88,9 @@ func TestSyncKillUnblocksOrphanedRulesAndRetriesErrors(t *testing.T) {
 
 	// Second syncKill retries Unblock even with empty killswitch.json.
 	deleteErr = nil
-	c.syncKill()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("second syncKill err = %v, want nil", err)
+	}
 	if deleteCalls != 2 {
 		t.Fatalf("deleteCalls = %d, want 2 (retry after error)", deleteCalls)
 	}
@@ -290,5 +298,309 @@ func TestBlockNowPreservesActiveRulesAndFallsBackWhenTargetsEmpty(t *testing.T) 
 	c.blockNow()
 	if got := strings.Join(fw.Blocked(), "|"); got != `C:\Apps\app.exe` {
 		t.Fatalf("empty targets and empty firewall did not fall back to cfg: got %q", got)
+	}
+}
+
+func TestSyncKillBlockFailureKeepsGuardAndReturnsError(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var blockErr error
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+		mu.Lock()
+		err := blockErr
+		mu.Unlock()
+		if strings.Contains(l, "add rule") && err != nil {
+			return err
+		}
+		return nil
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	sessDone := make(chan struct{})
+	t.Cleanup(func() { close(sessDone) })
+	sess := rt.NewFakeSession(func() {}, sessDone)
+
+	var guardStarts, guardStops atomic.Int32
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		hooks: hooks{
+			firewall: fw,
+			guard: func(string) (func(), error) {
+				guardStarts.Add(1)
+				return func() { guardStops.Add(1) }, nil
+			},
+		},
+		sess: sess,
+	}
+
+	// Start while running: guard starts and block is absent.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("running syncKill: %v", err)
+	}
+	if guardStarts.Load() != 1 || guardStops.Load() != 0 {
+		t.Fatalf("guard starts=%d stops=%d, want 1/0", guardStarts.Load(), guardStops.Load())
+	}
+
+	// Transition to stopping with failing fw.Block: must return error, keep guard, ksClean=false, ksErr set.
+	mu.Lock()
+	blockErr = errors.New("netsh add failed")
+	mu.Unlock()
+	c.mu.Lock()
+	c.stopping = true
+	c.mu.Unlock()
+
+	err := c.syncKill()
+	if err == nil || !strings.Contains(err.Error(), "netsh add failed") {
+		t.Fatalf("syncKill err = %v, want netsh add failed", err)
+	}
+	if guardStops.Load() != 0 {
+		t.Fatalf("guardStops = %d after Block failure, want 0", guardStops.Load())
+	}
+	c.mu.Lock()
+	hasGuard := c.guardStop != nil
+	ksErr := c.ksErr
+	c.mu.Unlock()
+	if !hasGuard {
+		t.Fatal("c.guardStop was cleared after Block failure")
+	}
+	if c.ksClean {
+		t.Fatal("c.ksClean became true after Block failure")
+	}
+	if !strings.Contains(ksErr, "netsh add failed") {
+		t.Fatalf("ksErr = %q, want netsh add failed", ksErr)
+	}
+}
+
+func TestStopFailsClosedWhenFirewallBlockFails(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var blockErr error
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+		mu.Lock()
+		err := blockErr
+		mu.Unlock()
+		if strings.Contains(l, "add rule") && err != nil {
+			return err
+		}
+		return nil
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	var guardStops atomic.Int32
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard: func(string) (func(), error) {
+				return func() { guardStops.Add(1) }, nil
+			},
+		},
+	}
+	defer c.shutdown()
+
+	sessDone := make(chan struct{})
+	var stopCalls atomic.Int32
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopCalls.Add(1)
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Fail fw.Block during interactive stop: must refuse to stop capture and keep guard.
+	mu.Lock()
+	blockErr = errors.New("MpsSvc stopped")
+	mu.Unlock()
+
+	err := c.stop()
+	if err == nil || !strings.Contains(err.Error(), "не удалось включить kill switch") || !strings.Contains(err.Error(), "MpsSvc stopped") {
+		t.Fatalf("stop err = %v, want wrapped kill switch error", err)
+	}
+	if stopCalls.Load() != 0 || !sess.Running() {
+		t.Fatalf("sess stopped on Block failure (stopCalls=%d running=%v)", stopCalls.Load(), sess.Running())
+	}
+	if guardStops.Load() != 0 {
+		t.Fatalf("guardStops = %d on stop failure, want 0", guardStops.Load())
+	}
+	c.mu.Lock()
+	stopping := c.stopping
+	hasGuard := c.guardStop != nil
+	ksErr := c.ksErr
+	c.mu.Unlock()
+	if stopping {
+		t.Fatal("c.stopping remained true after failed stop")
+	}
+	if !hasGuard {
+		t.Fatal("c.guardStop cleared on failed stop")
+	}
+	if !strings.Contains(ksErr, "MpsSvc stopped") {
+		t.Fatalf("ksErr = %q, want MpsSvc stopped", ksErr)
+	}
+
+	// Recover firewall and retry stop: must block, stop guard, and stop session.
+	mu.Lock()
+	blockErr = nil
+	mu.Unlock()
+
+	if err := c.stop(); err != nil {
+		t.Fatalf("retry stop err = %v, want nil", err)
+	}
+	if stopCalls.Load() != 1 || sess.Running() {
+		t.Fatalf("retry stopCalls=%d running=%v, want 1/false", stopCalls.Load(), sess.Running())
+	}
+	if guardStops.Load() != 1 {
+		t.Fatalf("guardStops = %d after retry stop, want 1", guardStops.Load())
+	}
+	c.mu.Lock()
+	hasGuard = c.guardStop != nil
+	ksErr = c.ksErr
+	c.mu.Unlock()
+	if hasGuard {
+		t.Fatal("c.guardStop still set after successful stop")
+	}
+	if ksErr != "" {
+		t.Fatalf("ksErr = %q after successful stop, want empty", ksErr)
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("blocked = %v after successful stop, want [C:\\Apps\\app.exe]", got)
+	}
+}
+
+func TestStopLockedDuringShutdownStopsSessionButKeepsGuardOnBlockFailure(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var blockErr error
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+		mu.Lock()
+		err := blockErr
+		mu.Unlock()
+		if strings.Contains(l, "add rule") && err != nil {
+			return err
+		}
+		return nil
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	var guardStops atomic.Int32
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard: func(string) (func(), error) {
+				return func() { guardStops.Add(1) }, nil
+			},
+		},
+	}
+	defer c.shutdown()
+
+	sessDone := make(chan struct{})
+	var stopCalls atomic.Int32
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopCalls.Add(1)
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	mu.Lock()
+	blockErr = errors.New("access denied")
+	mu.Unlock()
+
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+
+	c.startMu.Lock()
+	err := c.stopLocked()
+	c.startMu.Unlock()
+	if err != nil {
+		t.Fatalf("shutdown stopLocked err = %v, want nil", err)
+	}
+	if stopCalls.Load() != 1 || sess.Running() {
+		t.Fatalf("shutdown stopCalls=%d running=%v, want 1/false", stopCalls.Load(), sess.Running())
+	}
+	if guardStops.Load() != 0 {
+		t.Fatalf("guardStops = %d during shutdown block failure, want 0", guardStops.Load())
+	}
+	c.mu.Lock()
+	hasGuard := c.guardStop != nil
+	stopping := c.stopping
+	c.mu.Unlock()
+	if !hasGuard {
+		t.Fatal("c.guardStop was cleared during shutdown block failure")
+	}
+	if stopping {
+		t.Fatal("c.stopping remained true after shutdown stopLocked")
+	}
+}
+
+func TestStopWhenSessionAlreadyStoppedSurfacesSyncKillError(t *testing.T) {
+	dir := t.TempDir()
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+		if strings.Contains(l, "add rule") {
+			return errors.New("firewall unavailable")
+		}
+		return nil
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	sessDone := make(chan struct{})
+	close(sessDone)
+	sess := rt.NewFakeSession(func() {}, sessDone)
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		hooks:    hooks{firewall: fw},
+		sess:     sess,
+	}
+
+	if err := c.stop(); err == nil || !strings.Contains(err.Error(), "firewall unavailable") {
+		t.Fatalf("stop err = %v, want firewall unavailable", err)
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	if err := c.stop(); err != nil {
+		t.Fatalf("closed stop err = %v, want nil", err)
 	}
 }

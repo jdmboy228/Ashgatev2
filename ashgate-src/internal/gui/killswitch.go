@@ -27,7 +27,7 @@ const ksEvery = 15 * time.Second
 // processes that start while capture is stopped.
 func (c *controller) ksLoop() {
 	defer logging.Recover(context.Background(), "gui.ks-loop")
-	c.syncKill()
+	_ = c.syncKill()
 	t := time.NewTicker(ksEvery)
 	defer t.Stop()
 	for {
@@ -35,7 +35,7 @@ func (c *controller) ksLoop() {
 		case <-c.done:
 			return
 		case <-t.C:
-			c.syncKill()
+			_ = c.syncKill()
 		}
 	}
 }
@@ -110,10 +110,10 @@ func killWanted(cfg *config.Config) bool {
 
 // syncKill applies the kill switch for the current state: rules absent
 // while capture runs (they would block the proxy too), present otherwise.
-func (c *controller) syncKill() {
+func (c *controller) syncKill() error {
 	fw := c.hooks.firewall
 	if fw == nil {
-		return
+		return nil
 	}
 	c.ksMu.Lock()
 	defer c.ksMu.Unlock()
@@ -166,15 +166,26 @@ func (c *controller) syncKill() {
 		var paths []string
 		paths, missing = killTargets(cfg)
 		err = fw.Block(paths)
-		c.stopGuardLocked()
+		if err == nil || errors.Is(err, killswitch.ErrUnsupported) {
+			c.stopGuardLocked()
+		} else if c.guardStop != nil {
+			logging.Error(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+				"kill switch block failed; keeping guard active", err)
+		} else {
+			logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+				"kill switch block failed", "err", err)
+		}
 	}
+	var retErr error
 	c.mu.Lock()
 	c.ksMissing = missing
 	c.ksErr = ""
 	if err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
 		c.ksErr = err.Error()
+		retErr = err
 	}
 	c.mu.Unlock()
+	return retErr
 }
 
 // blockNow is the kill switch the moment capture fails. The teardown that
@@ -290,7 +301,7 @@ func (c *controller) kickKill() {
 			}
 			c.ksPending = false
 			c.mu.Unlock()
-			c.syncKill()
+			_ = c.syncKill()
 		}
 	}()
 }
