@@ -430,57 +430,67 @@ type wfpFilterKey struct {
 	appID string // raw bytes of ALE_APP_ID
 }
 
-// enumAshgateFilters lists every filter in BFE owned by AshgateProviderGUID.
+// enumAshgateFilters lists every filter in BFE owned by AshgateProviderGUID
+// across all kill-switch ALE layers.
+//
+// FwpmFilterCreateEnumHandle0 rejects a non-nil FWPM_FILTER_ENUM_TEMPLATE0
+// with a zero layerKey (FWP_E_LAYER_NOT_FOUND / 0x80320004), so we enumerate
+// each of our four ALE layers explicitly with providerKey scoped to
+// AshgateProviderGUID.
 func enumAshgateFilters(engine uintptr) ([]wfpFilterEntry, error) {
 	provKey := AshgateProviderGUID
-	tmpl := fwpmFilterEnumTemplate0{
-		providerKey: &provKey,
-		enumType:    fwpFilterEnumFullyContained,
-		actionMask:  0xFFFFFFFF,
-	}
-	var enumHandle uintptr
-	r1, _, _ := procFwpmFilterCreateEnumHandle0.Call(
-		engine,
-		uintptr(unsafe.Pointer(&tmpl)),
-		uintptr(unsafe.Pointer(&enumHandle)),
-	)
-	runtime.KeepAlive(&tmpl)
-	runtime.KeepAlive(&provKey)
-	if r1 != 0 {
-		return nil, wfpErr("FwpmFilterCreateEnumHandle0", r1)
-	}
-	defer func() {
-		_, _, _ = procFwpmFilterDestroyEnumHandle0.Call(engine, enumHandle)
-	}()
-
 	var out []wfpFilterEntry
-	for {
-		var entries **fwpmFilter0
-		var count uint32
-		r1, _, _ := procFwpmFilterEnum0.Call(
+	for _, layer := range wfpBlockLayers {
+		tmpl := fwpmFilterEnumTemplate0{
+			providerKey: &provKey,
+			layerKey:    layer,
+			enumType:    fwpFilterEnumFullyContained,
+			actionMask:  0xFFFFFFFF,
+		}
+		var enumHandle uintptr
+		r1, _, _ := procFwpmFilterCreateEnumHandle0.Call(
 			engine,
-			enumHandle,
-			256,
-			uintptr(unsafe.Pointer(&entries)),
-			uintptr(unsafe.Pointer(&count)),
+			uintptr(unsafe.Pointer(&tmpl)),
+			uintptr(unsafe.Pointer(&enumHandle)),
 		)
+		runtime.KeepAlive(&tmpl)
+		runtime.KeepAlive(&provKey)
 		if r1 != 0 {
-			return nil, wfpErr("FwpmFilterEnum0", r1)
-		}
-		if count == 0 || entries == nil {
-			if entries != nil {
-				fwpmFreeMemory0(unsafe.Pointer(&entries))
+			if syscall.Errno(r1) == fwpEProviderNotFound {
+				return nil, nil
 			}
-			break
+			return nil, wfpErr("FwpmFilterCreateEnumHandle0", r1)
 		}
-		ptrs := unsafe.Slice(entries, count)
-		for _, f := range ptrs {
-			if f == nil {
-				continue
+		for {
+			var entries **fwpmFilter0
+			var count uint32
+			r1, _, _ := procFwpmFilterEnum0.Call(
+				engine,
+				enumHandle,
+				256,
+				uintptr(unsafe.Pointer(&entries)),
+				uintptr(unsafe.Pointer(&count)),
+			)
+			if r1 != 0 {
+				_, _, _ = procFwpmFilterDestroyEnumHandle0.Call(engine, enumHandle)
+				return nil, wfpErr("FwpmFilterEnum0", r1)
 			}
-			out = append(out, parseWFPFilter(f))
+			if count == 0 || entries == nil {
+				if entries != nil {
+					fwpmFreeMemory0(unsafe.Pointer(&entries))
+				}
+				break
+			}
+			ptrs := unsafe.Slice(entries, count)
+			for _, f := range ptrs {
+				if f == nil {
+					continue
+				}
+				out = append(out, parseWFPFilter(f))
+			}
+			fwpmFreeMemory0(unsafe.Pointer(&entries))
 		}
-		fwpmFreeMemory0(unsafe.Pointer(&entries))
+		_, _, _ = procFwpmFilterDestroyEnumHandle0.Call(engine, enumHandle)
 	}
 	return out, nil
 }

@@ -4,8 +4,10 @@ package killswitch
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"unsafe"
 )
@@ -123,4 +125,19 @@ func TestMatchesLegacyRuleValue(t *testing.T) {
 			t.Errorf("matchesLegacyRuleValue(%q) = %v, want %v", tc.val, got, tc.want)
 		}
 	}
+}
+
+// TestInspectWFPReadOnly exercises FwpmEngineOpen0, FwpmProviderGetByKey0,
+// FwpmSubLayerGetByKey0, and FwpmFilterCreateEnumHandle0/Enum0 read-only
+// (never modifies WFP). Skips on non-elevated shells where BFE returns
+// ERROR_ACCESS_DENIED.
+func TestInspectWFPReadOnly(t *testing.T) {
+	st, err := InspectWFP()
+	if errors.Is(err, syscall.Errno(5)) {
+		t.Skip("InspectWFP requires Administrator privileges")
+	}
+	if err != nil {
+		t.Fatalf("InspectWFP failed: %v", err)
+	}
+	t.Logf("InspectWFP ok: provider=%v sublayer=%v filters=%d", st.HasProvider, st.HasSubLayer, len(st.Filters))
 }
