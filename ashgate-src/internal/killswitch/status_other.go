@@ -4,5 +4,5 @@ package killswitch
 
 // CheckFirewallStatus is unavailable outside Windows.
 func CheckFirewallStatus() FirewallStatus {
-	return FirewallStatus{ServiceRunning: true, Err: ErrUnsupported}
+	return FirewallStatus{BFERunning: true, ServiceRunning: true, Err: ErrUnsupported}
 }

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"ashgate/e2e/harness"
+	"ashgate/internal/killswitch"
 )
 
 // TestProcesses is the processes job: what runs when, what is left after
@@ -449,20 +450,34 @@ func waitDriverGone(timeout time.Duration) error {
 }
 
 func waitKillRules(program string, timeout time.Duration) error {
-	return harness.Eventually(timeout, 250*time.Millisecond, func() error {
-		rules, err := harness.FirewallRules("Ashgate kill switch")
+	return harness.Eventually(timeout, 50*time.Millisecond, func() error {
+		st, err := killswitch.InspectWFP()
 		if err != nil {
 			return err
 		}
-		in, out := false, false
-		for _, r := range rules {
-			if strings.EqualFold(r.Program, program) && strings.EqualFold(r.Action, "Block") {
-				in = in || strings.EqualFold(r.Direction, "Inbound")
-				out = out || strings.EqualFold(r.Direction, "Outbound")
+		layers := map[string]bool{}
+		for _, f := range st.Filters {
+			if killswitch.MatchesAppPath(f, program) && f.HardBlock {
+				layers[f.Layer] = true
 			}
 		}
-		if !in || !out {
-			return fmt.Errorf("no inbound+outbound kill-switch block rule for %s (%d rules)", program, len(rules))
+		if !layers["ALE_AUTH_CONNECT_V4"] || !layers["ALE_AUTH_CONNECT_V6"] ||
+			!layers["ALE_AUTH_RECV_ACCEPT_V4"] || !layers["ALE_AUTH_RECV_ACCEPT_V6"] {
+			return fmt.Errorf("missing WFP hard-block filters for %s (got layers %v, total filters %d)",
+				program, layers, len(st.Filters))
+		}
+		return nil
+	})
+}
+
+func waitNoKillRules(timeout time.Duration) error {
+	return harness.Eventually(timeout, 100*time.Millisecond, func() error {
+		st, err := killswitch.InspectWFP()
+		if err != nil {
+			return err
+		}
+		if len(st.Filters) > 0 {
+			return fmt.Errorf("%d WFP kill-switch filters still present", len(st.Filters))
 		}
 		return nil
 	})

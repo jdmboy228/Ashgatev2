@@ -24,15 +24,83 @@ import (
 	"ashgate/internal/vless"
 )
 
+// fakeKSBackend is a thread-safe in-memory killswitch.Backend for unit tests.
+// No test in package gui ever touches real WFP or Windows Firewall.
+type fakeKSBackend struct {
+	mu           sync.Mutex
+	syncErr      error
+	clearErr     error
+	cleanupErr   error
+	legacyErr    error
+	onClear      func()
+	syncCalls    int
+	clearCalls   int
+	cleanupCalls int
+	legacyCalls  int
+}
+
+func (b *fakeKSBackend) Sync(paths []string) ([]string, error) {
+	b.mu.Lock()
+	b.syncCalls++
+	err := b.syncErr
+	b.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	return append([]string(nil), paths...), nil
+}
+
+func (b *fakeKSBackend) Clear() error {
+	b.mu.Lock()
+	b.clearCalls++
+	err := b.clearErr
+	fn := b.onClear
+	b.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+	return err
+}
+
+func (b *fakeKSBackend) Cleanup() error {
+	b.mu.Lock()
+	b.cleanupCalls++
+	err := b.cleanupErr
+	b.mu.Unlock()
+	return err
+}
+
+func (b *fakeKSBackend) CleanLegacy() error {
+	b.mu.Lock()
+	b.legacyCalls++
+	err := b.legacyErr
+	b.mu.Unlock()
+	return err
+}
+
+func (b *fakeKSBackend) clears() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.clearCalls
+}
+
+func (b *fakeKSBackend) setSyncErr(err error) {
+	b.mu.Lock()
+	b.syncErr = err
+	b.mu.Unlock()
+}
+
+func (b *fakeKSBackend) setClearErr(err error) {
+	b.mu.Lock()
+	b.clearErr = err
+	b.mu.Unlock()
+}
+
 // When capture fails, the targets saved for the guard are blocked at once,
 // before the session's teardown and a new search for the programs.
 func TestBlockNowUsesSavedTargets(t *testing.T) {
 	dir := t.TempDir()
-	var lines []string
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		lines = append(lines, l)
-		return nil
-	})
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
 	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
@@ -52,21 +120,14 @@ func TestBlockNowUsesSavedTargets(t *testing.T) {
 	c.mu.Unlock()
 	c.blockNow()
 	if got := strings.Join(fw.Blocked(), "|"); got != `C:\Apps\app.exe|C:\Apps\child.exe` {
-		t.Fatalf("blocked %s (netsh %v)", got, lines)
+		t.Fatalf("blocked %s", got)
 	}
 }
 
 func TestSyncKillUnblocksOrphanedRulesAndRetriesErrors(t *testing.T) {
 	dir := t.TempDir()
-	var deleteCalls int
-	var deleteErr error
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		if strings.Contains(l, "delete rule") {
-			deleteCalls++
-			return deleteErr
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	if len(fw.Blocked()) != 0 {
 		t.Fatalf("expected empty initial state, got %v", fw.Blocked())
 	}
@@ -80,46 +141,41 @@ func TestSyncKillUnblocksOrphanedRulesAndRetriesErrors(t *testing.T) {
 		hooks:    hooks{firewall: fw},
 	}
 
-	// First syncKill fails netsh: must return error, record ksErr and NOT mark ksClean.
-	deleteErr = errors.New("netsh: exit status 1: access denied")
+	// First syncKill fails Clear: must return error, record ksErr and NOT mark ksClean.
+	b.setClearErr(errors.New("wfp: access denied"))
 	if err := c.syncKill(); err == nil || !strings.Contains(err.Error(), "access denied") {
 		t.Fatalf("first syncKill err = %v, want access denied", err)
 	}
-	if deleteCalls != 1 {
-		t.Fatalf("deleteCalls = %d, want 1", deleteCalls)
+	if b.clears() != 1 {
+		t.Fatalf("clearCalls = %d, want 1", b.clears())
 	}
 	if c.ksErr == "" || c.ksClean {
 		t.Fatalf("ksErr=%q ksClean=%v after failed unblock", c.ksErr, c.ksClean)
 	}
 
 	// Second syncKill retries Unblock even with empty killswitch.json.
-	deleteErr = nil
+	b.setClearErr(nil)
 	if err := c.syncKill(); err != nil {
 		t.Fatalf("second syncKill err = %v, want nil", err)
 	}
-	if deleteCalls != 2 {
-		t.Fatalf("deleteCalls = %d, want 2 (retry after error)", deleteCalls)
+	if b.clears() != 2 {
+		t.Fatalf("clearCalls = %d, want 2 (retry after error)", b.clears())
 	}
 	if c.ksErr != "" || !c.ksClean {
 		t.Fatalf("ksErr=%q ksClean=%v after successful unblock", c.ksErr, c.ksClean)
 	}
 
-	// Subsequent syncKill while still clean does not spam netsh.
+	// Subsequent syncKill while still clean does not spam backend.
 	c.syncKill()
-	if deleteCalls != 2 {
-		t.Fatalf("deleteCalls = %d, want 2 while already clean", deleteCalls)
+	if b.clears() != 2 {
+		t.Fatalf("clearCalls = %d, want 2 while already clean", b.clears())
 	}
 }
 
 func TestSyncKillDoesNotUnblockOnGuardOrSaveFailure(t *testing.T) {
 	dir := t.TempDir()
-	var unblockCalls int
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
-			unblockCalls++
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -149,8 +205,8 @@ func TestSyncKillDoesNotUnblockOnGuardOrSaveFailure(t *testing.T) {
 		return nil, errors.New("guard spawn failed")
 	}
 	c.syncKill()
-	if unblockCalls != 0 {
-		t.Fatalf("unblockCalls = %d after guard failure, want 0", unblockCalls)
+	if b.clears() != 0 {
+		t.Fatalf("unblockCalls = %d after guard failure, want 0", b.clears())
 	}
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 		t.Fatalf("blocked = %v after guard failure, want rule preserved", got)
@@ -166,8 +222,8 @@ func TestSyncKillDoesNotUnblockOnGuardOrSaveFailure(t *testing.T) {
 	c.ksSaved = ""
 	c.hooks.guard = func(string) (func(), error) { return func() {}, nil }
 	c.syncKill()
-	if unblockCalls != 0 {
-		t.Fatalf("unblockCalls = %d after saveTargets failure, want 0", unblockCalls)
+	if b.clears() != 0 {
+		t.Fatalf("unblockCalls = %d after saveTargets failure, want 0", b.clears())
 	}
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 		t.Fatalf("blocked = %v after saveTargets failure, want rule preserved", got)
@@ -181,8 +237,8 @@ func TestSyncKillDoesNotUnblockOnGuardOrSaveFailure(t *testing.T) {
 	c.ksSaved = ""
 	c.hooks.guard = func(string) (func(), error) { return nil, killswitch.ErrUnsupported }
 	c.syncKill()
-	if unblockCalls != 1 {
-		t.Fatalf("unblockCalls = %d with ErrUnsupported guard, want 1", unblockCalls)
+	if b.clears() != 1 {
+		t.Fatalf("unblockCalls = %d with ErrUnsupported guard, want 1", b.clears())
 	}
 	if got := fw.Blocked(); len(got) != 0 {
 		t.Fatalf("blocked = %v after ErrUnsupported guard unblock, want empty", got)
@@ -196,13 +252,8 @@ func TestSyncKillDoesNotUnblockOnGuardOrSaveFailure(t *testing.T) {
 // Running: a start() that slipped past the closed check must not unblock.
 func TestSyncKillKeepsBlockWhenClosed(t *testing.T) {
 	dir := t.TempDir()
-	var unblockCalls int
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
-			unblockCalls++
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -228,7 +279,7 @@ func TestSyncKillKeepsBlockWhenClosed(t *testing.T) {
 	if got := fw.Blocked(); len(got) != 0 {
 		t.Fatalf("running session left %v blocked, want none", got)
 	}
-	if unblockCalls == 0 {
+	if b.clears() == 0 {
 		t.Fatal("running session did not unblock")
 	}
 
@@ -236,13 +287,13 @@ func TestSyncKillKeepsBlockWhenClosed(t *testing.T) {
 	c.mu.Lock()
 	c.closed = true
 	c.mu.Unlock()
-	unblockCalls = 0
+	beforeClears := b.clears()
 	c.syncKill()
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 		t.Fatalf("closed controller blocked = %v, want [C:\\Apps\\app.exe]", got)
 	}
-	if unblockCalls != 0 {
-		t.Fatalf("closed controller called Unblock %d times, want 0", unblockCalls)
+	if b.clears() != beforeClears {
+		t.Fatalf("closed controller called Unblock %d times, want 0", b.clears()-beforeClears)
 	}
 
 	// An ordinary stop (stopping=true, not closed) still blocks too.
@@ -261,7 +312,7 @@ func TestSyncKillKeepsBlockWhenClosed(t *testing.T) {
 
 func TestBlockNowPreservesActiveRulesAndFallsBackWhenTargetsEmpty(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -309,17 +360,8 @@ func TestBlockNowPreservesActiveRulesAndFallsBackWhenTargetsEmpty(t *testing.T) 
 
 func TestSyncKillBlockFailureKeepsGuardAndReturnsError(t *testing.T) {
 	dir := t.TempDir()
-	var mu sync.Mutex
-	var blockErr error
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		mu.Lock()
-		err := blockErr
-		mu.Unlock()
-		if strings.Contains(l, "add rule") && err != nil {
-			return err
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -354,16 +396,14 @@ func TestSyncKillBlockFailureKeepsGuardAndReturnsError(t *testing.T) {
 	}
 
 	// Transition to stopping with failing fw.Block: must return error, keep guard, ksClean=false, ksErr set.
-	mu.Lock()
-	blockErr = errors.New("netsh add failed")
-	mu.Unlock()
+	b.setSyncErr(errors.New("wfp sync failed"))
 	c.mu.Lock()
 	c.stopping = true
 	c.mu.Unlock()
 
 	err := c.syncKill()
-	if err == nil || !strings.Contains(err.Error(), "netsh add failed") {
-		t.Fatalf("syncKill err = %v, want netsh add failed", err)
+	if err == nil || !strings.Contains(err.Error(), "wfp sync failed") {
+		t.Fatalf("syncKill err = %v, want wfp sync failed", err)
 	}
 	if guardStops.Load() != 0 {
 		t.Fatalf("guardStops = %d after Block failure, want 0", guardStops.Load())
@@ -378,24 +418,15 @@ func TestSyncKillBlockFailureKeepsGuardAndReturnsError(t *testing.T) {
 	if c.ksClean {
 		t.Fatal("c.ksClean became true after Block failure")
 	}
-	if !strings.Contains(ksErr, "netsh add failed") {
-		t.Fatalf("ksErr = %q, want netsh add failed", ksErr)
+	if !strings.Contains(ksErr, "wfp sync failed") {
+		t.Fatalf("ksErr = %q, want wfp sync failed", ksErr)
 	}
 }
 
 func TestStopFailsClosedWhenFirewallBlockFails(t *testing.T) {
 	dir := t.TempDir()
-	var mu sync.Mutex
-	var blockErr error
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		mu.Lock()
-		err := blockErr
-		mu.Unlock()
-		if strings.Contains(l, "add rule") && err != nil {
-			return err
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -434,12 +465,10 @@ func TestStopFailsClosedWhenFirewallBlockFails(t *testing.T) {
 	}
 
 	// Fail fw.Block during interactive stop: must refuse to stop capture and keep guard.
-	mu.Lock()
-	blockErr = errors.New("MpsSvc stopped")
-	mu.Unlock()
+	b.setSyncErr(errors.New("BFE stopped"))
 
 	err := c.stop()
-	if err == nil || !strings.Contains(err.Error(), "не удалось включить kill switch") || !strings.Contains(err.Error(), "MpsSvc stopped") {
+	if err == nil || !strings.Contains(err.Error(), "не удалось включить kill switch") || !strings.Contains(err.Error(), "BFE stopped") {
 		t.Fatalf("stop err = %v, want wrapped kill switch error", err)
 	}
 	if stopCalls.Load() != 0 || !sess.Running() {
@@ -459,14 +488,12 @@ func TestStopFailsClosedWhenFirewallBlockFails(t *testing.T) {
 	if !hasGuard {
 		t.Fatal("c.guardStop cleared on failed stop")
 	}
-	if !strings.Contains(ksErr, "MpsSvc stopped") {
-		t.Fatalf("ksErr = %q, want MpsSvc stopped", ksErr)
+	if !strings.Contains(ksErr, "BFE stopped") {
+		t.Fatalf("ksErr = %q, want BFE stopped", ksErr)
 	}
 
-	// Recover firewall and retry stop: must block, stop guard, and stop session.
-	mu.Lock()
-	blockErr = nil
-	mu.Unlock()
+	// Recover backend and retry stop: must block, stop guard, and stop session.
+	b.setSyncErr(nil)
 
 	if err := c.stop(); err != nil {
 		t.Fatalf("retry stop err = %v, want nil", err)
@@ -494,17 +521,8 @@ func TestStopFailsClosedWhenFirewallBlockFails(t *testing.T) {
 
 func TestStopLockedDuringShutdownStopsSessionButKeepsGuardOnBlockFailure(t *testing.T) {
 	dir := t.TempDir()
-	var mu sync.Mutex
-	var blockErr error
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		mu.Lock()
-		err := blockErr
-		mu.Unlock()
-		if strings.Contains(l, "add rule") && err != nil {
-			return err
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -542,9 +560,7 @@ func TestStopLockedDuringShutdownStopsSessionButKeepsGuardOnBlockFailure(t *test
 		t.Fatalf("start: %v", err)
 	}
 
-	mu.Lock()
-	blockErr = errors.New("access denied")
-	mu.Unlock()
+	b.setSyncErr(errors.New("access denied"))
 
 	c.mu.Lock()
 	c.closed = true
@@ -576,12 +592,8 @@ func TestStopLockedDuringShutdownStopsSessionButKeepsGuardOnBlockFailure(t *test
 
 func TestStopWhenSessionAlreadyStoppedSurfacesSyncKillError(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		if strings.Contains(l, "add rule") {
-			return errors.New("firewall unavailable")
-		}
-		return nil
-	})
+	b := &fakeKSBackend{syncErr: errors.New("firewall unavailable")}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -616,13 +628,8 @@ func TestStopWhenSessionAlreadyStoppedSurfacesSyncKillError(t *testing.T) {
 // syncKill must see the failed session and never call fw.Unblock().
 func TestBlockNowDoesNotWaitForSlowSyncKill(t *testing.T) {
 	dir := t.TempDir()
-	var unblockCalls atomic.Int32
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
-			unblockCalls.Add(1)
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -703,8 +710,8 @@ func TestBlockNowDoesNotWaitForSlowSyncKill(t *testing.T) {
 		t.Fatal("syncKill did not finish after releaseScan")
 	}
 
-	if unblockCalls.Load() != 0 {
-		t.Fatalf("unblockCalls = %d, want 0", unblockCalls.Load())
+	if b.clears() != 0 {
+		t.Fatalf("unblockCalls = %d, want 0", b.clears())
 	}
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 		t.Fatalf("blocked after syncKill = %v, want [C:\\Apps\\app.exe]", got)
@@ -752,13 +759,8 @@ func TestSyncKillRechecksBeforeUnblock(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			var unblockCalls atomic.Int32
-			fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-				if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
-					unblockCalls.Add(1)
-				}
-				return nil
-			})
+			b := &fakeKSBackend{}
+			fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 			if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
 				t.Fatal(err)
 			}
@@ -801,8 +803,8 @@ func TestSyncKillRechecksBeforeUnblock(t *testing.T) {
 			if hookHits.Load() != 1 {
 				t.Fatalf("ksBeforeUnblock hits = %d, want 1", hookHits.Load())
 			}
-			if unblockCalls.Load() != 0 {
-				t.Fatalf("unblockCalls = %d, want 0", unblockCalls.Load())
+			if b.clears() != 0 {
+				t.Fatalf("unblockCalls = %d, want 0", b.clears())
 			}
 			if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 				t.Fatalf("blocked = %v, want [C:\\Apps\\app.exe]", got)
@@ -822,7 +824,7 @@ func TestSyncKillRechecksBeforeUnblock(t *testing.T) {
 
 func TestNoteKillTargetDebounceAndPreservedOnSyncAndStop(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -978,7 +980,7 @@ func TestKillTargetsExpandsPathGlobOnDisk(t *testing.T) {
 // the whole budget before the rules reach Windows and the process is killed.
 func TestShutdownWithinBlocksFastWithoutSlowTargetScan(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -1032,7 +1034,7 @@ func TestShutdownWithinBlocksFastWithoutSlowTargetScan(t *testing.T) {
 // install the rules instead of returning with the firewall empty.
 func TestShutdownWithinStillBlocksWhenStartMuContended(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -1076,13 +1078,8 @@ func TestStartupKeepsPersistedRulesUntilCaptureStarts(t *testing.T) {
 	if err := os.WriteFile(state, []byte(`["C:\\Apps\\app.exe"]`), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	var unblockCalls atomic.Int32
-	fw := killswitch.NewWithRunner(state, func(line string) error {
-		if strings.Contains(line, "delete rule") && !strings.Contains(line, "program=") {
-			unblockCalls.Add(1)
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(state, b)
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 		t.Fatalf("persisted rules not loaded: %v", got)
 	}
@@ -1117,8 +1114,8 @@ func TestStartupKeepsPersistedRulesUntilCaptureStarts(t *testing.T) {
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
 		t.Fatalf("blocked before start = %v, want the persisted rule", got)
 	}
-	if unblockCalls.Load() != 0 {
-		t.Fatalf("Unblock called %d times before capture started", unblockCalls.Load())
+	if b.clears() != 0 {
+		t.Fatalf("Unblock called %d times before capture started", b.clears())
 	}
 
 	sessDone := make(chan struct{})
@@ -1135,7 +1132,7 @@ func TestStartupKeepsPersistedRulesUntilCaptureStarts(t *testing.T) {
 	if got := fw.Blocked(); len(got) != 0 {
 		t.Fatalf("blocked after capture started = %v, want none", got)
 	}
-	if unblockCalls.Load() == 0 {
+	if b.clears() == 0 {
 		t.Fatal("rules were not lifted once capture started")
 	}
 	if guardStarts.Load() != 1 {
@@ -1143,16 +1140,18 @@ func TestStartupKeepsPersistedRulesUntilCaptureStarts(t *testing.T) {
 	}
 }
 
-// A kill switch that runs with Windows Firewall off cannot block anything:
+// A kill switch that runs with BFE stopped cannot enforce WFP filters:
 // syncKill surfaces the problem in the window and warns once in the log,
-// and clears both when the firewall comes back or the switch is turned off.
+// and clears both when BFE comes back or the switch is turned off.
+// Disabled Windows Firewall (MpsSvc / profiles) while BFE runs is only a
+// neutral grey informational note, never a warning.
 func TestKillSwitchFirewallWarning(t *testing.T) {
 	dir := initTestLogging(t)
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
-	st := killswitch.FirewallStatus{ServiceRunning: true, DisabledProfiles: []string{"Public"}}
+	st := killswitch.FirewallStatus{BFERunning: false}
 	c := &controller{
 		path: filepath.Join(dir, "config.json"),
 		cfg:  cfg,
@@ -1174,8 +1173,8 @@ func TestKillSwitchFirewallWarning(t *testing.T) {
 	if err := c.syncKill(); err != nil {
 		t.Fatalf("syncKill: %v", err)
 	}
-	if got := c.ksSnapshot(true).FirewallWarning; !strings.Contains(got, "Public") {
-		t.Fatalf("FirewallWarning = %q, want a mention of Public", got)
+	if got := c.ksSnapshot(true).FirewallWarning; !strings.Contains(got, "BFE") {
+		t.Fatalf("FirewallWarning = %q, want a mention of BFE", got)
 	}
 	if n := countWarns(); n != 1 {
 		t.Fatalf("firewall warnings = %d, want 1", n)
@@ -1189,23 +1188,39 @@ func TestKillSwitchFirewallWarning(t *testing.T) {
 		t.Fatalf("firewall warnings after second sync = %d, want 1", n)
 	}
 
-	// The firewall comes back: the warning disappears.
-	st = killswitch.FirewallStatus{ServiceRunning: true}
+	// BFE is running while Windows Firewall Public profile is disabled:
+	// warning clears, grey informational note appears, NO extra WARN logged.
+	st = killswitch.FirewallStatus{BFERunning: true, ServiceRunning: true, DisabledProfiles: []string{"Public"}}
 	if err := c.syncKill(); err != nil {
-		t.Fatalf("syncKill with active firewall: %v", err)
+		t.Fatalf("syncKill with BFE active and disabled profile: %v", err)
 	}
-	if got := c.ksSnapshot(true).FirewallWarning; got != "" {
-		t.Fatalf("FirewallWarning = %q after the firewall came back", got)
+	snap := c.ksSnapshot(true)
+	if snap.FirewallWarning != "" {
+		t.Fatalf("FirewallWarning = %q while BFE is active, want empty", snap.FirewallWarning)
+	}
+	if !strings.Contains(snap.FirewallNote, "Public") || !strings.Contains(snap.FirewallNote, "WFP") {
+		t.Fatalf("FirewallNote = %q, want grey info note mentioning Public and WFP", snap.FirewallNote)
+	}
+	if n := countWarns(); n != 1 {
+		t.Fatalf("firewall warnings increased to %d for disabled profile while BFE active", n)
 	}
 
-	// Turning the kill switch off clears a warning even while the firewall
-	// is still disabled.
-	st = killswitch.FirewallStatus{ServiceRunning: true, DisabledProfiles: []string{"Public"}}
+	// Both BFE and Windows Firewall enabled: both warning and note clear.
+	st = killswitch.FirewallStatus{BFERunning: true, ServiceRunning: true}
 	if err := c.syncKill(); err != nil {
-		t.Fatalf("syncKill with disabled firewall: %v", err)
+		t.Fatalf("syncKill with BFE and firewall active: %v", err)
+	}
+	if snap := c.ksSnapshot(true); snap.FirewallWarning != "" || snap.FirewallNote != "" {
+		t.Fatalf("warning=%q note=%q after recovery, want empty", snap.FirewallWarning, snap.FirewallNote)
+	}
+
+	// Turning the kill switch off clears a BFE warning even while BFE is stopped.
+	st = killswitch.FirewallStatus{BFERunning: false}
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill with BFE stopped: %v", err)
 	}
 	if got := c.ksSnapshot(true).FirewallWarning; got == "" {
-		t.Fatal("FirewallWarning empty while the firewall is disabled")
+		t.Fatal("FirewallWarning empty while BFE is stopped")
 	}
 	c.mu.Lock()
 	c.cfg.KillSwitch = false
@@ -1218,12 +1233,12 @@ func TestKillSwitchFirewallWarning(t *testing.T) {
 	}
 }
 
-// When the firewall status check fails (e.g. access denied), the UI shows a
+// When the BFE status check fails (e.g. access denied), the UI shows a
 // neutral note instead of a yellow warning, and a single WARN record with stage
 // and err_code is written to the structured log.
 func TestKillSwitchFirewallAccessDeniedIsNeutralAndLogsStage(t *testing.T) {
 	dir := initTestLogging(t)
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
@@ -1248,8 +1263,8 @@ func TestKillSwitchFirewallAccessDeniedIsNeutralAndLogsStage(t *testing.T) {
 	if snap.FirewallWarning != "" {
 		t.Fatalf("FirewallWarning = %q on access denied, want empty", snap.FirewallWarning)
 	}
-	if snap.FirewallNote != "Состояние брандмауэра проверить не удалось" {
-		t.Fatalf("FirewallNote = %q, want neutral message", snap.FirewallNote)
+	if !strings.Contains(snap.FirewallNote, "BFE") {
+		t.Fatalf("FirewallNote = %q, want neutral BFE message", snap.FirewallNote)
 	}
 
 	findCheckWarns := func() []map[string]any {
@@ -1286,8 +1301,8 @@ func TestKillSwitchFirewallAccessDeniedIsNeutralAndLogsStage(t *testing.T) {
 		t.Fatalf("check error WARN records after second sync = %d, want 1", n)
 	}
 
-	// Firewall check recovers: neutral note disappears.
-	st = killswitch.FirewallStatus{ServiceRunning: true}
+	// BFE check recovers: neutral note disappears.
+	st = killswitch.FirewallStatus{BFERunning: true, ServiceRunning: true}
 	if err := c.syncKill(); err != nil {
 		t.Fatalf("syncKill after recovery: %v", err)
 	}
@@ -1296,24 +1311,15 @@ func TestKillSwitchFirewallAccessDeniedIsNeutralAndLogsStage(t *testing.T) {
 	}
 }
 
-// The window drives the kill switch through the HTTP API. A firewall block
+// The window drives the kill switch through the HTTP API. A WFP block
 // that fails must refuse to stop capture, keep the guard alive, and surface
-// the problem in /api/state; a Windows Firewall that cannot enforce the
-// switch must be visible there too. All of it runs through injected hooks:
-// no netsh command and no Windows Firewall profile is touched.
+// the problem in /api/state; a stopped BFE service must be visible as a warning
+// while a disabled Windows Firewall profile is only a neutral grey note. All
+// of it runs through injected hooks: no real WFP or Windows Firewall is touched.
 func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 	dir := t.TempDir()
-	var mu sync.Mutex
-	var blockErr error
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(line string) error {
-		mu.Lock()
-		err := blockErr
-		mu.Unlock()
-		if strings.Contains(line, "add rule") && err != nil {
-			return err
-		}
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 
 	cfg := config.Default()
 	cfg.KillSwitch = true
@@ -1321,7 +1327,7 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
 
 	var statusMu sync.Mutex
-	status := killswitch.FirewallStatus{ServiceRunning: true}
+	status := killswitch.FirewallStatus{BFERunning: true, ServiceRunning: true}
 	statusNow := func() killswitch.FirewallStatus {
 		statusMu.Lock()
 		defer statusMu.Unlock()
@@ -1386,50 +1392,48 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 		return st
 	}
 
-	// A disabled profile and a stopped MpsSvc both make the switch unable to
-	// block anything; /api/state must say so.
-	for _, tc := range []struct {
-		name string
-		st   killswitch.FirewallStatus
-		want string
-	}{
-		{"disabled profile", killswitch.FirewallStatus{ServiceRunning: true, DisabledProfiles: []string{"Public"}}, "Public"},
-		{"service stopped", killswitch.FirewallStatus{ServiceRunning: false}, "MpsSvc"},
-	} {
-		statusMu.Lock()
-		status = tc.st
-		statusMu.Unlock()
-		if err := c.syncKill(); err != nil {
-			t.Fatalf("%s: syncKill: %v", tc.name, err)
-		}
-		st := getState()
-		if !st.KillSwitch.On {
-			t.Fatalf("%s: killSwitch.on = false, want true", tc.name)
-		}
-		if !strings.Contains(st.KillSwitch.FirewallWarning, tc.want) {
-			t.Fatalf("%s: killSwitch.firewallWarning = %q, want a mention of %s", tc.name, st.KillSwitch.FirewallWarning, tc.want)
-		}
+	// A stopped BFE service means WFP cannot enforce rules: must surface as a warning.
+	statusMu.Lock()
+	status = killswitch.FirewallStatus{BFERunning: false}
+	statusMu.Unlock()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("BFE stopped: syncKill: %v", err)
 	}
+	if st := getState(); !st.KillSwitch.On || !strings.Contains(st.KillSwitch.FirewallWarning, "BFE") {
+		t.Fatalf("BFE stopped state: on=%v warning=%q", st.KillSwitch.On, st.KillSwitch.FirewallWarning)
+	}
+
+	// Disabled Windows Firewall profile while BFE is running: neutral grey note only.
+	statusMu.Lock()
+	status = killswitch.FirewallStatus{BFERunning: true, ServiceRunning: true, DisabledProfiles: []string{"Public"}}
+	statusMu.Unlock()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("disabled profile: syncKill: %v", err)
+	}
+	if st := getState(); st.KillSwitch.FirewallWarning != "" || !strings.Contains(st.KillSwitch.FirewallNote, "Public") {
+		t.Fatalf("disabled profile state: warning=%q note=%q", st.KillSwitch.FirewallWarning, st.KillSwitch.FirewallNote)
+	}
+
 	// An access-denied check error must surface only as a neutral note, never
-	// as a yellow firewall warning.
+	// as a yellow warning.
 	statusMu.Lock()
 	status = killswitch.FirewallStatus{Stage: "open_service", ErrCode: 5, Err: errors.New("Access is denied.")}
 	statusMu.Unlock()
 	if err := c.syncKill(); err != nil {
 		t.Fatalf("syncKill with access denied: %v", err)
 	}
-	if st := getState(); st.KillSwitch.FirewallWarning != "" || st.KillSwitch.FirewallNote != "Состояние брандмауэра проверить не удалось" {
+	if st := getState(); st.KillSwitch.FirewallWarning != "" || !strings.Contains(st.KillSwitch.FirewallNote, "BFE") {
 		t.Fatalf("access denied state: warning=%q note=%q", st.KillSwitch.FirewallWarning, st.KillSwitch.FirewallNote)
 	}
 
 	statusMu.Lock()
-	status = killswitch.FirewallStatus{ServiceRunning: true}
+	status = killswitch.FirewallStatus{BFERunning: true, ServiceRunning: true}
 	statusMu.Unlock()
 	if err := c.syncKill(); err != nil {
-		t.Fatalf("syncKill with the firewall back: %v", err)
+		t.Fatalf("syncKill with BFE back: %v", err)
 	}
 	if st := getState(); st.KillSwitch.FirewallWarning != "" || st.KillSwitch.FirewallNote != "" {
-		t.Fatalf("killSwitch warning=%q note=%q after the firewall came back", st.KillSwitch.FirewallWarning, st.KillSwitch.FirewallNote)
+		t.Fatalf("killSwitch warning=%q note=%q after recovery", st.KillSwitch.FirewallWarning, st.KillSwitch.FirewallNote)
 	}
 
 	// Start capture: the guard is up and the rules are lifted.
@@ -1440,13 +1444,11 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 		t.Fatal("capture is not running after /api/start")
 	}
 
-	// netsh fails: Stop must refuse to end capture and keep the guard.
-	mu.Lock()
-	blockErr = errors.New("netsh: access denied")
-	mu.Unlock()
+	// Backend fails: Stop must refuse to end capture and keep the guard.
+	b.setSyncErr(errors.New("wfp: access denied"))
 	code, body := do(http.MethodPost, "/api/stop", "{}")
 	if code < 400 || code >= 600 {
-		t.Fatalf("POST /api/stop with a failing firewall = %d, want 4xx/5xx: %s", code, body)
+		t.Fatalf("POST /api/stop with a failing backend = %d, want 4xx/5xx: %s", code, body)
 	}
 	var apiErr struct {
 		Error string `json:"error"`
@@ -1470,11 +1472,8 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 		t.Fatalf("guard stopped %d times after a failed block, want 0", n)
 	}
 
-	// netsh recovers: Stop succeeds, the guard stops, and the target stays
-	// blocked.
-	mu.Lock()
-	blockErr = nil
-	mu.Unlock()
+	// Backend recovers: Stop succeeds, the guard stops, and the target stays blocked.
+	b.setSyncErr(nil)
 	if code, body := do(http.MethodPost, "/api/stop", "{}"); code != http.StatusOK {
 		t.Fatalf("POST /api/stop after recovery = %d: %s", code, body)
 	}
@@ -1490,5 +1489,233 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 	}
 	if n := guardStops.Load(); n != 1 {
 		t.Fatalf("guard stopped %d times after a successful stop, want 1", n)
+	}
+}
+
+// If the guard process is killed while capture is running, the main process
+// must notice immediately, log WARN killswitch.guard.died, and restart the
+// guard. A clean stop must never trigger killswitch.guard.died or a restart.
+func TestGuardWatchdogLogsAndRestartsOnUnexpectedDeath(t *testing.T) {
+	dir := initTestLogging(t)
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	type guardProc struct {
+		pid     int
+		stopped atomic.Bool
+		onExit  func(int, error)
+	}
+	var procMu sync.Mutex
+	var procs []*guardProc
+	nextPID := 5000
+
+	sessDone := make(chan struct{})
+	t.Cleanup(func() { close(sessDone) })
+	sess := rt.NewFakeSession(func() {}, sessDone)
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		sess:     sess,
+		ksTargets: func(*config.Config) ([]string, []string) {
+			return []string{`C:\Apps\app.exe`}, nil
+		},
+		hooks: hooks{
+			firewall: fw,
+			guardWatch: func(_ string, onExit func(int, error)) (func(), error) {
+				procMu.Lock()
+				nextPID++
+				p := &guardProc{pid: nextPID, onExit: onExit}
+				procs = append(procs, p)
+				procMu.Unlock()
+				return func() { p.stopped.Store(true) }, nil
+			},
+		},
+	}
+
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("initial syncKill: %v", err)
+	}
+	procMu.Lock()
+	if len(procs) != 1 {
+		procMu.Unlock()
+		t.Fatalf("started guards = %d, want 1", len(procs))
+	}
+	first := procs[0]
+	procMu.Unlock()
+
+	// Simulate external kill of guard #1 while capture is running.
+	first.onExit(first.pid, errors.New("exit status 1"))
+
+	procMu.Lock()
+	gotProcs := len(procs)
+	second := procs[len(procs)-1]
+	procMu.Unlock()
+	if gotProcs != 2 {
+		t.Fatalf("started guards after first kill = %d, want 2 (immediate restart)", gotProcs)
+	}
+
+	var diedRecs []map[string]any
+	for _, rec := range readLogRecords(t, dir) {
+		if rec["event"] == logging.EventKillSwitchGuardDied {
+			diedRecs = append(diedRecs, rec)
+		}
+	}
+	if len(diedRecs) != 1 {
+		t.Fatalf("killswitch.guard.died records = %d, want 1", len(diedRecs))
+	}
+	if diedRecs[0]["level"] != "WARN" {
+		t.Errorf("level = %v, want WARN", diedRecs[0]["level"])
+	}
+	if pid, _ := diedRecs[0]["guard_pid"].(float64); int(pid) != first.pid {
+		t.Errorf("guard_pid = %v, want %d", diedRecs[0]["guard_pid"], first.pid)
+	}
+	if attempt, _ := diedRecs[0]["attempt"].(float64); attempt != 1 {
+		t.Errorf("attempt = %v, want 1", diedRecs[0]["attempt"])
+	}
+	if delay, _ := diedRecs[0]["restart_in_ms"].(float64); delay != 0 {
+		t.Errorf("restart_in_ms = %v, want 0 for first death", diedRecs[0]["restart_in_ms"])
+	}
+
+	// Clean stop must NOT trigger killswitch.guard.died or a third guard.
+	c.ksMu.Lock()
+	c.stopGuardLocked()
+	c.ksMu.Unlock()
+	if !second.stopped.Load() {
+		t.Fatal("second guard was not cleanly stopped")
+	}
+	// Even a late callback after stopGuardLocked must be ignored.
+	second.onExit(second.pid, errors.New("late exit"))
+	procMu.Lock()
+	gotProcs = len(procs)
+	procMu.Unlock()
+	if gotProcs != 2 {
+		t.Fatalf("started guards after clean stop = %d, want 2", gotProcs)
+	}
+}
+
+// Repeated rapid guard kills must be rate-limited (exponential backoff +
+// rolling-window cap) so a broken environment never causes an infinite tight
+// restart loop.
+func TestGuardWatchdogRateLimitsRepeatedDeaths(t *testing.T) {
+	dir := initTestLogging(t)
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	type guardProc struct {
+		pid    int
+		onExit func(int, error)
+	}
+	var procMu sync.Mutex
+	var procs []*guardProc
+	startedCh := make(chan *guardProc, 16)
+	nextPID := 6000
+
+	sessDone := make(chan struct{})
+	t.Cleanup(func() { close(sessDone) })
+	sess := rt.NewFakeSession(func() {}, sessDone)
+
+	c := &controller{
+		path:              filepath.Join(dir, "config.json"),
+		cfg:               cfg,
+		checks:            map[string]probe.Report{},
+		bridgeSt:          map[string]vless.Status{},
+		sess:              sess,
+		guardBackoffBase:  25 * time.Millisecond,
+		guardBackoffMax:   100 * time.Millisecond,
+		guardStableAfter:  5 * time.Second,
+		guardRateWindow:   2 * time.Second,
+		guardMaxPerWindow: 3,
+		ksTargets: func(*config.Config) ([]string, []string) {
+			return []string{`C:\Apps\app.exe`}, nil
+		},
+		hooks: hooks{
+			firewall: fw,
+			guardWatch: func(_ string, onExit func(int, error)) (func(), error) {
+				procMu.Lock()
+				nextPID++
+				p := &guardProc{pid: nextPID, onExit: onExit}
+				procs = append(procs, p)
+				procMu.Unlock()
+				startedCh <- p
+				return func() {}, nil
+			},
+		},
+	}
+	t.Cleanup(func() {
+		c.ksMu.Lock()
+		c.stopGuardLocked()
+		c.ksMu.Unlock()
+	})
+
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill: %v", err)
+	}
+	waitNext := func(timeout time.Duration) *guardProc {
+		t.Helper()
+		select {
+		case p := <-startedCh:
+			return p
+		case <-time.After(timeout):
+			t.Fatal("timed out waiting for guard restart")
+			return nil
+		}
+	}
+
+	g1 := waitNext(time.Second)
+	// 1st death: immediate restart (delay=0).
+	g1.onExit(g1.pid, errors.New("killed 1"))
+	g2 := waitNext(time.Second)
+
+	// 2nd death: delayed by base (25ms). Calling syncKill() immediately must
+	// respect the cooldown and NOT bypass rate limiting.
+	g2.onExit(g2.pid, errors.New("killed 2"))
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill during backoff: %v", err)
+	}
+	procMu.Lock()
+	if len(procs) != 2 {
+		procMu.Unlock()
+		t.Fatalf("syncKill bypassed guard backoff: started=%d, want 2", len(procs))
+	}
+	procMu.Unlock()
+	g3 := waitNext(time.Second)
+
+	// 3rd death: delayed by 2*base (50ms).
+	g3.onExit(g3.pid, errors.New("killed 3"))
+	g4 := waitNext(time.Second)
+
+	// 4th death exceeds guardMaxPerWindow (3 in 2s): rate_limited=true, wait ~2s.
+	g4.onExit(g4.pid, errors.New("killed 4"))
+	select {
+	case p := <-startedCh:
+		t.Fatalf("guard restarted too soon while rate-limited (pid=%d)", p.pid)
+	case <-time.After(150 * time.Millisecond):
+		// Expected: rate-limited!
+	}
+
+	var rateLimitedSeen bool
+	var diedCount int
+	for _, rec := range readLogRecords(t, dir) {
+		if rec["event"] == logging.EventKillSwitchGuardDied {
+			diedCount++
+			if rl, _ := rec["rate_limited"].(bool); rl {
+				rateLimitedSeen = true
+			}
+		}
+	}
+	if diedCount != 4 {
+		t.Fatalf("killswitch.guard.died count = %d, want 4", diedCount)
+	}
+	if !rateLimitedSeen {
+		t.Fatal("expected rate_limited=true record after exceeding guardMaxPerWindow")
 	}
 }

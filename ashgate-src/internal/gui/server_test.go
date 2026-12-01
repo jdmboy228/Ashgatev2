@@ -423,11 +423,8 @@ func min(a, b int) int {
 
 func TestKillSwitchBlocksWhileStopped(t *testing.T) {
 	dir := t.TempDir()
-	var lines []string
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		lines = append(lines, l)
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -440,7 +437,7 @@ func TestKillSwitchBlocksWhileStopped(t *testing.T) {
 		bridgeSt: map[string]vless.Status{}, hooks: hooks{firewall: fw}}
 	c.syncKill()
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
-		t.Fatalf("blocked %v (netsh %v)", got, lines)
+		t.Fatalf("blocked %v", got)
 	}
 	if v := c.ksSnapshot(true); len(v.Missing) != 1 || v.Missing[0] != "nowhere" {
 		t.Fatalf("missing %+v", v)
@@ -537,7 +534,7 @@ func TestUIOnlySaveSkipsEngine(t *testing.T) {
 // controller lock while lifting the kill-switch block, which takes it too.
 func TestStartDoesNotDeadlock(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	c := newController(filepath.Join(dir, "config.json"), config.Default(), nil, hooks{
 		firewall: fw,
 		guard:    func(string) (func(), error) { return func() {}, nil },
@@ -687,7 +684,7 @@ func TestCyrillicProxyNameRoundTrip(t *testing.T) {
 
 func TestStopWaitsForInFlightStart(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -755,13 +752,14 @@ func TestShutdownDuringInFlightStartNeverUnblocksKillSwitch(t *testing.T) {
 	var mu sync.Mutex
 	var unblocksAfterEnter int
 	var trackUnblocks bool
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(line string) error {
-		mu.Lock()
-		if trackUnblocks && strings.Contains(line, "delete rule") {
-			unblocksAfterEnter++
-		}
-		mu.Unlock()
-		return nil
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{
+		onClear: func() {
+			mu.Lock()
+			if trackUnblocks {
+				unblocksAfterEnter++
+			}
+			mu.Unlock()
+		},
 	})
 	cfg := config.Default()
 	cfg.KillSwitch = true
@@ -840,7 +838,7 @@ func TestShutdownDuringInFlightStartNeverUnblocksKillSwitch(t *testing.T) {
 
 func TestConcurrentStopsKeepStoppingUntilDone(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -977,13 +975,12 @@ func TestStartAppliesConcurrentConfigSaveBeforeSyncKill(t *testing.T) {
 	var events []string
 	var appliedRule string
 
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(line string) error {
-		if strings.Contains(line, "delete rule") {
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{
+		onClear: func() {
 			orderMu.Lock()
 			events = append(events, "unblock")
 			orderMu.Unlock()
-		}
-		return nil
+		},
 	})
 	cfg := config.Default()
 	cfg.KillSwitch = true
@@ -1071,11 +1068,10 @@ func TestStartAppliesConcurrentConfigSaveBeforeSyncKill(t *testing.T) {
 func TestStartAbortsWithoutUnblockingOnApplyError(t *testing.T) {
 	dir := t.TempDir()
 	var unblocks int
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(line string) error {
-		if strings.Contains(line, "delete rule") {
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{
+		onClear: func() {
 			unblocks++
-		}
-		return nil
+		},
 	})
 	cfg := config.Default()
 	cfg.KillSwitch = true

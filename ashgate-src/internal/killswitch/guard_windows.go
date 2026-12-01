@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -20,19 +21,29 @@ import (
 	"ashgate/internal/windivert"
 )
 
-// guardAction blocks the saved targets and stops the driver when the parent dies.
-// Tests override it to avoid calling netsh or WinDivert.
-var guardAction = func(state string) error {
-	err := New(state).Block(LoadTargets(state))
-	_ = windivert.StopDriver()
-	return err
+// guardBlock blocks the saved targets when the parent dies.
+// Tests override it to avoid touching WFP.
+var guardBlock = func(state string, targets []string) error {
+	return New(state).Block(targets)
+}
+
+// guardStopDriver unloads WinDivert after the targets are blocked.
+// Tests override it to avoid touching the real driver.
+var guardStopDriver = func() error {
+	return windivert.StopDriver()
 }
 
 // StartGuard starts a helper process that blocks the saved targets if this
-// process exits without calling the returned stop. While capture runs the
-// firewall rules are absent, so without the guard a crash of Ashgate would
-// let proxied applications connect directly.
+// process exits without calling the returned stop.
 func StartGuard(state string) (stop func(), err error) {
+	return StartGuardWatch(state, nil)
+}
+
+// StartGuardWatch starts the guard process like StartGuard, and invokes
+// onUnexpectedExit(pid, waitErr) if the guard process exits before stop() is
+// called (for example, when something kills the guard while capture is still
+// running).
+func StartGuardWatch(state string, onUnexpectedExit func(pid int, err error)) (stop func(), err error) {
 	exe, err := os.Executable()
 	if err != nil {
 		return nil, err
@@ -65,13 +76,20 @@ func StartGuard(state string) (stop func(), err error) {
 	// Clear inheritance on the parent's copy so unrelated child processes do not
 	// accidentally inherit the guard event.
 	_ = windows.SetHandleInformation(ev, windows.HANDLE_FLAG_INHERIT, 0)
+
+	var stopped atomic.Bool
 	go func() {
 		defer logging.Recover(context.Background(), "killswitch.guard-wait")
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
+		if !stopped.Load() && onUnexpectedExit != nil {
+			onUnexpectedExit(guardPID, waitErr)
+		}
 	}()
+
 	var once sync.Once
 	return func() {
 		once.Do(func() {
+			stopped.Store(true)
 			logging.Info(context.Background(), "killswitch", logging.EventKillSwitchGuardStop, "kill switch guard stopping",
 				"guard_pid", guardPID)
 			_ = windows.SetEvent(ev)
@@ -81,7 +99,10 @@ func StartGuard(state string) (stop func(), err error) {
 }
 
 // triggerGuard blocks the saved targets because the parent exited without a
-// clean stop, then records the fact in the log.
+// clean stop, unloads WinDivert, then records the fact in the log.
+//
+// apply_ms measures strictly the time until the WFP block filters are committed
+// (the leak window), excluding WinDivert driver unload which runs afterwards.
 //
 // The logger is opened lazily here and only here: while the parent is alive
 // it keeps ashgate.jsonl open, and a second handle in this process would make
@@ -89,12 +110,17 @@ func StartGuard(state string) (stop func(), err error) {
 // gone, so no other process holds the logs. When a logger already exists (a
 // test with its own directory) it is used and left open.
 func triggerGuard(parentPID uint32, state string) error {
-	targetsCount := len(LoadTargets(state))
-	// Block first, log after: milliseconds must not pass before the traffic
-	// is cut off.
+	targets := LoadTargets(state)
+	targetsCount := len(targets)
+	// Block first, unload driver and log after: milliseconds must not pass
+	// before the traffic is cut off.
 	start := time.Now()
-	err := guardAction(state)
+	err := guardBlock(state, targets)
 	applyMS := time.Since(start).Milliseconds()
+
+	stopStart := time.Now()
+	_ = guardStopDriver()
+	driverStopMS := time.Since(stopStart).Milliseconds()
 
 	closeLogger := false
 	if logging.Default() == nil {
@@ -112,6 +138,7 @@ func triggerGuard(parentPID uint32, state string) error {
 			"parent_pid", parentPID,
 			"targets_count", targetsCount,
 			"apply_ms", applyMS,
+			"driver_stop_ms", driverStopMS,
 			"result", result,
 			"err", err)
 		if closeLogger {

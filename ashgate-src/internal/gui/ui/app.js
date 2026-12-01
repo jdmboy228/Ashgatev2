@@ -756,11 +756,11 @@ function killBanner(ks) {
   let cls = "ks-banner";
   if (state.running) {
     title = "Kill switch активен";
-    text = "Приложения с прокси не выйдут в сеть напрямую. Если перехват остановится или Ashgate закроется, Брандмауэр Windows отключит их от сети.";
+    text = "Приложения с прокси не выйдут в сеть напрямую. Если перехват остановится или Ashgate закроется, сетевой фильтр Windows (WFP) отключит их от сети.";
   } else if (blocked.length) {
     cls += " warn";
     title = `Kill switch: ${blocked.length} ${plural(blocked.length, "программа", "программы", "программ")} без сети`;
-    text = "Перехват выключен, поэтому Брандмауэр Windows блокирует: " + blocked.map((p) => appLabel(p)).join(", ") + ". Нажмите «Старт», чтобы они снова работали через прокси.";
+    text = "Перехват выключен, поэтому сетевой фильтр Windows (WFP) блокирует: " + blocked.map((p) => appLabel(p)).join(", ") + ". Нажмите «Старт», чтобы они снова работали через прокси.";
   } else {
     title = "Kill switch включён";
     text = "Блокировать пока нечего: нет включённых правил «прокси» с найденным exe.";
@@ -769,7 +769,7 @@ function killBanner(ks) {
   const fw = fwWarn ? `<p class="fw">${icon("shield", 14)}${esc(fwWarn)}</p>` : "";
   const note = fwNote ? `<p class="miss">${esc(fwNote)}</p>` : "";
   const miss = missing.length ? `<p class="miss">Не найден exe: ${esc(missing.join(", "))}. Пока перехват выключен, эти программы не блокируются — запустите их или укажите полный путь в правиле.</p>` : "";
-  const err = ks.error ? `<p class="miss">Брандмауэр: ${esc(ks.error)}</p>` : "";
+  const err = ks.error ? `<p class="miss">Сетевой фильтр (WFP): ${esc(ks.error)}</p>` : "";
   const btn = !state.running ? `<button class="btn pri sm" type="button" data-act="ks-start"${powerBusy ? " disabled" : ""}>${icon("power", 14)}Старт</button>` : "";
   return `<div class="${cls}">${icon("shield", 18)}<div class="txt"><strong>${esc(title)}</strong><p>${esc(text)}</p>${fw}${note}${miss}${err}</div>${btn}</div>`;
 }

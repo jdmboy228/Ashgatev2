@@ -47,11 +47,12 @@ type hooks struct {
 	autostart    func() (bool, error)
 	setAutostart func(on bool) error
 	// firewall and guard implement the kill switch; nil disables its
-	// firewall part (the engine still never sends proxied apps direct).
-	firewall *killswitch.Firewall
-	guard    func(state string) (stop func(), err error)
-	// firewallStatus reports whether Windows Firewall can enforce the kill
-	// switch; nil skips the check.
+	// WFP/firewall part (the engine still never sends proxied apps direct).
+	firewall   *killswitch.Firewall
+	guard      func(state string) (stop func(), err error)
+	guardWatch func(state string, onUnexpectedExit func(pid int, err error)) (stop func(), err error)
+	// firewallStatus reports whether Windows BFE can enforce WFP kill-switch
+	// filters; nil skips the check.
 	firewallStatus func() killswitch.FirewallStatus
 	// visible reports whether the window is on screen; nil means always.
 	visible func() bool
@@ -145,8 +146,22 @@ type controller struct {
 	stopping  bool
 	closed    bool
 	guardStop func()
-	ksMissing []string
-	ksErr     string
+	// Guard watchdog & rate-limited restart state (guarded by ksMu).
+	guardGen          uint64
+	guardStartedAt    time.Time
+	guardCrashStreak  int
+	guardCrashTimes   []time.Time
+	guardNextRestart  time.Time
+	guardRestartTimer *time.Timer
+	// Optional test overrides for guard restart timing (0 = production defaults).
+	guardBackoffBase  time.Duration
+	guardBackoffMax   time.Duration
+	guardStableAfter  time.Duration
+	guardRateWindow   time.Duration
+	guardMaxPerWindow int
+	guardNow          func() time.Time
+	ksMissing         []string
+	ksErr             string
 	// ksFirewallWarn is shown as a yellow warning when Windows Firewall is
 	// confirmed disabled; ksFirewallNote is a neutral grey note when status
 	// could not be queried (e.g. access denied). ksLastFWWarn and ksLastFWWarnAt
