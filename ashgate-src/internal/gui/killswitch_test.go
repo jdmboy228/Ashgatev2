@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -812,5 +813,158 @@ func TestSyncKillRechecksBeforeUnblock(t *testing.T) {
 				t.Fatalf("guard starts=%d stops=%d, want 1/1", guardStarts.Load(), guardStops.Load())
 			}
 		})
+	}
+}
+
+func TestNoteKillTargetDebounceAndPreservedOnSyncAndStop(t *testing.T) {
+	dir := t.TempDir()
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	var saveCalls atomic.Int32
+	oldSave := saveTargets
+	saveTargets = func(state string, paths []string) error {
+		saveCalls.Add(1)
+		return oldSave(state, paths)
+	}
+	t.Cleanup(func() { saveTargets = oldSave })
+
+	c := &controller{
+		path:       filepath.Join(dir, "config.json"),
+		cfg:        cfg,
+		checks:     map[string]probe.Report{},
+		bridgeSt:   map[string]vless.Status{},
+		bridges:    vless.NewManager(),
+		done:       make(chan struct{}),
+		loopDone:   make(chan struct{}),
+		ksDebounce: 30 * time.Millisecond,
+		ksTargets: func(*config.Config) ([]string, []string) {
+			return []string{`C:\Apps\app.exe`}, nil
+		},
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+	}
+	defer c.shutdown()
+
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// Ignore empty and duplicate paths; batch a burst into one targets write.
+	savesBeforeBurst := saveCalls.Load()
+	c.noteKillTarget("")
+	c.noteKillTarget("   ")
+	c.noteKillTarget(`C:\Apps\child1.exe`)
+	c.noteKillTarget(`c:\apps\child1.exe`)
+	c.noteKillTarget(`\\?\C:\Apps\child2.exe`)
+	c.noteKillTarget(`C:\Apps\companion.exe`)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if saveCalls.Load() > savesBeforeBurst {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	// Let any extra timer settle briefly to confirm batching wrote once.
+	time.Sleep(60 * time.Millisecond)
+
+	if gotCalls := saveCalls.Load() - savesBeforeBurst; gotCalls != 1 {
+		t.Fatalf("debounced saveTargets calls = %d, want 1", gotCalls)
+	}
+	want := []string{
+		`C:\Apps\app.exe`,
+		`C:\Apps\child1.exe`,
+		`C:\Apps\child2.exe`,
+		`C:\Apps\companion.exe`,
+	}
+	if got := loadTargets(c.ksState()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("saved targets = %v, want %v", got, want)
+	}
+
+	// Repeating the same path does not trigger another flush.
+	c.noteKillTarget(`C:\Apps\child1.exe`)
+	time.Sleep(60 * time.Millisecond)
+	if gotCalls := saveCalls.Load() - savesBeforeBurst; gotCalls != 1 {
+		t.Fatalf("duplicate path caused extra saveTargets call: got %d, want 1", gotCalls)
+	}
+
+	// Subsequent syncKill() while capturing keeps all discovered targets.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill: %v", err)
+	}
+	if got := loadTargets(c.ksState()); !reflect.DeepEqual(got, want) {
+		t.Fatalf("targets after syncKill = %v, want %v", got, want)
+	}
+
+	// stop() blocks all discovered targets too (not just static rule targets).
+	if err := c.stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if got := fw.Blocked(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("blocked after stop = %v, want %v", got, want)
+	}
+
+	// After stop, noteKillTarget is ignored.
+	c.noteKillTarget(`C:\Apps\afterstop.exe`)
+	time.Sleep(60 * time.Millisecond)
+	c.mu.Lock()
+	discoveredLen := len(c.ksDiscovered)
+	c.mu.Unlock()
+	if discoveredLen != 0 {
+		t.Fatalf("ksDiscovered after stop = %d, want 0", discoveredLen)
+	}
+}
+
+func TestKillTargetsExpandsPathGlobOnDisk(t *testing.T) {
+	dir := t.TempDir()
+	ver1 := filepath.Join(dir, "Discord", "app-1.0.9187")
+	ver2 := filepath.Join(dir, "Discord", "app-1.0.9188")
+	verDir := filepath.Join(dir, "Discord", "app-1.0.9189", "Discord.exe")
+	for _, d := range []string{ver1, ver2, verDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	exe1 := filepath.Join(ver1, "Discord.exe")
+	exe2 := filepath.Join(ver2, "Discord.exe")
+	nonExe := filepath.Join(ver1, "Discord.txt")
+	for _, f := range []string{exe1, exe2, nonExe} {
+		if err := os.WriteFile(f, []byte("stub"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{
+		{
+			Process: filepath.Join(dir, "Discord", "app-*", "Discord.exe"),
+			Action:  "proxy",
+			Proxy:   "p",
+		},
+	}
+
+	paths, missing := killTargets(cfg)
+	if len(missing) != 0 {
+		t.Fatalf("missing = %v, want empty", missing)
+	}
+	want := []string{exe1, exe2}
+	if !reflect.DeepEqual(paths, want) {
+		t.Fatalf("paths = %v, want %v", paths, want)
 	}
 }

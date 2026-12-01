@@ -151,6 +151,14 @@ type controller struct {
 	// block. Guarded by ksMu.
 	ksSaved string
 	ksClean bool
+	// ksDiscovered holds executable paths discovered at runtime while capture
+	// is active, flushed to killswitch-targets.json after ksDebounce.
+	// Guarded by mu.
+	ksDiscovered map[string]string
+	ksDebounce   time.Duration
+	ksFlushTimer *time.Timer
+	ksFlushGen   uint64
+	ksStopSynced *rt.Session
 	// Test hooks for kill-switch sync races (nil in production).
 	ksTargets       func(*config.Config) (paths, missing []string)
 	ksBeforeUnblock func()
@@ -219,7 +227,8 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 		path: path, cfg: cfg, logs: logs, checks: map[string]probe.Report{},
 		bridges: vless.NewManager(), bridgeSt: map[string]vless.Status{}, hooks: h,
 		token: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
-		inspector: process.NewInspector(),
+		inspector:  process.NewInspector(),
+		ksDebounce: defaultKSDebounce,
 	}
 	c.syncSubsLocked(cfg, time.Now())
 	_ = c.syncBridges(c.runtimeCfg())
@@ -261,6 +270,7 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	// as soon as it returns and never lifts the kill switch.
 	c.mu.Lock()
 	c.closed = true
+	c.stopKillFlushLocked()
 	c.mu.Unlock()
 	if deadline.IsZero() {
 		c.startMu.Lock()
@@ -1368,10 +1378,14 @@ func (c *controller) start() error {
 	}
 	c.sess = sess
 	c.errText = ""
+	c.ksDiscovered = nil
+	c.ksStopSynced = nil
+	c.stopKillFlushLocked()
 	// Unlock before anything below takes c.mu again: sync.Mutex is not
 	// reentrant, and holding it here froze the window on Start (0.7.1).
 	c.mu.Unlock()
 	c.applyMu.Unlock()
+	sess.SetOnKillSwitchTarget(c.noteKillTarget)
 	// Capture is up, so the firewall block can be lifted. Wait for it (and
 	// for the guard), like stop does: until then proxied apps are still
 	// blocked, and the window would already say "running". Persist targets
@@ -1395,11 +1409,22 @@ func (c *controller) start() error {
 			}
 		}
 		closed := c.closed
+		stopSynced := c.ksStopSynced == sess
+		if stopSynced {
+			c.ksStopSynced = nil
+		}
 		c.mu.Unlock()
-		if !closed {
-			// Capture ended, by Stop or by a failure: block proxied apps.
+		if !closed && !stopSynced {
+			// Capture ended, by Stop or by a failure: block proxied apps
+			// before clearing discovered targets.
 			_ = c.syncKill()
 		}
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksDiscovered = nil
+			c.stopKillFlushLocked()
+		}
+		c.mu.Unlock()
 	}()
 	return nil
 }
@@ -1430,10 +1455,15 @@ func (c *controller) stopLocked() error {
 		return nil
 	}
 	if !sess.Running() {
-		if err := c.syncKill(); err != nil {
-			c.mu.Lock()
-			closing := c.closed
-			c.mu.Unlock()
+		err := c.syncKill()
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksDiscovered = nil
+			c.stopKillFlushLocked()
+		}
+		closing := c.closed
+		c.mu.Unlock()
+		if err != nil {
 			if closing {
 				logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
 					"kill switch sync failed during shutdown", "err", err)
@@ -1462,6 +1492,12 @@ func (c *controller) stopLocked() error {
 		}
 		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
 			"kill switch failed during shutdown; stopping capture anyway", "err", err)
+	} else {
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksStopSynced = sess
+		}
+		c.mu.Unlock()
 	}
 	sess.Stop()
 	select {
@@ -1469,6 +1505,12 @@ func (c *controller) stopLocked() error {
 	case <-time.After(c.waitLimit(8 * time.Second)):
 		return errors.New("движок не остановился за 8 секунд")
 	}
+	c.mu.Lock()
+	if c.sess == sess {
+		c.ksDiscovered = nil
+		c.stopKillFlushLocked()
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -1533,6 +1575,10 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 		}
 	}
 	c.syncSubsLocked(cp, time.Now())
+	if !c.captureActiveLocked(c.sess) || !sameKillRules(old, cp) {
+		c.ksDiscovered = nil
+		c.stopKillFlushLocked()
+	}
 	c.mu.Unlock()
 	if old != nil && engineView(old) == engineView(cp) {
 		// Only window settings changed (theme, a collapsed group): nothing

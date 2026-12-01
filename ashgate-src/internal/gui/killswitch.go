@@ -3,7 +3,10 @@ package gui
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -23,7 +26,11 @@ type ksView struct {
 	Error   string   `json:"error,omitempty"`
 }
 
-const ksEvery = 15 * time.Second
+const (
+	ksEvery           = 15 * time.Second
+	defaultKSDebounce = 1500 * time.Millisecond
+	maxKSDiscovered   = 4096
+)
 
 // ksLoop keeps the firewall rules in step with the config and with the
 // processes that start while capture is stopped.
@@ -51,6 +58,7 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 	set := rules.Compile(eff)
 	seen := map[string]bool{}
 	add := func(p string) {
+		p = strings.TrimPrefix(strings.TrimSpace(p), `\\?\`)
 		if k := strings.ToLower(p); p != "" && !seen[k] {
 			seen[k] = true
 			paths = append(paths, p)
@@ -70,7 +78,7 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 		}
 		raw := strings.Trim(strings.TrimSpace(r.Process), `"`)
 		if rules.IsPath(raw) && !strings.ContainsAny(raw, "*?") {
-			add(strings.TrimPrefix(raw, `\\?\`))
+			add(raw)
 			continue
 		}
 		one := rules.Compile([]config.Rule{r})
@@ -93,10 +101,27 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 				found = true
 			}
 		}
+		if rules.IsPath(raw) && strings.ContainsAny(raw, "*?") {
+			pattern := strings.TrimPrefix(raw, `\\?\`)
+			if filepath.IsAbs(pattern) {
+				if matches, err := filepath.Glob(pattern); err == nil {
+					for _, m := range matches {
+						if !strings.HasSuffix(strings.ToLower(m), ".exe") {
+							continue
+						}
+						if st, err := os.Stat(m); err == nil && !st.IsDir() {
+							add(m)
+							found = true
+						}
+					}
+				}
+			}
+		}
 		if !found {
 			missing = append(missing, raw)
 		}
 	}
+	sort.Strings(paths)
 	return paths, missing
 }
 
@@ -127,11 +152,169 @@ func (c *controller) currentActiveLocked() (*rt.Session, bool) {
 func (c *controller) resolveKillTargets(cfg *config.Config) (paths, missing []string) {
 	c.mu.Lock()
 	fn := c.ksTargets
+	sess := c.sess
+	readAuto := sess != nil && sess.Running() && (!c.closed || c.stopping)
+	var extra []string
+	if len(c.ksDiscovered) > 0 {
+		extra = make([]string, 0, len(c.ksDiscovered))
+		for _, p := range c.ksDiscovered {
+			extra = append(extra, p)
+		}
+	}
 	c.mu.Unlock()
 	if fn != nil {
-		return fn(cfg)
+		paths, missing = fn(cfg)
+	} else {
+		paths, missing = killTargets(cfg)
 	}
-	return killTargets(cfg)
+	if readAuto {
+		for _, am := range sess.AutoMatches() {
+			if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+				extra = append(extra, am.Proc.Path)
+			}
+		}
+	}
+	if len(extra) > 0 {
+		paths = mergeTargetPaths(paths, extra)
+	}
+	return paths, missing
+}
+
+// mergeTargetPaths deduplicates executable paths case-insensitively and
+// returns them sorted so saveTargetsLocked keys stay stable across syncs.
+func mergeTargetPaths(groups ...[]string) []string {
+	seen := make(map[string]string)
+	for _, g := range groups {
+		for _, p := range g {
+			p = strings.TrimPrefix(strings.TrimSpace(p), `\\?\`)
+			if p == "" {
+				continue
+			}
+			k := strings.ToLower(p)
+			if _, ok := seen[k]; !ok {
+				seen[k] = p
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// noteKillTarget records a runtime-discovered executable path and schedules a
+// debounced update of killswitch-targets.json so the guard stays current
+// without waiting for the 15-second sync tick.
+func (c *controller) noteKillTarget(path string) {
+	if c == nil {
+		return
+	}
+	path = strings.TrimPrefix(strings.TrimSpace(path), `\\?\`)
+	if path == "" {
+		return
+	}
+	key := strings.ToLower(path)
+	c.mu.Lock()
+	if _, ok := c.ksDiscovered[key]; ok {
+		c.mu.Unlock()
+		return
+	}
+	if !c.captureActiveLocked(c.sess) || !killWanted(c.cfg) {
+		c.mu.Unlock()
+		return
+	}
+	if c.ksDiscovered == nil {
+		c.ksDiscovered = make(map[string]string, 16)
+	} else if len(c.ksDiscovered) >= maxKSDiscovered {
+		c.mu.Unlock()
+		return
+	}
+	c.ksDiscovered[key] = path
+	c.scheduleKillFlushLocked()
+	c.mu.Unlock()
+}
+
+// scheduleKillFlushLocked arms the debounce timer to flush discovered targets.
+// Callers hold c.mu.
+func (c *controller) scheduleKillFlushLocked() {
+	if c.closed {
+		return
+	}
+	if c.ksFlushTimer != nil {
+		c.ksFlushTimer.Stop()
+	}
+	c.ksFlushGen++
+	gen := c.ksFlushGen
+	delay := c.ksDebounce
+	if delay <= 0 {
+		delay = defaultKSDebounce
+	}
+	c.ksFlushTimer = time.AfterFunc(delay, func() {
+		defer logging.Recover(context.Background(), "gui.ks-flush")
+		c.mu.Lock()
+		stale := c.closed || gen != c.ksFlushGen
+		c.mu.Unlock()
+		if stale {
+			return
+		}
+		c.flushDiscoveredTargets()
+	})
+}
+
+// stopKillFlushLocked cancels any pending debounced target flush.
+// Callers hold c.mu.
+func (c *controller) stopKillFlushLocked() {
+	c.ksFlushGen++
+	if c.ksFlushTimer != nil {
+		c.ksFlushTimer.Stop()
+		c.ksFlushTimer = nil
+	}
+}
+
+// flushDiscoveredTargets merges saved targets with runtime-discovered paths
+// and AutoMatches without running a heavy process/installed-apps scan.
+func (c *controller) flushDiscoveredTargets() {
+	if c == nil || c.path == "" {
+		return
+	}
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+
+	c.mu.Lock()
+	sess, running := c.currentActiveLocked()
+	wanted := running && killWanted(c.cfg)
+	var extra []string
+	if wanted && len(c.ksDiscovered) > 0 {
+		extra = make([]string, 0, len(c.ksDiscovered))
+		for _, p := range c.ksDiscovered {
+			extra = append(extra, p)
+		}
+	}
+	c.mu.Unlock()
+	if !wanted {
+		return
+	}
+
+	for _, am := range sess.AutoMatches() {
+		if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+			extra = append(extra, am.Proc.Path)
+		}
+	}
+	if len(extra) == 0 {
+		return
+	}
+
+	saved := loadTargets(c.ksState())
+	merged := mergeTargetPaths(saved, extra)
+	if err := c.saveTargetsLocked(merged); err != nil {
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch target flush failed", "err", err)
+	}
 }
 
 func (c *controller) beforeUnblockHook() func() {

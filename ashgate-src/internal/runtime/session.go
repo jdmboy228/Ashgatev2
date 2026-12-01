@@ -147,6 +147,15 @@ func (s *Session) AutoMatches() []engine.AutoMatch {
 	return s.eng.AutoMatches()
 }
 
+// SetOnKillSwitchTarget registers a callback invoked once per unique
+// executable path when a process matches a proxy rule with KillSwitch enabled.
+func (s *Session) SetOnKillSwitchTarget(fn func(path string)) {
+	if s == nil || s.eng == nil {
+		return
+	}
+	s.eng.SetOnKillSwitchTarget(fn)
+}
+
 // DirectSnapshot returns the programs whose traffic went direct without a
 // matching rule, their event feed, and the feed's generation.
 func (s *Session) DirectSnapshot() ([]engine.DirectProc, []logbuf.Event, uint64) {
