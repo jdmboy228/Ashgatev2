@@ -208,6 +208,7 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		setAutostart:   h.setAutostart,
 		firewall:       killswitch.New(killswitch.StatePath(configPath)),
 		guard:          killswitch.StartGuard,
+		guardWatch:     killswitch.StartGuardWatch,
 		firewallStatus: killswitch.CheckFirewallStatus,
 		visible:        h.onScreen,
 	})

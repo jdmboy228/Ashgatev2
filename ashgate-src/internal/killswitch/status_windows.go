@@ -9,29 +9,38 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// CheckFirewallStatus reports whether Windows Firewall is running and
-// enabled for every profile. The kill switch relies on it to block traffic,
-// so a stopped service or a disabled profile is a leak.
+// CheckFirewallStatus reports whether the Windows Base Filtering Engine (BFE)
+// is running so WFP kill-switch filters can be enforced, and collects optional
+// Windows Firewall (MpsSvc / profiles) state for an informational note.
 func CheckFirewallStatus() FirewallStatus {
-	running, stage, code, err := firewallServiceRunning()
+	bfeRunning, stage, code, err := serviceRunning("BFE")
 	if err != nil {
 		return FirewallStatus{Stage: stage, ErrCode: code, Err: err}
 	}
-	return evaluateFirewallStatus(running, readRegistryDWORD)
+	if !bfeRunning {
+		return FirewallStatus{BFERunning: false}
+	}
+	// Optional informational check for Windows Firewall (MpsSvc + profiles).
+	// If MpsSvc cannot be queried, assume running so we do not show a bogus note.
+	mpsRunning, _, _, mpsErr := serviceRunning("MpsSvc")
+	if mpsErr != nil {
+		mpsRunning = true
+	}
+	return evaluateFirewallStatus(bfeRunning, mpsRunning, readRegistryDWORD)
 }
 
-// firewallServiceRunning reports whether the MpsSvc service exists and is
+// serviceRunning reports whether the named Windows service exists and is
 // running. It requests only SC_MANAGER_CONNECT and SERVICE_QUERY_STATUS:
-// Windows hardens MpsSvc's DACL so even elevated Administrators are denied
-// SERVICE_ALL_ACCESS (which svc/mgr.OpenService requests).
-func firewallServiceRunning() (running bool, stage string, code uint32, err error) {
+// Windows hardens BFE and MpsSvc DACLs so even elevated Administrators are
+// denied SERVICE_ALL_ACCESS.
+func serviceRunning(svcName string) (running bool, stage string, code uint32, err error) {
 	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
 	if err != nil {
 		return false, "open_scm", errnoCode(err), err
 	}
 	defer windows.CloseServiceHandle(scm)
 
-	name, err := windows.UTF16PtrFromString("MpsSvc")
+	name, err := windows.UTF16PtrFromString(svcName)
 	if err != nil {
 		return false, "open_service", errnoCode(err), err
 	}

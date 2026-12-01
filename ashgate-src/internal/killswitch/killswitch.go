@@ -1,9 +1,10 @@
-// Package killswitch blocks proxied applications in Windows Firewall while
-// Ashgate is not capturing, so they cannot reach the network directly.
+// Package killswitch blocks proxied applications via Windows Filtering
+// Platform (WFP) while Ashgate is not capturing, so they cannot reach the
+// network directly.
 //
-// While capture runs the rules must be absent: Windows checks the firewall
-// when the application connects, before Ashgate redirects the packet, so a
-// block rule would also stop proxied traffic.
+// While capture runs the filters must be absent: WFP ALE layers fire when the
+// application connects, before Ashgate redirects the packet via WinDivert, so
+// a block filter would also stop proxied traffic.
 package killswitch
 
 import (
@@ -21,44 +22,68 @@ import (
 	"ashgate/internal/logging"
 )
 
-// RuleName names every firewall rule Ashgate adds.
+// RuleName names every WFP filter (and legacy Windows Firewall rule) Ashgate adds.
 const RuleName = "Ashgate kill switch"
 
 // ErrUnsupported is returned outside Windows.
 var ErrUnsupported = errors.New("kill switch: доступен только в Windows")
 
-// Firewall keeps one inbound and one outbound block rule per program. The
-// installed set is saved next to the config so a later run can remove
-// exactly those rules, even after a crash.
-type Firewall struct {
-	mu    sync.Mutex
-	state string
-	cur   map[string]string // lower-case path -> path
-	// view is a copy of cur for Blocked, which the window polls; it must
-	// not wait for netsh commands running under mu.
-	view atomic.Pointer[[]string]
-	// run executes one netsh command line (without "netsh").
-	run func(cmdline string) error
-	// verified is whether cur was confirmed against the rules that really
-	// exist in Windows Firewall. A crash, a reboot, or a firewall reset can
-	// leave the state file ahead of the firewall; Block re-verifies once and
-	// rebuilds the whole set instead of trusting a stale record.
-	verified bool
+// Backend applies and removes kill-switch filters in the OS network stack.
+// On Windows the default implementation uses WFP (fwpuclnt.dll) in a single
+// transaction; unit tests inject a fake Backend so they never touch WFP or
+// Windows Firewall.
+type Backend interface {
+	// Sync atomically makes the installed OS block set equal to paths and
+	// returns the subset of paths that were applied. On error the OS state is
+	// left unchanged.
+	Sync(paths []string) (applied []string, err error)
+	// Clear removes every Ashgate kill-switch filter while keeping the
+	// persistent sublayer/provider registered for fast re-application.
+	Clear() error
+	// Cleanup removes every Ashgate kill-switch filter as well as the
+	// persistent sublayer and provider (used by uninstall / `ashgate cleanup`).
+	Cleanup() error
+	// CleanLegacy removes any legacy Windows Firewall rules ("Ashgate kill
+	// switch") left behind by Ashgate <= 0.9.17.
+	CleanLegacy() error
 }
 
-// New loads the saved state. state is the JSON file that records the
-// installed rules.
+// Firewall manages persistent WFP block filters for proxied applications.
+// The installed set is also mirrored to killswitch.json next to the config
+// so UI polling and crash diagnostics can see it immediately.
+type Firewall struct {
+	mu      sync.Mutex
+	state   string
+	cur     map[string]string // lower-case path -> path
+	view    atomic.Pointer[[]string]
+	backend Backend
+	// legacyDone is set once legacy Windows Firewall rules from <= 0.9.17 have
+	// been confirmed absent or deleted in this process.
+	legacyDone bool
+}
+
+// New loads the saved state and creates a Firewall backed by the platform
+// default (WFP on Windows).
 func New(state string) *Firewall {
-	f := &Firewall{state: state, cur: map[string]string{}, run: runNetsh}
-	if data, err := os.ReadFile(state); err == nil {
-		var list []string
-		if json.Unmarshal(data, &list) == nil {
-			for _, p := range list {
-				// The file is outside this process's control; a quote in
-				// a path would inject arguments into the netsh command line.
-				p = normalizePath(p)
-				if valid(p) {
-					f.cur[strings.ToLower(p)] = p
+	return NewWithBackend(state, newDefaultBackend())
+}
+
+// NewWithBackend is New with a custom Backend. Unit tests use it so no test
+// touches real WFP or Windows Firewall.
+func NewWithBackend(state string, b Backend) *Firewall {
+	if b == nil {
+		b = newDefaultBackend()
+	}
+	f := &Firewall{state: state, cur: map[string]string{}, backend: b}
+	if state != "" {
+		if data, err := os.ReadFile(state); err == nil {
+			var list []string
+			if json.Unmarshal(data, &list) == nil {
+				for _, p := range list {
+					p = normalizePath(p)
+					if valid(p) {
+						f.cur[strings.ToLower(p)] = p
+					}
 				}
 			}
 		}
@@ -80,45 +105,65 @@ func (f *Firewall) Blocked() []string {
 	return nil
 }
 
-// Block makes the blocked set equal to paths. New rules are added before
-// stale ones are removed, so there is no moment without protection.
+// Block makes the blocked set equal to paths in a single atomic backend
+// transaction. On the first successful Block in a process it also clears any
+// legacy Windows Firewall rules left by <= 0.9.17 so an upgrade never ends up
+// with duplicate blocking.
 func (f *Firewall) Block(paths []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.verifyLocked()
+
 	was := len(f.cur)
-	want := map[string]string{}
+	wantMap := make(map[string]string, len(paths))
 	for _, p := range paths {
 		p = normalizePath(p)
 		if valid(p) {
-			want[strings.ToLower(p)] = p
+			wantMap[strings.ToLower(p)] = p
 		}
 	}
-	var errs []error
-	for k, p := range want {
-		if _, ok := f.cur[k]; ok {
-			continue
-		}
-		if err := f.add(p); err != nil {
-			errs = append(errs, err)
-			continue
-		}
-		f.cur[k] = p
+	wantList := make([]string, 0, len(wantMap))
+	for _, p := range wantMap {
+		wantList = append(wantList, p)
 	}
-	for k, p := range f.cur {
-		if _, ok := want[k]; ok {
-			continue
+	sort.Strings(wantList)
+
+	applied, err := f.backend.Sync(wantList)
+	if err != nil {
+		if !errors.Is(err, ErrUnsupported) {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch WFP sync failed", "operation", "killswitch.block", "err", err)
 		}
-		if err := f.del(p); err != nil {
-			errs = append(errs, err)
-			continue
+		return err
+	}
+
+	next := make(map[string]string, len(applied))
+	for _, p := range applied {
+		p = normalizePath(p)
+		if valid(p) {
+			next[strings.ToLower(p)] = p
 		}
-		delete(f.cur, k)
 	}
-	if err := f.saveLocked(); err != nil {
-		errs = append(errs, err)
+	f.cur = next
+
+	saveErr := f.saveLocked()
+	if saveErr != nil {
+		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+			"kill switch state write failed", "operation", "killswitch.block", "err", saveErr)
 	}
-	err := errors.Join(errs...)
+
+	// Clean any legacy Windows Firewall rules from <= 0.9.17 once, even on
+	// normal startup when capture is stopped, so upgrading never leaves double
+	// blocking in place. A failure here is logged but does not fail Block:
+	// WFP protection is already active.
+	if !f.legacyDone {
+		if lerr := f.backend.CleanLegacy(); lerr != nil {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch legacy firewall cleanup failed", "operation", "killswitch.clean_legacy", "err", lerr)
+		} else {
+			f.legacyDone = true
+		}
+	}
+
 	now := len(f.cur)
 	logging.Info(context.Background(), "killswitch", logging.EventKillSwitchSync,
 		"kill switch rules synchronised", "programs", now)
@@ -130,61 +175,33 @@ func (f *Firewall) Block(paths []string) error {
 		logging.Info(context.Background(), "killswitch", logging.EventKillSwitchDisable,
 			"kill switch disabled", "programs", was)
 	}
-	if err != nil {
-		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
-			"kill switch firewall command failed", "operation", "killswitch.block", "err", err)
-	}
-	return err
+	return saveErr
 }
 
-// verifyLocked confirms once per process that the rules the state file
-// records still exist in Windows Firewall. Without it, Block would trust cur
-// and skip re-adding paths whose rules vanished with a crash, a reboot, or a
-// firewall reset, leaving proxied programs unblocked.
-//
-// A third-party failure (access denied, service stopped) leaves verified
-// false so the check runs again on the next Block rather than clearing rules
-// that may still be in place. Callers hold f.mu.
-func (f *Firewall) verifyLocked() {
-	if f.verified {
-		return
-	}
-	if len(f.cur) == 0 {
-		f.verified = true
-		return
-	}
-	err := f.run(`advfirewall firewall show rule name="` + RuleName + `"`)
-	switch {
-	case err == nil:
-		f.verified = true
-	case isNoRulesError(err):
-		// The firewall has none of the remembered rules: forget cur so the
-		// Block loop below adds every wanted path again.
-		clear(f.cur)
-		f.verified = true
-	case errors.Is(err, ErrUnsupported):
-		f.verified = true
-	}
-}
-
-// Unblock removes every Ashgate kill-switch rule.
+// Unblock removes every Ashgate kill-switch filter and any legacy Windows
+// Firewall rules left by older versions.
 func (f *Firewall) Unblock() error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	// Deleting by name also removes rules a lost state file forgot.
-	err := f.run(`advfirewall firewall delete rule name="` + RuleName + `"`)
-	if err != nil && !errors.Is(err, ErrUnsupported) && !f.noRules(err, "") {
-		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
-			"kill switch firewall command failed", "operation", "killswitch.unblock", "err", err)
+
+	if err := f.backend.Clear(); err != nil {
+		if !errors.Is(err, ErrUnsupported) {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch WFP clear failed", "operation", "killswitch.unblock", "err", err)
+		}
 		return err
 	}
-	if errors.Is(err, ErrUnsupported) {
-		return err
+	if !f.legacyDone {
+		if err := f.backend.CleanLegacy(); err != nil {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch legacy firewall cleanup failed", "operation", "killswitch.unblock", "err", err)
+			return err
+		}
+		f.legacyDone = true
 	}
+
 	clear(f.cur)
-	f.verified = true
-	saveErr := f.saveLocked()
-	if saveErr != nil {
+	if saveErr := f.saveLocked(); saveErr != nil {
 		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
 			"kill switch state write failed", "operation", "killswitch.unblock", "err", saveErr)
 		return saveErr
@@ -193,55 +210,34 @@ func (f *Firewall) Unblock() error {
 	return nil
 }
 
-// noRules reports whether a failed delete means no matching firewall rule
-// exists (locale-independent fallback via `show rule` when the text is not a
-// known English/Russian message).
-func (f *Firewall) noRules(err error, program string) bool {
-	if err == nil {
-		return false
-	}
-	if isNoRulesError(err) {
-		return true
-	}
-	show := `advfirewall firewall show rule name="` + RuleName + `"`
-	if program != "" {
-		show += ` program="` + program + `"`
-	}
-	if serr := f.run(show); serr != nil && !errors.Is(serr, ErrUnsupported) {
-		return true
-	}
-	return false
-}
+// Cleanup removes every Ashgate WFP filter, sublayer, and provider as well as
+// any legacy Windows Firewall rules. It works even when config.json and
+// killswitch.json do not exist, making `ashgate cleanup` a reliable emergency
+// recovery command and clean uninstaller hook.
+func (f *Firewall) Cleanup() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 
-// isNoRulesError reports netsh's response when no firewall rules exist with
-// RuleName: the desired end state is already reached.
-func isNoRulesError(err error) bool {
-	if err == nil {
-		return false
-	}
-	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "no rules match") ||
-		strings.Contains(msg, "нет правил, соответствующих") ||
-		strings.Contains(msg, "правила не найдены")
-}
-
-func (f *Firewall) add(path string) error {
-	for _, dir := range []string{"out", "in"} {
-		line := `advfirewall firewall add rule name="` + RuleName + `" dir=` + dir +
-			` action=block enable=yes profile=any program="` + path + `"`
-		if err := f.run(line); err != nil {
-			_ = f.del(path)
-			return err
-		}
-	}
-	return nil
-}
-
-func (f *Firewall) del(path string) error {
-	err := f.run(`advfirewall firewall delete rule name="` + RuleName + `" program="` + path + `"`)
-	if err != nil && !f.noRules(err, path) {
+	err := f.backend.Cleanup()
+	if errors.Is(err, ErrUnsupported) {
 		return err
 	}
+	lerr := f.backend.CleanLegacy()
+	if joined := errors.Join(err, lerr); joined != nil {
+		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+			"kill switch cleanup failed", "operation", "killswitch.cleanup", "err", joined)
+		return joined
+	}
+
+	f.legacyDone = true
+	clear(f.cur)
+	f.publishLocked()
+	if f.state != "" {
+		if rerr := os.Remove(f.state); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return rerr
+		}
+	}
+	logging.Info(context.Background(), "killswitch", logging.EventKillSwitchDisable, "kill switch cleaned up")
 	return nil
 }
 
@@ -275,17 +271,8 @@ func normalizePath(p string) string {
 }
 
 // valid accepts absolute Windows paths to an .exe with backslash separators.
-// A quote would break the netsh command line, and Windows paths cannot contain
-// one.
 func valid(p string) bool {
 	low := strings.ToLower(p)
 	return strings.HasSuffix(low, ".exe") && len(p) > 3 && p[1] == ':' && p[2] == '\\' &&
 		!strings.ContainsAny(p, "\"\r\n/")
-}
-
-// NewWithRunner is New with a custom netsh runner. Tests use it.
-func NewWithRunner(state string, run func(cmdline string) error) *Firewall {
-	f := New(state)
-	f.run = run
-	return f
 }

@@ -79,12 +79,17 @@ func spawnGuardTestHelper(t *testing.T, mode string, extraEnv []string, inherit 
 func hookGuardAction(t *testing.T) *int {
 	t.Helper()
 	var calls int
-	old := guardAction
-	guardAction = func(string) error {
+	oldBlock := guardBlock
+	oldStop := guardStopDriver
+	guardBlock = func(string, []string) error {
 		calls++
 		return nil
 	}
-	t.Cleanup(func() { guardAction = old })
+	guardStopDriver = func() error { return nil }
+	t.Cleanup(func() {
+		guardBlock = oldBlock
+		guardStopDriver = oldStop
+	})
 	return &calls
 }
 
@@ -283,9 +288,14 @@ func TestTriggerGuardLogsTriggered(t *testing.T) {
 	if err := SaveTargets(state, targets); err != nil {
 		t.Fatal(err)
 	}
-	old := guardAction
-	guardAction = func(string) error { return nil }
-	t.Cleanup(func() { guardAction = old })
+	oldBlock := guardBlock
+	oldStop := guardStopDriver
+	guardBlock = func(string, []string) error { return nil }
+	guardStopDriver = func() error { return nil }
+	t.Cleanup(func() {
+		guardBlock = oldBlock
+		guardStopDriver = oldStop
+	})
 
 	const parentPID = 4242
 	if err := triggerGuard(parentPID, state); err != nil {
@@ -324,10 +334,15 @@ func TestTriggerGuardLogsError(t *testing.T) {
 	if err := SaveTargets(state, []string{`C:\Apps\one.exe`}); err != nil {
 		t.Fatal(err)
 	}
-	blockErr := errors.New("netsh failed")
-	old := guardAction
-	guardAction = func(string) error { return blockErr }
-	t.Cleanup(func() { guardAction = old })
+	blockErr := errors.New("wfp failed")
+	oldBlock := guardBlock
+	oldStop := guardStopDriver
+	guardBlock = func(string, []string) error { return blockErr }
+	guardStopDriver = func() error { return nil }
+	t.Cleanup(func() {
+		guardBlock = oldBlock
+		guardStopDriver = oldStop
+	})
 
 	if err := triggerGuard(7, state); !errors.Is(err, blockErr) {
 		t.Fatalf("triggerGuard returned %v, want %v", err, blockErr)
@@ -395,5 +410,42 @@ func TestStartGuardHandleInheritanceWorks(t *testing.T) {
 	_ = windows.CloseHandle(ev)
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("child failed waiting on inherited guard event: %v", err)
+	}
+}
+
+// apply_ms must measure only the WFP block duration (the leak window), not
+// the WinDivert driver unload wait that runs after traffic is already blocked.
+func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
+	dir := initGuardLogging(t)
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	if err := SaveTargets(state, []string{`C:\Apps\one.exe`}); err != nil {
+		t.Fatal(err)
+	}
+	oldBlock := guardBlock
+	oldStop := guardStopDriver
+	guardBlock = func(string, []string) error { return nil }
+	guardStopDriver = func() error {
+		time.Sleep(180 * time.Millisecond)
+		return nil
+	}
+	t.Cleanup(func() {
+		guardBlock = oldBlock
+		guardStopDriver = oldStop
+	})
+
+	if err := triggerGuard(1234, state); err != nil {
+		t.Fatalf("triggerGuard: %v", err)
+	}
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 {
+		t.Fatalf("records = %d, want 1", len(recs))
+	}
+	applyMS, _ := recs[0]["apply_ms"].(float64)
+	driverStopMS, _ := recs[0]["driver_stop_ms"].(float64)
+	if applyMS >= 100 {
+		t.Errorf("apply_ms = %.0f, want < 100 (must not include StopDriver wait)", applyMS)
+	}
+	if driverStopMS < 150 {
+		t.Errorf("driver_stop_ms = %.0f, want >= 150", driverStopMS)
 	}
 }

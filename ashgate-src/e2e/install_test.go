@@ -22,6 +22,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"ashgate/e2e/harness"
+	"ashgate/internal/killswitch"
 	"ashgate/internal/process"
 	"ashgate/internal/secret"
 	"ashgate/internal/subs"
@@ -336,9 +337,10 @@ func TestInstall(t *testing.T) {
 		harness.EnsureQuit(env.Exe)
 		// Preconditions, so the uninstall really has something to clean.
 		err := harness.Eventually(40*time.Second, time.Second, func() error {
-			r, err := harness.FirewallRules("Ashgate kill switch")
-			if err != nil || len(r) == 0 {
-				return fmt.Errorf("no kill-switch firewall rules yet (%v)", err)
+			st, err := killswitch.InspectWFP()
+			if err != nil || len(st.Filters) == 0 || !st.HasProvider || !st.HasSubLayer {
+				return fmt.Errorf("no kill-switch WFP filters yet (prov=%v sl=%v filters=%d err=%v)",
+					st.HasProvider, st.HasSubLayer, len(st.Filters), err)
 			}
 			return nil
 		})
@@ -504,8 +506,21 @@ func checkNothingLeft(t *testing.T, env *harness.Env) {
 		k.Close()
 		left("uninstall registry entry")
 	}
+	if st, err := killswitch.InspectWFP(); err != nil {
+		left(fmt.Sprintf("InspectWFP failed: %v", err))
+	} else {
+		if len(st.Filters) > 0 {
+			left(fmt.Sprintf("%d WFP kill-switch filters", len(st.Filters)))
+		}
+		if st.HasSubLayer {
+			left("WFP kill-switch sublayer")
+		}
+		if st.HasProvider {
+			left("WFP kill-switch provider")
+		}
+	}
 	if r, _ := harness.FirewallRules("Ashgate kill switch"); len(r) > 0 {
-		left(fmt.Sprintf("%d firewall rules \"Ashgate kill switch\"", len(r)))
+		left(fmt.Sprintf("%d legacy firewall rules \"Ashgate kill switch\"", len(r)))
 	}
 	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Session Manager`, registry.QUERY_VALUE); err == nil {
 		if v, _, err := k.GetStringsValue("PendingFileRenameOperations"); err == nil {
