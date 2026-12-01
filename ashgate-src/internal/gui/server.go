@@ -151,6 +151,9 @@ type controller struct {
 	// block. Guarded by ksMu.
 	ksSaved string
 	ksClean bool
+	// Test hooks for kill-switch sync races (nil in production).
+	ksTargets       func(*config.Config) (paths, missing []string)
+	ksBeforeUnblock func()
 
 	// updateURL is the download page from the last update check that found
 	// a newer version. /api/update/open opens only this link, never one the

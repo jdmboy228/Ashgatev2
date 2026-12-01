@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"ashgate/internal/config"
 	"ashgate/internal/killswitch"
@@ -602,5 +603,214 @@ func TestStopWhenSessionAlreadyStoppedSurfacesSyncKillError(t *testing.T) {
 	c.mu.Unlock()
 	if err := c.stop(); err != nil {
 		t.Fatalf("closed stop err = %v, want nil", err)
+	}
+}
+
+// A slow target scan in syncKill must not hold ksMu and block blockNow from
+// installing firewall rules the instant capture fails; once the scan returns,
+// syncKill must see the failed session and never call fw.Unblock().
+func TestBlockNowDoesNotWaitForSlowSyncKill(t *testing.T) {
+	dir := t.TempDir()
+	var unblockCalls atomic.Int32
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+		if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
+			unblockCalls.Add(1)
+		}
+		return nil
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	sessDone := make(chan struct{})
+	t.Cleanup(func() { close(sessDone) })
+	sess := rt.NewFakeSession(func() {}, sessDone)
+
+	scanStarted := make(chan struct{})
+	releaseScan := make(chan struct{})
+	var scanOnce sync.Once
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		sess:     sess,
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+		ksTargets: func(*config.Config) ([]string, []string) {
+			scanOnce.Do(func() { close(scanStarted) })
+			<-releaseScan
+			return []string{`C:\Apps\app.exe`}, nil
+		},
+	}
+
+	c.ksMu.Lock()
+	if err := c.saveTargetsLocked([]string{`C:\Apps\app.exe`}); err != nil {
+		c.ksMu.Unlock()
+		t.Fatal(err)
+	}
+	c.ksMu.Unlock()
+
+	syncDone := make(chan error, 1)
+	go func() {
+		syncDone <- c.syncKill()
+	}()
+
+	select {
+	case <-scanStarted:
+	case <-time.After(5 * time.Second):
+		close(releaseScan)
+		t.Fatal("syncKill did not enter target scan")
+	}
+
+	// Capture fails while syncKill is still scanning processes: blockNow must
+	// acquire ksMu immediately without waiting for releaseScan.
+	sess.Fail(errors.New("driver died"))
+	blockDone := make(chan struct{})
+	go func() {
+		c.blockNow()
+		close(blockDone)
+	}()
+
+	select {
+	case <-blockDone:
+	case <-time.After(2 * time.Second):
+		close(releaseScan)
+		t.Fatal("blockNow waited for slow syncKill target scan")
+	}
+
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		close(releaseScan)
+		t.Fatalf("blocked immediately after blockNow = %v, want [C:\\Apps\\app.exe]", got)
+	}
+
+	close(releaseScan)
+	select {
+	case err := <-syncDone:
+		if err != nil {
+			t.Fatalf("syncKill err = %v, want nil", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("syncKill did not finish after releaseScan")
+	}
+
+	if unblockCalls.Load() != 0 {
+		t.Fatalf("unblockCalls = %d, want 0", unblockCalls.Load())
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("blocked after syncKill = %v, want [C:\\Apps\\app.exe]", got)
+	}
+	c.ksMu.Lock()
+	clean := c.ksClean
+	c.ksMu.Unlock()
+	if clean {
+		t.Fatal("c.ksClean became true after failed session")
+	}
+}
+
+// If capture fails, begins stopping, or begins closing after target scan and
+// guard setup but right before fw.Unblock(), syncKill must re-check under c.mu,
+// refuse to unblock, and keep/apply firewall rules fail-closed.
+func TestSyncKillRechecksBeforeUnblock(t *testing.T) {
+	cases := []struct {
+		name   string
+		mutate func(*controller, *rt.Session)
+	}{
+		{
+			name: "session failed",
+			mutate: func(_ *controller, sess *rt.Session) {
+				sess.Fail(errors.New("driver died"))
+			},
+		},
+		{
+			name: "stopping",
+			mutate: func(c *controller, _ *rt.Session) {
+				c.mu.Lock()
+				c.stopping = true
+				c.mu.Unlock()
+			},
+		},
+		{
+			name: "closed",
+			mutate: func(c *controller, _ *rt.Session) {
+				c.mu.Lock()
+				c.closed = true
+				c.mu.Unlock()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			var unblockCalls atomic.Int32
+			fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
+				if strings.Contains(l, "delete rule") && !strings.Contains(l, "program=") {
+					unblockCalls.Add(1)
+				}
+				return nil
+			})
+			if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+				t.Fatal(err)
+			}
+
+			cfg := config.Default()
+			cfg.KillSwitch = true
+			cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+			cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+			sessDone := make(chan struct{})
+			t.Cleanup(func() { close(sessDone) })
+			sess := rt.NewFakeSession(func() {}, sessDone)
+
+			var guardStarts, guardStops, hookHits atomic.Int32
+			c := &controller{
+				path:     filepath.Join(dir, "config.json"),
+				cfg:      cfg,
+				checks:   map[string]probe.Report{},
+				bridgeSt: map[string]vless.Status{},
+				sess:     sess,
+				hooks: hooks{
+					firewall: fw,
+					guard: func(string) (func(), error) {
+						guardStarts.Add(1)
+						return func() { guardStops.Add(1) }, nil
+					},
+				},
+				ksTargets: func(*config.Config) ([]string, []string) {
+					return []string{`C:\Apps\app.exe`}, nil
+				},
+			}
+			c.ksBeforeUnblock = func() {
+				hookHits.Add(1)
+				tc.mutate(c, sess)
+			}
+
+			if err := c.syncKill(); err != nil {
+				t.Fatalf("syncKill err = %v, want nil", err)
+			}
+			if hookHits.Load() != 1 {
+				t.Fatalf("ksBeforeUnblock hits = %d, want 1", hookHits.Load())
+			}
+			if unblockCalls.Load() != 0 {
+				t.Fatalf("unblockCalls = %d, want 0", unblockCalls.Load())
+			}
+			if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+				t.Fatalf("blocked = %v, want [C:\\Apps\\app.exe]", got)
+			}
+			c.ksMu.Lock()
+			clean := c.ksClean
+			c.ksMu.Unlock()
+			if clean {
+				t.Fatal("c.ksClean became true")
+			}
+			if guardStarts.Load() != 1 || guardStops.Load() != 1 {
+				t.Fatalf("guard starts=%d stops=%d, want 1/1", guardStarts.Load(), guardStops.Load())
+			}
+		})
 	}
 }
