@@ -2,7 +2,10 @@ package gui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -1212,5 +1215,189 @@ func TestKillSwitchFirewallWarning(t *testing.T) {
 	}
 	if got := c.ksSnapshot(false).FirewallWarning; got != "" {
 		t.Fatalf("FirewallWarning = %q after the kill switch was turned off", got)
+	}
+}
+
+// The window drives the kill switch through the HTTP API. A firewall block
+// that fails must refuse to stop capture, keep the guard alive, and surface
+// the problem in /api/state; a Windows Firewall that cannot enforce the
+// switch must be visible there too. All of it runs through injected hooks:
+// no netsh command and no Windows Firewall profile is touched.
+func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var blockErr error
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(line string) error {
+		mu.Lock()
+		err := blockErr
+		mu.Unlock()
+		if strings.Contains(line, "add rule") && err != nil {
+			return err
+		}
+		return nil
+	})
+
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	var statusMu sync.Mutex
+	status := killswitch.FirewallStatus{ServiceRunning: true}
+	statusNow := func() killswitch.FirewallStatus {
+		statusMu.Lock()
+		defer statusMu.Unlock()
+		return status
+	}
+	var guardStops atomic.Int32
+	c := newController(filepath.Join(dir, "config.json"), cfg, nil, hooks{
+		guard: func(string) (func(), error) {
+			return func() { guardStops.Add(1) }, nil
+		},
+	})
+	defer c.shutdown()
+	// The firewall is injected after newController so its 15-second sync loop
+	// does not run: the test drives syncKill through the API itself.
+	c.hooks.firewall = fw
+	c.hooks.firewallStatus = statusNow
+	c.ksTargets = func(*config.Config) ([]string, []string) {
+		return []string{`C:\Apps\app.exe`}, nil
+	}
+
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() { stopOnce.Do(func() { close(sessDone) }) }, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+
+	const host = "127.0.0.1:5000"
+	h := c.Handler()
+	do := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Host = host
+		req.Header.Set(tokenHeader, c.token)
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr.Code, rr.Body.Bytes()
+	}
+	type apiState struct {
+		Running    bool `json:"running"`
+		KillSwitch struct {
+			On              bool     `json:"on"`
+			Blocked         []string `json:"blocked"`
+			Error           string   `json:"error"`
+			FirewallWarning string   `json:"firewallWarning"`
+		} `json:"killSwitch"`
+	}
+	getState := func() apiState {
+		t.Helper()
+		code, body := do(http.MethodGet, "/api/state", "")
+		if code != http.StatusOK {
+			t.Fatalf("GET /api/state = %d: %s", code, body)
+		}
+		var st apiState
+		if err := json.Unmarshal(body, &st); err != nil {
+			t.Fatalf("state json: %v: %s", err, body)
+		}
+		return st
+	}
+
+	// A disabled profile and a stopped MpsSvc both make the switch unable to
+	// block anything; /api/state must say so.
+	for _, tc := range []struct {
+		name string
+		st   killswitch.FirewallStatus
+		want string
+	}{
+		{"disabled profile", killswitch.FirewallStatus{ServiceRunning: true, DisabledProfiles: []string{"Public"}}, "Public"},
+		{"service stopped", killswitch.FirewallStatus{ServiceRunning: false}, "MpsSvc"},
+	} {
+		statusMu.Lock()
+		status = tc.st
+		statusMu.Unlock()
+		if err := c.syncKill(); err != nil {
+			t.Fatalf("%s: syncKill: %v", tc.name, err)
+		}
+		st := getState()
+		if !st.KillSwitch.On {
+			t.Fatalf("%s: killSwitch.on = false, want true", tc.name)
+		}
+		if !strings.Contains(st.KillSwitch.FirewallWarning, tc.want) {
+			t.Fatalf("%s: killSwitch.firewallWarning = %q, want a mention of %s", tc.name, st.KillSwitch.FirewallWarning, tc.want)
+		}
+	}
+	statusMu.Lock()
+	status = killswitch.FirewallStatus{ServiceRunning: true}
+	statusMu.Unlock()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill with the firewall back: %v", err)
+	}
+	if st := getState(); st.KillSwitch.FirewallWarning != "" {
+		t.Fatalf("killSwitch.firewallWarning = %q after the firewall came back", st.KillSwitch.FirewallWarning)
+	}
+
+	// Start capture: the guard is up and the rules are lifted.
+	if code, body := do(http.MethodPost, "/api/start", "{}"); code != http.StatusOK {
+		t.Fatalf("POST /api/start = %d: %s", code, body)
+	}
+	if st := getState(); !st.Running {
+		t.Fatal("capture is not running after /api/start")
+	}
+
+	// netsh fails: Stop must refuse to end capture and keep the guard.
+	mu.Lock()
+	blockErr = errors.New("netsh: access denied")
+	mu.Unlock()
+	code, body := do(http.MethodPost, "/api/stop", "{}")
+	if code < 400 || code >= 600 {
+		t.Fatalf("POST /api/stop with a failing firewall = %d, want 4xx/5xx: %s", code, body)
+	}
+	var apiErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &apiErr); err != nil || apiErr.Error == "" {
+		t.Fatalf("POST /api/stop error body = %s", body)
+	}
+	for _, want := range []string{"kill switch", "остаётся активным", "access denied"} {
+		if !strings.Contains(apiErr.Error, want) {
+			t.Fatalf("POST /api/stop error = %q, want a mention of %q", apiErr.Error, want)
+		}
+	}
+	st := getState()
+	if !st.Running {
+		t.Fatal("capture stopped although the kill switch block failed")
+	}
+	if !strings.Contains(st.KillSwitch.Error, "access denied") {
+		t.Fatalf("killSwitch.error = %q, want access denied", st.KillSwitch.Error)
+	}
+	if n := guardStops.Load(); n != 0 {
+		t.Fatalf("guard stopped %d times after a failed block, want 0", n)
+	}
+
+	// netsh recovers: Stop succeeds, the guard stops, and the target stays
+	// blocked.
+	mu.Lock()
+	blockErr = nil
+	mu.Unlock()
+	if code, body := do(http.MethodPost, "/api/stop", "{}"); code != http.StatusOK {
+		t.Fatalf("POST /api/stop after recovery = %d: %s", code, body)
+	}
+	st = getState()
+	if st.Running {
+		t.Fatal("capture still running after a successful /api/stop")
+	}
+	if got := strings.Join(st.KillSwitch.Blocked, "|"); got != `C:\Apps\app.exe` {
+		t.Fatalf("killSwitch.blocked = %q, want [%s]", got, `C:\Apps\app.exe`)
+	}
+	if st.KillSwitch.Error != "" {
+		t.Fatalf("killSwitch.error = %q after a successful stop", st.KillSwitch.Error)
+	}
+	if n := guardStops.Load(); n != 1 {
+		t.Fatalf("guard stopped %d times after a successful stop, want 1", n)
 	}
 }
