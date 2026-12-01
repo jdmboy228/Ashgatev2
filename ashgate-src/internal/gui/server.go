@@ -285,10 +285,12 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 		c.startMu.Lock()
 	} else if !lockUntil(&c.startMu, deadline) {
 		// An in-flight start or stop still holds startMu past the budget.
-		// Leave its session and bridges alone rather than racing it: closed
-		// above already makes syncKill see the shutdown and keep the block
-		// (it never takes Unblock), so stopLocked need not run, and the
-		// caller still writes app.stop and flushes the log.
+		// Leave its session and bridges alone rather than racing it, but the
+		// firewall rules must still reach Windows before it restarts the
+		// process, or proxied applications would reconnect directly after the
+		// reboot. Block from the targets already known, without the slow
+		// installed-apps scan the start or stop may be running.
+		_ = c.blockFast()
 		return
 	}
 	_ = c.stopLocked()
@@ -1464,7 +1466,7 @@ func (c *controller) stopLocked() error {
 		return nil
 	}
 	if !sess.Running() {
-		err := c.syncKill()
+		err := c.stopBlock()
 		c.mu.Lock()
 		if c.sess == sess {
 			c.ksDiscovered = nil
@@ -1492,7 +1494,7 @@ func (c *controller) stopLocked() error {
 		c.stopping = false
 		c.mu.Unlock()
 	}()
-	if err := c.syncKill(); err != nil {
+	if err := c.stopBlock(); err != nil {
 		c.mu.Lock()
 		closing := c.closed
 		c.mu.Unlock()

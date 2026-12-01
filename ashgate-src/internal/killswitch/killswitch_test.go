@@ -2,6 +2,7 @@ package killswitch
 
 import (
 	"errors"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -58,6 +59,47 @@ func TestFailedAddIsNotRecorded(t *testing.T) {
 	}
 	if len(f.Blocked()) != 0 {
 		t.Fatal("failed rule recorded as blocked")
+	}
+}
+
+// After a crash, a reboot, or a firewall reset the state file can name rules
+// Windows Firewall no longer has. Block must notice that once and add them
+// again instead of trusting the stale record and blocking nothing.
+func TestBlockReinstallsRulesWhenStateFileStaleAfterReboot(t *testing.T) {
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	if err := os.WriteFile(state, []byte(`["C:\\Apps\\app.exe"]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var log []string
+	f := NewWithRunner(state, func(line string) error {
+		log = append(log, line)
+		if strings.Contains(line, "show rule") {
+			return errors.New("netsh: exit status 1: No rules match the specified criteria.")
+		}
+		return nil
+	})
+	if got := f.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("state not loaded: %v", got)
+	}
+
+	if err := f.Block([]string{`C:\Apps\app.exe`}); err != nil {
+		t.Fatalf("Block: %v", err)
+	}
+
+	var out, in int
+	for _, line := range log {
+		switch {
+		case strings.Contains(line, "add rule") && strings.Contains(line, "dir=out"):
+			out++
+		case strings.Contains(line, "add rule") && strings.Contains(line, "dir=in"):
+			in++
+		}
+	}
+	if out != 1 || in != 1 {
+		t.Fatalf("add rule out=%d in=%d, want 1/1 (netsh %v)", out, in, log)
+	}
+	if got := f.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("blocked = %v, want [C:\\Apps\\app.exe]", got)
 	}
 }
 

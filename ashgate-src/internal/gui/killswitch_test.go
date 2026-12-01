@@ -970,6 +970,176 @@ func TestKillTargetsExpandsPathGlobOnDisk(t *testing.T) {
 	}
 }
 
+// WM_ENDSESSION installs the firewall rules from the targets already known,
+// without the installed-apps scan: the registry and shortcuts walk can eat
+// the whole budget before the rules reach Windows and the process is killed.
+func TestShutdownWithinBlocksFastWithoutSlowTargetScan(t *testing.T) {
+	dir := t.TempDir()
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() { stopOnce.Do(func() { close(sessDone) }) }, sessDone)
+
+	var scanCalls, guardStops atomic.Int32
+	c := &controller{
+		path:      filepath.Join(dir, "config.json"),
+		cfg:       cfg,
+		checks:    map[string]probe.Report{},
+		bridgeSt:  map[string]vless.Status{},
+		done:      make(chan struct{}),
+		loopDone:  make(chan struct{}),
+		sess:      sess,
+		guardStop: func() { guardStops.Add(1) },
+		ksTargets: func(*config.Config) ([]string, []string) {
+			scanCalls.Add(1)
+			return []string{`C:\Apps\app.exe`}, nil
+		},
+		hooks: hooks{firewall: fw},
+	}
+	c.ksMu.Lock()
+	err := c.saveTargetsLocked([]string{`C:\Apps\child.exe`})
+	c.ksMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.shutdownWithin(2500 * time.Millisecond)
+
+	if calls := scanCalls.Load(); calls != 0 {
+		t.Fatalf("ksTargets (installed-apps scan) ran %d times during session end", calls)
+	}
+	got := strings.Join(fw.Blocked(), "|")
+	if !strings.Contains(got, `C:\Apps\child.exe`) || !strings.Contains(got, `C:\Apps\app.exe`) {
+		t.Fatalf("blocked = %v, want the saved and config targets", fw.Blocked())
+	}
+	if guardStops.Load() != 1 {
+		t.Fatalf("guardStops = %d after successful fast block, want 1", guardStops.Load())
+	}
+	if sess.Running() {
+		t.Fatal("session still running after shutdownWithin")
+	}
+}
+
+// If startMu is held past the session-end budget, shutdownWithin must still
+// install the rules instead of returning with the firewall empty.
+func TestShutdownWithinStillBlocksWhenStartMuContended(t *testing.T) {
+	dir := t.TempDir()
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		hooks:    hooks{firewall: fw},
+	}
+	c.ksMu.Lock()
+	err := c.saveTargetsLocked([]string{`C:\Apps\child.exe`})
+	c.ksMu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c.startMu.Lock()
+	start := time.Now()
+	c.shutdownWithin(50 * time.Millisecond)
+	elapsed := time.Since(start)
+	c.startMu.Unlock()
+
+	if elapsed > 500*time.Millisecond {
+		t.Fatalf("shutdownWithin took %v with startMu held, want about 50ms", elapsed)
+	}
+	got := strings.Join(fw.Blocked(), "|")
+	if !strings.Contains(got, `C:\Apps\child.exe`) || !strings.Contains(got, `C:\Apps\app.exe`) {
+		t.Fatalf("blocked = %v after contended shutdown, want the saved and config targets", fw.Blocked())
+	}
+}
+
+// Rules persisted in killswitch.json must stay installed across a startup
+// that does not capture, and be lifted only once capture is up.
+func TestStartupKeepsPersistedRulesUntilCaptureStarts(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "config.json")
+	state := killswitch.StatePath(configPath)
+	if err := os.WriteFile(state, []byte(`["C:\\Apps\\app.exe"]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var unblockCalls atomic.Int32
+	fw := killswitch.NewWithRunner(state, func(line string) error {
+		if strings.Contains(line, "delete rule") && !strings.Contains(line, "program=") {
+			unblockCalls.Add(1)
+		}
+		return nil
+	})
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("persisted rules not loaded: %v", got)
+	}
+
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	var guardStarts atomic.Int32
+	c := &controller{
+		path:     configPath,
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard: func(string) (func(), error) {
+				guardStarts.Add(1)
+				return func() {}, nil
+			},
+		},
+	}
+
+	// Before capture starts, the persisted rules stay in place.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill before start: %v", err)
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("blocked before start = %v, want the persisted rule", got)
+	}
+	if unblockCalls.Load() != 0 {
+		t.Fatalf("Unblock called %d times before capture started", unblockCalls.Load())
+	}
+
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() { stopOnce.Do(func() { close(sessDone) }) }, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	defer c.shutdown()
+
+	if got := fw.Blocked(); len(got) != 0 {
+		t.Fatalf("blocked after capture started = %v, want none", got)
+	}
+	if unblockCalls.Load() == 0 {
+		t.Fatal("rules were not lifted once capture started")
+	}
+	if guardStarts.Load() != 1 {
+		t.Fatalf("guardStarts = %d, want 1", guardStarts.Load())
+	}
+}
+
 // A kill switch that runs with Windows Firewall off cannot block anything:
 // syncKill surfaces the problem in the window and warns once in the log,
 // and clears both when the firewall comes back or the switch is turned off.

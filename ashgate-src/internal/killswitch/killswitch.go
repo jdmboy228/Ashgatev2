@@ -39,6 +39,11 @@ type Firewall struct {
 	view atomic.Pointer[[]string]
 	// run executes one netsh command line (without "netsh").
 	run func(cmdline string) error
+	// verified is whether cur was confirmed against the rules that really
+	// exist in Windows Firewall. A crash, a reboot, or a firewall reset can
+	// leave the state file ahead of the firewall; Block re-verifies once and
+	// rebuilds the whole set instead of trusting a stale record.
+	verified bool
 }
 
 // New loads the saved state. state is the JSON file that records the
@@ -80,6 +85,7 @@ func (f *Firewall) Blocked() []string {
 func (f *Firewall) Block(paths []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.verifyLocked()
 	was := len(f.cur)
 	want := map[string]string{}
 	for _, p := range paths {
@@ -131,6 +137,36 @@ func (f *Firewall) Block(paths []string) error {
 	return err
 }
 
+// verifyLocked confirms once per process that the rules the state file
+// records still exist in Windows Firewall. Without it, Block would trust cur
+// and skip re-adding paths whose rules vanished with a crash, a reboot, or a
+// firewall reset, leaving proxied programs unblocked.
+//
+// A third-party failure (access denied, service stopped) leaves verified
+// false so the check runs again on the next Block rather than clearing rules
+// that may still be in place. Callers hold f.mu.
+func (f *Firewall) verifyLocked() {
+	if f.verified {
+		return
+	}
+	if len(f.cur) == 0 {
+		f.verified = true
+		return
+	}
+	err := f.run(`advfirewall firewall show rule name="` + RuleName + `"`)
+	switch {
+	case err == nil:
+		f.verified = true
+	case isNoRulesError(err):
+		// The firewall has none of the remembered rules: forget cur so the
+		// Block loop below adds every wanted path again.
+		clear(f.cur)
+		f.verified = true
+	case errors.Is(err, ErrUnsupported):
+		f.verified = true
+	}
+}
+
 // Unblock removes every Ashgate kill-switch rule.
 func (f *Firewall) Unblock() error {
 	f.mu.Lock()
@@ -146,6 +182,7 @@ func (f *Firewall) Unblock() error {
 		return err
 	}
 	clear(f.cur)
+	f.verified = true
 	saveErr := f.saveLocked()
 	if saveErr != nil {
 		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,

@@ -544,6 +544,131 @@ func (c *controller) blockNow() {
 	c.mu.Unlock()
 }
 
+// blockFast installs firewall rules from the targets this process already
+// knows, without scanning installed applications. WM_ENDSESSION uses it:
+// Windows may kill the process within seconds, and the registry and
+// shortcuts scan inside killTargets can consume the whole budget before the
+// rules reach the firewall, leaving proxied applications unblocked after the
+// reboot.
+func (c *controller) blockFast() error {
+	fw := c.hooks.firewall
+	if fw == nil {
+		return nil
+	}
+	c.mu.Lock()
+	cfg := cloneCfg(c.cfg)
+	c.mu.Unlock()
+	if !killWanted(cfg) {
+		// Nothing is blocked when the kill switch is off, so the guard must
+		// not outlive this process and trigger on the saved targets after the
+		// user turned the switch off.
+		c.ksMu.Lock()
+		c.stopGuardLocked()
+		c.ksMu.Unlock()
+		return nil
+	}
+	// Collect before taking ksMu so a concurrent sync running netsh commands
+	// delays only the block itself, never the target collection.
+	targets := c.knownKillTargets(cfg)
+	if len(targets) == 0 {
+		// Nothing is known yet; an empty list would block nothing at all, so
+		// fall back to the full resolver even though it scans installed apps.
+		targets, _ = c.resolveKillTargets(cfg)
+	}
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+	err := c.blockFailClosedLocked(fw, targets)
+	var retErr error
+	c.mu.Lock()
+	c.ksErr = ""
+	if err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
+		c.ksErr = err.Error()
+		retErr = err
+	}
+	c.mu.Unlock()
+	return retErr
+}
+
+// knownKillTargets merges every program path this process already holds:
+// targets saved for the guard, rules the firewall currently has, targets
+// discovered while capturing, AutoMatches of the running session, and the
+// exact or glob paths written in the config rules. Unlike killTargets it
+// never scans installed applications.
+func (c *controller) knownKillTargets(cfg *config.Config) []string {
+	var saved, blocked []string
+	if fw := c.hooks.firewall; fw != nil {
+		blocked = fw.Blocked()
+	}
+	saved = loadTargets(c.ksState())
+	c.mu.Lock()
+	discovered := make([]string, 0, len(c.ksDiscovered))
+	for _, p := range c.ksDiscovered {
+		discovered = append(discovered, p)
+	}
+	sess := c.sess
+	c.mu.Unlock()
+	var auto []string
+	if sess != nil {
+		for _, am := range sess.AutoMatches() {
+			if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+				auto = append(auto, am.Proc.Path)
+			}
+		}
+	}
+	return mergeTargetPaths(saved, blocked, discovered, auto, fastKillTargets(cfg))
+}
+
+// fastKillTargets lists the paths named directly by kill-switch rules:
+// absolute paths as written, and glob patterns expanded on disk. It never
+// enumerates installed applications.
+func fastKillTargets(cfg *config.Config) []string {
+	var out []string
+	for _, r := range cfg.EffectiveRules() {
+		if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {
+			continue
+		}
+		raw := strings.Trim(strings.TrimSpace(r.Process), `"`)
+		if !rules.IsPath(raw) {
+			continue
+		}
+		if !strings.ContainsAny(raw, "*?") {
+			out = append(out, raw)
+			continue
+		}
+		pattern := strings.TrimPrefix(raw, `\\?\`)
+		if !filepath.IsAbs(pattern) {
+			continue
+		}
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			if !strings.HasSuffix(strings.ToLower(m), ".exe") {
+				continue
+			}
+			if st, err := os.Stat(m); err == nil && !st.IsDir() {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// stopBlock installs the kill switch while a session stops. A session end
+// (non-zero shutdownDeadline) takes the fast path: Windows may end the
+// process at any moment, and the installed-apps scan in syncKill can eat the
+// budget before the rules reach the firewall.
+func (c *controller) stopBlock() error {
+	c.mu.Lock()
+	bounded := !c.shutdownDeadline.IsZero()
+	c.mu.Unlock()
+	if bounded {
+		return c.blockFast()
+	}
+	return c.syncKill()
+}
+
 // closed reports a closed channel; a nil one never closes.
 func closed(ch <-chan struct{}) bool {
 	select {
