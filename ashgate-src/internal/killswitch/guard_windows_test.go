@@ -3,17 +3,23 @@
 package killswitch
 
 import (
+	"encoding/json"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"ashgate/internal/logging"
 )
 
 func TestGuardTestHelperProcess(t *testing.T) {
@@ -82,7 +88,60 @@ func hookGuardAction(t *testing.T) *int {
 	return &calls
 }
 
+// initGuardLogging installs a process logger in a temp directory, so
+// triggerGuard writes its record there and never to the user's real logs.
+func initGuardLogging(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := logging.Init(logging.Options{Dir: dir, FlushInterval: 5 * time.Millisecond}); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	logging.Levels().SetLevel(slog.LevelDebug)
+	logging.Levels().SetComponents(nil)
+	t.Cleanup(func() {
+		logging.Flush(5 * time.Second)
+		_ = logging.Close()
+	})
+	return dir
+}
+
+// readGuardLog flushes and decodes ashgate.jsonl from dir.
+func readGuardLog(t *testing.T, dir string) []map[string]any {
+	t.Helper()
+	logging.Flush(5 * time.Second)
+	data, err := os.ReadFile(filepath.Join(dir, "ashgate.jsonl"))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		t.Fatalf("read ashgate.jsonl: %v", err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line: %v: %q", err, line)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func triggeredRecords(recs []map[string]any) []map[string]any {
+	var out []map[string]any
+	for _, rec := range recs {
+		if rec["event"] == logging.EventKillSwitchGuardTriggered {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
 func TestRunGuardInheritedHandleParentCrashTriggersBlock(t *testing.T) {
+	initGuardLogging(t)
 	state := filepath.Join(t.TempDir(), "killswitch.json")
 
 	// Case 1: parent exited before RunGuard opens its PID, event unsignaled.
@@ -187,6 +246,7 @@ func TestRunGuardInheritedHandleCleanStopDoesNotBlock(t *testing.T) {
 }
 
 func TestRunGuardMissingNamedEventWithExitedParentTriggersBlock(t *testing.T) {
+	initGuardLogging(t)
 	state := filepath.Join(t.TempDir(), "killswitch.json")
 	calls := hookGuardAction(t)
 
@@ -211,6 +271,107 @@ func TestRunGuardMissingNamedEventWithExitedParentTriggersBlock(t *testing.T) {
 	}
 	if *calls != 1 {
 		t.Fatalf("guardAction calls = %d, want 1", *calls)
+	}
+}
+
+// An emergency block writes exactly one WARN with the schema v1 fields the
+// diagnostic summary relies on.
+func TestTriggerGuardLogsTriggered(t *testing.T) {
+	dir := initGuardLogging(t)
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	targets := []string{`C:\Apps\one.exe`, `C:\Apps\two.exe`}
+	if err := SaveTargets(state, targets); err != nil {
+		t.Fatal(err)
+	}
+	old := guardAction
+	guardAction = func(string) error { return nil }
+	t.Cleanup(func() { guardAction = old })
+
+	const parentPID = 4242
+	if err := triggerGuard(parentPID, state); err != nil {
+		t.Fatalf("triggerGuard: %v", err)
+	}
+
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 {
+		t.Fatalf("killswitch.guard.triggered records = %d, want 1", len(recs))
+	}
+	rec := recs[0]
+	if rec["level"] != "WARN" {
+		t.Errorf("level = %v, want WARN", rec["level"])
+	}
+	if got, _ := rec["parent_pid"].(float64); got != parentPID {
+		t.Errorf("parent_pid = %v, want %d", rec["parent_pid"], parentPID)
+	}
+	if got, _ := rec["targets_count"].(float64); got != float64(len(targets)) {
+		t.Errorf("targets_count = %v, want %d", rec["targets_count"], len(targets))
+	}
+	if got, ok := rec["apply_ms"].(float64); !ok || got < 0 {
+		t.Errorf("apply_ms = %v, want a non-negative number", rec["apply_ms"])
+	}
+	if rec["result"] != "ok" {
+		t.Errorf("result = %v, want ok", rec["result"])
+	}
+	if _, ok := rec["err"]; ok {
+		t.Errorf("err = %v on success, want no err field", rec["err"])
+	}
+}
+
+// A failed block is still recorded, with result=error and the error text.
+func TestTriggerGuardLogsError(t *testing.T) {
+	dir := initGuardLogging(t)
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	if err := SaveTargets(state, []string{`C:\Apps\one.exe`}); err != nil {
+		t.Fatal(err)
+	}
+	blockErr := errors.New("netsh failed")
+	old := guardAction
+	guardAction = func(string) error { return blockErr }
+	t.Cleanup(func() { guardAction = old })
+
+	if err := triggerGuard(7, state); !errors.Is(err, blockErr) {
+		t.Fatalf("triggerGuard returned %v, want %v", err, blockErr)
+	}
+
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 {
+		t.Fatalf("killswitch.guard.triggered records = %d, want 1", len(recs))
+	}
+	rec := recs[0]
+	if rec["result"] != "error" {
+		t.Errorf("result = %v, want error", rec["result"])
+	}
+	if rec["err"] != blockErr.Error() {
+		t.Errorf("err = %v, want %q", rec["err"], blockErr.Error())
+	}
+}
+
+// A clean stop signals the guard event; it must not log a trigger.
+func TestRunGuardCleanStopDoesNotLogTriggered(t *testing.T) {
+	dir := initGuardLogging(t)
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	if err := SaveTargets(state, []string{`C:\Apps\one.exe`}); err != nil {
+		t.Fatal(err)
+	}
+	calls := hookGuardAction(t)
+
+	ev, err := windows.CreateEvent(nil, 1, 1, nil) // already signaled
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(ev)
+	if err := RunGuard([]string{
+		"-pid", "999999",
+		"-handle", strconv.FormatUint(uint64(ev), 10),
+		"-state", state,
+	}); err != nil {
+		t.Fatalf("RunGuard clean stop: %v", err)
+	}
+	if *calls != 0 {
+		t.Fatalf("guardAction calls = %d, want 0", *calls)
+	}
+	if recs := triggeredRecords(readGuardLog(t, dir)); len(recs) != 0 {
+		t.Fatalf("clean stop logged %d killswitch.guard.triggered records", len(recs))
 	}
 }
 

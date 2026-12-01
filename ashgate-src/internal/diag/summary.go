@@ -253,7 +253,7 @@ func writeFailoverTable(b *strings.Builder, records []Record) {
 				r.field("proxy", "proxy_name", "name"))
 			fr.suspects++
 		case logging.EventFailoverServerSwitch:
-			fr := get(maskServerValue(r.field("to", "server", "target", "address")),
+			fr := get(maskServerValue(r.field("to_server", "to", "server", "target", "address")),
 				r.field("proxy", "proxy_name", "name"))
 			fr.switches++
 		case logging.EventFailoverReconnectAttempt:
@@ -268,7 +268,7 @@ func writeFailoverTable(b *strings.Builder, records []Record) {
 				fr.failures++
 			}
 		case logging.EventFailoverServerReturn:
-			fr := get(maskServerValue(r.field("server", "to", "address")),
+			fr := get(maskServerValue(r.field("to_server", "server", "to", "address")),
 				r.field("proxy", "proxy_name", "name"))
 			fr.returns++
 		}

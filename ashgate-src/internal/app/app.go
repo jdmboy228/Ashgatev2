@@ -111,6 +111,9 @@ func dispatch(args []string) int {
 		return cmdCheck(rest)
 	case killswitch.GuardCommand:
 		// Started by the window while capture runs; see killswitch.StartGuard.
+		// RunGuard opens the logger lazily, only if it has to block after the
+		// parent died: keeping the log files open while the parent is alive
+		// would block its rotation.
 		if err := killswitch.RunGuard(rest); err != nil {
 			return 1
 		}

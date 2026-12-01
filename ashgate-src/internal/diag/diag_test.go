@@ -129,6 +129,35 @@ func TestGenerateSummary(t *testing.T) {
 	}
 }
 
+// A server switch is logged by gui/subs.go under to_server; the failover
+// table must read that key and show the masked server, not (unknown).
+func TestFailoverTableReadsToServer(t *testing.T) {
+	dir := t.TempDir()
+	l := newTestLogger(t, dir, 0)
+	ctx := context.Background()
+	l.Warn(ctx, "failover", logging.EventFailoverServerSwitch, "switched to another server",
+		"proxy", "vpn-a", "from_server", "198.51.100.1:443",
+		"to_server", "203.0.113.10:443", "reason", "timeout")
+	l.Info(ctx, "failover", logging.EventFailoverServerReturn, "returned to the primary server",
+		"proxy", "vpn-a", "server", "198.51.100.1:443", "reason", "ok")
+	l.Flush(2 * time.Second)
+	_ = l.Close()
+
+	md, _, err := GenerateSummary([]string{dir}, SystemInfo{LogDir: dir})
+	if err != nil {
+		t.Fatalf("GenerateSummary: %v", err)
+	}
+	if strings.Contains(md, "(unknown)") {
+		t.Errorf("failover table shows (unknown):\n%s", md)
+	}
+	if !strings.Contains(md, "203.0.*.*:443") {
+		t.Errorf("summary.md missing the masked switch target:\n%s", md)
+	}
+	if strings.Contains(md, "203.0.113.10") {
+		t.Errorf("summary leaked the unmasked server address:\n%s", md)
+	}
+}
+
 func TestQueryAndChain(t *testing.T) {
 	dir := t.TempDir()
 	l := newTestLogger(t, dir, 1200)

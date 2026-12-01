@@ -845,6 +845,43 @@ func TestHealthCheckAfterSuspectLogsInfo(t *testing.T) {
 	}
 }
 
+// A reconnect attempt records why the check failed instead of a fixed
+// "connection refused": with a scripted check that reports only its result,
+// the reason names that result.
+func TestReconnectAttemptLogsRealReason(t *testing.T) {
+	dir := initTestLogging(t)
+	r := newFoRig(t, fastFo())
+	r.set(failover.Failed, false)
+
+	r.c.mu.Lock()
+	r.g.checking = true
+	r.g.fo.Begin(time.Now())
+	r.c.mu.Unlock()
+	r.c.healthCheck(rigSub, "suspect")
+
+	var rec map[string]any
+	for _, candidate := range readLogRecords(t, dir) {
+		if candidate["event"] == logging.EventFailoverReconnectAttempt {
+			rec = candidate
+			break
+		}
+	}
+	if rec == nil {
+		t.Fatal("no failover.reconnect.attempt record")
+	}
+	if got := rec["reason"]; got != "failed" {
+		t.Fatalf("reason = %v, want the check result %q", got, "failed")
+	}
+}
+
+// A bridge that is not up fails before any network I/O and says so.
+func TestCheckBridgeReasonDown(t *testing.T) {
+	res, reason := checkBridgeReasonCtx(context.Background(), vless.Status{})
+	if res != failover.Failed || reason != "bridge_down" {
+		t.Fatalf("checkBridgeReasonCtx = %v, %q; want Failed, bridge_down", res, reason)
+	}
+}
+
 // A probePrimary that started before subApply must not credit the old
 // primary's result to the newly updated primary or clobber g.applying.
 func TestStaleProbePrimaryIgnoredAfterSubApply(t *testing.T) {

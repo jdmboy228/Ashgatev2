@@ -27,6 +27,7 @@ const (
 	EventKillSwitchSync             = "killswitch.sync"
 	EventKillSwitchGuardStart       = "killswitch.guard.start"
 	EventKillSwitchGuardStop        = "killswitch.guard.stop"
+	EventKillSwitchGuardTriggered   = "killswitch.guard.triggered"
 	EventKillSwitchFirewallDisabled = "killswitch.firewall.disabled"
 	EventUpdateCheckStart           = "update.check.start"
 	EventUpdateCheckEnd             = "update.check.end"
@@ -156,6 +157,7 @@ var Catalog = []EventDef{
 	{EventKillSwitchSync, "killswitch", slog.LevelInfo, "kill switch rules synchronised"},
 	{EventKillSwitchGuardStart, "killswitch", slog.LevelInfo, "kill switch guard started"},
 	{EventKillSwitchGuardStop, "killswitch", slog.LevelInfo, "kill switch guard stopped"},
+	{EventKillSwitchGuardTriggered, "killswitch", slog.LevelWarn, "kill switch guard blocked traffic after the parent exited"},
 	{EventKillSwitchFirewallDisabled, "killswitch", slog.LevelWarn, "Windows Firewall is disabled while kill switch is enabled"},
 	{EventUpdateCheckStart, "update", slog.LevelInfo, "update check started"},
 	{EventUpdateCheckEnd, "update", slog.LevelInfo, "update check finished"},

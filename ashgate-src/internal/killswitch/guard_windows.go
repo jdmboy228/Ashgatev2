@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -79,6 +80,48 @@ func StartGuard(state string) (stop func(), err error) {
 	}, nil
 }
 
+// triggerGuard blocks the saved targets because the parent exited without a
+// clean stop, then records the fact in the log.
+//
+// The logger is opened lazily here and only here: while the parent is alive
+// it keeps ashgate.jsonl open, and a second handle in this process would make
+// the parent's rotation (os.Rename) fail. By the time this runs the parent is
+// gone, so no other process holds the logs. When a logger already exists (a
+// test with its own directory) it is used and left open.
+func triggerGuard(parentPID uint32, state string) error {
+	targetsCount := len(LoadTargets(state))
+	// Block first, log after: milliseconds must not pass before the traffic
+	// is cut off.
+	start := time.Now()
+	err := guardAction(state)
+	applyMS := time.Since(start).Milliseconds()
+
+	closeLogger := false
+	if logging.Default() == nil {
+		if logging.Init(logging.Options{}) == nil {
+			closeLogger = true
+		}
+	}
+	if logging.Default() != nil {
+		result := "ok"
+		if err != nil {
+			result = "error"
+		}
+		logging.Warn(context.Background(), "killswitch", logging.EventKillSwitchGuardTriggered,
+			"kill switch guard triggered after parent exit",
+			"parent_pid", parentPID,
+			"targets_count", targetsCount,
+			"apply_ms", applyMS,
+			"result", result,
+			"err", err)
+		if closeLogger {
+			logging.Flush(2 * time.Second)
+			_ = logging.Close()
+		}
+	}
+	return err
+}
+
 // RunGuard is the helper's main. It waits for the parent to exit or to
 // signal a clean stop. When the parent exits first it blocks the targets.
 func RunGuard(args []string) error {
@@ -106,16 +149,16 @@ func RunGuard(args []string) error {
 			if got, werr := windows.WaitForSingleObject(ev, 0); werr == nil && got == windows.WAIT_OBJECT_0 {
 				return nil
 			}
-			return guardAction(*state)
+			return triggerGuard(uint32(*pid), *state)
 		}
 		defer windows.CloseHandle(ph)
-		return waitGuard(ev, ph, *state)
+		return waitGuard(ev, ph, uint32(*pid), *state)
 	}
 
 	ph, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(*pid))
 	if err != nil {
 		// The parent is already gone: block now.
-		return guardAction(*state)
+		return triggerGuard(uint32(*pid), *state)
 	}
 	defer windows.CloseHandle(ph)
 	pname, _ := windows.UTF16PtrFromString(*event)
@@ -124,15 +167,15 @@ func RunGuard(args []string) error {
 		// If the parent crashed before OpenEvent, Windows closes its handle table
 		// shortly before signalling the process object.
 		if got, werr := windows.WaitForSingleObject(ph, 100); werr == nil && got == windows.WAIT_OBJECT_0 {
-			return guardAction(*state)
+			return triggerGuard(uint32(*pid), *state)
 		}
 		return err
 	}
 	defer windows.CloseHandle(ev)
-	return waitGuard(ev, ph, *state)
+	return waitGuard(ev, ph, uint32(*pid), *state)
 }
 
-func waitGuard(ev, ph windows.Handle, state string) error {
+func waitGuard(ev, ph windows.Handle, parentPID uint32, state string) error {
 	got, err := windows.WaitForMultipleObjects([]windows.Handle{ev, ph}, false, windows.INFINITE)
 	if err != nil {
 		return err
@@ -141,5 +184,5 @@ func waitGuard(ev, ph windows.Handle, state string) error {
 		return nil // clean stop: Ashgate manages the rules itself
 	}
 	// Ashgate died: Windows closed its WinDivert handles, the driver stays.
-	return guardAction(state)
+	return triggerGuard(parentPID, state)
 }
