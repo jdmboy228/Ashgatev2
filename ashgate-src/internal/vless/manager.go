@@ -118,7 +118,11 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 			continue
 		}
 		start := time.Now()
-		br, err := ListenWith(m.ctx, item.Address, item.Params, item.Inbound, item.Routing)
+		rt := item.Routing
+		if rt.ProxyName == "" {
+			rt.ProxyName = item.Name
+		}
+		br, err := ListenWith(m.ctx, item.Address, item.Params, item.Inbound, rt)
 		attrs := []any{
 			"proxy", item.Name,
 			"server", logging.MaskServerAddr(item.Address),

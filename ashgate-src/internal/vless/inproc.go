@@ -75,7 +75,7 @@ func (b *Bridge) inboundContext(ctx context.Context, sniff ...string) context.Co
 	ctx = xctx.ContextWithID(ctx, session.NewID())
 	// CanSpliceCopy 3: there is no socket on this side to splice into.
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: tagAshgate, Name: "socks", CanSpliceCopy: 3})
-	if len(b.routing.Direct) > 0 {
+	if len(b.routing.Direct) > 0 || b.routing.RUProtection || b.routing.OnRUTraffic != nil {
 		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
 			Enabled: true, OverrideDestinationForProtocol: sniff, RouteOnly: true,
 		}})
@@ -149,6 +149,7 @@ type tcpConn struct {
 	left   buf.MultiBuffer
 	routed bool
 	direct atomic.Bool
+	domain atomic.Pointer[string]
 
 	mu        sync.Mutex
 	closed    bool
@@ -199,6 +200,13 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 		}
 		if err != nil {
 			buf.ReleaseMulti(mb)
+			if !closed && !c.routed {
+				c.routed = true
+				c.direct.Store(c.ob.Tag == tagDirect)
+				if dom := outboundDomain(c.ob); dom != "" {
+					c.domain.Store(&dom)
+				}
+			}
 			switch {
 			case closed:
 				return 0, net.ErrClosed
@@ -212,6 +220,9 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 			// the pipe, whose lock orders it before this read.
 			c.routed = true
 			c.direct.Store(c.ob.Tag == tagDirect)
+			if dom := outboundDomain(c.ob); dom != "" {
+				c.domain.Store(&dom)
+			}
 		}
 		c.left = mb
 	}
@@ -224,6 +235,31 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 // Direct domain), so its answers say nothing about the VLESS server. It is
 // known once something was read.
 func (c *tcpConn) Direct() bool { return c.direct.Load() }
+
+// Domain reports the sniffed or requested domain for the connection, if known
+// once something was read.
+func (c *tcpConn) Domain() string {
+	if p := c.domain.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func outboundDomain(ob *session.Outbound) string {
+	if ob == nil {
+		return ""
+	}
+	if ob.RouteTarget.IsValid() && ob.RouteTarget.Address != nil && ob.RouteTarget.Address.Family().IsDomain() {
+		return ob.RouteTarget.Address.Domain()
+	}
+	if ob.Target.IsValid() && ob.Target.Address != nil && ob.Target.Address.Family().IsDomain() {
+		return ob.Target.Address.Domain()
+	}
+	if ob.OriginalTarget.IsValid() && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address.Family().IsDomain() {
+		return ob.OriginalTarget.Address.Domain()
+	}
+	return ""
+}
 
 func (c *tcpConn) Write(p []byte) (int, error) {
 	c.mu.Lock()

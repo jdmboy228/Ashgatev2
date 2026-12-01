@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 	"golang.org/x/net/idna"
 
 	"ashgate/internal/atomicfile"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/vless"
 )
 
@@ -43,6 +45,16 @@ type Config struct {
 	// spelling. Missing in the file means the starter list; an empty list
 	// is kept.
 	DirectDomains []string `json:"directDomains"`
+	// RUProtection sends traffic of Russian IP ranges and domains directly
+	// instead of through the tunnel. Missing or true means on.
+	RUProtection *bool `json:"ruProtection,omitempty"`
+	// RUProtectPublished applies the same protection to the published
+	// SOCKS5/HTTP port (socksPort) when RUProtection is on. Missing or true
+	// means on.
+	RUProtectPublished *bool `json:"ruProtectPublished,omitempty"`
+	// RUBypassExclude lists user exclusions (domains, IPs or CIDRs) that keep
+	// their traffic on the proxy even when RU protection would send it direct.
+	RUBypassExclude []string `json:"ruBypassExclude,omitempty"`
 	// Revision counts the one-time upgrades applied to the file. 1 (0.9.3):
 	// the zones .ru, .рф and .su, always direct before, became entries of
 	// DirectDomains, so deleting them sticks. The window posts it back
@@ -186,6 +198,85 @@ func asciiDomain(d string) (string, bool) {
 		return "", false
 	}
 	return strings.ToLower(a), true
+}
+
+// RUProtectionEnabled reports whether Russian IP ranges and domains bypass the
+// tunnel. A missing flag means on.
+func (c *Config) RUProtectionEnabled() bool {
+	return c == nil || c.RUProtection == nil || *c.RUProtection
+}
+
+// RUProtectPublishedEnabled reports whether RU protection also applies to the
+// published SOCKS5/HTTP port. A missing flag means on while RU protection is on.
+func (c *Config) RUProtectPublishedEnabled() bool {
+	if !c.RUProtectionEnabled() {
+		return false
+	}
+	return c == nil || c.RUProtectPublished == nil || *c.RUProtectPublished
+}
+
+// EffectiveBypassDomains is the deduplicated ASCII domain list that goes
+// direct: the built-in Russian preset (while RU protection is on), the user's
+// DirectDomains, minus exact matches in RUBypassExclude. Suffix excludes such
+// as example.ru are left to ExcludedBypassDomains so the engine can check
+// them first and let a broader zone (ru) keep bypassing.
+func (c *Config) EffectiveBypassDomains() []string {
+	var out []string
+	seen := make(map[string]bool)
+	add := func(d string) {
+		if d == "" || seen[d] {
+			return
+		}
+		seen[d] = true
+		out = append(out, d)
+	}
+	if c.RUProtectionEnabled() {
+		for _, d := range rubypass.BuiltinDomainsASCII() {
+			add(d)
+		}
+	}
+	if c != nil {
+		for _, d := range c.BypassDomains() {
+			add(d)
+		}
+	}
+	if c != nil {
+		excluded := c.ExcludedBypassDomains()
+		if len(excluded) > 0 {
+			skip := make(map[string]bool, len(excluded))
+			for _, d := range excluded {
+				skip[d] = true
+			}
+			kept := out[:0]
+			for _, d := range out {
+				if !skip[d] {
+					kept = append(kept, d)
+				}
+			}
+			out = kept
+		}
+	}
+	return out
+}
+
+// ExcludedBypassDomains returns the domain entries of RUBypassExclude in
+// lower-case ASCII / punycode.
+func (c *Config) ExcludedBypassDomains() []string {
+	if c == nil {
+		return nil
+	}
+	domains, _ := rubypass.SplitExcludes(c.RUBypassExclude)
+	return domains
+}
+
+// ExcludedBypassPrefixes returns the IP and CIDR entries of RUBypassExclude as
+// masked prefixes.
+func (c *Config) ExcludedBypassPrefixes() []netip.Prefix {
+	if c == nil {
+		return nil
+	}
+	_, prefixes := rubypass.SplitExcludes(c.RUBypassExclude)
+	return prefixes
 }
 
 // upgradeDirect is the 0.9.3 upgrade of a list from an older file: the
@@ -450,6 +541,19 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("directDomains[%d]: invalid domain %q", i, d)
 		}
 	}
+	for i, e := range c.RUBypassExclude {
+		s := strings.TrimSpace(e)
+		if validDomain(e) {
+			continue
+		}
+		if _, err := netip.ParseAddr(s); err == nil {
+			continue
+		}
+		if _, err := netip.ParsePrefix(s); err == nil {
+			continue
+		}
+		return fmt.Errorf("ruBypassExclude[%d]: invalid domain, IP or CIDR %q", i, e)
+	}
 
 	switch c.DNS.SystemResolver {
 	case "", "tunnel", "direct":
@@ -643,6 +747,7 @@ var knownConfigKeys = map[string]bool{
 	"version": true, "relay": true, "dns": true, "bypassPrivate": true,
 	"udpUnsupported": true, "killSwitch": true, "log": true, "ui": true, "proxies": true, "rules": true,
 	"groups": true, "directDomains": true, "revision": true,
+	"ruProtection": true, "ruProtectPublished": true, "ruBypassExclude": true,
 }
 
 // Load reads a config file, applies defaults, and validates it.
@@ -745,6 +850,15 @@ func deepCopy(cfg *Config) Config {
 	cp.DNS.Servers = cloneStrings(cfg.DNS.Servers)
 	cp.DNS.Bootstrap = cloneStrings(cfg.DNS.Bootstrap)
 	cp.DirectDomains = cloneStrings(cfg.DirectDomains)
+	cp.RUBypassExclude = cloneStrings(cfg.RUBypassExclude)
+	if cfg.RUProtection != nil {
+		v := *cfg.RUProtection
+		cp.RUProtection = &v
+	}
+	if cfg.RUProtectPublished != nil {
+		v := *cfg.RUProtectPublished
+		cp.RUProtectPublished = &v
+	}
 	if cfg.Proxies != nil {
 		cp.Proxies = make([]Proxy, len(cfg.Proxies))
 		for i, p := range cfg.Proxies {

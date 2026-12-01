@@ -31,6 +31,7 @@ import (
 	"ashgate/internal/logging"
 	"ashgate/internal/probe"
 	"ashgate/internal/process"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 	rt "ashgate/internal/runtime"
 	"ashgate/internal/update"
@@ -218,6 +219,11 @@ type controller struct {
 	statRates map[string][2]int64
 	statSess  *rt.Session
 
+	// Fallback RU protection stats when capture is stopped (for example
+	// standalone published socksPort traffic). Guarded by mu.
+	ruFallback ruFallbackStats
+	ruRL       *logging.RateLimiter
+
 	// ctx ends with shutdown; background work derives its contexts from it.
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -256,6 +262,7 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 		token: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
 		inspector:  process.NewInspector(),
 		ksDebounce: defaultKSDebounce,
+		ruRL:       logging.NewRateLimiter(30*time.Second, 256),
 	}
 	c.syncSubsLocked(cfg, time.Now())
 	_ = c.syncBridges(c.runtimeCfg())
@@ -677,6 +684,17 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			c.mu.Unlock()
 			sess.ClearDirectEvents()
 			return nil, nil
+		})
+	case "/api/ru/classify":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		proc := r.URL.Query().Get("process")
+		writeJSON(w, http.StatusOK, ruClassifyView{
+			RussianApp: rubypass.IsRussianApp(proc),
+			WebView2:   rubypass.IsWebView2(proc),
+			Browser:    rubypass.IsBrowserApp(proc),
 		})
 	case "/api/icon":
 		if r.Method != http.MethodGet {
@@ -1160,21 +1178,38 @@ type stateView struct {
 	LogLevel      string            `json:"logLevel"`
 	LogComponents map[string]string `json:"logComponents,omitempty"`
 	LogDir        string            `json:"logDir"`
+	RUStats       engine.RUStats    `json:"ruStats"`
+	RUPreset      ruPresetView      `json:"ruPreset"`
+}
+
+type ruPresetView struct {
+	Domains  int `json:"domains"`
+	V4Ranges int `json:"v4Ranges"`
+	V6Ranges int `json:"v6Ranges"`
+}
+
+type ruClassifyView struct {
+	RussianApp bool `json:"russianApp"`
+	WebView2   bool `json:"webView2"`
+	Browser    bool `json:"browser"`
 }
 
 type eventView struct {
-	Time      string `json:"time"`
-	Process   string `json:"process"`
-	PID       uint32 `json:"pid"`
-	Proto     string `json:"proto"`
-	Dest      string `json:"dest"`
-	Via       string `json:"via"`
-	Status    string `json:"status"`
-	BytesUp   int64  `json:"bytesUp"`
-	BytesDown int64  `json:"bytesDown"`
-	Error     string `json:"error,omitempty"`
-	Parent    string `json:"parent,omitempty"`
-	Path      string `json:"path,omitempty"`
+	Time       string `json:"time"`
+	Process    string `json:"process"`
+	PID        uint32 `json:"pid"`
+	Proto      string `json:"proto"`
+	Dest       string `json:"dest"`
+	Domain     string `json:"domain,omitempty"`
+	Via        string `json:"via"`
+	Status     string `json:"status"`
+	BytesUp    int64  `json:"bytesUp"`
+	BytesDown  int64  `json:"bytesDown"`
+	Error      string `json:"error,omitempty"`
+	Parent     string `json:"parent,omitempty"`
+	Path       string `json:"path,omitempty"`
+	RUViaProxy bool   `json:"ruViaProxy,omitempty"`
+	RUBypassed bool   `json:"ruBypassed,omitempty"`
 }
 
 func (c *controller) snapshot() stateView {
@@ -1245,6 +1280,12 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		events = eventViews(c.logs)
 	}
 	logLevel, logComponents := logging.Levels().Snapshot()
+	var ruStats engine.RUStats
+	if c.sess != nil {
+		ruStats = c.sess.RUStats()
+	}
+	ruStats = mergeRUStats(ruStats, c.ruFallback.snapshot())
+	v4Ranges, v6Ranges := rubypass.Stats()
 	return stateView{
 		Version:       version.Version,
 		Build:         version.Build(),
@@ -1280,6 +1321,12 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		LogLevel:      logLevel,
 		LogComponents: logComponents,
 		LogDir:        logging.LogDir(),
+		RUStats:       ruStats,
+		RUPreset: ruPresetView{
+			Domains:  len(rubypass.BuiltinDomains()),
+			V4Ranges: v4Ranges,
+			V6Ranges: v6Ranges,
+		},
 	}
 }
 
@@ -1735,6 +1782,15 @@ func configDiffChanges(old, next *config.Config) []string {
 	if !sameStrings(old.DirectDomains, next.DirectDomains) {
 		add("directDomains: %d → %d", len(old.DirectDomains), len(next.DirectDomains))
 	}
+	if old.RUProtectionEnabled() != next.RUProtectionEnabled() {
+		add("ruProtection: %t → %t", old.RUProtectionEnabled(), next.RUProtectionEnabled())
+	}
+	if old.RUProtectPublishedEnabled() != next.RUProtectPublishedEnabled() {
+		add("ruProtectPublished: %t → %t", old.RUProtectPublishedEnabled(), next.RUProtectPublishedEnabled())
+	}
+	if !sameStrings(old.RUBypassExclude, next.RUBypassExclude) {
+		add("ruBypassExclude: %d → %d", len(old.RUBypassExclude), len(next.RUBypassExclude))
+	}
 	diffProxies(old.Proxies, next.Proxies, add)
 	diffRules(old.Rules, next.Rules, add)
 	diffGroups(old.Groups, next.Groups, add)
@@ -1954,7 +2010,7 @@ func (c *controller) syncBridges(cfg *config.Config) error {
 	}
 	logs := c.logs
 	c.mu.Unlock()
-	st, err := rt.WireVLESS(context.Background(), c.bridges, cp)
+	st, err := rt.WireVLESSWithObserver(c.baseCtx(), c.bridges, cp, c.handleRUTraffic)
 	if st == nil {
 		st = map[string]vless.Status{}
 	}
@@ -1974,6 +2030,165 @@ func (c *controller) syncBridges(cfg *config.Config) error {
 		}
 	}
 	return err
+}
+
+const maxFallbackRUKeys = 512
+
+type ruFallbackStats struct {
+	protectedCount  int64
+	viaProxyTotal   int64
+	viaProxyByProc  map[string]int64
+	viaProxyByProxy map[string]int64
+	lastLeak        *engine.RULeakSample
+}
+
+func (s *ruFallbackStats) record(ev vless.RUTrafficEvent, now time.Time) {
+	if !ev.ViaProxy {
+		s.protectedCount++
+		return
+	}
+	s.viaProxyTotal++
+	if ev.Inbound != "" {
+		if s.viaProxyByProc == nil {
+			s.viaProxyByProc = make(map[string]int64, 8)
+		}
+		if _, exists := s.viaProxyByProc[ev.Inbound]; exists || len(s.viaProxyByProc) < maxFallbackRUKeys {
+			s.viaProxyByProc[ev.Inbound]++
+		}
+	}
+	if ev.Proxy != "" {
+		if s.viaProxyByProxy == nil {
+			s.viaProxyByProxy = make(map[string]int64, 4)
+		}
+		if _, exists := s.viaProxyByProxy[ev.Proxy]; exists || len(s.viaProxyByProxy) < maxFallbackRUKeys {
+			s.viaProxyByProxy[ev.Proxy]++
+		}
+	}
+	s.lastLeak = &engine.RULeakSample{
+		Process: ev.Inbound,
+		Dest:    ev.Dest,
+		Domain:  ev.Domain,
+		Proxy:   ev.Proxy,
+		Reason:  ev.Reason,
+		Time:    now,
+	}
+}
+
+func (s *ruFallbackStats) snapshot() engine.RUStats {
+	out := engine.RUStats{
+		ProtectedCount: s.protectedCount,
+		ViaProxyTotal:  s.viaProxyTotal,
+	}
+	if len(s.viaProxyByProc) > 0 {
+		out.ViaProxyByProc = make(map[string]int64, len(s.viaProxyByProc))
+		for k, v := range s.viaProxyByProc {
+			out.ViaProxyByProc[k] = v
+		}
+	}
+	if len(s.viaProxyByProxy) > 0 {
+		out.ViaProxyByProxy = make(map[string]int64, len(s.viaProxyByProxy))
+		for k, v := range s.viaProxyByProxy {
+			out.ViaProxyByProxy[k] = v
+		}
+	}
+	if s.lastLeak != nil {
+		cp := *s.lastLeak
+		out.LastLeak = &cp
+	}
+	return out
+}
+
+func mergeRUStats(a, b engine.RUStats) engine.RUStats {
+	out := engine.RUStats{
+		ProtectedCount:   a.ProtectedCount + b.ProtectedCount,
+		ViaProxyTotal:    a.ViaProxyTotal + b.ViaProxyTotal,
+		YandexDoHBlocked: a.YandexDoHBlocked || b.YandexDoHBlocked,
+	}
+	out.ViaProxyByProc = mergeCountMaps(a.ViaProxyByProc, b.ViaProxyByProc)
+	out.ViaProxyByProxy = mergeCountMaps(a.ViaProxyByProxy, b.ViaProxyByProxy)
+	switch {
+	case a.LastLeak != nil && b.LastLeak != nil:
+		if !b.LastLeak.Time.Before(a.LastLeak.Time) {
+			cp := *b.LastLeak
+			out.LastLeak = &cp
+		} else {
+			cp := *a.LastLeak
+			out.LastLeak = &cp
+		}
+	case a.LastLeak != nil:
+		cp := *a.LastLeak
+		out.LastLeak = &cp
+	case b.LastLeak != nil:
+		cp := *b.LastLeak
+		out.LastLeak = &cp
+	}
+	return out
+}
+
+func mergeCountMaps(a, b map[string]int64) map[string]int64 {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(a)+len(b))
+	for k, v := range a {
+		out[k] += v
+	}
+	for k, v := range b {
+		out[k] += v
+	}
+	return out
+}
+
+func (c *controller) handleRUTraffic(ev vless.RUTrafficEvent) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	sess := c.sess
+	c.mu.Unlock()
+	if sess != nil && sess.Running() {
+		if rt.ShouldForwardRUTraffic(ev) {
+			sess.RecordExternalRUTraffic(ev.Inbound, ev.Dest, ev.Domain, ev.Proxy, ev.Reason, ev.ViaProxy)
+		}
+		return
+	}
+	c.recordFallbackRUTraffic(ev)
+}
+
+func (c *controller) recordFallbackRUTraffic(ev vless.RUTrafficEvent) {
+	now := time.Now()
+	c.mu.Lock()
+	c.ruFallback.record(ev, now)
+	logs := c.logs
+	rl := c.ruRL
+	c.mu.Unlock()
+
+	if !ev.ViaProxy {
+		return
+	}
+	if logging.Default() != nil {
+		key := "ru_via_proxy|" + ev.Inbound + "|" + ev.Dest + "|" + ev.Domain + "|" + ev.Proxy + "|" + ev.Reason
+		if rl == nil || rl.Record(key) {
+			logging.Warn(c.baseCtx(), "routing", logging.EventRoutingRUViaProxy,
+				"Russian IP or domain routed through a proxy",
+				"process", ev.Inbound,
+				"dest", ev.Dest,
+				"domain_if_known", ev.Domain,
+				"proxy", ev.Proxy,
+				"reason", ev.Reason)
+		}
+	}
+	if logs != nil {
+		logs.Add(logbuf.Event{
+			Process:    ev.Inbound,
+			Proto:      "TCP",
+			Dest:       ev.Dest,
+			Domain:     ev.Domain,
+			Via:        ev.Proxy,
+			Status:     "open",
+			RUViaProxy: true,
+		})
+	}
 }
 
 func (c *controller) applyAutostart(on bool) error {
@@ -2078,18 +2293,21 @@ func eventsToViews(evs []logbuf.Event) []eventView {
 
 func eventToView(e logbuf.Event) eventView {
 	return eventView{
-		Time:      e.Time.Format("15:04:05"),
-		Process:   e.Process,
-		PID:       e.PID,
-		Proto:     e.Proto,
-		Dest:      e.Dest,
-		Via:       e.Via,
-		Status:    e.Status,
-		BytesUp:   e.BytesUp,
-		BytesDown: e.BytesDown,
-		Error:     e.Error,
-		Parent:    e.Parent,
-		Path:      e.Path,
+		Time:       e.Time.Format("15:04:05"),
+		Process:    e.Process,
+		PID:        e.PID,
+		Proto:      e.Proto,
+		Dest:       e.Dest,
+		Domain:     e.Domain,
+		Via:        e.Via,
+		Status:     e.Status,
+		BytesUp:    e.BytesUp,
+		BytesDown:  e.BytesDown,
+		Error:      e.Error,
+		Parent:     e.Parent,
+		Path:       e.Path,
+		RUViaProxy: e.RUViaProxy,
+		RUBypassed: e.RUBypassed,
 	}
 }
 
@@ -2196,6 +2414,12 @@ func ruConfig(err error) string {
 			bad = strings.Trim(s[i+len("invalid domain "):], `"`)
 		}
 		return "Исключения: «" + bad + "» — не домен. Пишите по одному домену в строке, например gosuslugi.ru."
+	case strings.HasPrefix(s, "ruBypassExclude["):
+		bad := s
+		if i := strings.Index(s, "invalid domain, IP or CIDR "); i >= 0 {
+			bad = strings.Trim(s[i+len("invalid domain, IP or CIDR "):], `"`)
+		}
+		return "Исключения защиты РФ: «" + bad + "» — не домен, IP или CIDR. Пишите по одной записи в строке, например example.ru или 77.88.8.8/32."
 	case strings.HasPrefix(s, "dns server "):
 		return "DNS-сервер указан неверно: нужен IP и порт, например 1.1.1.1:53."
 	default:

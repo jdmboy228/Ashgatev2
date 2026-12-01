@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"ashgate/internal/config"
+	"ashgate/internal/rubypass"
 )
 
 // Process is the application that owns a socket.
@@ -43,6 +44,9 @@ type Decision struct {
 	// KillSwitch and TCPOnly are the matched rule's settings.
 	KillSwitch bool
 	TCPOnly    bool
+	// SkippedDownloadChild reports that a process launched from Downloads or Temp
+	// was blocked from inheriting a parent browser's proxy rule.
+	SkippedDownloadChild bool
 }
 
 // NoRule is the decision for traffic that no rule covers: system DNS,
@@ -213,6 +217,9 @@ func (s *Set) Match(p Process) Decision {
 			break
 		}
 		if r, _, ok := s.best(a); ok && r.children {
+			if r.action == "proxy" && (rubypass.IsBrowserApp(a.Name) || rubypass.IsBrowserApp(a.Path)) && rubypass.IsDownloadOrTempPath(p.Path) {
+				return Decision{RuleIndex: -1, Parent: appName(a), SkippedDownloadChild: true}
+			}
 			return r.decision(appName(a), MatchChild)
 		}
 	}

@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"ashgate/internal/config"
+	"ashgate/internal/engine"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
 	"ashgate/internal/logging"
@@ -1721,5 +1722,199 @@ func TestConfigDiffRedactsSecrets(t *testing.T) {
 		if !strings.Contains(text, want) {
 			t.Fatalf("config.diff changes missing %q: %s", want, text)
 		}
+	}
+}
+
+func TestStateIncludesRUStatsAndRUPreset(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	defer c.shutdown()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rr.Code, rr.Body.String())
+	}
+	var got struct {
+		RUStats  engine.RUStats `json:"ruStats"`
+		RUPreset struct {
+			Domains  int `json:"domains"`
+			V4Ranges int `json:"v4Ranges"`
+			V6Ranges int `json:"v6Ranges"`
+		} `json:"ruPreset"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.RUPreset.Domains < 90 {
+		t.Fatalf("ruPreset.domains = %d, want >= 90", got.RUPreset.Domains)
+	}
+	if got.RUPreset.V4Ranges <= 1000 {
+		t.Fatalf("ruPreset.v4Ranges = %d, want > 1000", got.RUPreset.V4Ranges)
+	}
+	if got.RUPreset.V6Ranges <= 200 {
+		t.Fatalf("ruPreset.v6Ranges = %d, want > 200", got.RUPreset.V6Ranges)
+	}
+	if got.RUStats.ProtectedCount != 0 || got.RUStats.ViaProxyTotal != 0 {
+		t.Fatalf("initial ruStats = %+v, want zeroes", got.RUStats)
+	}
+}
+
+func TestRUClassifyAPI(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	for _, tc := range []struct {
+		proc       string
+		russianApp bool
+		webView2   bool
+		browser    bool
+	}{
+		{"yandex.exe", true, false, true},
+		{"sberbank.exe", true, false, false},
+		{"msedgewebview2.exe", true, true, false},
+		{"chrome.exe", false, false, true},
+		{"firefox.exe", false, false, true},
+		{"discord.exe", false, false, false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/ru/classify?process="+url.QueryEscape(tc.proc), nil)
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", tc.proc, rr.Code, rr.Body.String())
+		}
+		var got ruClassifyView
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.proc, err)
+		}
+		if got.RussianApp != tc.russianApp || got.WebView2 != tc.webView2 || got.Browser != tc.browser {
+			t.Fatalf("%s: got %+v, want russianApp=%v webView2=%v browser=%v",
+				tc.proc, got, tc.russianApp, tc.webView2, tc.browser)
+		}
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "/api/ru/classify?process=chrome.exe", strings.NewReader("{}"))
+	postReq.Host = "127.0.0.1:5000"
+	postReq.Header.Set(tokenHeader, c.token)
+	postReq.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, postReq)
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/ru/classify: got %d, want 405", rr.Code)
+	}
+}
+
+func TestConfigRUProtectionRoundTripAndValidation(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	defer c.shutdown()
+
+	off := false
+	next := config.Default()
+	next.RUProtection = &off
+	next.RUProtectPublished = &off
+	next.RUBypassExclude = []string{"example.ru", "77.88.8.8"}
+
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "rucfg123456")
+	if code != http.StatusOK {
+		t.Fatalf("save /api/config: %d %s", code, resp)
+	}
+
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RUProtectionEnabled() {
+		t.Fatal("RUProtectionEnabled() = true, want false")
+	}
+	if loaded.RUProtectPublishedEnabled() {
+		t.Fatal("RUProtectPublishedEnabled() = true, want false")
+	}
+	if len(loaded.RUBypassExclude) != 2 || loaded.RUBypassExclude[0] != "example.ru" || loaded.RUBypassExclude[1] != "77.88.8.8" {
+		t.Fatalf("RUBypassExclude = %v", loaded.RUBypassExclude)
+	}
+
+	rec := findRecord(readLogRecords(t, dir), "config.diff")
+	if rec == nil {
+		t.Fatal("no config.diff record")
+	}
+	changesRaw, _ := json.Marshal(rec["changes"])
+	changesText := string(changesRaw)
+	for _, want := range []string{"ruProtection: true → false", "ruProtectPublished: true → false", "ruBypassExclude: 0 → 2"} {
+		if !strings.Contains(changesText, want) {
+			t.Fatalf("config.diff missing %q: %s", want, changesText)
+		}
+	}
+
+	bad := config.Default()
+	bad.RUBypassExclude = []string{"not a valid entry!"}
+	badPayload, _ := json.Marshal(map[string]any{"config": bad})
+	code, resp = apiPost(t, c, "/api/config", string(badPayload))
+	if code == http.StatusOK || !strings.Contains(resp, "Исключения защиты РФ:") || !strings.Contains(resp, "не домен, IP или CIDR") {
+		t.Fatalf("invalid ruBypassExclude response: %d %s", code, resp)
+	}
+}
+
+func TestHandleRUTrafficFallbackWhenStopped(t *testing.T) {
+	dir := initTestLogging(t)
+	logs, err := logbuf.New(16, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), logs, hooks{})
+	defer c.shutdown()
+
+	c.handleRUTraffic(vless.RUTrafficEvent{
+		Proxy:    "v1",
+		Inbound:  "published",
+		Dest:     "77.88.55.88:443",
+		Domain:   "ya.ru",
+		ViaProxy: true,
+		Reason:   "published_unprotected",
+	})
+	c.handleRUTraffic(vless.RUTrafficEvent{
+		Proxy:    "v1",
+		Inbound:  "published-http",
+		Dest:     "77.88.55.88:443",
+		Domain:   "ya.ru",
+		ViaProxy: false,
+		Reason:   "ru_domain",
+	})
+
+	st := c.snapshot()
+	if st.RUStats.ViaProxyTotal != 1 || st.RUStats.ProtectedCount != 1 {
+		t.Fatalf("RUStats = %+v, want ViaProxyTotal=1 ProtectedCount=1", st.RUStats)
+	}
+	if st.RUStats.ViaProxyByProc["published"] != 1 || st.RUStats.ViaProxyByProxy["v1"] != 1 {
+		t.Fatalf("RUStats maps = proc:%v proxy:%v", st.RUStats.ViaProxyByProc, st.RUStats.ViaProxyByProxy)
+	}
+	if st.RUStats.LastLeak == nil || st.RUStats.LastLeak.Domain != "ya.ru" || st.RUStats.LastLeak.Reason != "published_unprotected" {
+		t.Fatalf("LastLeak = %+v", st.RUStats.LastLeak)
+	}
+
+	recent := logs.Recent(10)
+	if len(recent) != 1 || !recent[0].RUViaProxy || recent[0].Process != "published" || recent[0].Domain != "ya.ru" || recent[0].Via != "v1" {
+		t.Fatalf("logbuf events = %+v", recent)
+	}
+	if len(st.Events) != 1 || !st.Events[0].RUViaProxy || st.Events[0].Domain != "ya.ru" {
+		t.Fatalf("stateView events = %+v", st.Events)
+	}
+	if ev := eventToView(logbuf.Event{Domain: "yastatic.net", RUBypassed: true}); !ev.RUBypassed || ev.Domain != "yastatic.net" {
+		t.Fatalf("eventToView RUBypassed = %+v", ev)
+	}
+
+	rec := findRecord(readLogRecords(t, dir), logging.EventRoutingRUViaProxy)
+	if rec == nil || rec["level"] != "WARN" || rec["proxy"] != "v1" || rec["reason"] != "published_unprotected" {
+		t.Fatalf("structured log record = %+v", rec)
 	}
 }

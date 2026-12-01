@@ -3,6 +3,7 @@ package config
 import (
 	"bytes"
 	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -579,6 +580,188 @@ func TestDirectDomainsUpgradeOnce(t *testing.T) {
 	write(`{"version": 1}`)
 	if got := load().DirectDomains; len(got) != len(DefaultDirectDomains) {
 		t.Fatalf("no list in the file: %v", got)
+	}
+}
+
+// A missing ruProtection flag means on, both for the tunnel and for the
+// published SOCKS5/HTTP port, including on a nil config.
+func TestRUProtectionDefaults(t *testing.T) {
+	c := Default()
+	if !c.RUProtectionEnabled() {
+		t.Fatal("RUProtectionEnabled() = false by default, want true")
+	}
+	if !c.RUProtectPublishedEnabled() {
+		t.Fatal("RUProtectPublishedEnabled() = false by default, want true")
+	}
+	var nilCfg *Config
+	if !nilCfg.RUProtectionEnabled() || !nilCfg.RUProtectPublishedEnabled() {
+		t.Fatal("nil config must treat RU protection as on")
+	}
+
+	// README-style file that omits the keys.
+	path := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(path, []byte(`{"version": 1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.RUProtectionEnabled() || !loaded.RUProtectPublishedEnabled() {
+		t.Fatal("omitted flags must load as on")
+	}
+}
+
+func TestRUProtectionExplicitFalseRoundTrip(t *testing.T) {
+	off := false
+	c := Default()
+	c.RUProtection = &off
+	c.RUProtectPublished = &off
+	if c.RUProtectionEnabled() {
+		t.Fatal("RUProtectionEnabled() = true for explicit false")
+	}
+	if c.RUProtectPublishedEnabled() {
+		t.Fatal("RUProtectPublishedEnabled() = true for explicit false")
+	}
+
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte(`"ruProtection":false`)) {
+		t.Fatalf("explicit false not marshaled: %s", data)
+	}
+	var decoded Config
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.RUProtection == nil || *decoded.RUProtection {
+		t.Fatalf("ruProtection did not round-trip through JSON: %#v", decoded.RUProtection)
+	}
+	if decoded.RUProtectPublished == nil || *decoded.RUProtectPublished {
+		t.Fatalf("ruProtectPublished did not round-trip through JSON: %#v", decoded.RUProtectPublished)
+	}
+
+	path := filepath.Join(t.TempDir(), "c.json")
+	if err := Save(path, c); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RUProtectionEnabled() || loaded.RUProtectPublishedEnabled() {
+		t.Fatal("explicit false did not survive Save/Load")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"ruProtection": false`)) {
+		t.Fatalf("saved file lost explicit false: %s", raw)
+	}
+}
+
+func TestEffectiveBypassDomains(t *testing.T) {
+	has := func(list []string, want string) bool {
+		for _, d := range list {
+			if d == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	c := Default()
+	c.DirectDomains = []string{}
+	if !c.RUProtectionEnabled() {
+		t.Fatal("RU protection off by default")
+	}
+	eff := c.EffectiveBypassDomains()
+	for _, want := range []string{"ru", "xn--p1ai", "su", "yandex.com", "vk.com", "ozon.com"} {
+		if !has(eff, want) {
+			t.Errorf("EffectiveBypassDomains() missing built-in %q", want)
+		}
+	}
+	if n := countValue(eff, "ru"); n != 1 {
+		t.Errorf("EffectiveBypassDomains() has %d copies of ru, want 1", n)
+	}
+
+	off := false
+	c.RUProtection = &off
+	if got := c.EffectiveBypassDomains(); len(got) != 0 {
+		t.Fatalf("with RU protection off and no DirectDomains, got %v", got)
+	}
+
+	// An exact-match exclusion hides that domain while a broader zone stays.
+	c = Default()
+	c.RUProtection = nil
+	c.DirectDomains = []string{"example.ru", "su"}
+	c.RUBypassExclude = []string{"example.ru"}
+	eff = c.EffectiveBypassDomains()
+	if has(eff, "example.ru") {
+		t.Error("excluded example.ru is still in EffectiveBypassDomains()")
+	}
+	if !has(eff, "ru") || !has(eff, "su") {
+		t.Errorf("broader zones lost when example.ru excluded: %v", eff)
+	}
+	if got := c.ExcludedBypassDomains(); len(got) != 1 || got[0] != "example.ru" {
+		t.Errorf("ExcludedBypassDomains() = %v, want [example.ru]", got)
+	}
+}
+
+func countValue(list []string, want string) int {
+	n := 0
+	for _, v := range list {
+		if v == want {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRUBypassExcludeValidation(t *testing.T) {
+	good := []string{
+		"example.ru",
+		"госуслуги.рф",
+		"77.88.8.8",
+		"2a02:6b8::1",
+		"77.88.8.0/24",
+	}
+	c := Default()
+	c.RUBypassExclude = good
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid exclusions rejected: %v", err)
+	}
+
+	for _, bad := range []string{"not a domain", "ftp://example.ru", "", "example.ru:443"} {
+		c := Default()
+		c.RUBypassExclude = []string{bad}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "ruBypassExclude") {
+			t.Errorf("ruBypassExclude %q: err = %v, want ruBypassExclude error", bad, err)
+		}
+	}
+}
+
+func TestRUBypassExcludeHelpers(t *testing.T) {
+	c := Default()
+	c.RUBypassExclude = []string{"example.ru", "77.88.8.0/24", "2a02:6b8::1"}
+	if got := c.ExcludedBypassDomains(); len(got) != 1 || got[0] != "example.ru" {
+		t.Fatalf("ExcludedBypassDomains() = %v", got)
+	}
+	prefixes := c.ExcludedBypassPrefixes()
+	want := []netip.Prefix{
+		netip.MustParsePrefix("77.88.8.0/24"),
+		netip.MustParsePrefix("2a02:6b8::1/128"),
+	}
+	if len(prefixes) != len(want) {
+		t.Fatalf("ExcludedBypassPrefixes() = %v, want %v", prefixes, want)
+	}
+	for i := range want {
+		if prefixes[i] != want[i] {
+			t.Fatalf("ExcludedBypassPrefixes()[%d] = %v, want %v", i, prefixes[i], want[i])
+		}
 	}
 }
 

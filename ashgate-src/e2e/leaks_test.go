@@ -60,8 +60,10 @@ func TestLeaks(t *testing.T) {
 		// Not under .example/.test/.local: Xray sends those "local" suffixes
 		// to the system DNS whenever a direct list exists.
 		c.DirectDomains = append(c.DirectDomains, "e2e-direct.example.com")
-		// The zones are list entries: ru stays, su is deleted (SystemResolver).
+		// The zones are list entries: ru stays, su is removed from DirectDomains
+		// and excluded from the immutable built-in RU preset (SystemResolver).
 		c.DirectDomains = slices.DeleteFunc(c.DirectDomains, func(d string) bool { return d == "su" })
+		c.RUBypassExclude = append(c.RUBypassExclude, "su")
 	})
 	if err != nil {
 		t.Fatalf("plain proxy and direct domain: %v", err)
@@ -143,9 +145,9 @@ func TestLeaks(t *testing.T) {
 
 	// getaddrinfo goes through the Windows DNS client (svchost.exe), which
 	// resolves for every program, and Ashgate cannot tell which one asked:
-	// a routed app's name goes through the tunnel, bypass names (the direct
-	// list, with the zones ru and рф by default, LAN names) to the
-	// provider's DNS. The zone su was deleted from the list above.
+	// a routed app's name goes through the tunnel, bypass names (the built-in
+	// RU preset plus DirectDomains, LAN names) to the provider's DNS. The zone
+	// su was removed from DirectDomains and added to RUBypassExclude above.
 	t.Run("SystemResolver", func(t *testing.T) {
 		if direct := readConfig(t).DirectDomains; !slices.Contains(direct, "ru") || slices.Contains(direct, "su") {
 			t.Errorf("direct list %v: want the zone ru kept and su deleted", direct)

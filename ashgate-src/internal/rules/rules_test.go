@@ -942,3 +942,82 @@ func TestNoRule(t *testing.T) {
 		t.Fatalf("NoRule(\"\") = %+v", got)
 	}
 }
+
+func TestBrowserDownloadChildSkipsProxyInheritance(t *testing.T) {
+	s := Compile([]config.Rule{
+		{Process: "chrome.exe", Action: "proxy", Proxy: "v"},
+		{Process: `C:\Program Files\Yandex\YandexBrowser\Application\browser.exe`, Action: "proxy", Proxy: "v"},
+		{Process: "firefox.exe", Action: "direct"},
+		{Process: `C:\Users\alice\Downloads\explicit.exe`, Action: "proxy", Proxy: "v"},
+	})
+
+	// Browser child in Downloads skips proxy inheritance.
+	dl := Process{
+		PID:  101,
+		Name: "yandex_setup.exe",
+		Path: `C:\Users\alice\Downloads\yandex_setup.exe`,
+		Parents: []Process{
+			{PID: 100, Name: "chrome.exe", Path: `C:\Program Files\Google\Chrome\Application\chrome.exe`},
+		},
+	}
+	d := s.Match(dl)
+	if d.Action != "" || d.RuleIndex != -1 || !d.SkippedDownloadChild || d.Parent != "chrome.exe" {
+		t.Fatalf("Downloads child = %+v, want SkippedDownloadChild=true, Action=\"\", RuleIndex=-1, Parent=chrome.exe", d)
+	}
+
+	// Browser child in AppData\Local\Temp (detected via parent path for Yandex browser.exe) skips proxy inheritance.
+	tmp := Process{
+		PID:  102,
+		Name: "installer.exe",
+		Path: `C:\Users\alice\AppData\Local\Temp\installer.exe`,
+		Parents: []Process{
+			{PID: 100, Name: "browser.exe", Path: `C:\Program Files\Yandex\YandexBrowser\Application\browser.exe`},
+		},
+	}
+	d = s.Match(tmp)
+	if d.Action != "" || d.RuleIndex != -1 || !d.SkippedDownloadChild || d.Parent != "browser.exe" {
+		t.Fatalf("Temp child = %+v, want SkippedDownloadChild=true, Action=\"\", RuleIndex=-1, Parent=browser.exe", d)
+	}
+
+	// Normal browser helper in Program Files still inherits proxy rule.
+	helper := Process{
+		PID:  103,
+		Name: "chrome_helper.exe",
+		Path: `C:\Program Files\Google\Chrome\Application\120.0\chrome_helper.exe`,
+		Parents: []Process{
+			{PID: 100, Name: "chrome.exe", Path: `C:\Program Files\Google\Chrome\Application\chrome.exe`},
+		},
+	}
+	d = s.Match(helper)
+	if d.Action != "proxy" || d.MatchKind != MatchChild || d.SkippedDownloadChild {
+		t.Fatalf("normal Chrome helper = %+v, want inherited proxy", d)
+	}
+
+	// Explicit rule for an exe in Downloads still matches.
+	explicit := Process{
+		PID:  104,
+		Name: "explicit.exe",
+		Path: `C:\Users\alice\Downloads\explicit.exe`,
+		Parents: []Process{
+			{PID: 100, Name: "chrome.exe", Path: `C:\Program Files\Google\Chrome\Application\chrome.exe`},
+		},
+	}
+	d = s.Match(explicit)
+	if d.Action != "proxy" || d.MatchKind != MatchExact || d.SkippedDownloadChild {
+		t.Fatalf("explicit Downloads rule = %+v, want MatchExact proxy", d)
+	}
+
+	// Browser with direct rule still inherits direct even from Downloads.
+	ffChild := Process{
+		PID:  105,
+		Name: "helper.exe",
+		Path: `C:\Users\alice\Downloads\helper.exe`,
+		Parents: []Process{
+			{PID: 100, Name: "firefox.exe", Path: `C:\Program Files\Mozilla Firefox\firefox.exe`},
+		},
+	}
+	d = s.Match(ffChild)
+	if d.Action != "direct" || d.MatchKind != MatchChild || d.SkippedDownloadChild {
+		t.Fatalf("direct browser child = %+v, want direct MatchChild", d)
+	}
+}

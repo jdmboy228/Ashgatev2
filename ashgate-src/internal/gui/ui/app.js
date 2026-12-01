@@ -68,6 +68,9 @@ let sel = { proxy: 0, rule: -1, log: "" };
 let built = "";
 let lastBridge = "";
 let errorsOnly = false;
+// ruLeakOnly narrows the Connections feed to flows the RU protection sent
+// through a proxy, the ones that can expose the bridge's IP.
+let ruLeakOnly = false;
 let openErr = "";
 // probing counts the checks in flight per proxy name.
 let probing = {};
@@ -125,6 +128,225 @@ function statusBadge(st) {
   return badge(m[0], m[1], true);
 }
 
+// ---- Защита РФ: counters, banners, the rule-dialog warning ----
+function ruStats() { return (state && state.ruStats) || {}; }
+function ruViaProxyCount() { return Number(ruStats().ruViaProxy) || 0; }
+function ruProtectionOn() { return !cfg() || cfg().ruProtection !== false; }
+function ruProtectPublishedOn() { return !cfg() || cfg().ruProtectPublished !== false; }
+// ruHostOf strips the port from a destination: 127.0.0.1:443 → 127.0.0.1,
+// [::1]:443 → ::1. Used for «Добавить в исключения».
+function ruHostOf(dest) {
+  const s = String(dest || "").trim();
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return end > 1 ? s.slice(1, end) : s;
+  }
+  return s.replace(/:\d+$/, "");
+}
+// ruExcludeValue is the newest leak as an exclusion: its domain, else its
+// destination host without the port.
+function ruExcludeValue(leak) {
+  if (!leak) return "";
+  return String(leak.domain || "").trim() || ruHostOf(leak.dest);
+}
+function ruExcluded(value) {
+  const v = String(value || "").trim().toLowerCase();
+  return v !== "" && (cfg().ruBypassExclude || []).some((x) => String(x).trim().toLowerCase() === v);
+}
+// cleanLines keeps domains, IPs and CIDRs as typed: trimmed, one per line,
+// no duplicates and no empty lines. Unlike cleanDomains it keeps '/' and ':'
+// (CIDRs and IPv6).
+function cleanLines(text) {
+  const out = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const v = raw.trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+// RU fast lists mirror rubypass (the server's answer refines them). They
+// only smooth the first paint of the rule dialog.
+const RU_EXACT_APPS = new Set(["avp.exe", "avpui.exe", "dwservice.exe", "msedgewebview2.exe"]);
+const RU_APP_PREFIXES = ["yandex", "vk", "sber", "tbank", "tinkoff", "cryptopro", "cpverify", "cades", "gosuslugi", "kaspersky", "drweb", "2gis", "ozon", "wildberries", "mailru", "mygames"];
+const RU_BROWSERS = new Set(["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe", "chromium.exe", "waterfox.exe", "librewolf.exe", "zen.exe", "yandex.exe"]);
+const ruClassifyCache = new Map();
+const ruClassifyInflight = new Set();
+// ruClassifyVerified holds the keys the server has answered; a redraw never
+// asks again, and typing does not turn into a request per keystroke.
+const ruClassifyVerified = new Set();
+function ruNormPath(process) {
+  return String(process || "").trim().replace(/^"+|"+$/g, "").replace(/\//g, "\\").toLowerCase();
+}
+function ruFastClassify(process) {
+  const norm = ruNormPath(process);
+  const i = norm.lastIndexOf("\\");
+  const base = i >= 0 ? norm.slice(i + 1) : norm;
+  const out = { russianApp: false, webView2: false, browser: false };
+  if (base === "msedgewebview2.exe") { out.russianApp = true; out.webView2 = true; }
+  if (RU_EXACT_APPS.has(base)) out.russianApp = true;
+  if (base.endsWith(".exe") && RU_APP_PREFIXES.some((p) => base.startsWith(p))) out.russianApp = true;
+  if (base === "browser.exe" && norm.includes("\\yandex\\")) { out.russianApp = true; out.browser = true; }
+  if (base === "max.exe" && (norm.includes("\\vk\\") || norm.includes("\\max\\"))) out.russianApp = true;
+  if (RU_BROWSERS.has(base)) out.browser = true;
+  return out;
+}
+// ruClassify answers at once from the local lists. With ask it also queries
+// the server (the same rubypass code the engine uses), cached by the
+// lowercased path; the server's answer repaints the open dialog in place.
+function ruClassify(process, ask) {
+  const raw = String(process || "").trim();
+  const key = raw.toLowerCase();
+  if (key === "") return { russianApp: false, webView2: false, browser: false };
+  const hit = ruClassifyCache.get(key);
+  const res = hit || ruFastClassify(raw);
+  if (!hit) ruClassifyCache.set(key, res);
+  if (ask && !DEMO && !ruClassifyVerified.has(key) && !ruClassifyInflight.has(key)) {
+    ruClassifyInflight.add(key);
+    getJSON("/api/ru/classify?process=" + encodeURIComponent(raw)).then((ans) => {
+      ans = ans || {};
+      ruClassifyCache.set(key, {
+        russianApp: !!ans.russianApp || res.russianApp,
+        webView2: !!ans.webView2 || res.webView2,
+        browser: !!ans.browser || res.browser,
+      });
+      ruClassifyVerified.add(key);
+    }).catch(() => { ruClassifyVerified.add(key); /* keep the local answer */ })
+      .finally(() => { ruClassifyInflight.delete(key); ruFillDialogWarning(); });
+  }
+  return res;
+}
+// ruDialogTarget is what the open rule dialog would proxy: the typed path
+// (or name) and the rule's action.
+function ruDialogTarget() {
+  if (!modal) return null;
+  if (modal.kind === "ap-add") {
+    // Mirror appsSubmit: a bare name becomes name.exe.
+    let process = String(modal.path || "").trim().replace(/^"+|"+$/g, "");
+    if (!process) {
+      process = String(modal.q || "").trim();
+      if (process && !/\.[A-Za-z0-9]+$/.test(process)) process = process.replace(/\s+/g, "") + ".exe";
+    }
+    return { process, action: modal.action, proxy: modal.proxy };
+  }
+  if (modal.kind === "ap-edit") {
+    const r = (cfg().rules || [])[modal.index] || {};
+    return { process: String(modal.value !== undefined ? modal.value : r.process || "").trim(), action: r.action, proxy: r.proxy };
+  }
+  return null;
+}
+function ruWarnInner(t, ask) {
+  if (!t || t.action !== "proxy" || !t.process) return "";
+  const c = ruClassify(t.process, ask);
+  const name = esc(appLabel(t.process));
+  const proxy = esc(t.proxy || "");
+  if (c.russianApp || c.webView2) {
+    const wv = c.webView2
+      ? `<p class="ru-wv">msedgewebview2.exe — это WebView2, его часто встраивают российские десктоп-приложения (Яндекс, VK, Госуслуги).</p>`
+      : "";
+    return `<div class="ru-dlg-warn danger">${icon("alert", 16)}<div class="txt"><strong>Это российское приложение — проксирование раскроет IP вашего сервера</strong><p>Трафик «${name}»${proxy ? " через " + proxy : ""} уйдёт с IP моста. Российский сервис увидит этот IP и сможет связать его с вами.</p>${wv}</div></div>`;
+  }
+  if (c.browser) {
+    return `<div class="ru-dlg-warn info">${icon("info", 16)}<div class="txt"><p>В браузере рекомендуется отключить встроенный DoH / ECH, чтобы российские сайты не обходили доменную защиту (российские IP при этом всё равно идут напрямую).</p></div></div>`;
+  }
+  return "";
+}
+// ruMountDialogWarning adds the warning host to a rule dialog's body; the
+// warning itself is filled by ruFillDialogWarning, also after the server
+// answers or while a route is changed.
+function ruMountDialogWarning(root) {
+  if (!modal) return;
+  const t = ruDialogTarget();
+  if (!t || (modal.kind !== "ap-add" && modal.kind !== "ap-edit")) return;
+  const body = root.querySelector(".dialog .body");
+  if (!body) return;
+  let el = body.querySelector("#ru-dlg-warn");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "ru-dlg-warn";
+    body.appendChild(el);
+  }
+  // Paint the local answer now; the debounced call asks the server once the
+  // path (or picked app) settles, so typing is not a request per keystroke.
+  ruFillDialogWarning(root);
+  ruDialogTyped();
+}
+function ruFillDialogWarning(root, ask) {
+  const t = ruDialogTarget();
+  const el = (root || document.getElementById("modal") || document).querySelector("#ru-dlg-warn");
+  if (!el) return;
+  const html = t && (modal.kind === "ap-add" || modal.kind === "ap-edit") ? ruWarnInner(t, ask) : "";
+  if (el.innerHTML !== html) el.innerHTML = html;
+  el.hidden = !html;
+}
+// ruDialogTyped repaints the warning after a keystroke or a route change
+// without rebuilding the dialog, so focus and caret stay put. Only the
+// settled value is sent to the server.
+function ruDialogTyped() {
+  uiDebounced("ru-dlg-warn", () => ruFillDialogWarning(null, true), 250);
+}
+// ruPresetText is the read-only built-in database sentence of Settings.
+function ruPresetText() {
+  const rp = (state && state.ruPreset) || {};
+  const domains = Number(rp.domains) || 0;
+  const ranges = (Number(rp.v4Ranges) || 0) + (Number(rp.v6Ranges) || 0);
+  return `Встроенная база: ${domains} ${plural(domains, "домен", "домена", "доменов")} и ${ranges} ${plural(ranges, "RU-подсеть", "RU-подсети", "RU-подсетей")} — её нельзя случайно стереть.`;
+}
+// ruShieldPill is the protected-traffic counter of the Apps tab.
+function ruShieldPill(n) {
+  return `<div class="ru-shield-pill" title="Соединения к российским адресам, которые защита РФ отправила напрямую, мимо моста">${icon("shield", 14)}<span>Защищено (РФ напрямую): ${n}</span></div>`;
+}
+function ruLeakBanner(st) {
+  const n = Number(st.ruViaProxy) || 0;
+  const last = st.lastLeak || null;
+  const acts = [];
+  if (cfg().ruProtection === false) {
+    acts.push(`<button class="btn pri sm" type="button" data-act="ru-enable">${icon("shield", 14)}Включить защиту РФ</button>`);
+  }
+  const ex = ruExcludeValue(last);
+  if (ex && !ruExcluded(ex)) {
+    acts.push(`<button class="btn sm" type="button" data-act="ru-exclude-last">${icon("plus", 14)}Добавить в исключения</button>`);
+  }
+  acts.push(`<button class="btn sm" type="button" data-act="ru-open-log">${icon("activity", 14)}Открыть в журнале</button>`);
+  let detail = "";
+  if (last) {
+    const where = last.domain || last.dest || "";
+    detail = `<p class="ru-last">Последнее: ${esc(appLabel(last.process || ""))} → ${esc(where)}${last.proxy ? " через " + esc(last.proxy) : ""}</p>`;
+  }
+  return `<div class="ks-banner warn ru-leak">${icon("alert", 18)}<div class="txt"><strong>РФ через мост: ${n}</strong><p>Российский трафик ушёл через прокси. Это раскрывает IP вашего сервера российским сервисам.</p>${detail}<div class="ru-acts">${acts.join("")}</div></div></div>`;
+}
+function ruDoHBanner() {
+  return `<div class="ks-banner warn ru-doh">${icon("globe", 18)}<div class="txt"><p>Системный Яндекс DNS (DoH) заблокирован через мост для защиты IP сервера. Рекомендуем отключить Яндекс DoH в настройках DNS Windows или выбрать 1.1.1.1.</p></div></div>`;
+}
+// paintRUBanners draws the Apps tab's RU notices. Called every poll; setHTML
+// leaves the markup (and any click mid-rebuild) alone when nothing changed.
+function paintRUBanners() {
+  const host = document.getElementById("ru-banners");
+  if (!host || !state) return;
+  const st = ruStats();
+  const parts = [];
+  if (ruViaProxyCount() > 0) parts.push(ruLeakBanner(st));
+  if (st.yandexDoHBlocked) parts.push(ruDoHBanner());
+  if (ruProtectionOn() && (Number(st.protectedCount) || 0) > 0) parts.push(ruShieldPill(Number(st.protectedCount)));
+  setHTML(host, parts.join(""));
+}
+// ensureRUBanners keeps the Apps tab's banner host just under its header. The
+// page markup is rebuilt on a tab switch, so the host is recreated as needed;
+// its content is repainted every poll.
+function ensureRUBanners() {
+  if (page !== "rules") return;
+  const host = document.getElementById("page");
+  if (!host) return;
+  let el = document.getElementById("ru-banners");
+  if (!el) {
+    const head = host.querySelector(".head");
+    if (!head) return;
+    el = document.createElement("div");
+    el.id = "ru-banners";
+    head.insertAdjacentElement("afterend", el);
+  }
+  paintRUBanners();
+}
+
 function demoState() {
   const on = true;
   const off = false;
@@ -158,6 +380,9 @@ function demoState() {
       dns: { mode: "proxy", servers: ["1.1.1.1:53", "8.8.8.8:53"], systemResolver: "tunnel", systemResolverProxy: "" },
       bypassPrivate: true,
       killSwitch: true,
+      ruProtection: true,
+      ruProtectPublished: true,
+      ruBypassExclude: ["77.88.8.8"],
       udpUnsupported: "block",
       log: { level: "info" },
       ui: { theme: "dark" },
@@ -220,6 +445,8 @@ function demoState() {
       { time: "12:04:30", process: "chrome.exe", pid: 4120, proto: "TCP", dest: "www.example.com:443", via: "work-http", status: "open", bytesUp: 12000, bytesDown: 284000 },
       { time: "12:04:29", process: "chrome.exe", pid: 4120, proto: "UDP", dest: "142.250.74.46:443", via: "work-http", status: "blocked", bytesUp: 1300, bytesDown: 0 },
       { time: "12:04:28", process: "telegram.exe", pid: 7788, proto: "TCP", dest: "149.154.167.51:443", via: "local", status: "open", bytesUp: 3200, bytesDown: 61000 },
+      { time: "12:04:28", process: "Yandex.exe", pid: 6644, proto: "TCP", dest: "77.88.55.77:443", domain: "yandex.ru", via: "aeza", status: "open", bytesUp: 2400, bytesDown: 88000, ruViaProxy: true },
+      { time: "12:04:26", process: "vk.exe", pid: 7120, proto: "TCP", dest: "87.250.250.242:443", domain: "vk.com", via: "direct", status: "direct", bytesUp: 1800, bytesDown: 54000, ruBypassed: true },
       { time: "12:04:27", process: "telegram.exe", pid: 7788, proto: "UDP", dest: "1.1.1.1:53", via: "local", status: "closed", bytesUp: 64, bytesDown: 112 },
       { time: "12:04:25", process: "steam.exe", pid: 6120, proto: "TCP", dest: "store.example.net:443", via: "direct", status: "direct", bytesUp: 2400, bytesDown: 96000 },
       { time: "12:04:22", process: "firefox.exe", pid: 5532, proto: "TCP", dest: "example.org:443", via: "backup", status: "error", bytesUp: 0, bytesDown: 0, error: "SOCKS5: соединение отклонено прокси backup" },
@@ -227,6 +454,15 @@ function demoState() {
     ],
     generation: 8,
     killSwitch: { on: true, blocked: [], missing: [] },
+    ruPreset: { domains: 12480, v4Ranges: 3410, v6Ranges: 920 },
+    ruStats: {
+      protectedCount: 128,
+      ruViaProxy: 3,
+      ruViaProxyByProcess: { "yandex.exe": 2, "vk.exe": 1 },
+      ruViaProxyByProxy: { aeza: 3 },
+      lastLeak: { process: "yandex.exe", dest: "77.88.55.77:443", domain: "yandex.ru", proxy: "aeza", reason: "browser DoH", time: "2026-12-01T12:04:28Z" },
+      yandexDoHBlocked: true,
+    },
   };
 }
 
@@ -276,11 +512,14 @@ function logHTML() {
   const onlyOn = errorsOnly ? " on" : "";
   const dc = (state && state.directCount) || 0;
   const cn = logUnmatched ? " on" : "";
+  const rn = ruViaProxyCount();
+  const rl = ruLeakOnly ? " on" : "";
   return `<div class="head"><div><h1>Подключения</h1><p class="sub">Живой журнал перехваченных соединений. Также пишется в ashgate.log.</p></div>
   <div class="head-actions"><button class="btn secondary" data-act="export-logs" type="button">${icon("doc")}Экспорт логов</button><button class="btn secondary" id="pause-btn" data-act="pause" type="button">${icon("pause")}Пауза</button><button class="btn ghost secondary" data-act="clear" type="button">${icon("trash")}${logUnmatched ? "Очистить ленту" : "Очистить экран"}</button>${headMore()}</div></div>
   <div class="tools"><label class="field search" style="width:268px">${icon("search")}<input id="log-filter" placeholder="Процесс, адрес или прокси" value="${esc(logFilter)}"></label>
   <div class="seg" id="log-seg">${["Все", "TCP", "UDP"].map((n, i) => `<button type="button" data-act="proto" data-value="${["all", "TCP", "UDP"][i]}" class="${logProto === ["all", "TCP", "UDP"][i] ? "on" : ""}">${n}</button>`).join("")}</div>
   <span class="onlyerr">Только ошибки <button class="toggle${onlyOn}" type="button" data-act="errors-only" aria-pressed="${errorsOnly ? "true" : "false"}" aria-label="Только ошибки"><i></i></button></span>
+  <button class="btn secondary log-unmatched log-ru-filter${rl}" id="ru-leak-btn" data-act="ru-leak-only" type="button" aria-pressed="${ruLeakOnly ? "true" : "false"}" title="Соединения к российским адресам, ушедшие через прокси">${icon("alert", 14)}<span>РФ через мост</span><span class="cnt" id="ru-leak-count"${rn ? "" : " hidden"}>${rn}</span></button>
   <button class="btn secondary log-unmatched${cn}" id="log-unmatched-btn" data-act="log-unmatched" type="button" title="Показать программы, чей трафик идёт в сеть без правила">${icon("ban", 14)}<span>Без правила</span><span class="cnt" id="log-unmatched-count"${dc ? "" : " hidden"}>${dc}</span></button>
   <div class="live" id="live"><i></i><span></span></div></div>
   <div class="pause-banner" id="pause-banner" hidden></div>
@@ -308,8 +547,13 @@ function settingsHTML() {
     row("swap", "UDP, который прокси не умеет", "Для HTTP-прокси: QUIC и игры. «Блокировать» не даёт обойти прокси", segCtrl("udp", ["Блокировать", "Напрямую"], ["block", "direct"], udp)),
     row("link", "Не проксировать частные сети", "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7 — напрямую", toggle("bypass", !!c.bypassPrivate, "Не проксировать частные сети")),
   ])}
+  ${group("Защита РФ", [
+    row("shield", "Российские сервисы всегда напрямую", "Защищает IP зарубежного моста от утечки в российские сервисы: их домены и адреса идут напрямую, минуя прокси. " + ruPresetText(), toggle("ru-prot", ruProtectionOn(), "Российские сервисы всегда напрямую"), false, "ru-prot-row"),
+    row("globe", "Применять защиту РФ к локальному порту SOCKS5", "Трафик, который приходит на локальный SOCKS5/HTTP-порт VLESS, тоже проверяется: российские адреса уходят напрямую. Работает вместе с защитой РФ", toggle("ru-prot-pub", ruProtectPublishedOn(), "Применять защиту РФ к локальному порту SOCKS5", !ruProtectionOn())),
+    row("link", "Исключения защиты РФ (через мост)", "По одному домену, IP или CIDR в строке, например example.ru или 77.88.8.8. Эти адреса всё равно идут через прокси", `<div class="field" style="width:240px"><textarea class="mono" id="ru-exclude" aria-label="Исключения защиты РФ" rows="4" spellcheck="false">${esc((c.ruBypassExclude || []).join("\n"))}</textarea></div>`),
+  ])}
   ${group("Исключения", [
-    row("link", "Напрямую, без VLESS", "По одному домену в строке, поддомены тоже. Эти сайты открываются напрямую, даже если правило приложения ведёт через VLESS, и их имена разрешает DNS провайдера", `<div class="field" style="width:240px"><textarea class="mono" id="direct-domains" aria-label="Домены напрямую" rows="6" spellcheck="false">${esc((c.directDomains || []).join("\n"))}</textarea></div>`),
+    row("link", "Свои домены напрямую (дополняют базу РФ)", "По одному домену в строке, поддомены тоже. Дополняют встроенную базу защиты РФ: эти сайты открываются напрямую, даже если правило приложения ведёт через VLESS, и их имена разрешает DNS провайдера", `<div class="field" style="width:240px"><textarea class="mono" id="direct-domains" aria-label="Домены напрямую" rows="6" spellcheck="false">${esc((c.directDomains || []).join("\n"))}</textarea></div>`),
   ])}
   ${group("Запуск и журнал", [
     row("rocket", "Запускать с Windows", "При входе в систему открывается окно и включается перехват", toggle("auto", !!state.autostart, "Запускать с Windows")),
@@ -396,8 +640,8 @@ const SET_COLORS = { globe: "blue", server: "teal", sliders: "violet", shield: "
 function row(ic, title, desc, ctl, warn, id) {
   return `<div class="set"${id ? ` id="${id}"` : ""}><span class="sico c-${SET_COLORS[ic] || "blue"}">${icon(ic, 20)}</span><div class="txt"><div class="t">${esc(title)}</div><div class="d${warn ? " warn" : ""}">${esc(desc)}</div></div><div class="ctl">${ctl}</div></div>`;
 }
-function toggle(key, on, label) {
-  return `<button class="toggle${on ? " on" : ""}" type="button" data-act="toggle" data-key="${key}" aria-pressed="${on ? "true" : "false"}" aria-label="${esc(label)}"><i></i></button>`;
+function toggle(key, on, label, disabled) {
+  return `<button class="toggle${on ? " on" : ""}" type="button" id="${key}" data-act="toggle" data-key="${key}" aria-pressed="${on ? "true" : "false"}" aria-label="${esc(label)}"${disabled ? " disabled" : ""}><i></i></button>`;
 }
 function segCtrl(key, labels, values, active) {
   return `<div class="seg">${labels.map((l, i) => `<button type="button" data-act="seg" data-key="${key}" data-value="${values[i]}" class="${i === active ? "on" : ""}">${l}</button>`).join("")}</div>`;
@@ -640,9 +884,10 @@ function logEvents() {
   const q = logFilter.trim().toLowerCase();
   return src.filter((e) => {
     if (errorsOnly && e.status !== "error") return false;
+    if (ruLeakOnly && !e.ruViaProxy) return false;
     if (logProto !== "all" && e.proto !== logProto) return false;
     if (!q) return true;
-    const blob = ((e.process || "") + " " + (e.path || "") + " " + (e.dest || "") + " " + (e.via || "") + " " + (e.parent || "")).toLowerCase();
+    const blob = ((e.process || "") + " " + (e.path || "") + " " + (e.dest || "") + " " + (e.domain || "") + " " + (e.via || "") + " " + (e.parent || "")).toLowerCase();
     return blob.includes(q);
   });
 }
@@ -668,10 +913,24 @@ function paintDirectBadge() {
   cnt.textContent = n ? String(n) : "";
   cnt.hidden = !n;
 }
+function paintRULeakBadge() {
+  const cnt = document.getElementById("ru-leak-count");
+  if (!cnt) return;
+  const n = ruViaProxyCount();
+  const text = n ? String(n) : "";
+  if (cnt.textContent !== text) cnt.textContent = text;
+  cnt.hidden = !n;
+  const btn = document.getElementById("ru-leak-btn");
+  if (btn) {
+    btn.classList.toggle("on", ruLeakOnly);
+    btn.setAttribute("aria-pressed", ruLeakOnly ? "true" : "false");
+  }
+}
 function fillLog() {
   const host = document.getElementById("log-table");
   if (!host) return;
   paintDirectBadge();
+  paintRULeakBadge();
   const strip = document.getElementById("log-direct-strip");
   if (strip) setHTML(strip, logUnmatched ? directStripHTML() : "");
   const live = document.getElementById("live");
@@ -696,6 +955,10 @@ function fillLog() {
       empty = (directState.events || []).length
         ? "Ничего не найдено."
         : "Пока нет трафика без правила. Включите перехват и откройте программу без правила.";
+    } else if (ruLeakOnly) {
+      empty = (state.events || []).length
+        ? "Российский трафик через мост не замечен."
+        : "Пока нет перехваченных соединений. Они появятся после «Старт».";
     } else empty = (state.events || []).length ? "Ничего не найдено." : "Пока нет перехваченных соединений. Они появятся после «Старт».";
     setHTML(host, `<div class="table"><div class="empty">${empty}</div></div>`);
     return;
@@ -733,7 +996,16 @@ function fillLog() {
     const attach = canAttach && (e.path || e.process)
       ? `<button class="log-attach-btn" type="button" data-act="log-attach" data-path="${esc(e.path || "")}" data-name="${esc(e.process || "")}" title="Добавить процесс в правило">${icon("plus", 12)}<span>В правило</span></button>`
       : "";
-    const stCell = `<div class="log-st">${stHtml}${attach}</div>`;
+    const ruBadge = e.ruViaProxy
+      ? badge("РФ через мост", "warn", true, "Российский адрес ушёл через прокси: IP сервера мог попасть в российский сервис")
+      : e.ruBypassed
+        ? badge("РФ напрямую", "ok", false, "Российский адрес отправлен напрямую, мимо моста")
+        : "";
+    const stCell = `<div class="log-st">${stHtml}${ruBadge}${attach}</div>`;
+    const hasDomain = e.domain && String(e.domain).toLowerCase() !== String(e.dest || "").toLowerCase();
+    const destHtml = hasDomain
+      ? `<div class="stack"><span class="main mono">${esc(e.dest)}</span><span class="sub mono">${esc(e.domain)}</span></div>`
+      : esc(e.dest);
     const bytesHtml = `<div>↑ ${esc(bytes(e.bytesUp))}</div><div>↓ ${esc(bytes(e.bytesDown))}</div>`;
     const pool = existingMain.get(key);
     let tr = pool && pool.length ? pool.shift() : null;
@@ -748,7 +1020,7 @@ function fillLog() {
     <td class="mono">${esc(e.time)}</td>
     <td><div class="stack"><span class="main">${esc(appLabel(e.process))}</span><span class="sub mono">PID ${e.pid || 0}${e.parent ? " · от " + esc(appLabel(e.parent)) : ""}</span></div></td>
     <td><span class="tag ${e.proto === "UDP" ? "udp" : "tcp"}">${esc(e.proto || "")}</span></td>
-    <td class="mono" style="color:var(--tx)">${esc(e.dest)}</td>
+    <td class="mono" style="color:var(--tx)">${destHtml}</td>
     <td>${esc(via)}</td>
     <td>${stCell}</td>
     <td class="bytes mono">${bytesHtml}</td>
@@ -815,6 +1087,7 @@ function render() {
   // drawn when it opens or closes, never by a poll: that used to drop what
   // was typed. Only its live SOCKS status is updated in place.
   fillPage();
+  ensureRUBanners();
   if (document.getElementById("modal").drawnFor !== modal) renderModal();
   else paintSocksPreview();
 }
@@ -845,6 +1118,8 @@ function renderModal() {
   else if (modal.kind === "qr") root.innerHTML = qrDialog();
   else if (AP_MODALS[modal.kind]) root.innerHTML = AP_MODALS[modal.kind]();
   else if (modal.kind === "confirm" || modal.kind === "alert") root.innerHTML = confirmDialog();
+  // Adds the RU warning to a rule dialog; harmless for other dialogs.
+  ruMountDialogWarning(root);
   const dlgEl = root.querySelector("#dlg");
   if (dlgEl) {
     dlgEl.setAttribute("role", "dialog");
@@ -1964,6 +2239,16 @@ function readSettings() {
     dd.value = s.directDomains.join("\n");
   }
   s.killSwitch = on("kill");
+  // RU protection. The published-port toggle keeps its saved value while it
+  // is disabled (protection off); the server ignores it in that case too.
+  s.ruProtection = on("ru-prot");
+  const pub = document.querySelector('[data-key="ru-prot-pub"]');
+  s.ruProtectPublished = pub ? pub.classList.contains("on") : ruProtectPublishedOn();
+  const rex = document.getElementById("ru-exclude");
+  if (rex) {
+    s.ruBypassExclude = cleanLines(rex.value);
+    rex.value = s.ruBypassExclude.join("\n");
+  }
   // The select is the source of truth; the verbose toggle only writes it.
   const lvlSel = document.getElementById("log-level");
   s.logLevel = lvlSel ? lvlSel.value : (on("verbose") ? "debug" : "info");
@@ -1980,6 +2265,10 @@ function applySettings(c, s) {
   c.bypassPrivate = s.bypassPrivate;
   if (s.directDomains) c.directDomains = s.directDomains;
   c.killSwitch = s.killSwitch;
+  c.ruProtection = s.ruProtection;
+  c.ruProtectPublished = s.ruProtectPublished;
+  if (s.ruBypassExclude && s.ruBypassExclude.length) c.ruBypassExclude = s.ruBypassExclude;
+  else delete c.ruBypassExclude;
   c.log = c.log || {};
   c.log.level = s.logLevel;
 }
@@ -2034,6 +2323,59 @@ function onClick(e) {
     const before = errorsOnly;
     errorsOnly = !errorsOnly;
     uiLog("ui.filter.change", "errors only " + errorsOnly, { target: "errorsOnly", old: before, new: errorsOnly, meta: { filter: "errorsOnly" } });
+    built = "";
+    render();
+    return;
+  }
+  if (id === "ru-leak-only") {
+    const before = ruLeakOnly;
+    ruLeakOnly = !ruLeakOnly;
+    uiLog("ui.filter.change", "ru via proxy " + ruLeakOnly, { target: "ruViaProxy", old: before, new: ruLeakOnly, meta: { filter: "ruViaProxy" } });
+    // The RU-leak feed is the normal log; leave the unmatched view so the
+    // filter has rows to show.
+    if (ruLeakOnly && logUnmatched) {
+      logUnmatched = false;
+      directShownSeq = ++directSeq;
+    }
+    paused = false;
+    frozen = null;
+    built = "";
+    render();
+    return;
+  }
+  if (id === "ru-enable") {
+    cfg().ruProtection = true;
+    uiLog("ui.setting.change", "setting ruProtection", { target: "ruProtection", old: false, new: true, meta: { setting: "ruProtection" } });
+    if (DEMO) { render(); return; }
+    saveConfig().catch((err) => showToast(err.message));
+    return;
+  }
+  if (id === "ru-exclude-last") {
+    const value = ruExcludeValue(ruStats().lastLeak);
+    if (!value) return;
+    if (!ruExcluded(value)) {
+      const list = (cfg().ruBypassExclude || []).slice();
+      list.push(value);
+      cfg().ruBypassExclude = list;
+      uiLog("ui.setting.change", "setting ruBypassExclude", { target: "ruBypassExclude", new: value, meta: { setting: "ruBypassExclude" } });
+      if (DEMO) { render(); return; }
+      saveConfig().catch((err) => showToast(err.message));
+    }
+    return;
+  }
+  if (id === "ru-open-log") {
+    apClosePopover();
+    closeMenu();
+    page = "log";
+    // Show the leaks plainly: other filters could hide every row.
+    ruLeakOnly = true;
+    errorsOnly = false;
+    logProto = "all";
+    logFilter = "";
+    logUnmatched = false;
+    paused = false;
+    frozen = null;
+    sel.log = "";
     built = "";
     render();
     return;
@@ -2116,6 +2458,8 @@ function onClick(e) {
   if (id === "log-unmatched") {
     const before = logUnmatched;
     logUnmatched = !logUnmatched;
+    // The two feeds are alternatives; the RU filter only applies to the main log.
+    if (logUnmatched) ruLeakOnly = false;
     uiLog("ui.filter.change", "unmatched " + logUnmatched, { target: "unmatched", old: before, new: logUnmatched, meta: { filter: "unmatched" } });
     paused = false;
     frozen = null;
@@ -2175,6 +2519,11 @@ function onClick(e) {
     if (key === "sys") {
       const s = document.getElementById("sys-proxy");
       if (s) s.disabled = !nowOn;
+    }
+    if (key === "ru-prot") {
+      // The published-port switch only applies with protection on.
+      const pub = document.querySelector('[data-key="ru-prot-pub"]');
+      if (pub) pub.disabled = !nowOn;
     }
     if (page === "settings") queueSettings(key === "auto");
     return;
@@ -2452,7 +2801,10 @@ function bootChrome() {
     onSubmit(e);
   }, true);
   document.body.addEventListener("input", (e) => {
-    if (appsInput(e)) return;
+    if (appsInput(e)) {
+      if (e.target.closest("#modal")) { ruFillDialogWarning(); ruDialogTyped(); }
+      return;
+    }
     if (e.target.closest("#modal")) proxyInput(e.target);
     if (e.target.id === "log-filter") {
       logFilter = e.target.value;
@@ -2464,15 +2816,17 @@ function bootChrome() {
   // Text and select settings save when the user finishes editing, not on
   // every keystroke: a half-typed DNS address used to pop an error.
   document.body.addEventListener("change", (e) => {
-    if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target); return; }
+    if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target); ruFillDialogWarning(); ruDialogTyped(); return; }
     if (e.target.id === "log-level") { setLogLevel(e.target.value); return; }
-    if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains")) {
+    if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains" || e.target.id === "ru-exclude")) {
       const setting = e.target.id;
       const saved = setting === "dns-servers"
         ? ((cfg().dns && cfg().dns.servers) || []).join(", ")
         : setting === "direct-domains"
           ? (cfg().directDomains || []).join("\n")
-          : (cfg().dns && cfg().dns.systemResolverProxy) || "";
+          : setting === "ru-exclude"
+            ? (cfg().ruBypassExclude || []).join("\n")
+            : (cfg().dns && cfg().dns.systemResolverProxy) || "";
       uiLog("ui.setting.change", "setting " + setting, { target: setting, old: saved, new: e.target.value.slice(0, 500), meta: { setting: setting } });
       queueSettings();
     }
