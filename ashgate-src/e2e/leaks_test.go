@@ -22,6 +22,7 @@ import (
 	"ashgate/e2e/harness"
 	"ashgate/internal/config"
 	"ashgate/internal/diag"
+	"ashgate/internal/killswitch"
 	"ashgate/internal/logging"
 	"ashgate/internal/secret"
 )
@@ -700,11 +701,41 @@ func TestLeaks(t *testing.T) {
 
 	// The guard is a separate ashgate.exe child. Killing only the main process
 	// by PID (no /T) is what update.bat and a crash look like: the guard must
-	// outlive it, restore the firewall block, and stop WinDivert.
+	// outlive it, restore WFP block filters for 23+ targets in <= 200 ms, and
+	// stop WinDivert. After Ashgate restarts and resumes capture, every filter
+	// must be lifted cleanly with nothing left behind.
 	t.Run("KillSwitchKillMainPID", func(t *testing.T) {
 		harness.EnsureQuit(env.Exe)
+
+		// Create 22 real dummy .exe targets alongside s.Client (23+ total) so
+		// FwpmGetAppIdFromFileName0 and the WFP transaction are exercised at
+		// real-world scale.
+		dummyDir := t.TempDir()
+		dummyExes := make([]string, 0, 22)
+		for i := 1; i <= 22; i++ {
+			p := filepath.Join(dummyDir, fmt.Sprintf("ks-dummy-%02d.exe", i))
+			if err := os.WriteFile(p, []byte("MZ"), 0o644); err != nil {
+				t.Fatalf("write dummy exe %s: %v", p, err)
+			}
+			dummyExes = append(dummyExes, p)
+		}
+
 		a2 := harness.Launch(t, env, env.Exe, harness.LaunchOpts{})
 		defer func() { harness.EnsureQuit(env.Exe) }()
+		var origRules []config.Rule
+		if err := a2.UpdateConfig(func(c *config.Config) {
+			origRules = append([]config.Rule(nil), c.Rules...)
+			for _, p := range dummyExes {
+				c.Rules = append(c.Rules, config.Rule{
+					Process:    p,
+					Action:     "proxy",
+					Proxy:      harness.SubName,
+					KillSwitch: harness.Bool(true),
+				})
+			}
+		}); err != nil {
+			t.Fatalf("add dummy kill-switch rules: %v", err)
+		}
 		if err := a2.StartCapture(); err != nil {
 			t.Fatalf("start capture: %v", err)
 		}
@@ -730,7 +761,12 @@ func TestLeaks(t *testing.T) {
 		}
 		<-a2.Done()
 		if err := waitKillRules(s.Client, 10*time.Second); err != nil {
-			t.Errorf("after the main process was killed the guard did not restore the rules: %v", err)
+			t.Errorf("after the main process was killed the guard did not restore the WFP rules: %v", err)
+		}
+		if st, err := killswitch.InspectWFP(); err != nil {
+			t.Errorf("InspectWFP after kill: %v", err)
+		} else if want := (1 + len(dummyExes)) * 4; len(st.Filters) < want {
+			t.Errorf("WFP filters after kill = %d, want >= %d", len(st.Filters), want)
 		}
 		var tries []harness.ClientResult
 		for i := 0; i < 3; i++ {
@@ -751,6 +787,8 @@ func TestLeaks(t *testing.T) {
 		if err := waitDriverGone(20 * time.Second); err != nil {
 			t.Errorf("the guard did not stop WinDivert: %v", err)
 		}
+		var gotApplyMS float64
+		var gotTargets float64
 		if err := harness.Eventually(5*time.Second, 250*time.Millisecond, func() error {
 			recs, err := diag.Query(diag.QueryFilter{
 				Dirs:  []string{logging.DefaultLogDir()},
@@ -766,14 +804,44 @@ func TestLeaks(t *testing.T) {
 				}
 				parentPID, _ := rec.Fields["parent_pid"].(float64)
 				targets, _ := rec.Fields["targets_count"].(float64)
-				if uint32(parentPID) == mainPID && targets >= 1 {
+				applyMS, hasApply := rec.Fields["apply_ms"].(float64)
+				if uint32(parentPID) == mainPID && targets >= float64(1+len(dummyExes)) && hasApply {
+					gotApplyMS = applyMS
+					gotTargets = targets
 					return nil
 				}
 			}
-			return fmt.Errorf("no WARN %s record for parent_pid=%d with result=ok and targets_count >= 1 (%d records)",
-				logging.EventKillSwitchGuardTriggered, mainPID, len(recs))
+			return fmt.Errorf("no WARN %s record for parent_pid=%d with result=ok and targets_count >= %d (%d records)",
+				logging.EventKillSwitchGuardTriggered, mainPID, 1+len(dummyExes), len(recs))
 		}); err != nil {
 			t.Error(err)
+		} else {
+			env.Metric("killswitch.guard_apply_ms", gotApplyMS, "ms", "lower")
+			t.Logf("guard triggered: targets=%.0f apply_ms=%.0f", gotTargets, gotApplyMS)
+			if gotApplyMS > 200 {
+				t.Errorf("kill switch guard apply_ms = %.0f ms (targets=%.0f), want <= 200 ms", gotApplyMS, gotTargets)
+			}
+		}
+
+		// Restart Ashgate and resume capture: WFP block must be completely
+		// lifted with zero leftover filters and zero legacy firewall rules.
+		a3 := harness.Launch(t, env, env.Exe, harness.LaunchOpts{})
+		if err := a3.UpdateConfig(func(c *config.Config) {
+			c.Rules = origRules
+		}); err != nil {
+			t.Errorf("restore rules: %v", err)
+		}
+		if err := a3.StartCapture(); err != nil {
+			t.Fatalf("restart capture after guard block: %v", err)
+		}
+		if err := waitNoKillRules(10 * time.Second); err != nil {
+			t.Errorf("after restart WFP filters were not cleared: %v", err)
+		}
+		if legacy, _ := harness.FirewallRules("Ashgate kill switch"); len(legacy) > 0 {
+			t.Errorf("after restart %d legacy Windows Firewall rules remained", len(legacy))
+		}
+		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
+			t.Errorf("after restart proxied app still blocked: %s", r)
 		}
 	})
 }

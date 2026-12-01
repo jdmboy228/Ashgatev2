@@ -44,17 +44,17 @@ const (
 	localPublic  = firewallPolicyBase + "PublicProfile"
 )
 
-func TestEvaluateFirewallStatusServiceStopped(t *testing.T) {
-	st := evaluateFirewallStatus(false, (&mockDWORD{}).read)
+func TestEvaluateFirewallStatusBFEStopped(t *testing.T) {
+	st := evaluateFirewallStatus(false, true, (&mockDWORD{}).read)
 	if st.Active() {
-		t.Fatal("Active() = true with the service stopped")
+		t.Fatal("Active() = true with BFE stopped")
 	}
 	if st.Unknown() {
-		t.Fatal("Unknown() = true with the service stopped")
+		t.Fatal("Unknown() = true with BFE stopped")
 	}
 	warn := st.Warning()
-	if !strings.Contains(warn, "MpsSvc") {
-		t.Fatalf("Warning() = %q, want a mention of MpsSvc", warn)
+	if !strings.Contains(warn, "BFE") {
+		t.Fatalf("Warning() = %q, want a mention of BFE", warn)
 	}
 	if note := st.Notice(); note != "" {
 		t.Fatalf("Notice() = %q, want empty", note)
@@ -66,7 +66,7 @@ func TestEvaluateFirewallStatusAllEnabled(t *testing.T) {
 	for _, p := range []string{localDomain, localPrivate, localPublic} {
 		m.set(p, "EnableFirewall", 1)
 	}
-	st := evaluateFirewallStatus(true, m.read)
+	st := evaluateFirewallStatus(true, true, m.read)
 	if !st.Active() {
 		t.Fatalf("Active() = false, status %+v", st)
 	}
@@ -78,22 +78,45 @@ func TestEvaluateFirewallStatusAllEnabled(t *testing.T) {
 	}
 }
 
-func TestEvaluateFirewallStatusOneProfileDisabled(t *testing.T) {
+// Disabled Windows Firewall (MpsSvc stopped) while BFE is running is NOT a
+// warning under WFP: it is Active() and shown only as a grey informational note.
+func TestEvaluateFirewallStatusMpsSvcStoppedIsInfoNoteOnly(t *testing.T) {
+	st := evaluateFirewallStatus(true, false, (&mockDWORD{}).read)
+	if !st.Active() {
+		t.Fatal("Active() = false with BFE running and MpsSvc stopped")
+	}
+	if warn := st.Warning(); warn != "" {
+		t.Fatalf("Warning() = %q, want empty when BFE is running", warn)
+	}
+	note := st.Notice()
+	for _, want := range []string{"MpsSvc", "WFP"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("Notice() = %q, want %q", note, want)
+		}
+	}
+}
+
+// Disabled Windows Firewall profile while BFE is running is NOT a warning under
+// WFP: Active() stays true, Warning() is empty, and Notice() carries the note.
+func TestEvaluateFirewallStatusOneProfileDisabledIsInfoNoteOnly(t *testing.T) {
 	m := &mockDWORD{}
 	m.set(localDomain, "EnableFirewall", 1)
 	m.set(localPrivate, "EnableFirewall", 1)
 	m.set(localPublic, "EnableFirewall", 0)
-	st := evaluateFirewallStatus(true, m.read)
-	if st.Active() {
-		t.Fatal("Active() = true with the Public profile disabled")
+	st := evaluateFirewallStatus(true, true, m.read)
+	if !st.Active() {
+		t.Fatal("Active() = false with BFE running and Public profile disabled")
 	}
 	if got := strings.Join(st.DisabledProfiles, ","); got != "Public" {
 		t.Fatalf("DisabledProfiles = %q, want Public", got)
 	}
-	warn := st.Warning()
-	for _, want := range []string{"Public", "профилей"} {
-		if !strings.Contains(warn, want) {
-			t.Fatalf("Warning() = %q, want %q", warn, want)
+	if warn := st.Warning(); warn != "" {
+		t.Fatalf("Warning() = %q, want empty when BFE is running", warn)
+	}
+	note := st.Notice()
+	for _, want := range []string{"Public", "WFP"} {
+		if !strings.Contains(note, want) {
+			t.Fatalf("Notice() = %q, want %q", note, want)
 		}
 	}
 }
@@ -103,9 +126,15 @@ func TestEvaluateFirewallStatusAllProfilesDisabled(t *testing.T) {
 	for _, p := range []string{localDomain, localPrivate, localPublic} {
 		m.set(p, "EnableFirewall", 0)
 	}
-	st := evaluateFirewallStatus(true, m.read)
+	st := evaluateFirewallStatus(true, true, m.read)
+	if !st.Active() {
+		t.Fatal("Active() = false with BFE running")
+	}
 	if got := strings.Join(st.DisabledProfiles, ","); got != "Domain,Private,Public" {
 		t.Fatalf("DisabledProfiles = %q, want Domain,Private,Public", got)
+	}
+	if warn := st.Warning(); warn != "" {
+		t.Fatalf("Warning() = %q, want empty", warn)
 	}
 }
 
@@ -114,7 +143,7 @@ func TestEvaluateFirewallStatusGPODisables(t *testing.T) {
 	m := &mockDWORD{}
 	m.set(localPublic, "EnableFirewall", 1)
 	m.set(gpoPublic, "EnableFirewall", 0)
-	st := evaluateFirewallStatus(true, m.read)
+	st := evaluateFirewallStatus(true, true, m.read)
 	if got := strings.Join(st.DisabledProfiles, ","); got != "Public" {
 		t.Fatalf("DisabledProfiles = %q, want Public", got)
 	}
@@ -125,7 +154,7 @@ func TestEvaluateFirewallStatusGPOEnables(t *testing.T) {
 	m := &mockDWORD{}
 	m.set(localPrivate, "EnableFirewall", 0)
 	m.set(gpoPrivate, "EnableFirewall", 1)
-	st := evaluateFirewallStatus(true, m.read)
+	st := evaluateFirewallStatus(true, true, m.read)
 	if len(st.DisabledProfiles) != 0 {
 		t.Fatalf("DisabledProfiles = %q, want none", st.DisabledProfiles)
 	}
@@ -134,31 +163,25 @@ func TestEvaluateFirewallStatusGPOEnables(t *testing.T) {
 	}
 }
 
-// Access denied while reading a profile key produces an unknown status (neutral
-// note), never a yellow "firewall disabled" warning.
-func TestEvaluateFirewallStatusRegistryAccessDenied(t *testing.T) {
+// Access denied while reading optional Windows Firewall profile keys must not
+// turn a confirmed-running BFE into Unknown.
+func TestEvaluateFirewallStatusRegistryAccessDeniedKeepsBFEActive(t *testing.T) {
 	m := &mockDWORD{}
 	m.setErr(localDomain, syscall.Errno(5))
-	st := evaluateFirewallStatus(true, m.read)
-	if st.Active() {
-		t.Fatal("Active() = true on registry access denied")
+	st := evaluateFirewallStatus(true, true, m.read)
+	if !st.Active() {
+		t.Fatal("Active() = false when BFE is running and only profile registry failed")
 	}
-	if !st.Unknown() {
-		t.Fatalf("Unknown() = false, status %+v", st)
-	}
-	if st.Stage != "read_registry" || st.ErrCode != 5 {
-		t.Fatalf("Stage=%q ErrCode=%d, want read_registry / 5", st.Stage, st.ErrCode)
+	if st.Unknown() {
+		t.Fatalf("Unknown() = true when BFE is running: %+v", st)
 	}
 	if warn := st.Warning(); warn != "" {
-		t.Fatalf("Warning() = %q, want empty on check error", warn)
-	}
-	if note := st.Notice(); note != "Состояние брандмауэра проверить не удалось" {
-		t.Fatalf("Notice() = %q", note)
+		t.Fatalf("Warning() = %q, want empty", warn)
 	}
 }
 
 func TestFirewallStatusWarningUnsupported(t *testing.T) {
-	st := FirewallStatus{ServiceRunning: true, Err: ErrUnsupported}
+	st := FirewallStatus{BFERunning: true, ServiceRunning: true, Err: ErrUnsupported}
 	if st.Unknown() {
 		t.Fatal("Unknown() = true for ErrUnsupported")
 	}
@@ -170,7 +193,7 @@ func TestFirewallStatusWarningUnsupported(t *testing.T) {
 	}
 }
 
-func TestFirewallStatusAccessDeniedIsNeutralNote(t *testing.T) {
+func TestFirewallStatusBFEAccessDeniedIsNeutralNote(t *testing.T) {
 	st := FirewallStatus{
 		Stage:   "open_service",
 		ErrCode: 5,
@@ -186,8 +209,8 @@ func TestFirewallStatusAccessDeniedIsNeutralNote(t *testing.T) {
 		t.Fatalf("Warning() = %q, want empty on access denied", warn)
 	}
 	note := st.Notice()
-	if note != "Состояние брандмауэра проверить не удалось" {
-		t.Fatalf("Notice() = %q", note)
+	if !strings.Contains(note, "BFE") {
+		t.Fatalf("Notice() = %q, want mention of BFE", note)
 	}
 	if strings.Contains(note, "..") {
 		t.Fatalf("Notice() contains double period: %q", note)

@@ -959,6 +959,7 @@ func TestEventCatalog(t *testing.T) {
 		EventServiceStart, EventServiceStop, EventServiceCommand,
 		EventKillSwitchEnable, EventKillSwitchDisable, EventKillSwitchSync,
 		EventKillSwitchGuardStart, EventKillSwitchGuardStop, EventKillSwitchGuardTriggered,
+		EventKillSwitchGuardDied, EventKillSwitchFirewallDisabled,
 		EventUpdateCheckStart, EventUpdateCheckEnd, EventUpdateOpen,
 		EventUIWindowOpen, EventUIWindowClose, EventUIWindowHide, EventUIWindowShow,
 		EventUITabSwitch, EventUIDialogOpen, EventUIDialogClose, EventUIButtonClick,

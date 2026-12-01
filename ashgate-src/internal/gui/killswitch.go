@@ -33,9 +33,18 @@ const (
 	ksEvery           = 15 * time.Second
 	defaultKSDebounce = 1500 * time.Millisecond
 	maxKSDiscovered   = 4096
-	// ksFirewallWarnEvery repeats an unchanged firewall warning in the log
+	// ksFirewallWarnEvery repeats an unchanged BFE warning in the log
 	// no more often than this.
 	ksFirewallWarnEvery = 5 * time.Minute
+
+	// Guard watchdog restart rate limits: first unexpected exit restarts
+	// immediately; repeated deaths back off exponentially and are capped
+	// within a rolling window so a broken environment cannot spin forever.
+	defaultGuardBackoffBase  = 1 * time.Second
+	defaultGuardBackoffMax   = 30 * time.Second
+	defaultGuardStableAfter  = 30 * time.Second
+	defaultGuardRateWindow   = 60 * time.Second
+	defaultGuardMaxPerWindow = 5
 )
 
 // ksLoop keeps the firewall rules in step with the config and with the
@@ -184,7 +193,8 @@ func (c *controller) checkFirewallStatus(cfg *config.Config) {
 	}
 	if warn != "" {
 		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchFirewallDisabled,
-			"Windows Firewall is disabled; kill switch will not block traffic",
+			"Windows Base Filtering Engine (BFE) is stopped; kill switch cannot block traffic",
+			"bfe_running", st.BFERunning,
 			"service_running", st.ServiceRunning,
 			"disabled_profiles", st.DisabledProfiles,
 			"warning", warn)
@@ -200,7 +210,7 @@ func (c *controller) checkFirewallStatus(cfg *config.Config) {
 			attrs = append(attrs, "err_code", fmt.Sprintf("win32:%d", st.ErrCode))
 		}
 		logging.Warn(c.baseCtx(), "killswitch", logging.EventSysWinAPIError,
-			"failed to check Windows Firewall status", attrs...)
+			"failed to check Windows BFE status", attrs...)
 	}
 }
 
@@ -481,13 +491,9 @@ func (c *controller) syncKill() error {
 		// The guard blocks these if Ashgate dies while capturing.
 		err = c.saveTargetsLocked(paths)
 		if c.guardStop == nil && err == nil {
-			if c.hooks.guard != nil {
-				c.guardStop, err = c.hooks.guard(c.ksState())
-			} else {
-				err = killswitch.ErrUnsupported
-			}
+			err = c.startGuardLocked()
 		}
-		guardOK := err == nil || errors.Is(err, killswitch.ErrUnsupported)
+		guardOK := (err == nil && c.guardStop != nil) || errors.Is(err, killswitch.ErrUnsupported)
 		if fn := c.beforeUnblockHook(); fn != nil {
 			fn()
 		}
@@ -729,7 +735,204 @@ var (
 	loadTargets = killswitch.LoadTargets
 )
 
+func (c *controller) nowGuard() time.Time {
+	if c.guardNow != nil {
+		return c.guardNow()
+	}
+	return time.Now()
+}
+
+func (c *controller) guardRestartPolicy() (base, maxBackoff, stableAfter, window time.Duration, maxPerWindow int) {
+	base = c.guardBackoffBase
+	if base <= 0 {
+		base = defaultGuardBackoffBase
+	}
+	maxBackoff = c.guardBackoffMax
+	if maxBackoff <= 0 {
+		maxBackoff = defaultGuardBackoffMax
+	}
+	stableAfter = c.guardStableAfter
+	if stableAfter <= 0 {
+		stableAfter = defaultGuardStableAfter
+	}
+	window = c.guardRateWindow
+	if window <= 0 {
+		window = defaultGuardRateWindow
+	}
+	maxPerWindow = c.guardMaxPerWindow
+	if maxPerWindow <= 0 {
+		maxPerWindow = defaultGuardMaxPerWindow
+	}
+	return
+}
+
+// startGuardLocked starts the external kill-switch guard and wires an
+// unexpected-exit callback so the main process notices if the guard is killed
+// while capture is active. Callers hold c.ksMu.
+func (c *controller) startGuardLocked() error {
+	now := c.nowGuard()
+	if !c.guardNextRestart.IsZero() && now.Before(c.guardNextRestart) {
+		return nil
+	}
+	if c.guardRestartTimer != nil {
+		c.guardRestartTimer.Stop()
+		c.guardRestartTimer = nil
+	}
+
+	c.guardGen++
+	gen := c.guardGen
+	var stop func()
+	var err error
+	switch {
+	case c.hooks.guardWatch != nil:
+		stop, err = c.hooks.guardWatch(c.ksState(), func(pid int, exitErr error) {
+			c.onGuardUnexpectedExit(gen, pid, exitErr)
+		})
+	case c.hooks.guard != nil:
+		stop, err = c.hooks.guard(c.ksState())
+	default:
+		err = killswitch.ErrUnsupported
+	}
+	if err != nil {
+		return err
+	}
+	c.guardStop = stop
+	c.guardStartedAt = now
+	c.guardNextRestart = time.Time{}
+	return nil
+}
+
+// onGuardUnexpectedExit handles the guard process dying while Ashgate is still
+// capturing. It logs WARN killswitch.guard.died and restarts the guard with
+// exponential backoff and a rolling-window cap.
+func (c *controller) onGuardUnexpectedExit(gen uint64, pid int, exitErr error) {
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+
+	if gen != c.guardGen {
+		return
+	}
+	c.guardStop = nil
+
+	c.mu.Lock()
+	_, running := c.currentActiveLocked()
+	wanted := killWanted(c.cfg)
+	isClosed := c.closed
+	c.mu.Unlock()
+	if !running || !wanted || isClosed {
+		return
+	}
+
+	now := c.nowGuard()
+	base, maxBackoff, stableAfter, window, maxPerWindow := c.guardRestartPolicy()
+
+	if !c.guardStartedAt.IsZero() && now.Sub(c.guardStartedAt) >= stableAfter {
+		c.guardCrashStreak = 0
+	}
+	c.guardCrashStreak++
+
+	// Prune crash timestamps outside the rolling rate-limit window.
+	cutoff := now.Add(-window)
+	kept := c.guardCrashTimes[:0]
+	for _, ts := range c.guardCrashTimes {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	c.guardCrashTimes = append(kept, now)
+
+	var delay time.Duration
+	rateLimited := false
+	if c.guardCrashStreak > 1 {
+		shift := c.guardCrashStreak - 2
+		if shift > 10 {
+			shift = 10
+		}
+		delay = base << shift
+		if delay > maxBackoff {
+			delay = maxBackoff
+		}
+	}
+	if len(c.guardCrashTimes) > maxPerWindow {
+		rateLimited = true
+		waitWin := c.guardCrashTimes[0].Add(window).Sub(now)
+		if waitWin > delay {
+			delay = waitWin
+		}
+		if delay < base {
+			delay = base
+		}
+	}
+
+	attrs := []any{
+		"guard_pid", pid,
+		"attempt", c.guardCrashStreak,
+		"restart_in_ms", delay.Milliseconds(),
+		"rate_limited", rateLimited,
+	}
+	if exitErr != nil {
+		attrs = append(attrs, "err", exitErr)
+	}
+	logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchGuardDied,
+		"kill switch guard exited unexpectedly; restarting", attrs...)
+
+	if delay <= 0 {
+		c.guardNextRestart = time.Time{}
+		if err := c.startGuardLocked(); err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
+			c.guardNextRestart = now.Add(base)
+			c.mu.Lock()
+			c.ksErr = err.Error()
+			c.mu.Unlock()
+		}
+		return
+	}
+
+	c.guardNextRestart = now.Add(delay)
+	if c.guardRestartTimer != nil {
+		c.guardRestartTimer.Stop()
+	}
+	restartGen := c.guardGen
+	c.guardRestartTimer = time.AfterFunc(delay, func() {
+		defer logging.Recover(context.Background(), "gui.ks-guard-restart")
+		c.restartGuardIfNeeded(restartGen)
+	})
+}
+
+func (c *controller) restartGuardIfNeeded(gen uint64) {
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+
+	if gen != c.guardGen || c.guardStop != nil {
+		return
+	}
+	c.guardRestartTimer = nil
+
+	c.mu.Lock()
+	_, running := c.currentActiveLocked()
+	wanted := killWanted(c.cfg)
+	isClosed := c.closed
+	c.mu.Unlock()
+	if !running || !wanted || isClosed {
+		return
+	}
+
+	c.guardNextRestart = time.Time{}
+	if err := c.startGuardLocked(); err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
+		base, _, _, _, _ := c.guardRestartPolicy()
+		c.guardNextRestart = c.nowGuard().Add(base)
+		c.mu.Lock()
+		c.ksErr = err.Error()
+		c.mu.Unlock()
+	}
+}
+
 func (c *controller) stopGuardLocked() {
+	c.guardGen++
+	if c.guardRestartTimer != nil {
+		c.guardRestartTimer.Stop()
+		c.guardRestartTimer = nil
+	}
+	c.guardNextRestart = time.Time{}
 	if c.guardStop != nil {
 		c.guardStop()
 		c.guardStop = nil

@@ -1,5 +1,16 @@
 # История изменений
 
+## 0.9.18
+
+Быстрый Kill Switch на прямом Windows Filtering Platform (WFP), watchdog для сторожевого процесса и проверка службы BFE.
+
+- **Прямой WFP вместо `netsh` (`internal/killswitch`):** `Firewall` переведён на `fwpuclnt.dll` (`FwpmEngineOpen0` + единая транзакция `FwpmTransactionBegin0`/`FwpmFilterAdd0`/`FwpmTransactionCommit0`) для всех путей блокировки (`killswitch-guard`, `blockFast`, `blockNow`, старт, `syncKill`, `cmdCleanup`). Для каждой программы ставятся 4 персистентных фильтра (`ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6`, с исключением loopback) с флагами `FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` и максимальным весом (`^uint64(0)`) в собственном sublayer максимального веса (`0xFFFF`). Время срабатывания сократилось с ~2,8 с до десятков миллисекунд; блокировка переживает перезагрузку и не может быть перебита разрешающими правилами сторонних фаерволов/антивирусов.
+- **Точный замер `apply_ms` в `killswitch-guard` (`internal/killswitch`):** `apply_ms` в `killswitch.guard.triggered` теперь измеряет строго время применения WFP-блокировки (окно утечки), а выгрузка WinDivert логируется отдельно в `driver_stop_ms`.
+- **Перезапуск убитого сторожевого процесса (`internal/killswitch`, `internal/gui`, `internal/logging`):** `StartGuardWatch` отслеживает неожиданное завершение `killswitch-guard`; при убийстве сторожа во время активного перехвата главный процесс пишет `WARN` `killswitch.guard.died` и перезапускает его с экспоненциальной задержкой и ограничением числа перезапусков в окне.
+- **Мониторинг службы `BFE` (`internal/killswitch`, `internal/gui`):** `CheckFirewallStatus` проверяет службу `BFE` (Base Filtering Engine) с минимальными правами SCM (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`). Предупреждение показывается только при остановленной `BFE`; выключенный Брандмауэр Windows (`MpsSvc` или профили) больше не считается проблемой и выводится как серая информационная заметка.
+- **Миграция со старых правил и аварийный `cleanup` (`internal/killswitch`, `internal/app`, `README.md`):** старые правила Брандмауэра Windows `"Ashgate kill switch"` (от версий ≤ 0.9.17) проверяются по реестру за `< 1` мс без запуска `netsh` и удаляются при первом же `Block()`, `Unblock()` или `cleanup`, исключая двойную блокировку после обновления. `ashgate.exe cleanup` удаляет все WFP-фильтры, sublayer, provider и legacy-правила даже при отсутствии `config.json` и `killswitch.json`.
+- **Тесты (`internal/killswitch`, `internal/gui`, `e2e`):** юнит-тесты переведены на инжектируемый интерфейс `Backend` (не трогают реальный WFP/брандмауэр), добавлены тесты ABI-разметки WFP-структур, watchdog-перезапуска и `Cleanup` без файлов; E2E `KillSwitchKillMainPID` проверяет ≥ 23 целей, падает при `apply_ms > 200` мс и подтверждает полное снятие WFP-фильтров после перезапуска.
+
 ## 0.9.17
 
 Усиление Kill Switch в режиме fail-closed, мониторинг состояния Брандмауэра Windows и устранение слепых зон логирования.

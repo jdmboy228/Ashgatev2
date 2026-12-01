@@ -206,7 +206,7 @@ func defaultCleanupDeps() cleanupDeps {
 		quit:         gui.Quit,
 		removeLegacy: service.RemoveLegacy,
 		unblock: func(path string) error {
-			return killswitch.New(killswitch.StatePath(path)).Unblock()
+			return killswitch.New(killswitch.StatePath(path)).Cleanup()
 		},
 		disableAutostart: autostart.Disable,
 		stopDriver:       windivert.StopDriver,
