@@ -154,11 +154,15 @@ func (e *Engine) RecordExternalRUTraffic(process, dest, domain, proxy, reason st
 	})
 }
 
-func (e *Engine) recordRUViaProxy(proc rules.Process, dst packet.Addr, domain, proxyName, reason string) {
-	e.recordRUViaProxyNames(display(proc), dst.String(), domain, proxyName, reason)
+func (e *Engine) recordRUViaProxy(proc rules.Process, dst packet.Addr, proto, domain, proxyName, reason string) {
+	e.recordRUViaProxyDetail(display(proc), proc.PID, dst.String(), proto, domain, proxyName, reason)
 }
 
 func (e *Engine) recordRUViaProxyNames(procName, destStr, domain, proxyName, reason string) {
+	e.recordRUViaProxyDetail(procName, 0, destStr, "", domain, proxyName, reason)
+}
+
+func (e *Engine) recordRUViaProxyDetail(procName string, procPID uint32, destStr, proto, domain, proxyName, reason string) {
 	e.ruStats.noteViaProxy(procName, destStr, domain, proxyName, reason, e.now())
 	if logging.Default() == nil {
 		return
@@ -170,6 +174,8 @@ func (e *Engine) recordRUViaProxyNames(procName, destStr, domain, proxyName, rea
 	logging.Warn(context.Background(), "routing", logging.EventRoutingRUViaProxy,
 		"Russian IP or domain routed through a proxy",
 		"process", procName,
+		"process_pid", procPID,
+		"proto", proto,
 		"dest", destStr,
 		"domain_if_known", domain,
 		"proxy", proxyName,

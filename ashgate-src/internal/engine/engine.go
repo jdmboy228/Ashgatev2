@@ -268,6 +268,7 @@ type Engine struct {
 type routingSummaryMeta struct {
 	process    string
 	processPID uint32
+	proto      string
 	ruleKey    string
 	action     string
 	proxy      string
@@ -1174,9 +1175,29 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			return Result{Action: ActionPass}, ksFn, ksPath
 		}
 		ruViaProxy := false
-		if !dns && !e.proxyServer(h.Dst) {
+		var forcedDNS packet.Addr
+		var dnsRedirected bool
+		if dns && !e.proxyServer(h.Dst) {
 			dstAddr := dstNetIP(h.Dst)
-			if rubypass.ContainsAddr(dstAddr) {
+			if rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr) {
+				excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
+				if (snap.ruProtection && !excluded) || snap.dns.Mode == "proxy" {
+					if alt, ok := e.pickForeignDNS(snap); ok {
+						forcedDNS = alt
+						dnsRedirected = true
+					}
+				} else {
+					reason := "protection_disabled"
+					if excluded {
+						reason = "excluded"
+					}
+					e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), "", p.Name, reason)
+					ruViaProxy = true
+				}
+			}
+		} else if !dns && !e.proxyServer(h.Dst) {
+			dstAddr := dstNetIP(h.Dst)
+			if rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr) {
 				excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
 				if snap.ruProtection && !excluded {
 					e.ruStats.noteProtected()
@@ -1200,18 +1221,11 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 				if excluded {
 					reason = "excluded"
 				}
-				e.recordRUViaProxy(proc, h.Dst, "", p.Name, reason)
+				e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), "", p.Name, reason)
 				ruViaProxy = true
 			}
 		}
-		if h.Proto == packet.ProtoTCP {
-			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
-			if dns {
-				e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
-			}
-			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, false, ruViaProxy), ksFn, ksPath
-		}
-		if dec.TCPOnly && h.Dst.Port != 53 {
+		if h.Proto != packet.ProtoTCP && dec.TCPOnly && h.Dst.Port != 53 {
 			// "Only TCP": drop UDP so QUIC and the like fall back to TCP,
 			// which goes through the proxy. DNS still goes via the proxy.
 			e.logDecision(h, proc, snap, dec, "block", "tcp only: udp dropped")
@@ -1220,11 +1234,21 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
 			return Result{Action: ActionDrop}, ksFn, ksPath
 		}
-		e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
-		if dns {
-			e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
+		if dnsRedirected {
+			e.ruStats.noteProtected()
+			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy: ru dns redirected")
+			e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "ru_dns_redirect")
+			e.logDNSRedirected(h, proc, forcedDNS, p.Name, "ru_dns_redirect")
+		} else {
+			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
+			if dns {
+				e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
+			}
 		}
-		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, dec.KillSwitch, false, ruViaProxy), ksFn, ksPath
+		if h.Proto == packet.ProtoTCP {
+			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, false, ruViaProxy, forcedDNS), ksFn, ksPath
+		}
+		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, dec.KillSwitch, false, ruViaProxy, forcedDNS), ksFn, ksPath
 	default:
 		if dns {
 			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "program without a rule")
@@ -1241,7 +1265,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 
 // startTCP maps a new connection to the relay. sys marks system DNS; kind is
 // the rule match that routed the process (see rules.Decision.MatchKind).
-func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, kind string, sys, ruViaProxy bool) Result {
+func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, kind string, sys, ruViaProxy bool, forcedDst packet.Addr) Result {
 	if h.Ver == 6 && e.noRelay6.Load() {
 		if !e.relay6Logged.Swap(true) {
 			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked",
@@ -1280,12 +1304,22 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		stat:       stat,
 		ruViaProxy: ruViaProxy,
 	}
-	if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
+	if !forcedDst.IsZero() {
+		flow.dial = forcedDst
+	} else if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
 		// DNS over TCP goes to the configured servers like UDP does, not
 		// to the resolver the program chose (the provider's).
 		if alt, ok := e.pickDNS(snap); ok {
 			flow.dial = alt
 		}
+	}
+	actualDst := flow.orig
+	if !flow.dial.IsZero() {
+		actualDst = flow.dial
+	}
+	if !ruViaProxy && !e.proxyServer(actualDst) && isRussianAddr(actualDst) {
+		e.recordRUViaProxy(proc, actualDst, protoName(h.Proto), "", p.Name, "ru_ip_via_proxy")
+		flow.ruViaProxy = true
 	}
 	if stat != nil {
 		stat.flows.Add(1)
@@ -1379,7 +1413,7 @@ func (e *Engine) unknownDropLocked() {
 
 // startUDP opens a proxied UDP flow. sys marks system DNS (see dns.go); kind
 // is the rule match that routed the process.
-func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, kind string, killSwitch, sys, ruViaProxy bool) Result {
+func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, kind string, killSwitch, sys, ruViaProxy bool, forcedDst packet.Addr) Result {
 	key := udpKey{Src: h.Src, Dst: h.Dst}
 	if h.Frag {
 		e.blockUDP.add(key)
@@ -1402,10 +1436,16 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		sub = stat.procFor(proc, kind)
 	}
 	relay := h.Dst
-	if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
+	if !forcedDst.IsZero() {
+		relay = forcedDst
+	} else if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
 		if alt, ok := e.pickDNS(snap); ok {
 			relay = alt
 		}
+	}
+	if !ruViaProxy && !e.proxyServer(relay) && isRussianAddr(relay) {
+		e.recordRUViaProxy(proc, relay, protoName(h.Proto), "", p.Name, "ru_ip_via_proxy")
+		ruViaProxy = true
 	}
 	flow := &udpFlow{
 		key:        key,
@@ -1692,6 +1732,7 @@ func (e *Engine) emitRoutingSummary(key string, count int64, firstSeen, lastSeen
 	logging.Info(context.Background(), "routing", logging.EventRoutingDecisionSummary,
 		"suppressed routing decisions",
 		"process", meta.process, "process_pid", meta.processPID,
+		"proto", meta.proto,
 		"rule", meta.ruleKey, "action", meta.action,
 		"proxy", meta.proxy, "dest", meta.dest,
 		"count", count,
@@ -1801,6 +1842,7 @@ func (e *Engine) logDecision(h *packet.Header, proc rules.Process, snap *snapsho
 	// still update the destination the summary will report.
 	e.noteRoutingMeta(key, routingSummaryMeta{
 		process: display(proc), processPID: proc.PID,
+		proto:   protoName(h.Proto),
 		ruleKey: ruleKey, action: action,
 		proxy: dec.Proxy, dest: h.Dst.String(),
 	})

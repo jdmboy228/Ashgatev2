@@ -378,6 +378,35 @@ func TestClientJSONRUProtectionAndPublished(t *testing.T) {
 			t.Fatal("missing direct outbound when RUProtection=true")
 		}
 	})
+
+	t.Run("SOCKS5 inbounds disable UDP ASSOCIATE", func(t *testing.T) {
+		for _, protectPub := range []bool{false, true} {
+			doc := baseCfg(Routing{
+				RUProtection:     true,
+				ProtectPublished: protectPub,
+			}, pub)
+			checked := map[string]bool{}
+			for _, item := range doc["inbounds"].([]any) {
+				inb := item.(map[string]any)
+				tag, _ := inb["tag"].(string)
+				if inb["protocol"] != "socks" {
+					continue
+				}
+				settings, _ := inb["settings"].(map[string]any)
+				if settings == nil {
+					t.Fatalf("ProtectPublished=%v inbound %q missing settings", protectPub, tag)
+				}
+				udpVal, ok := settings["udp"].(bool)
+				if !ok || udpVal {
+					t.Fatalf("ProtectPublished=%v inbound %q settings.udp = %v (present=%v), want false", protectPub, tag, settings["udp"], ok)
+				}
+				checked[tag] = true
+			}
+			if !checked[tagAshgate] || !checked[tagPublished] {
+				t.Fatalf("ProtectPublished=%v missing checked SOCKS5 inbounds: %v", protectPub, checked)
+			}
+		}
+	})
 }
 
 func TestFingerprintIgnoresOnRUTrafficAndProxyName(t *testing.T) {

@@ -110,6 +110,7 @@ const (
 	EventDNSQueryDirect     = "dns.query.direct"
 	EventDNSQueryFailed     = "dns.query.failed"
 	EventDNSSystemRoute     = "dns.system.route"
+	EventDNSRedirected      = "dns.redirected"
 	EventSysPowerSuspend    = "sys.power.suspend"
 	EventSysPowerResume     = "sys.power.resume"
 	EventSysPrivilegeDenied = "sys.privilege.denied"
@@ -238,6 +239,7 @@ var Catalog = []EventDef{
 	{EventDNSQueryDirect, "dns", slog.LevelDebug, "DNS query sent directly"},
 	{EventDNSQueryFailed, "dns", slog.LevelWarn, "DNS query failed"},
 	{EventDNSSystemRoute, "dns", slog.LevelDebug, "DNS query took the system path"},
+	{EventDNSRedirected, "dns", slog.LevelInfo, "DNS query to a Russian resolver redirected to a foreign tunnel resolver"},
 	{EventSysPowerSuspend, "diag", slog.LevelInfo, "system is suspending"},
 	{EventSysPowerResume, "diag", slog.LevelInfo, "system resumed"},
 	{EventSysPrivilegeDenied, "diag", slog.LevelWarn, "privilege denied"},

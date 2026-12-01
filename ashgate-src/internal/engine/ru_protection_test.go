@@ -594,3 +594,374 @@ func TestRecordExternalRUTraffic(t *testing.T) {
 		t.Fatalf("expected 1 routing.ru_bypassed log")
 	}
 }
+
+func TestRUProtectionRedirectsProxiedAppDNS(t *testing.T) {
+	modes := []string{"proxy", "original"}
+	for _, dnsMode := range modes {
+		t.Run("dns_mode_"+dnsMode, func(t *testing.T) {
+			dir := initTestLogging(t, slog.LevelInfo)
+			cfg := ruTestConfig("socks5", "127.0.0.1:1080", nil)
+			cfg.DNS.Mode = dnsMode
+			// Mix a Russian DNS server with foreign ones, and ensure round-robin skips RU.
+			cfg.DNS.Servers = []string{"77.88.8.8:53", "1.1.1.1:53", "8.8.8.8:53"}
+			proc := rules.Process{PID: 610, Name: "curl.exe", Path: `C:\Tools\curl.exe`}
+			e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+			t.Cleanup(e.Close)
+
+			ruDNSAddrs := []struct {
+				name string
+				src  packet.Addr
+				dst  packet.Addr
+			}{
+				{"yandex_88", packet.V4(10, 0, 0, 10, 51001), packet.V4(77, 88, 8, 8, 53)},
+				{"yandex_81", packet.V4(10, 0, 0, 10, 51002), packet.V4(77, 88, 8, 1, 53)},
+				{"yandex_v6", packet.V6(net.ParseIP("2001:db8:1::10"), 51003), packet.V6(net.ParseIP("2a02:6b8::feed:0ff"), 53)},
+			}
+
+			var expectedProtected int64
+			for _, tc := range ruDNSAddrs {
+				pkt := udpDNS(t, tc.src, tc.dst, "secret.example.com")
+				res := e.HandlePacket(pkt, Meta{}, true)
+				if res.Action != ActionUDP || res.UDP == nil {
+					t.Fatalf("%s UDP:53 action = %v, want ActionUDP", tc.name, res.Action)
+				}
+				if res.UDP.OrigDst != tc.dst {
+					t.Fatalf("%s OrigDst = %s, want %s", tc.name, res.UDP.OrigDst, tc.dst)
+				}
+				if isRussianAddr(res.UDP.RelayDst) {
+					t.Fatalf("%s RelayDst = %s is still Russian", tc.name, res.UDP.RelayDst)
+				}
+				gotRelay := res.UDP.RelayDst.String()
+				if gotRelay != "1.1.1.1:53" && gotRelay != "8.8.8.8:53" {
+					t.Fatalf("%s RelayDst = %s, want 1.1.1.1:53 or 8.8.8.8:53", tc.name, gotRelay)
+				}
+				if res.UDP.flow == nil || res.UDP.flow.ruViaProxy {
+					t.Fatalf("%s flow marked ruViaProxy=%v, want false", tc.name, res.UDP.flow != nil && res.UDP.flow.ruViaProxy)
+				}
+				expectedProtected++
+			}
+
+			// TCP:53 to 77.88.8.8:53 is also redirected through tunnel to foreign resolver.
+			tcpSrc := packet.V4(10, 0, 0, 10, 51004)
+			tcpDst := packet.V4(77, 88, 8, 8, 53)
+			syn, err := packet.BuildTCP(tcpSrc, tcpDst, 0x02)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := e.HandlePacket(syn, Meta{}, true)
+			if res.Action != ActionModified {
+				t.Fatalf("TCP:53 action = %v, want ActionModified", res.Action)
+			}
+			e.mu.Lock()
+			tflow := e.byClient[tcpKey{Src: tcpSrc, Dst: tcpDst}]
+			e.mu.Unlock()
+			if tflow == nil {
+				t.Fatal("missing TCP flow for redirected TCP:53")
+			}
+			if tflow.dial.IsZero() || isRussianAddr(tflow.dial) {
+				t.Fatalf("TCP:53 flow.dial = %s, want foreign DNS", tflow.dial)
+			}
+			if tflow.ruViaProxy {
+				t.Fatal("TCP:53 flow.ruViaProxy = true, want false")
+			}
+			expectedProtected++
+
+			st := e.RUStats()
+			if st.ViaProxyTotal != 0 {
+				t.Fatalf("ViaProxyTotal = %d, want 0", st.ViaProxyTotal)
+			}
+			if st.ProtectedCount != expectedProtected {
+				t.Fatalf("ProtectedCount = %d, want %d", st.ProtectedCount, expectedProtected)
+			}
+
+			lines := readLogs(t, dir)
+			if warns := findByEvent(lines, logging.EventRoutingRUViaProxy); len(warns) != 0 {
+				t.Fatalf("unexpected routing.ru_via_proxy logs: %+v", warns)
+			}
+			redirs := findByEvent(lines, logging.EventDNSRedirected)
+			if len(redirs) != int(expectedProtected) {
+				t.Fatalf("dns.redirected count = %d, want %d", len(redirs), expectedProtected)
+			}
+			var sawTCP bool
+			for _, r := range redirs {
+				if str(t, r, "level") != "INFO" {
+					t.Fatalf("dns.redirected level = %q, want INFO", r["level"])
+				}
+				if str(t, r, "reason") != "ru_dns_redirect" {
+					t.Fatalf("dns.redirected reason = %q, want ru_dns_redirect", r["reason"])
+				}
+				if str(t, r, "proxy") != "p1" || str(t, r, "process") != "curl.exe" {
+					t.Fatalf("dns.redirected bad proxy/process: %+v", r)
+				}
+				if num(t, r, "process_pid") != float64(proc.PID) {
+					t.Fatalf("dns.redirected process_pid = %v, want %d", r["process_pid"], proc.PID)
+				}
+				if str(t, r, "orig_dest") == "" || str(t, r, "new_dest") == "" {
+					t.Fatalf("dns.redirected missing orig_dest/new_dest: %+v", r)
+				}
+				if str(t, r, "proto") == "TCP" {
+					sawTCP = true
+				}
+				for _, forbidden := range []string{"domain", "name", "domain_if_known", "query"} {
+					if _, has := r[forbidden]; has {
+						t.Fatalf("dns.redirected must not log domain field %q: %+v", forbidden, r)
+					}
+				}
+			}
+			if !sawTCP {
+				t.Fatal("expected TCP dns.redirected event")
+			}
+		})
+	}
+
+	t.Run("all_ru_dns_servers_fallback_to_defaults", func(t *testing.T) {
+		cfg := ruTestConfig("socks5", "127.0.0.1:1080", nil)
+		cfg.DNS.Mode = "original"
+		cfg.DNS.Servers = []string{"77.88.8.8:53", "77.88.8.1:53", "[2a02:6b8::feed:0ff]:53"}
+		proc := rules.Process{PID: 611, Name: "curl.exe"}
+		e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+		t.Cleanup(e.Close)
+
+		pkt := udpDNS(t, packet.V4(10, 0, 0, 10, 51010), packet.V4(77, 88, 8, 8, 53), "example.com")
+		res := e.HandlePacket(pkt, Meta{}, true)
+		if res.Action != ActionUDP || res.UDP == nil {
+			t.Fatalf("action = %v, want ActionUDP", res.Action)
+		}
+		got := res.UDP.RelayDst.String()
+		if got != "1.1.1.1:53" && got != "8.8.8.8:53" {
+			t.Fatalf("fallback RelayDst = %s, want DefaultDNSServers", got)
+		}
+
+		// Invalid + Russian entries in snapshot also fall back to DefaultDNSServers.
+		alt, ok := e.pickForeignDNS(&snapshot{dnsServers: []string{"bad-entry", "not-an-ip:53", "77.88.8.8:53"}})
+		if !ok || (alt.String() != "1.1.1.1:53" && alt.String() != "8.8.8.8:53") {
+			t.Fatalf("pickForeignDNS(invalid+RU) = %s (%v), want DefaultDNSServers", alt, ok)
+		}
+	})
+}
+
+func TestRUProtectionDNSOriginalDisabledOrExcludedLogsLeak(t *testing.T) {
+	t.Run("protection_disabled", func(t *testing.T) {
+		dir := initTestLogging(t, slog.LevelInfo)
+		off := false
+		cfg := ruTestConfig("socks5", "127.0.0.1:1080", &off)
+		cfg.DNS.Mode = "original"
+		proc := rules.Process{PID: 620, Name: "curl.exe"}
+		e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+		t.Cleanup(e.Close)
+
+		dst := packet.V4(77, 88, 8, 8, 53)
+		pkt := udpDNS(t, packet.V4(10, 0, 0, 10, 51101), dst, "example.com")
+		res := e.HandlePacket(pkt, Meta{}, true)
+		if res.Action != ActionUDP || res.UDP == nil {
+			t.Fatalf("action = %v, want ActionUDP", res.Action)
+		}
+		if res.UDP.RelayDst != dst {
+			t.Fatalf("RelayDst = %s, want %s", res.UDP.RelayDst, dst)
+		}
+		if st := e.RUStats(); st.ViaProxyTotal != 1 || st.LastLeak == nil || st.LastLeak.Reason != "protection_disabled" {
+			t.Fatalf("RUStats = %+v", st)
+		}
+		lines := readLogs(t, dir)
+		warns := findByEvent(lines, logging.EventRoutingRUViaProxy)
+		if len(warns) != 1 {
+			t.Fatalf("routing.ru_via_proxy count = %d, want 1", len(warns))
+		}
+		if str(t, warns[0], "proto") != "UDP" || num(t, warns[0], "process_pid") != float64(proc.PID) || str(t, warns[0], "reason") != "protection_disabled" {
+			t.Fatalf("unexpected warn fields: %+v", warns[0])
+		}
+	})
+
+	t.Run("excluded", func(t *testing.T) {
+		dir := initTestLogging(t, slog.LevelInfo)
+		cfg := ruTestConfig("socks5", "127.0.0.1:1080", nil, "77.88.8.8")
+		cfg.DNS.Mode = "original"
+		proc := rules.Process{PID: 621, Name: "curl.exe"}
+		e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+		t.Cleanup(e.Close)
+
+		dst := packet.V4(77, 88, 8, 8, 53)
+		pkt := udpDNS(t, packet.V4(10, 0, 0, 10, 51102), dst, "example.com")
+		res := e.HandlePacket(pkt, Meta{}, true)
+		if res.Action != ActionUDP || res.UDP == nil || res.UDP.RelayDst != dst {
+			t.Fatalf("action=%v relay=%v, want ActionUDP to %s", res.Action, res.UDP, dst)
+		}
+		if st := e.RUStats(); st.ViaProxyTotal != 1 || st.LastLeak == nil || st.LastLeak.Reason != "excluded" {
+			t.Fatalf("RUStats = %+v", st)
+		}
+		lines := readLogs(t, dir)
+		warns := findByEvent(lines, logging.EventRoutingRUViaProxy)
+		if len(warns) != 1 || str(t, warns[0], "reason") != "excluded" {
+			t.Fatalf("warns = %+v", warns)
+		}
+	})
+}
+
+func TestRUProtectionUDPRUQuicAndArbitraryVsForeign(t *testing.T) {
+	t.Run("ru_protection_on", func(t *testing.T) {
+		dir := initTestLogging(t, slog.LevelDebug)
+		cfg := ruTestConfig("socks5", "127.0.0.1:1080", nil)
+		proc := rules.Process{PID: 630, Name: "curl.exe"}
+		e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+		t.Cleanup(e.Close)
+
+		ruUDPs := []packet.Addr{
+			packet.V4(77, 88, 8, 8, 443),
+			packet.V4(77, 88, 55, 66, 443),
+			packet.V4(77, 88, 8, 8, 5000),
+		}
+		for i, dst := range ruUDPs {
+			pkt, _ := packet.BuildUDP(packet.V4(10, 0, 0, 10, uint16(51200+i)), dst, []byte("udp-data"))
+			if res := e.HandlePacket(pkt, Meta{}, true); res.Action != ActionPass {
+				t.Fatalf("RU UDP %s action = %v, want ActionPass", dst, res.Action)
+			}
+		}
+
+		// Foreign DNS:53 and foreign QUIC:443 go via tunnel unchanged.
+		for i, dst := range []packet.Addr{packet.V4(1, 1, 1, 1, 53), packet.V4(8, 8, 8, 8, 53)} {
+			pkt := udpDNS(t, packet.V4(10, 0, 0, 10, uint16(51210+i)), dst, "example.com")
+			res := e.HandlePacket(pkt, Meta{}, true)
+			if res.Action != ActionUDP || res.UDP == nil {
+				t.Fatalf("foreign UDP:53 %s action = %v, want ActionUDP", dst, res.Action)
+			}
+		}
+		quicForeign, _ := packet.BuildUDP(packet.V4(10, 0, 0, 10, 51220), packet.V4(1, 1, 1, 1, 443), []byte("quic"))
+		if res := e.HandlePacket(quicForeign, Meta{}, true); res.Action != ActionUDP {
+			t.Fatalf("foreign UDP:443 action = %v, want ActionUDP", res.Action)
+		}
+
+		st := e.RUStats()
+		if st.ProtectedCount != int64(len(ruUDPs)) || st.ViaProxyTotal != 0 {
+			t.Fatalf("RUStats = %+v, want ProtectedCount=%d ViaProxyTotal=0", st, len(ruUDPs))
+		}
+		lines := readLogs(t, dir)
+		if len(findByEvent(lines, logging.EventRoutingRUBypassed)) != len(ruUDPs) {
+			t.Fatalf("expected %d routing.ru_bypassed events", len(ruUDPs))
+		}
+		if len(findByEvent(lines, logging.EventDNSRedirected)) != 0 {
+			t.Fatalf("unexpected dns.redirected for foreign DNS")
+		}
+	})
+
+	t.Run("ru_protection_off", func(t *testing.T) {
+		dir := initTestLogging(t, slog.LevelDebug)
+		off := false
+		cfg := ruTestConfig("socks5", "127.0.0.1:1080", &off)
+		proc := rules.Process{PID: 631, Name: "curl.exe"}
+		e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+		t.Cleanup(e.Close)
+
+		ruUDPs := []packet.Addr{
+			packet.V4(77, 88, 8, 8, 443),
+			packet.V4(77, 88, 55, 66, 443),
+			packet.V4(77, 88, 8, 8, 5000),
+		}
+		for i, dst := range ruUDPs {
+			pkt, _ := packet.BuildUDP(packet.V4(10, 0, 0, 10, uint16(51300+i)), dst, []byte("udp-data"))
+			if res := e.HandlePacket(pkt, Meta{}, true); res.Action != ActionUDP {
+				t.Fatalf("RU UDP %s with protection off = %v, want ActionUDP", dst, res.Action)
+			}
+		}
+		if st := e.RUStats(); st.ViaProxyTotal != int64(len(ruUDPs)) {
+			t.Fatalf("ViaProxyTotal = %d, want %d", st.ViaProxyTotal, len(ruUDPs))
+		}
+		lines := readLogs(t, dir)
+		if len(findByEvent(lines, logging.EventRoutingRUViaProxy)) != len(ruUDPs) {
+			t.Fatalf("routing.ru_via_proxy count = %d, want %d", len(findByEvent(lines, logging.EventRoutingRUViaProxy)), len(ruUDPs))
+		}
+	})
+}
+
+func TestRUProtectionUDPFlowRetiresOnToggleWithOriginalDNS(t *testing.T) {
+	dir := initTestLogging(t, slog.LevelInfo)
+	off := false
+	cfg := ruTestConfig("socks5", "127.0.0.1:1080", &off)
+	cfg.DNS.Mode = "original"
+	cfg.DNS.Servers = []string{"1.1.1.1:53"}
+	proc := rules.Process{PID: 640, Name: "curl.exe"}
+	e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+	t.Cleanup(e.Close)
+
+	src := packet.V4(10, 0, 0, 10, 51400)
+	dst := packet.V4(77, 88, 8, 8, 53)
+	pkt := udpDNS(t, src, dst, "example.com")
+
+	// With ruProtection=false and dns.mode=original, flow targets 77.88.8.8:53.
+	res1 := e.HandlePacket(pkt, Meta{}, true)
+	if res1.Action != ActionUDP || res1.UDP == nil || res1.UDP.RelayDst != dst {
+		t.Fatalf("initial flow = %v %v, want ActionUDP to %s", res1.Action, res1.UDP, dst)
+	}
+
+	// Turn ruProtection=true while keeping dns.mode=original: old flow must retire!
+	on := true
+	cfgOn := ruTestConfig("socks5", "127.0.0.1:1080", &on)
+	cfgOn.DNS.Mode = "original"
+	cfgOn.DNS.Servers = []string{"1.1.1.1:53"}
+	cfgOn.ApplyDefaults()
+	if err := e.Apply(cfgOn); err != nil {
+		t.Fatal(err)
+	}
+	e.mu.Lock()
+	_, stillCached := e.udp[udpKey{Src: src, Dst: dst}]
+	e.mu.Unlock()
+	if stillCached {
+		t.Fatal("existing original-mode UDP:53 flow to RU DNS was not retired when ruProtection turned on")
+	}
+
+	// Next packet on same 5-tuple recreates the flow redirected to 1.1.1.1:53.
+	res2 := e.HandlePacket(pkt, Meta{}, true)
+	if res2.Action != ActionUDP || res2.UDP == nil || res2.UDP.RelayDst.String() != "1.1.1.1:53" {
+		t.Fatalf("recreated flow = %v %v, want ActionUDP to 1.1.1.1:53", res2.Action, res2.UDP)
+	}
+
+	// Changing dns.servers while ruProtection=true also retires the flow.
+	cfgNewDNS := ruTestConfig("socks5", "127.0.0.1:1080", &on)
+	cfgNewDNS.DNS.Mode = "original"
+	cfgNewDNS.DNS.Servers = []string{"9.9.9.9:53"}
+	cfgNewDNS.ApplyDefaults()
+	if err := e.Apply(cfgNewDNS); err != nil {
+		t.Fatal(err)
+	}
+	res3 := e.HandlePacket(pkt, Meta{}, true)
+	if res3.Action != ActionUDP || res3.UDP == nil || res3.UDP.RelayDst.String() != "9.9.9.9:53" {
+		t.Fatalf("updated dns.servers flow = %v %v, want ActionUDP to 9.9.9.9:53", res3.Action, res3.UDP)
+	}
+
+	lines := readLogs(t, dir)
+	if len(findByEvent(lines, logging.EventDNSRedirected)) < 2 {
+		t.Fatalf("expected dns.redirected events after toggle and server change")
+	}
+}
+
+func TestRUDetectorCatchesMisconfiguredRUDNSServer(t *testing.T) {
+	dir := initTestLogging(t, slog.LevelInfo)
+	cfg := ruTestConfig("socks5", "127.0.0.1:1080", nil)
+	cfg.DNS.Mode = "proxy"
+	cfg.DNS.Servers = []string{"77.88.8.8:53"}
+	proc := rules.Process{PID: 650, Name: "curl.exe"}
+	e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+	t.Cleanup(e.Close)
+
+	// Proxied app queries foreign 1.1.1.1:53, but dns.servers sends it to 77.88.8.8:53.
+	udpPkt := udpDNS(t, packet.V4(10, 0, 0, 10, 51500), packet.V4(1, 1, 1, 1, 53), "example.com")
+	if res := e.HandlePacket(udpPkt, Meta{}, true); res.Action != ActionUDP || res.UDP == nil || res.UDP.RelayDst.String() != "77.88.8.8:53" {
+		t.Fatalf("UDP = %v %v", res.Action, res.UDP)
+	}
+	syn, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 51501), packet.V4(1, 1, 1, 1, 53), 0x02)
+	if res := e.HandlePacket(syn, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("TCP = %v, want ActionModified", res.Action)
+	}
+
+	st := e.RUStats()
+	if st.ViaProxyTotal != 2 {
+		t.Fatalf("ViaProxyTotal = %d, want 2", st.ViaProxyTotal)
+	}
+	if st.LastLeak == nil || st.LastLeak.Reason != "ru_ip_via_proxy" || st.LastLeak.Dest != "77.88.8.8:53" {
+		t.Fatalf("LastLeak = %+v", st.LastLeak)
+	}
+	lines := readLogs(t, dir)
+	warns := findByEvent(lines, logging.EventRoutingRUViaProxy)
+	if len(warns) != 1 || str(t, warns[0], "reason") != "ru_ip_via_proxy" || str(t, warns[0], "dest") != "77.88.8.8:53" {
+		t.Fatalf("warns = %+v", warns)
+	}
+}

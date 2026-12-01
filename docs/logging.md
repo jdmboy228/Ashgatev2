@@ -231,9 +231,9 @@ rg "tunnel.connect.failed" ashgate-src
 | `routing.rule.child_inherit` | `routing` | DEBUG | Дочерний процесс унаследовал правило. | `process`, `parent`, `rule` |
 | `routing.rule.companion` | `routing` | DEBUG | Компаньон направлен по правилу родителя. | `process`, `rule`, `reason` |
 | `routing.decision` | `routing` | DEBUG | Принято решение о маршруте пакета или потока. | `process`, `dst`, `action`, `proxy`, `rule_key` |
-| `routing.decision.summary` | `routing` | INFO | Подавленные повторные решения по одной паре (процесс, правило, действие) сведены в одну запись. | `process`, `process_pid`, `rule`, `action`, `proxy`, `dest`, `count`, `first_seen`, `last_seen` |
+| `routing.decision.summary` | `routing` | INFO | Подавленные повторные решения по одной паре (процесс, правило, действие) сведены в одну запись. | `process`, `process_pid`, `proto`, `rule`, `action`, `proxy`, `dest`, `count`, `first_seen`, `last_seen` |
 | `routing.config.apply` | `routing` | INFO | Конфигурация маршрутизации применена; повторное применение той же конфигурации не логируется. | `rules`, `proxies`, `groups`, `revision` |
-| `routing.ru_via_proxy` | `routing` | WARN | Российский IP-адрес или домен направлен через прокси — вероятная утечка RU-трафика. | `process`, `dest`, `domain_if_known`, `proxy`, `reason` |
+| `routing.ru_via_proxy` | `routing` | WARN | Российский IP-адрес или домен направлен через прокси — вероятная утечка RU-трафика. | `process`, `process_pid`, `proto`, `dest`, `domain_if_known`, `proxy`, `reason` |
 | `routing.ru_bypassed` | `routing` | DEBUG | Российский IP-адрес или домен направлен напрямую защитой RU-трафика. | `process`, `dest`, `domain_if_known`, `reason` |
 | `routing.rule.child_download_skip` | `routing` | INFO | Процесс, запущенный из Downloads/Temp, не унаследовал правило прокси браузера. | `process`, `path`, `parent`, `rule` |
 
@@ -298,6 +298,7 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `dns.query.direct` | `dns` | DEBUG | DNS-запрос ушёл напрямую. | `process`, `name`, `server`, `reason` |
 | `dns.query.failed` | `dns` | WARN | DNS-запрос не удался. | `process`, `name`, `server`, `err`, `err_code` |
 | `dns.system.route` | `dns` | DEBUG | DNS-запрос пошёл системным путём. | `process`, `name`, `reason` |
+| `dns.redirected` | `dns` | INFO | DNS-запрос к российскому резолверу перенаправлен на зарубежный резолвер через туннель. | `orig_dest`, `new_dest`, `proto`, `proxy`, `process`, `process_pid`, `reason` |
 | `sys.power.suspend` | `diag` | INFO | Система переходит в сон. | `reason` |
 | `sys.power.resume` | `diag` | INFO | Система проснулась. | `sleep_ms` |
 | `sys.privilege.denied` | `diag` | WARN | Отказано в привилегии. | `operation`, `err`, `err_code` |

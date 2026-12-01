@@ -1,7 +1,9 @@
 # История изменений
 
-## Unreleased
+## 0.9.20
 
+- **Защита UDP/TCP DNS:53 и усиление детектора утечек (`internal/engine`, `internal/logging`, `docs/logging.md`):** запросы DNS на порт 53 (UDP и TCP) от проксируемых приложений к российским резолверам (`rubypass.ContainsAddr` / `IsYandexDNSIP`) при включённой защите или `dns.mode=proxy` перенаправляются через туннель на зарубежный резолвер (`pickForeignDNS` с откатом к `1.1.1.1:53` / `8.8.8.8:53`) без утечки открытого DNS и без отправки запросов к RU IP через мост, с событием `INFO dns.redirected` (без доменных имён в журнале) и обновлением инвалидации UDP-потоков (`udpFlowMatchesLocked`). В `startTCP` и `startUDP` добавлена страхующая проверка фактического адреса назначения (`ru_ip_via_proxy`), а `routing.ru_via_proxy` и `routing.decision.summary` дополнены полями `proto` и `process_pid`.
+- **Стресс-тестирование (`tools/stress`):** улучшен набор инструментов для нагрузочного и E2E-тестирования защиты от утечек RU-трафика (включая UDP/DNS).
 - **API классификации РФ (`internal/gui`):** `GET /api/ru/classify` дополнен необязательными параметрами `?domain=` и `?ip=` (проверка российских доменов, диапазонов RU CIDR, исключений `ruBypassExclude` и адресов Яндекс DNS с сохранением совместимости по `?process=`).
 - **Локальный тестовый API (`internal/config`, `internal/gui`, `internal/logging`, `docs/logging.md`):** добавлена опция «Разрешить локальные тесты» (`allowLocalTests`, по умолчанию выключена), управляющая жизненным циклом `%LOCALAPPDATA%\Ashgate\test-api.json` со строгим ACL только для текущего пользователя и событиями `test_api.enabled` / `test_api.disabled` без записи токена в журнал.
 

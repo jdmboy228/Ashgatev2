@@ -980,7 +980,7 @@ func TestEventCatalog(t *testing.T) {
 		EventSubsFetchStart, EventSubsFetchEnd, EventSubsUpdateApplied,
 		EventNetAdapterChange, EventNetRouteChange,
 		EventDNSBootstrapStart, EventDNSBootstrapEnd, EventDNSQueryProxy,
-		EventDNSQueryDirect, EventDNSQueryFailed, EventDNSSystemRoute,
+		EventDNSQueryDirect, EventDNSQueryFailed, EventDNSSystemRoute, EventDNSRedirected,
 		EventSysPowerSuspend, EventSysPowerResume, EventSysPrivilegeDenied, EventSysWinAPIError,
 		EventRuntimePanic, EventRuntimeCrashWritten,
 		EventWatchdogOpSlow, EventWatchdogGoroutineStalled,

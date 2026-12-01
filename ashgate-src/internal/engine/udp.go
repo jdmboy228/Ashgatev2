@@ -547,8 +547,24 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 	if wantStat != flow.stat {
 		return false
 	}
-	if dns && (snap.dns.Mode == "proxy" || wantSys) {
-		return relayInDNSServers(flow.orig, flow.relay, snap.dnsServers)
+	if dns {
+		if wantSys {
+			return relayInDNSServers(flow.orig, flow.relay, snap.dnsServers)
+		}
+		dstAddr := dstNetIP(flow.orig)
+		if rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr) {
+			excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
+			if (snap.ruProtection && !excluded) || snap.dns.Mode == "proxy" {
+				if isRussianAddr(flow.relay) {
+					return false
+				}
+				return relayInForeignDNSServers(flow.relay, snap.dnsServers)
+			}
+			return flow.relay.Equal(flow.orig)
+		}
+		if snap.dns.Mode == "proxy" {
+			return relayInDNSServers(flow.orig, flow.relay, snap.dnsServers)
+		}
 	}
 	return flow.relay.Equal(flow.orig)
 }
@@ -576,6 +592,30 @@ func relayInDNSServers(orig, relay packet.Addr, servers []string) bool {
 	}
 	if !validAny {
 		return relay.Equal(orig)
+	}
+	return false
+}
+
+func relayInForeignDNSServers(relay packet.Addr, servers []string) bool {
+	if isRussianAddr(relay) {
+		return false
+	}
+	hasForeign := false
+	for _, s := range servers {
+		if alt, ok := parseDNSServer(s); ok && !isRussianAddr(alt) {
+			hasForeign = true
+			if alt.Equal(relay) {
+				return true
+			}
+		}
+	}
+	if hasForeign {
+		return false
+	}
+	for _, s := range config.DefaultDNSServers {
+		if alt, ok := parseDNSServer(s); ok && !isRussianAddr(alt) && alt.Equal(relay) {
+			return true
+		}
 	}
 	return false
 }
