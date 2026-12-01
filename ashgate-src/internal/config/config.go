@@ -32,8 +32,12 @@ type Config struct {
 	// KillSwitch keeps proxied applications off the direct network: while
 	// capture runs nothing of theirs bypasses the proxy, and while it is
 	// stopped Windows Firewall blocks them.
-	KillSwitch bool    `json:"killSwitch,omitempty"`
-	Log        Log     `json:"log"`
+	KillSwitch bool `json:"killSwitch,omitempty"`
+	// AllowLocalTests writes %LOCALAPPDATA%\Ashgate\test-api.json with the
+	// loopback API address and ephemeral token for local automated tests.
+	// Disabled by default and removed when turned off or on exit.
+	AllowLocalTests bool    `json:"allowLocalTests,omitempty"`
+	Log             Log     `json:"log"`
 	UI         UI      `json:"ui,omitempty"`
 	Proxies    []Proxy `json:"proxies"`
 	Rules      []Rule  `json:"rules"`
@@ -745,7 +749,7 @@ func (c *Config) ProxyByName(name string) (Proxy, bool) {
 // verbatim so a newer or older file can round-trip.
 var knownConfigKeys = map[string]bool{
 	"version": true, "relay": true, "dns": true, "bypassPrivate": true,
-	"udpUnsupported": true, "killSwitch": true, "log": true, "ui": true, "proxies": true, "rules": true,
+	"udpUnsupported": true, "killSwitch": true, "allowLocalTests": true, "log": true, "ui": true, "proxies": true, "rules": true,
 	"groups": true, "directDomains": true, "revision": true,
 	"ruProtection": true, "ruProtectPublished": true, "ruBypassExclude": true,
 }

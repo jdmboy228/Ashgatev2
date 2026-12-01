@@ -228,6 +228,12 @@ type controller struct {
 	// ctx ends with shutdown; background work derives its contexts from it.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// Local test discovery file (%LOCALAPPDATA%\Ashgate\test-api.json).
+	testAPIMu     sync.Mutex
+	testAPIURL    string
+	testAPIPath   string
+	testAPIActive bool
 }
 
 // baseCtx is the controller's context; controllers built without one (in
@@ -307,6 +313,7 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	c.closed = true
 	c.stopKillFlushLocked()
 	c.mu.Unlock()
+	c.syncTestAPI(context.Background(), "exit")
 	if deadline.IsZero() {
 		c.startMu.Lock()
 	} else if !lockUntil(&c.startMu, deadline) {
@@ -1701,6 +1708,7 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 		c.stopKillFlushLocked()
 	}
 	c.mu.Unlock()
+	c.syncTestAPI(ctx, "config")
 	if old != nil && engineView(old) == engineView(cp) {
 		// Only window settings changed (theme, a collapsed group): nothing
 		// for the bridges, the engine or the kill switch to redo. Applying
@@ -1791,6 +1799,9 @@ func configDiffChanges(old, next *config.Config) []string {
 	}
 	if old.KillSwitch != next.KillSwitch {
 		add("killSwitch: %t → %t", old.KillSwitch, next.KillSwitch)
+	}
+	if old.AllowLocalTests != next.AllowLocalTests {
+		add("allowLocalTests: %t → %t", old.AllowLocalTests, next.AllowLocalTests)
 	}
 	if old.DNS.Mode != next.DNS.Mode {
 		add("dns.mode: %s → %s", old.DNS.Mode, next.DNS.Mode)
@@ -2629,6 +2640,7 @@ var iconPNG = process.ExeIconPNG
 func engineView(cfg *config.Config) string {
 	cp := cloneCfg(cfg)
 	cp.UI = config.UI{}
+	cp.AllowLocalTests = false
 	for i := range cp.Groups {
 		cp.Groups[i].Collapsed = false
 	}

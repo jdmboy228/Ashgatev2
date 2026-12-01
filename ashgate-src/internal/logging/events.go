@@ -33,6 +33,8 @@ const (
 	EventUpdateCheckStart           = "update.check.start"
 	EventUpdateCheckEnd             = "update.check.end"
 	EventUpdateOpen                 = "update.open"
+	EventTestAPIEnabled             = "test_api.enabled"
+	EventTestAPIDisabled            = "test_api.disabled"
 )
 
 // UI.
@@ -167,6 +169,8 @@ var Catalog = []EventDef{
 	{EventUpdateCheckStart, "update", slog.LevelInfo, "update check started"},
 	{EventUpdateCheckEnd, "update", slog.LevelInfo, "update check finished"},
 	{EventUpdateOpen, "update", slog.LevelInfo, "update page opened"},
+	{EventTestAPIEnabled, "app", slog.LevelInfo, "local test API discovery file enabled"},
+	{EventTestAPIDisabled, "app", slog.LevelInfo, "local test API discovery file disabled"},
 
 	// UI.
 	{EventUIWindowOpen, "ui", slog.LevelInfo, "window opened"},

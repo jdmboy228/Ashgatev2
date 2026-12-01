@@ -3,6 +3,7 @@
 ## Unreleased
 
 - **API классификации РФ (`internal/gui`):** `GET /api/ru/classify` дополнен необязательными параметрами `?domain=` и `?ip=` (проверка российских доменов, диапазонов RU CIDR, исключений `ruBypassExclude` и адресов Яндекс DNS с сохранением совместимости по `?process=`).
+- **Локальный тестовый API (`internal/config`, `internal/gui`, `internal/logging`, `docs/logging.md`):** добавлена опция «Разрешить локальные тесты» (`allowLocalTests`, по умолчанию выключена), управляющая жизненным циклом `%LOCALAPPDATA%\Ashgate\test-api.json` со строгим ACL только для текущего пользователя и событиями `test_api.enabled` / `test_api.disabled` без записи токена в журнал.
 
 ## 0.9.19
 

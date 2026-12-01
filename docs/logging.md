@@ -187,6 +187,8 @@ rg "tunnel.connect.failed" ashgate-src
 | `update.check.start` | `update` | INFO | Начата проверка обновлений. | `current_version` |
 | `update.check.end` | `update` | INFO | Проверка обновлений завершена. | `latest_version`, `available`, `result` |
 | `update.open` | `update` | INFO | Открыта страница обновления. | `version` |
+| `test_api.enabled` | `app` | INFO | Локальный тестовый API включён, создан `test-api.json`. | `path`, `url`, `pid` |
+| `test_api.disabled` | `app` | INFO | Локальный тестовый API выключен, `test-api.json` удалён. | `path`, `reason` |
 
 `prev_run_unclean` в `app.start` — `true`, если предыдущий запуск того же режима
 оставил после себя маркер `run-gui.marker` / `run-run.marker` (§3.5), то есть
