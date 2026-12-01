@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 from html import escape
+import json
 from pathlib import Path
 from typing import Any
 
@@ -47,6 +48,50 @@ def _fmt_bytes_ru(value: int | None) -> str:
     return f"{value} Б ({value / (1024 * 1024):.2f} МиБ)"
 
 
+_SUMMARY_SKIP_METRIC_KEYS = frozenset(
+    {"conn_snapshots_sample", "growth_summary", "errors_sample", "echo_checks"}
+)
+
+
+def _fmt_metric_value(val: Any) -> str:
+    """Format a scenario metric value cleanly without raw Python repr()."""
+    if val is None:
+        return "—"
+    if isinstance(val, bool):
+        return "да" if val else "нет"
+    if isinstance(val, (int, float)):
+        return str(val)
+    if isinstance(val, str):
+        return val
+    if isinstance(val, (list, tuple)):
+        if not val:
+            return "—"
+        if all(isinstance(x, (str, int, float, bool)) for x in val):
+            joined = ", ".join(_fmt_metric_value(x) for x in val[:6])
+            if len(val) > 6:
+                joined += f" (+{len(val) - 6})"
+            return joined
+        return f"{len(val)} записей"
+    if isinstance(val, dict):
+        if not val:
+            return "—"
+        parts: list[str] = []
+        for k, v in list(val.items())[:4]:
+            if isinstance(v, dict):
+                if "ok" in v:
+                    obs = v.get("observed_ip_masked")
+                    status_s = "ok" if v.get("ok") else "ошибка"
+                    parts.append(f"{k}: {status_s}" + (f" ({obs})" if obs else ""))
+                else:
+                    parts.append(f"{k}: {len(v)} полей")
+            else:
+                parts.append(f"{k}={_fmt_metric_value(v)}")
+        if len(val) > 4:
+            parts.append(f"+{len(val) - 4}")
+        return "; ".join(parts)
+    return str(val)
+
+
 class ReportBuilder:
     """Формирует self-contained HTML-отчёт, results.json и маскированные срезы логов."""
 
@@ -68,22 +113,39 @@ class ReportBuilder:
         fuzz_anomalies: list[AnomalyFinding] | None,
     ) -> list[AnomalyFinding]:
         combined: list[AnomalyFinding] = []
-        seen: set[tuple[Any, ...]] = set()
-        for src in ([an for r in results for an in r.anomalies], list(fuzz_anomalies or [])):
-            for an in src:
-                key = (
-                    an.scenario,
-                    an.kind,
-                    an.severity,
-                    an.message,
-                    an.ts,
-                    an.seed,
-                    an.step,
-                )
-                if key in seen:
-                    continue
-                seen.add(key)
+        seen_from_results: set[tuple[Any, ...]] = set()
+
+        def _full_key(an: AnomalyFinding) -> tuple[Any, ...]:
+            try:
+                details_sig = json.dumps(an.details, sort_keys=True, ensure_ascii=False, default=str)
+            except Exception:
+                details_sig = str(an.details)
+            return (
+                an.scenario,
+                an.kind,
+                an.severity,
+                an.message,
+                an.ts,
+                an.seed,
+                an.step,
+                an.event,
+                details_sig,
+            )
+
+        # Preserve every anomaly recorded by scenarios (even if multiple
+        # distinct events share the same millisecond timestamp).
+        for r in results:
+            for an in r.anomalies:
                 combined.append(an)
+                seen_from_results.add(_full_key(an))
+
+        # Only deduplicate fuzz_anomalies that were already attached to results.
+        for an in list(fuzz_anomalies or []):
+            key = _full_key(an)
+            if key in seen_from_results:
+                continue
+            seen_from_results.add(key)
+            combined.append(an)
         return combined
 
     @staticmethod
@@ -290,8 +352,20 @@ class ReportBuilder:
         parts: list[str] = []
         if result.apply_ms is not None:
             parts.append(f"apply={result.apply_ms} мс")
-        for k, v in list(result.metrics.items())[:5]:
-            parts.append(f"{k}={v}")
+        if getattr(result, "probe_noise_count", 0) > 0:
+            parts.append(f"шум проб={result.probe_noise_count}")
+        if getattr(result, "quic_fallback_used", False):
+            parts.append("QUIC=fallback")
+        shown = 0
+        for k, v in result.metrics.items():
+            if k in _SUMMARY_SKIP_METRIC_KEYS or k in ("probe_noise_count", "quic_fallback_used"):
+                continue
+            if v is None or v == "" or v == []:
+                continue
+            parts.append(f"{k}={_fmt_metric_value(v)}")
+            shown += 1
+            if shown >= 5:
+                break
         return self._m(", ".join(parts)) if parts else "—"
 
     def _render_scenarios_table(self, results: list[ScenarioResult]) -> str:
@@ -302,6 +376,10 @@ class ReportBuilder:
             prot = f"{r.protected_delta:+d}" if r.protected_delta else "0"
             ru_cls = ' style="color: var(--fail); font-weight: 700;"' if r.ru_via_proxy_delta > 0 else ""
             err_cls = ' style="color: var(--fail); font-weight: 700;"' if r.errors_count > 0 else ""
+            noise_n = int(getattr(r, "probe_noise_count", 0) or 0)
+            err_display = str(r.errors_count)
+            if noise_n > 0:
+                err_display += f' <span class="muted small">(+{noise_n} шум)</span>'
             rows.append(
                 "<tr>"
                 f"<td><strong>{self._h(r.title_ru or r.name)}</strong>"
@@ -311,7 +389,7 @@ class ReportBuilder:
                 f"<td{ru_cls}>{r.ru_via_proxy_delta}</td>"
                 f"<td>{self._h(prot)}</td>"
                 f'<td class="mono">{self._h(lat)}</td>'
-                f"<td{err_cls}>{r.errors_count}</td>"
+                f"<td{err_cls}>{err_display}</td>"
                 f'<td class="small">{self._h(self._format_metrics_summary(r))}</td>'
                 "</tr>"
             )
@@ -539,6 +617,11 @@ class ReportBuilder:
                 f'<span class="pill skip">protected Δ: {r.protected_delta:+d}</span>',
                 f'<span class="pill {"fail" if r.errors_count > 0 else "skip"}">Ошибки: {r.errors_count}</span>',
             ]
+            noise_n = int(getattr(r, "probe_noise_count", 0) or 0)
+            if noise_n > 0:
+                pills.append(f'<span class="pill skip">Шум проб: {noise_n}</span>')
+            if getattr(r, "quic_fallback_used", False):
+                pills.append('<span class="pill warn">QUIC: fallback (без aioquic)</span>')
             if r.p50_ms is not None or r.p95_ms is not None or r.p99_ms is not None:
                 pills.append(
                     f'<span class="pill skip">p50/p95/p99: {self._h(_fmt_ms(r.p50_ms))}/'
@@ -547,7 +630,11 @@ class ReportBuilder:
             if r.apply_ms is not None:
                 pills.append(f'<span class="pill skip">apply_ms: {r.apply_ms} мс</span>')
             for mk, mv in r.metrics.items():
-                pills.append(f'<span class="pill skip">{self._h(mk)}: {self._h(mv)}</span>')
+                if mk in ("probe_noise_count", "quic_fallback_used"):
+                    continue
+                if mv is None or mv == "" or mv == []:
+                    continue
+                pills.append(f'<span class="pill skip">{self._h(mk)}: {self._h(_fmt_metric_value(mv))}</span>')
 
             log_block = ""
             if is_issue or r.log_excerpt:
@@ -606,7 +693,14 @@ class ReportBuilder:
             if v.ip_masked:
                 target_label += f' <span class="muted mono small">({self._h(v.ip_masked)})</span>'
             if v.error:
-                target_label += f'<div class="small" style="color: var(--fail);">{self._h(v.error)}</div>'
+                if getattr(v, "is_noise", False):
+                    reason_tag = f" ({self._h(v.noise_reason)})" if getattr(v, "noise_reason", "") else ""
+                    target_label += (
+                        f'<div class="small muted"><span class="pill skip">шум</span> '
+                        f'{self._h(v.error)}{reason_tag}</div>'
+                    )
+                else:
+                    target_label += f'<div class="small" style="color: var(--fail);">{self._h(v.error)}</div>'
 
             disc_html = (
                 '<span class="pill warn">Да</span>'

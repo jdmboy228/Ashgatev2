@@ -2640,3 +2640,442 @@ def test_b4_leak_card_rendering_and_masking(tmp_path: Path) -> None:
         assert secret not in console_out
         assert secret not in html_text
 
+
+# ---------------------------------------------------------------------------
+# 12. Run #4 Fixes: aioquic, unexpected_bridge_restart, probe noise,
+#     non-CIDR RU leak correlation, and report/metrics UX fixes
+# ---------------------------------------------------------------------------
+
+
+def test_aioquic_h3_probe_and_fallback_marking(monkeypatch: pytest.MonkeyPatch) -> None:
+    import importlib.util
+
+    # aioquic must be installed in the harness venv
+    assert importlib.util.find_spec("aioquic") is not None
+
+    masker = SecretMasker()
+
+    # 1. With aioquic available, _run_udp_or_h3_probe uses _h3_aioquic_probe and marks quic_fallback=False
+    async def _fake_h3_probe(
+        host: str,
+        port: int,
+        path: str,
+        timeout: float,
+        *,
+        sni_host: str | None = None,
+        authority: str | None = None,
+    ) -> tuple[int | None, int]:
+        assert sni_host == "ya.ru"
+        assert authority == "ya.ru"
+        return 200, 128
+
+    monkeypatch.setattr(worker_entry, "_h3_aioquic_probe", _fake_h3_probe)
+    res_real = worker_entry._run_udp_or_h3_probe(
+        {"host": "ya.ru", "ip": "77.88.55.242", "port": 443, "scheme": "https", "protocol": "h3", "timeout": 3.0},
+        protocol="h3",
+        masker=masker,
+    )
+    assert res_real["ok"] is True
+    assert res_real["status_code"] == 200
+    assert res_real["http_version"] == "h3"
+    assert res_real["quic_fallback"] is False
+
+    # 2. When aioquic is absent, falls back to dummy QUIC Initial with explicit quic_fallback=True
+    real_find_spec = importlib.util.find_spec
+
+    def _no_aioquic(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "aioquic":
+            return None
+        return real_find_spec(name, *args, **kwargs)
+
+    class _FakeSock:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            pass
+
+        def __enter__(self) -> "_FakeSock":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def settimeout(self, t: float) -> None:
+            pass
+
+        def sendto(self, data: bytes, sa: Any) -> int:
+            return len(data)
+
+        def recvfrom(self, n: int) -> tuple[bytes, Any]:
+            raise TimeoutError("timed out")
+
+    monkeypatch.setattr(importlib.util, "find_spec", _no_aioquic)
+    monkeypatch.setattr(worker_entry.socket, "socket", _FakeSock)
+    res_fb = worker_entry._run_udp_or_h3_probe(
+        {"host": "ya.ru", "ip": "77.88.55.242", "port": 443, "scheme": "https", "protocol": "h3", "timeout": 1.0},
+        protocol="h3",
+        masker=masker,
+    )
+    assert res_fb["ok"] is False
+    assert res_fb["http_version"] == "quic-initial-fallback"
+    assert res_fb["quic_fallback"] is True
+    assert res_fb["error"] == "udp_timeout_no_reply"
+
+
+def test_unexpected_bridge_restart_detector_and_affected_processes(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    watcher = LogWatcher(
+        jsonl_path=tmp_path / "ashgate.jsonl",
+        legacy_path=tmp_path / "ashgate.log",
+        log_dir=str(tmp_path),
+    )
+    rubypass = RuBypassLocal()
+    detector = LeakDetector(
+        api_client=AshgateAPIClient(api_url=None, masker=masker),
+        log_watcher=watcher,
+        rubypass_local=rubypass,
+        masker=masker,
+    )
+
+    # Simulate Run #4 108ms outage window on untouched proxy "VLESS 3x-ui"
+    records: list[dict[str, Any]] = [
+        {
+            "ts": "2026-12-01T19:50:40.999Z",
+            "level": "INFO",
+            "event": "vless.bridge.stop",
+            "proxy": "VLESS 3x-ui",
+            "reason": "changed",
+        }
+    ]
+    for i in range(30):
+        records.append(
+            {
+                "ts": f"2026-12-01T19:50:41.{i:03d}Z",
+                "level": "ERROR",
+                "event": "tunnel.connect.failed",
+                "proxy": "VLESS 3x-ui",
+                "process": "telegram.exe",
+                "dest": "149.154.167.91:443",
+                "err": "VLESS: локальный мост не запущен",
+            }
+        )
+    for proc, cnt in (("opera.exe", 2), ("grok bot.exe", 1)):
+        for j in range(cnt):
+            records.append(
+                {
+                    "ts": f"2026-12-01T19:50:41.05{j}Z",
+                    "level": "ERROR",
+                    "event": "tunnel.connect.failed",
+                    "proxy": "VLESS 3x-ui",
+                    "process": proc,
+                    "dest": "1.1.1.1:443",
+                    "err": "VLESS: локальный мост не запущен",
+                }
+            )
+    records.append(
+        {
+            "ts": "2026-12-01T19:50:41.107Z",
+            "level": "INFO",
+            "event": "vless.bridge.start",
+            "proxy": "VLESS 3x-ui",
+            "result": "ok",
+        }
+    )
+
+    anomalies = detector.scan_log_anomalies("load_stress", records, [])
+    bridge_anoms = [a for a in anomalies if a.kind == "unexpected_bridge_restart"]
+    assert len(bridge_anoms) == 1
+    an = bridge_anoms[0]
+    assert an.severity == "ERROR"
+    assert an.details["proxy"] == "VLESS 3x-ui"
+    assert an.details["duration_ms"] == 108
+    assert an.details["fail_count"] == 33
+    assert an.details["affected_processes"] == {
+        "telegram.exe": 30,
+        "opera.exe": 2,
+        "grok bot.exe": 1,
+    }
+    assert "telegram.exe ×30" in an.message
+    assert "opera.exe ×2" in an.message
+    assert "grok bot.exe ×1" in an.message
+    # Consumed tunnel.connect.failed should not be duplicated as standalone anomalies
+    assert not [a for a in anomalies if a.kind == "tunnel_connect_failed"]
+
+    # Expected proxy in expected_bridge_proxies is NOT flagged as unexpected_bridge_restart
+    anoms_expected = detector.scan_log_anomalies(
+        "published_proxy", records, [], expected_bridge_proxies={"VLESS 3x-ui"}
+    )
+    assert not [a for a in anoms_expected if a.kind == "unexpected_bridge_restart"]
+
+    # Make-before-break with 0 errors gets duration_ms=0 and WARN severity
+    mbb_records = [
+        {
+            "ts": "2026-12-01T20:00:00.100Z",
+            "level": "INFO",
+            "event": "vless.bridge.start",
+            "proxy": "VLESS 3x-ui",
+            "result": "ok",
+        },
+        {
+            "ts": "2026-12-01T20:00:00.101Z",
+            "level": "INFO",
+            "event": "vless.bridge.restart",
+            "proxy": "VLESS 3x-ui",
+            "mode": "make_before_break",
+            "reason": "endpoint_changed",
+        },
+        {
+            "ts": "2026-12-01T20:00:00.102Z",
+            "level": "INFO",
+            "event": "vless.bridge.stop",
+            "proxy": "VLESS 3x-ui",
+            "reason": "replaced",
+        },
+    ]
+    mbb_anoms = detector.scan_log_anomalies("load_stress", mbb_records, [])
+    assert len(mbb_anoms) == 1
+    assert mbb_anoms[0].kind == "unexpected_bridge_restart"
+    assert mbb_anoms[0].severity == "WARN"
+    assert mbb_anoms[0].details["duration_ms"] == 0
+    assert mbb_anoms[0].details["fail_count"] == 0
+
+
+def test_probe_noise_separation_and_leak_never_noise(tmp_path: Path) -> None:
+    from stress.models import Target
+    from stress.scenarios.base import reconcile_visit_noise, results_to_visits
+
+    masker = SecretMasker()
+    api = AshgateAPIClient(api_url=None, masker=masker)
+    ctx = _make_ctx(tmp_path, api_client=api, caps=Capabilities())
+
+    targets = [
+        Target(host="5.255.255.77", ip="5.255.255.77", port=443, scheme="tcp", protocol="raw_tcp", source="cidr", expected_ru=True),
+        Target(host="dead-apex.ru", port=443, scheme="https", protocol="h2", source="tranco", expected_ru=True),
+        Target(host="ya.ru", port=443, scheme="https", protocol="h3", source="control", expected_ru=True),
+        Target(host="dzen.ru", port=443, scheme="https", protocol="h2", source="control", expected_ru=True),
+        Target(host="wbbasket.net", ip="185.53.177.10", port=443, scheme="https", protocol="h3", source="non_ru_cdn", expected_ru=True),
+    ]
+    raw_results = [
+        {"host": "5.255.255.77", "ip": "5.255.255.77", "protocol": "raw_tcp", "status_code": None, "error": "ConnectError: timed out", "latency_ms": 3000.0},
+        {"host": "dead-apex.ru", "ip": None, "protocol": "h2", "status_code": None, "error": "gaierror: [Errno 11001] getaddrinfo failed", "latency_ms": 20.0},
+        {"host": "ya.ru", "ip": "77.88.55.242", "protocol": "h3", "quic_fallback": True, "status_code": None, "error": "udp_timeout_no_reply", "latency_ms": 3000.0},
+        {"host": "dzen.ru", "ip": "77.88.55.66", "protocol": "h2", "status_code": None, "error": "ConnectionResetError: [WinError 10054]", "latency_ms": 150.0},
+        {"host": "wbbasket.net", "ip": "185.53.177.10", "protocol": "h3", "quic_fallback": True, "status_code": None, "error": "udp_timeout_no_reply", "latency_ms": 3000.0},
+    ]
+
+    visits, _, _ = results_to_visits(targets, raw_results, ctx)
+    assert visits[0].is_noise is True   # random CIDR unreachable
+    assert visits[1].is_noise is True   # non-control NXDOMAIN
+    assert visits[2].is_noise is True   # QUIC fallback no-reply
+    assert visits[3].is_noise is False  # real ConnectionReset on control domain
+    assert visits[4].is_noise is True   # before leak reconciliation
+
+    # If a leak is detected for wbbasket.net / 185.53.177.10, reconcile_visit_noise MUST unmark it as noise!
+    leak = LeakFinding(
+        scenario="ru_traffic",
+        process="ashgate_stress_client.exe",
+        dest="185.53.177.10:443",
+        domain="wbbasket.net",
+        proxy="VLESS PROMO",
+        reason="ru_ip_via_proxy",
+        source="jsonl:routing.decision",
+        ts="2026-12-01T19:50:00Z",
+    )
+    real_errs, noise_cnt = reconcile_visit_noise(visits, [leak])
+    assert visits[4].is_noise is False
+    assert real_errs == 2  # dzen.ru + leaked wbbasket.net
+    assert noise_cnt == 3  # CIDR + NXDOMAIN + ya.ru fallback
+
+
+def test_non_cidr_ru_domain_leak_detected_via_visit_resolved_ip(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir()
+    jsonl_path = log_dir / "ashgate.jsonl"
+    jsonl_path.write_text("", encoding="utf-8")
+
+    watcher = LogWatcher(
+        jsonl_path=jsonl_path,
+        legacy_path=log_dir / "ashgate.log",
+        log_dir=str(log_dir),
+    )
+    rubypass = RuBypassLocal()
+    # Sanity: 185.53.177.10 is NOT in ru_v4.bin, while wbbasket.net IS an RU domain
+    assert not rubypass.is_russian_ip("185.53.177.10")
+    assert rubypass.is_russian_domain("wbbasket.net")
+
+    detector = LeakDetector(
+        api_client=AshgateAPIClient(api_url=None, masker=masker),
+        log_watcher=watcher,
+        rubypass_local=rubypass,
+        masker=masker,
+    )
+    before = detector.begin_window()
+
+    # Log shows ashgate_stress_client.exe routed 185.53.177.10:443 via proxy
+    rec = {
+        "ts": "2026-12-01T19:50:10Z",
+        "level": "DEBUG",
+        "event": "routing.decision",
+        "action": "proxy",
+        "proxy": "VLESS PROMO",
+        "process": "ashgate_stress_client.exe",
+        "process_pid": 9001,
+        "proto": "UDP",
+        "dest": "185.53.177.10:443",
+        "reason": "rule proxy",
+    }
+    jsonl_path.write_text(json.dumps(rec) + "\n", encoding="utf-8")
+
+    visit = VisitRecord(
+        target="wbbasket.net",
+        ip_masked="185.53.*.*",
+        resolved_ip="185.53.177.10",
+        source="non_ru_cdn",
+        protocol="h3",
+        expected_ru=True,
+        api_ru=None,
+        local_ru=True,
+        actual_route="error",
+        error="udp_timeout_no_reply",
+    )
+    verdict = detector.inspect_window("ru_traffic", before, visits=[visit])
+    assert len(verdict.leaks) == 1
+    assert verdict.leaks[0].domain == "wbbasket.net"
+    assert verdict.leaks[0].dest == "185.53.177.10:443"
+    assert verdict.leaks[0].proto == "UDP"
+    # Serialized VisitRecord must NEVER expose unmasked resolved_ip
+    v_dict = visit.to_dict()
+    assert "185.53.177.10" not in json.dumps(v_dict)
+
+
+def test_report_builder_ux_fixes_and_metrics_cpu_guard(tmp_path: Path) -> None:
+    from stress.metrics import ResourceSampler
+    from stress.report_assets import render_timeseries_svg
+
+    # 1. Timeseries SVG title includes "Горутины"
+    svg = render_timeseries_svg(
+        [
+            {"t_sec": 0.0, "cpu_pct": 0.0, "rss_mb": 50.0, "handles": 200, "goroutines": 40},
+            {"t_sec": 1.0, "cpu_pct": 5.0, "rss_mb": 52.0, "handles": 205, "goroutines": 45},
+        ]
+    )
+    assert "Горутины" in svg
+    assert "CPU / RAM / Handles / Горутины" in svg
+
+    # 2. ResourceSampler suppresses sub-100ms CPU spike right after baseline sample_once()
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            self.pid = pid
+            self._calls = 0
+
+        def children(self, recursive: bool = True) -> list[Any]:
+            return []
+
+        def cpu_percent(self, interval: float | None = None) -> float:
+            self._calls += 1
+            return 0.0 if self._calls == 1 else 185.0
+
+        def memory_info(self) -> Any:
+            return type("Mem", (), {"rss": 50 * 1024 * 1024, "vms": 100 * 1024 * 1024})()
+
+        def num_handles(self) -> int:
+            return 200
+
+    sampler = ResourceSampler(api_client=None, interval_sec=1.0)
+    fake_proc = _FakeProc(1234)
+    sampler._collect_process_tree = lambda pids: {1234: fake_proc}  # type: ignore[method-assign]
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("stress.metrics.find_ashgate_pids", lambda: [1234])
+        # Baseline at t=0.0 -> priming 0.0%
+        s0 = sampler.sample_once()
+        # Immediate second sample (<100ms later) -> must NOT record bogus 185% spike!
+        s1 = sampler.sample_once()
+    assert s0 is not None and s0.cpu_pct == 0.0
+    assert s1 is not None and s1.cpu_pct == 0.0
+
+    # 3. ReportBuilder preserves same-ms anomalies (no silent collapse) & formats metrics without raw Python repr()
+    masker = SecretMasker()
+    same_ts = "2026-12-01T19:50:41.000Z"
+    anoms = [
+        AnomalyFinding(
+            scenario="load_stress",
+            kind="tunnel_connect_failed",
+            severity="ERROR",
+            message="tunnel connection failed",
+            ts=same_ts,
+            details={"process": "telegram.exe", "dest": f"149.154.167.{i}:443"},
+        )
+        for i in range(5)
+    ]
+    res = ScenarioResult(
+        name="ru_traffic",
+        title_ru="RU-трафик",
+        status=Status.PASS,
+        duration_sec=5.0,
+        what_done="test",
+        expected="ok",
+        actual="ok",
+        errors_count=0,
+        probe_noise_count=7,
+        quic_fallback_used=True,
+        anomalies=anoms,
+        metrics={
+            "protocols": ["h1", "h2", "h3"],
+            "conn_snapshots_sample": [{"process": "a.exe", "dest": "1.1.1.1:443"}],
+            "echo_checks": {"socks5h": {"ok": True, "observed_ip_masked": "198.51.*.*"}},
+            "probe_noise_count": 7,
+            "quic_fallback_used": True,
+            "ru_bypassed_count": 12,
+        },
+        visits=[
+            VisitRecord(
+                target="5.255.255.77",
+                ip_masked="5.255.*.*",
+                source="cidr",
+                protocol="raw_tcp",
+                expected_ru=True,
+                api_ru=None,
+                local_ru=True,
+                actual_route="error",
+                error="ConnectError: timed out",
+                is_noise=True,
+                noise_reason="cidr_random_ip_unreachable",
+            )
+        ],
+    )
+    meta = RunMetadata(
+        run_id="ux-fixes",
+        started_at="2026-12-01T19:50:00Z",
+        finished_at="2026-12-01T19:50:10Z",
+        duration_sec=10.0,
+        mode="run (all)",
+        seed=42,
+        replay_cmd="python -m stress run --seed 42",
+        scenarios_requested=["ru_traffic"],
+        ashgate_version="0.9.21",
+        ashgate_build="test",
+        capabilities={},
+        verdict="УТЕЧЕК НЕТ",
+        total_leaks=0,
+        exit_code=0,
+    )
+    rb = ReportBuilder(tmp_path / "reports", masker)
+    collected = rb._collect_anomalies([res], [])
+    assert len(collected) == 5
+
+    paths = rb.build_report(
+        meta=meta,
+        results=[res],
+        perf_samples=[],
+        action_log=[],
+        run_dir_name="ux-fixes",
+    )
+    html_text = paths["html"].read_text(encoding="utf-8")
+    assert "Расхождения классификации и аномалии (5)" in html_text
+    assert "(+7 шум)" in html_text
+    assert "QUIC: fallback (без aioquic)" in html_text
+    assert "cidr_random_ip_unreachable" in html_text
+    # No raw Python dict/list repr in scenario summary table
+    assert "[{&#x27;process&#x27;" not in html_text
+    assert "{&#x27;socks5h&#x27;:" not in html_text
+
+

@@ -124,6 +124,38 @@ def _build_dns_query(qname: str = "example.com") -> bytes:
     return txid + flags + counts + bytes(qname_bytes) + qtype_qclass
 
 
+def _is_ip_literal(value: str) -> bool:
+    clean = (value or "").strip().strip("[]").split("%", 1)[0]
+    if not clean:
+        return False
+    try:
+        ipaddress.ip_address(clean)
+        return True
+    except ValueError:
+        return False
+
+
+def _resolve_target_ip_str(target_host: str, port: int) -> str | None:
+    clean = (target_host or "").strip().strip("[]")
+    if not clean:
+        return None
+    if _is_ip_literal(clean):
+        return clean.split("%", 1)[0]
+    try:
+        lookup = clean if clean.isascii() else clean.encode("idna").decode("ascii")
+        infos = socket.getaddrinfo(lookup, port, socket.AF_UNSPEC, socket.SOCK_STREAM)
+    except (OSError, UnicodeError):
+        return None
+    v6_fallback: str | None = None
+    for fam, _, _, _, sa in infos:
+        ip_str = str(sa[0]).split("%", 1)[0]
+        if fam == socket.AF_INET:
+            return ip_str
+        if fam == socket.AF_INET6 and v6_fallback is None:
+            v6_fallback = ip_str
+    return v6_fallback
+
+
 def _resolve_target_addr(target_host: str, port: int, family_hint: int = socket.AF_UNSPEC) -> tuple[int, tuple[Any, ...]] | None:
     clean = (target_host or "").strip().strip("[]")
     if not clean:
@@ -161,6 +193,9 @@ def _run_http_request(
     max_bytes = int(spec.get("max_bytes") or _DEFAULT_MAX_BYTES)
     method = str(spec.get("method") or "GET").upper()
     ua = str(spec.get("user_agent") or USER_AGENTS[0])
+
+    if not ip and host and not proxy_url:
+        ip = _resolve_target_ip_str(host, port)
 
     url = _build_url(scheme, host or str(ip or ""), port, path)
     verify = _build_ssl_context(spec.get("tls_profile"))
@@ -224,41 +259,84 @@ def _run_http_request(
     }
 
 
-async def _h3_aioquic_probe(host: str, port: int, path: str, timeout: float) -> tuple[int | None, int]:
-    from aioquic.asyncio import connect  # type: ignore[import-not-found]
+async def _h3_aioquic_probe(
+    connect_host: str,
+    port: int,
+    path: str,
+    timeout: float,
+    *,
+    sni_host: str | None = None,
+    authority: str = "",
+) -> tuple[int | None, int]:
+    """Perform a genuine RFC 9000 QUIC v1 + TLS 1.3 ClientHello (ALPN h3) handshake and H3 HEAD."""
+    from aioquic.asyncio.client import connect  # type: ignore[import-not-found]
+    from aioquic.asyncio.protocol import QuicConnectionProtocol  # type: ignore[import-not-found]
     from aioquic.h3.connection import H3Connection  # type: ignore[import-not-found]
     from aioquic.h3.events import DataReceived, HeadersReceived  # type: ignore[import-not-found]
     from aioquic.quic.configuration import QuicConfiguration  # type: ignore[import-not-found]
 
-    config = QuicConfiguration(is_client=True, alpn_protocols=["h3"])
-    config.server_name = host
+    class _H3ClientProtocol(QuicConnectionProtocol):
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            super().__init__(*args, **kwargs)
+            self._h3 = H3Connection(self._quic)
+            self._waiter: asyncio.Future[tuple[int | None, int]] | None = None
+            self._status: int | None = None
+            self._bytes: int = 0
+
+        def quic_event_received(self, event: Any) -> None:
+            for http_event in self._h3.handle_event(event):
+                if isinstance(http_event, HeadersReceived):
+                    for k, v in http_event.headers:
+                        if k == b":status":
+                            try:
+                                self._status = int(v.decode("ascii"))
+                            except ValueError:
+                                pass
+                    if http_event.stream_ended and self._waiter is not None and not self._waiter.done():
+                        self._waiter.set_result((self._status, self._bytes))
+                elif isinstance(http_event, DataReceived):
+                    self._bytes += len(http_event.data)
+                    if http_event.stream_ended and self._waiter is not None and not self._waiter.done():
+                        self._waiter.set_result((self._status, self._bytes))
+            super().quic_event_received(event)
+
+    config = QuicConfiguration(
+        is_client=True,
+        alpn_protocols=["h3"],
+        verify_mode=ssl.CERT_NONE,
+        server_name=sni_host,
+    )
 
     async def _do() -> tuple[int | None, int]:
-        async with connect(host, port, configuration=config) as protocol:
-            h3 = H3Connection(protocol._quic)
-            stream_id = protocol._quic.get_next_bidi_stream_id()
-            h3.send_headers(
+        async with connect(
+            connect_host,
+            port,
+            configuration=config,
+            create_protocol=_H3ClientProtocol,
+        ) as protocol:
+            h3_proto = protocol  # type: ignore[assignment]
+            loop = asyncio.get_running_loop()
+            h3_proto._waiter = loop.create_future()
+            stream_id = h3_proto._quic.get_next_available_stream_id()
+            auth_val = (authority or sni_host or connect_host).encode("ascii", errors="replace")
+            h3_proto._h3.send_headers(
                 stream_id=stream_id,
                 headers=[
                     (b":method", b"HEAD"),
                     (b":scheme", b"https"),
-                    (b":authority", host.encode("ascii")),
-                    (b":path", path.encode("utf-8")),
+                    (b":authority", auth_val),
+                    (b":path", (path or "/").encode("utf-8")),
                 ],
                 end_stream=True,
             )
-            protocol.transmit()
-            await asyncio.sleep(min(0.5, timeout))
-            status: int | None = None
-            nbytes = 0
-            for ev in h3.handle_event(protocol._quic.next_event()):  # pragma: no cover
-                if isinstance(ev, HeadersReceived):
-                    for k, v in ev.headers:
-                        if k == b":status":
-                            status = int(v.decode("ascii"))
-                elif isinstance(ev, DataReceived):
-                    nbytes += len(ev.data)
-            return status, nbytes
+            h3_proto.transmit()
+            try:
+                return await asyncio.wait_for(
+                    h3_proto._waiter,
+                    timeout=min(2.5, max(0.5, timeout * 0.5)),
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                return h3_proto._status, h3_proto._bytes
 
     return await asyncio.wait_for(_do(), timeout=timeout)
 
@@ -277,16 +355,38 @@ def _run_udp_or_h3_probe(
     timeout = float(spec.get("timeout") or 5.0)
     target = str(ip or host)
 
+    if not ip and host:
+        ip = _resolve_target_ip_str(host, port or 443)
+
+    clean_host = host.strip().strip("[]")
+    try:
+        ascii_host = (
+            clean_host
+            if not clean_host or clean_host.isascii()
+            else clean_host.encode("idna").decode("ascii")
+        )
+    except UnicodeError:
+        ascii_host = clean_host
+    sni_host = None if (not ascii_host or _is_ip_literal(ascii_host)) else ascii_host
+    connect_host = str(ip).strip().strip("[]") if ip else ascii_host
+
     t0 = time.perf_counter()
     status_code: int | None = None
     bytes_read = 0
     ok = False
     err: str | None = None
 
-    if protocol == "h3" and importlib.util.find_spec("aioquic") is not None and host:
+    if protocol == "h3" and importlib.util.find_spec("aioquic") is not None and connect_host:
         try:
             status_code, bytes_read = asyncio.run(
-                _h3_aioquic_probe(host, port or 443, path, min(timeout, 5.0))
+                _h3_aioquic_probe(
+                    connect_host,
+                    port or 443,
+                    path,
+                    min(timeout, 5.0),
+                    sni_host=sni_host,
+                    authority=sni_host or connect_host,
+                )
             )
             ok = True
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -300,15 +400,37 @@ def _run_udp_or_h3_probe(
                 "ok": ok,
                 "status_code": status_code,
                 "http_version": "h3",
+                "quic_fallback": False,
                 "bytes_read": bytes_read,
                 "latency_ms": latency_ms,
                 "error": None,
                 "ts": utc_now_iso(),
             }
+        except ImportError:
+            pass
         except Exception as exc:
-            err = masker.mask_text(f"aioquic fallback: {type(exc).__name__}: {exc}")
+            err = masker.mask_text(f"{type(exc).__name__}: {exc}".strip())
+            if err.endswith(":"):
+                err = f"{type(exc).__name__}"
+            latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return {
+                "host": host,
+                "ip": ip,
+                "ip_masked": mask_ip_partial(str(ip or host)),
+                "port": port or 443,
+                "scheme": scheme,
+                "protocol": protocol,
+                "ok": False,
+                "status_code": None,
+                "http_version": "h3",
+                "quic_fallback": False,
+                "bytes_read": 0,
+                "latency_ms": latency_ms,
+                "error": err,
+                "ts": utc_now_iso(),
+            }
 
-    # Fallback (or raw UDP mode): valid RFC 9000 QUIC v1 Initial UDP datagram or DNS query
+    # Fallback (when aioquic is genuinely unavailable) or raw UDP mode
     pkt = (
         _build_dns_query(host or "example.com")
         if (protocol == "udp" and port == 53)
@@ -319,6 +441,8 @@ def _run_udp_or_h3_probe(
         if resolved is None:
             raise OSError(f"Could not resolve UDP target {target}")
         fam, sa = resolved
+        if not ip and sa:
+            ip = str(sa[0]).split("%", 1)[0]
         with socket.socket(fam, socket.SOCK_DGRAM) as sock:
             sock.settimeout(min(timeout, 3.0))
             sock.sendto(pkt, sa)
@@ -335,6 +459,7 @@ def _run_udp_or_h3_probe(
         err = masker.mask_text(f"{type(exc).__name__}: {exc}")
 
     latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    is_quic_fallback = protocol == "h3"
     return {
         "host": host,
         "ip": ip,
@@ -344,7 +469,8 @@ def _run_udp_or_h3_probe(
         "protocol": protocol,
         "ok": ok,
         "status_code": status_code,
-        "http_version": "quic-initial" if protocol == "h3" else "udp",
+        "http_version": "quic-initial-fallback" if is_quic_fallback else "udp",
+        "quic_fallback": is_quic_fallback,
         "bytes_read": bytes_read,
         "latency_ms": latency_ms,
         "error": err,
@@ -360,6 +486,9 @@ def _run_raw_tcp_probe(spec: dict[str, Any], masker: SecretMasker) -> dict[str, 
     path = str(spec.get("path") or "/")
     timeout = float(spec.get("timeout") or 8.0)
     target = str(ip or host)
+
+    if not ip and host:
+        ip = _resolve_target_ip_str(host, port)
 
     t0 = time.perf_counter()
     status_code: int | None = None

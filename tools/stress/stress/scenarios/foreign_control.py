@@ -25,6 +25,7 @@ class ForeignControlScenario(BaseScenario):
 
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
+        started_iso = utc_now_iso()
         if not ctx.client_routed_via_proxy:
             return make_skip_result(
                 self,
@@ -68,7 +69,7 @@ class ForeignControlScenario(BaseScenario):
         raw_results = list(batch_res.get("results") or [])
         time.sleep(0.4)
 
-        visits, _, latencies = results_to_visits(targets, raw_results, ctx)
+        visits, _, latencies = results_to_visits(targets, raw_results, ctx, proxy_forced=True)
         if isinstance(ext_res.get("latency_ms"), (int, float)):
             latencies.append(float(ext_res["latency_ms"]))
 
@@ -235,4 +236,6 @@ class ForeignControlScenario(BaseScenario):
                 "ru_bypassed_count": verdict.ru_bypassed_count,
                 "timed_out": any_timed_out,
             },
+            started_at=started_iso,
+            finished_at=utc_now_iso(),
         )

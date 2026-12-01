@@ -7,9 +7,4 @@ psutil>=5.9
 websocket-client>=1.7
 idna>=3.6
 pytest>=8.0
-
-# Optional: full HTTP/3 / QUIC support.
-#   python -m pip install "aioquic>=1.2"
-# Without aioquic the harness degrades gracefully: HTTP/3 checks become a raw
-# QUIC Initial UDP probe instead of a complete QUIC handshake.
-# aioquic>=1.2
+aioquic>=1.2

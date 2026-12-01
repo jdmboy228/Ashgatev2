@@ -5,6 +5,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
+from .sanitizer import mask_ip_partial
+
 
 def utc_now_iso() -> str:
     """Return the current UTC timestamp in ISO-8601 format with millisecond precision."""
@@ -16,7 +18,14 @@ def _serialize(obj: Any) -> Any:
     if isinstance(obj, Enum):
         return obj.value
     if is_dataclass(obj) and not isinstance(obj, type):
-        return {k: _serialize(v) for k, v in asdict(obj).items()}
+        data = {k: _serialize(v) for k, v in asdict(obj).items()}
+        if isinstance(obj, VisitRecord):
+            raw_ip = str(data.get("resolved_ip") or "").strip()
+            if raw_ip:
+                data["resolved_ip"] = str(data.get("ip_masked") or "") or mask_ip_partial(
+                    raw_ip, force_mask_private=True
+                )
+        return data
     if isinstance(obj, dict):
         return {str(k): _serialize(v) for k, v in obj.items()}
     if isinstance(obj, (list, tuple)):
@@ -73,6 +82,9 @@ class VisitRecord(_SerializableMixin):
     error: str | None = None
     discrepancy: bool = False
     ts: str = ""
+    is_noise: bool = False
+    noise_reason: str = ""
+    resolved_ip: str = ""
 
 
 @dataclass
@@ -174,6 +186,8 @@ class ScenarioResult(_SerializableMixin):
     p95_ms: float | None = None
     p99_ms: float | None = None
     errors_count: int = 0
+    probe_noise_count: int = 0
+    quic_fallback_used: bool = False
     apply_ms: int | None = None
     leaks: list[LeakFinding] = field(default_factory=list)
     anomalies: list[AnomalyFinding] = field(default_factory=list)

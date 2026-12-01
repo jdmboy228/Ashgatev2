@@ -13,6 +13,7 @@ from .base import (
     RunContext,
     build_request_spec,
     make_skip_result,
+    reconcile_visit_noise,
     results_to_visits,
 )
 
@@ -33,6 +34,7 @@ class PublishedProxyScenario(BaseScenario):
 
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
+        started_iso = utc_now_iso()
         caps = ctx.capabilities
         if not ctx.api_client.available or (caps is not None and not caps.api_available):
             return make_skip_result(
@@ -195,11 +197,13 @@ class PublishedProxyScenario(BaseScenario):
             all_latencies.extend(lats)
 
         time.sleep(0.5)
+        expected_bridges = {caps.active_proxy_name} if caps.active_proxy_name else None
         verdict = ctx.leak_detector.inspect_window(
             self.name,
             before,
             visits=all_visits,
             external_ru_ips_seen=external_ru_ips,
+            expected_bridge_proxies=expected_bridges,
         )
         ctx.emit_leaks(verdict.leaks)
         anomalies.extend(verdict.anomalies)
@@ -241,7 +245,7 @@ class PublishedProxyScenario(BaseScenario):
             )
 
         p50, p95, p99 = calc_percentiles(all_latencies)
-        err_count = sum(1 for v in all_visits if v.status_code is None and v.error)
+        err_count, noise_count = reconcile_visit_noise(all_visits, verdict.leaks)
         has_fail_anomaly = any(a.severity == "FAIL" for a in anomalies)
 
         if verdict.leaks or verdict.ru_via_proxy_delta > 0 or has_fail_anomaly:
@@ -284,6 +288,7 @@ class PublishedProxyScenario(BaseScenario):
             p95_ms=p95,
             p99_ms=p99,
             errors_count=err_count,
+            probe_noise_count=noise_count,
             leaks=verdict.leaks,
             anomalies=anomalies,
             visits=all_visits,
@@ -293,6 +298,9 @@ class PublishedProxyScenario(BaseScenario):
                 "http_port": http_port,
                 "echo_checks": echo_checks,
                 "ru_bypassed_count": verdict.ru_bypassed_count,
+                "probe_noise_count": noise_count,
                 "timed_out": bool(timed_out_jobs),
             },
+            started_at=started_iso,
+            finished_at=utc_now_iso(),
         )

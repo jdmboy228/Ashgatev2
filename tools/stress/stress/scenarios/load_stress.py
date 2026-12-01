@@ -22,6 +22,7 @@ class LoadStressScenario(BaseScenario):
 
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
+        started_iso = utc_now_iso()
         if not ctx.client_routed_via_proxy:
             return make_skip_result(
                 self,
@@ -251,4 +252,6 @@ class LoadStressScenario(BaseScenario):
                     ctx.masker.mask_text(str(e)) for e in (job_res.get("errors_sample") or [])[:10]
                 ],
             },
+            started_at=started_iso,
+            finished_at=utc_now_iso(),
         )

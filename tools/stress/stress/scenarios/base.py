@@ -279,6 +279,112 @@ def build_request_spec(
     }
 
 
+def _extract_valid_ip(value: str) -> str:
+    clean = (value or "").strip().strip("[]").split("%", 1)[0]
+    if not clean:
+        return ""
+    try:
+        ipaddress.ip_address(clean)
+        return clean
+    except ValueError:
+        return ""
+
+
+def _classify_probe_noise(
+    *,
+    tgt: Target,
+    res_proto: str,
+    err_str: str | None,
+    status_code: int | None,
+    quic_fallback: bool,
+    leaked_visit: bool,
+    actual_route: str,
+) -> tuple[bool, str]:
+    """Return (is_noise, noise_reason) for expected non-actionable probe errors."""
+    if status_code is not None or not err_str:
+        return False, ""
+    if leaked_visit or (tgt.expected_ru and actual_route == "proxy"):
+        return False, ""
+
+    err_low = err_str.lower()
+    if tgt.source == "cidr" and (
+        err_low == "udp_timeout_no_reply"
+        or "timeout" in err_low
+        or "timed out" in err_low
+        or "refused" in err_low
+        or "reset" in err_low
+        or "10060" in err_low
+        or "10061" in err_low
+        or "10054" in err_low
+        or "oserror" in err_low
+        or "connecterror" in err_low
+    ):
+        return True, "cidr_random_ip_unreachable"
+
+    if err_low == "udp_timeout_no_reply" and (
+        quic_fallback or (res_proto == "udp" and (tgt.source != "control" or tgt.port != 53))
+    ):
+        return True, "quic_fallback_no_reply" if quic_fallback else "udp_no_reply"
+
+    if (
+        res_proto == "h3"
+        and not quic_fallback
+        and tgt.source != "control"
+        and ("timeout" in err_low or "timed out" in err_low or "udp_timeout_no_reply" in err_low)
+    ):
+        return True, "quic_handshake_timeout_non_control"
+
+    if tgt.source != "control" and (
+        "getaddrinfo failed" in err_low
+        or "nxdomain" in err_low
+        or "name or service not known" in err_low
+        or "no such host" in err_low
+        or "could not resolve" in err_low
+    ):
+        return True, "dns_nxdomain_non_control"
+
+    return False, ""
+
+
+def reconcile_visit_noise(
+    visits: list[VisitRecord],
+    leaks: list[LeakFinding],
+) -> tuple[int, int]:
+    """Ensure leaked visits are never marked noise and return (real_errors, noise_count)."""
+    if leaks:
+        leaked_domains = {
+            (lk.domain or "").strip().rstrip(".").lower()
+            for lk in leaks
+            if (lk.domain or "").strip()
+        }
+        leaked_ips: set[str] = set()
+        for lk in leaks:
+            host, _ = split_host_port(str(lk.dest or ""))
+            clean = host.strip("[]").strip().lower()
+            if clean:
+                leaked_ips.add(clean)
+        for v in visits:
+            if not v.is_noise:
+                continue
+            v_dom = (v.target or "").strip().rstrip(".").lower()
+            v_ip_m = (v.ip_masked or "").strip().lower()
+            v_ip_r = (v.resolved_ip or "").strip().lower()
+            if (
+                (v.expected_ru and v.actual_route == "proxy")
+                or (v_dom and v_dom in leaked_domains)
+                or (v_ip_m and v_ip_m in leaked_ips)
+                or (v_ip_r and v_ip_r in leaked_ips)
+            ):
+                v.is_noise = False
+                v.noise_reason = ""
+
+    real_err_count = sum(
+        1 for v in visits if v.status_code is None and v.error and not v.is_noise
+    )
+    noise_count = sum(1 for v in visits if v.is_noise)
+    return real_err_count, noise_count
+
+
 def results_to_visits(
     targets: list[Target],
     results: list[dict[str, Any]],
@@ -314,7 +420,8 @@ def results_to_visits(
             )
         obs_ip = res.get("observed_ip")
         obs_ip_str = str(obs_ip).strip() if obs_ip else ""
-        res_ip = str(res.get("ip") or tgt.ip or "")
+        res_ip = str(res.get("ip") or tgt.ip or "").strip()
+        resolved_ip_clean = _extract_valid_ip(res_ip)
         status_code = res.get("status_code")
         latency = res.get("latency_ms")
         err = res.get("error")
@@ -346,6 +453,16 @@ def results_to_visits(
             and tgt.api_classified_ru != tgt.local_classified_ru
         )
         leaked_visit = bool(tgt.expected_ru and is_bridge)
+        eff_proto = str(res.get("protocol") or tgt.protocol)
+        is_noise, noise_reason = _classify_probe_noise(
+            tgt=tgt,
+            res_proto=eff_proto.lower(),
+            err_str=err_str,
+            status_code=int(status_code) if status_code is not None else None,
+            quic_fallback=bool(res.get("quic_fallback", False)),
+            leaked_visit=leaked_visit,
+            actual_route=actual_route,
+        )
 
         masked_ip = (
             mask_ip_partial(res_ip or obs_ip_str, force_mask_private=is_bridge)
@@ -357,7 +474,7 @@ def results_to_visits(
                 target=ctx.masker.mask_text(tgt.host),
                 ip_masked=ctx.masker.mask_text(masked_ip),
                 source=tgt.source,
-                protocol=str(res.get("protocol") or tgt.protocol),
+                protocol=eff_proto,
                 expected_ru=tgt.expected_ru,
                 api_ru=tgt.api_classified_ru,
                 local_ru=tgt.local_classified_ru,
@@ -367,6 +484,9 @@ def results_to_visits(
                 error=err_str,
                 discrepancy=discrepancy,
                 ts=utc_now_iso(),
+                is_noise=is_noise,
+                noise_reason=noise_reason,
+                resolved_ip=resolved_ip_clean,
             )
         )
 
@@ -378,7 +498,7 @@ def results_to_visits(
                     leaked=leaked_visit,
                     discrepancy=discrepancy,
                     source=tgt.source,
-                    protocol=str(res.get("protocol") or tgt.protocol),
+                    protocol=eff_proto,
                 )
             except Exception:
                 pass
@@ -394,5 +514,6 @@ __all__ = [
     "make_skip_result",
     "parse_ip_from_text",
     "probe_direct_external_ip",
+    "reconcile_visit_noise",
     "results_to_visits",
 ]

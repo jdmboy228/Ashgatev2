@@ -13,6 +13,7 @@ from .base import (
     build_request_spec,
     ensure_client_exe,
     make_skip_result,
+    reconcile_visit_noise,
     results_to_visits,
 )
 
@@ -45,7 +46,8 @@ def _ensure_ru_matrix(ctx: RunContext, base_targets: list[Target]) -> list[Targe
         ("yastatic.net", "h2", "non_ru_cdn"),
         ("userapi.com", "h2", "non_ru_cdn"),
         ("mycdn.me", "h2", "non_ru_cdn"),
-        ("bash.im", "h1", "control"),
+        ("habr.com", "h1", "control"),
+        ("vk.com", "h2", "control"),
         ("101.ru", "h1", "control"),
         ("lenta.ru", "h2", "control"),
     ]
@@ -95,7 +97,7 @@ def _ensure_ru_matrix(ctx: RunContext, base_targets: list[Target]) -> list[Targe
 
     # QUIC / HTTP3
     if not any(t.protocol == "h3" for t in out):
-        for h3_host in ("ya.ru", "yastatic.net"):
+        for h3_host in ("ya.ru", "yandex.ru"):
             add_target(
                 Target(
                     host=h3_host,
@@ -286,8 +288,9 @@ class RuTrafficScenario(BaseScenario):
             )
 
         p50, p95, p99 = calc_percentiles(latencies)
-        err_count = sum(1 for v in visits if v.status_code is None and v.error)
-        ok_count = len(visits) - err_count
+        err_count, noise_count = reconcile_visit_noise(visits, verdict.leaks)
+        quic_fallback_used = any(bool(r.get("quic_fallback")) for r in raw_results)
+        ok_count = max(0, len(visits) - err_count - noise_count)
         protocols_tested = sorted({t.protocol for t in targets})
 
         has_fail_anomaly = any(a.severity == "FAIL" for a in anomalies)
@@ -320,6 +323,7 @@ class RuTrafficScenario(BaseScenario):
         )
         actual = (
             f"Успешных ответов: {ok_count}/{len(visits)}, ошибок: {err_count}, "
+            f"шум проб: {noise_count}, "
             f"ΔruViaProxy={verdict.ru_via_proxy_delta}, Δprotected={verdict.protected_delta}, "
             f"ru_bypassed={verdict.ru_bypassed_count}, "
             f"dns_redirected={verdict.dns_redirected_count}, "
@@ -341,6 +345,8 @@ class RuTrafficScenario(BaseScenario):
             p95_ms=p95,
             p99_ms=p99,
             errors_count=err_count,
+            probe_noise_count=noise_count,
+            quic_fallback_used=quic_fallback_used,
             leaks=verdict.leaks,
             anomalies=anomalies,
             visits=visits,
@@ -353,6 +359,8 @@ class RuTrafficScenario(BaseScenario):
                 "conn_snapshots_sample": conn_snapshots[:15],
                 "ru_bypassed_count": verdict.ru_bypassed_count,
                 "dns_redirected_count": verdict.dns_redirected_count,
+                "probe_noise_count": noise_count,
+                "quic_fallback_used": quic_fallback_used,
                 "timed_out": timed_out,
             },
             started_at=started_iso,

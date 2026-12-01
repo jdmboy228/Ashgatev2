@@ -4,8 +4,9 @@ import ipaddress
 import json
 import re
 import time
+from collections import Counter
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .api_client import AshgateAPIClient
@@ -22,12 +23,15 @@ _ANOMALY_EVENT_MAP: dict[str, tuple[str, str]] = {
     "log.buffer.dropped": ("WARN", "log_buffer_dropped"),
     "driver.error": ("ERROR", "driver_error"),
     "vless.bridge.failed": ("ERROR", "vless_bridge_failed"),
-    "tunnel.connect.failed": ("ERROR", "tunnel_connect_failed"),
     "tunnel.timeout": ("WARN", "tunnel_timeout"),
     "failover.suspect": ("WARN", "failover_suspect"),
     "failover.server.switch": ("WARN", "failover_server_switch"),
     "killswitch.firewall.disabled": ("WARN", "killswitch_firewall_disabled"),
 }
+
+_BRIDGE_LIFECYCLE_EVENTS = frozenset(
+    {"vless.bridge.stop", "vless.bridge.start", "vless.bridge.restart"}
+)
 
 
 @dataclass
@@ -455,6 +459,306 @@ class LeakDetector:
             ru_bypass_exclude=excludes,
         )
 
+    def _analyze_bridge_and_tunnel_events(
+        self,
+        scenario: str,
+        records: list[dict[str, Any]],
+        *,
+        expected_bridge_proxies: set[str] | None = None,
+        seed: int | None = None,
+        step: int | None = None,
+    ) -> list[AnomalyFinding]:
+        """Detect unexpected bridge stops/restarts on untouched proxies and aggregate tunnel.connect.failed bursts."""
+        expected_set = {
+            str(p).strip() for p in (expected_bridge_proxies or set()) if str(p).strip()
+        }
+        bridge_by_proxy: dict[str, list[dict[str, Any]]] = {}
+        tunnel_failures: list[dict[str, Any]] = []
+
+        for idx, rec in enumerate(records):
+            if not isinstance(rec, dict):
+                continue
+            ev = str(rec.get("event") or "")
+            ts_str = str(rec.get("ts") or utc_now_iso())
+            dt = _parse_iso_ts(ts_str)
+            proxy = str(rec.get("proxy") or "").strip()
+
+            if ev in _BRIDGE_LIFECYCLE_EVENTS:
+                if proxy in expected_set:
+                    continue
+                bridge_by_proxy.setdefault(proxy or "unknown", []).append(
+                    {"idx": idx, "ev": ev, "ts": ts_str, "dt": dt, "rec": rec}
+                )
+            elif ev == "tunnel.connect.failed":
+                tunnel_failures.append(
+                    {
+                        "idx": idx,
+                        "ts": ts_str,
+                        "dt": dt,
+                        "proxy": proxy,
+                        "process": str(rec.get("process") or "").strip() or "unknown",
+                        "dest": str(rec.get("dest") or "").strip(),
+                        "msg": str(rec.get("msg") or ev),
+                        "err": str(rec.get("err") or ""),
+                        "rec": rec,
+                    }
+                )
+
+        findings: list[AnomalyFinding] = []
+        consumed_fail_indices: set[int] = set()
+
+        for proxy, ev_list in bridge_by_proxy.items():
+            incidents: list[dict[str, Any]] = []
+            cur: dict[str, Any] | None = None
+
+            def _new_incident(entry: dict[str, Any]) -> dict[str, Any]:
+                return {
+                    "proxy": proxy,
+                    "events": [entry["ev"]],
+                    "stop_ts": entry["ts"] if entry["ev"] == "vless.bridge.stop" else None,
+                    "stop_dt": entry["dt"] if entry["ev"] == "vless.bridge.stop" else None,
+                    "start_ts": entry["ts"] if entry["ev"] == "vless.bridge.start" else None,
+                    "start_dt": entry["dt"] if entry["ev"] == "vless.bridge.start" else None,
+                    "restart_ts": entry["ts"] if entry["ev"] == "vless.bridge.restart" else None,
+                    "stop_reason": (
+                        str(entry["rec"].get("reason") or "")
+                        if entry["ev"] == "vless.bridge.stop"
+                        else ""
+                    ),
+                    "restart_reason": (
+                        str(entry["rec"].get("reason") or "")
+                        if entry["ev"] == "vless.bridge.restart"
+                        else ""
+                    ),
+                    "mode": str(entry["rec"].get("mode") or ""),
+                    "changed_fields": entry["rec"].get("changed_fields"),
+                    "dts": [entry["dt"]] if entry["dt"] is not None else [],
+                    "first_ts": entry["ts"],
+                    "end_dt": entry["dt"],
+                    "make_before_break": False,
+                }
+
+            for entry in ev_list:
+                ev = entry["ev"]
+                dt = entry["dt"]
+                rec = entry["rec"]
+                reason = str(rec.get("reason") or "")
+
+                if cur is None:
+                    cur = _new_incident(entry)
+                    continue
+
+                within_gap = (
+                    dt is not None
+                    and cur["end_dt"] is not None
+                    and abs((dt - cur["end_dt"]).total_seconds()) <= 10.0
+                )
+
+                if ev == "vless.bridge.stop":
+                    # Make-before-break closes the old bridge right after start/restart
+                    if (
+                        within_gap
+                        and cur["start_ts"] is not None
+                        and cur["stop_ts"] is None
+                        and reason == "replaced"
+                    ):
+                        cur["events"].append(ev)
+                        cur["stop_ts"] = entry["ts"]
+                        cur["stop_dt"] = dt
+                        if not cur["stop_reason"]:
+                            cur["stop_reason"] = reason
+                        cur["make_before_break"] = True
+                        if dt is not None:
+                            cur["dts"].append(dt)
+                            cur["end_dt"] = dt
+                    else:
+                        incidents.append(cur)
+                        cur = _new_incident(entry)
+                elif ev in ("vless.bridge.start", "vless.bridge.restart"):
+                    same_cycle = within_gap and not (
+                        ev == "vless.bridge.start"
+                        and cur["start_ts"] is not None
+                        and cur["restart_ts"] is not None
+                    )
+                    if same_cycle:
+                        cur["events"].append(ev)
+                        if ev == "vless.bridge.start" and cur["start_ts"] is None:
+                            cur["start_ts"] = entry["ts"]
+                            cur["start_dt"] = dt
+                        elif ev == "vless.bridge.restart":
+                            cur["restart_ts"] = entry["ts"]
+                            if reason:
+                                cur["restart_reason"] = reason
+                            if rec.get("mode"):
+                                cur["mode"] = str(rec.get("mode") or "")
+                            if rec.get("changed_fields") is not None:
+                                cur["changed_fields"] = rec.get("changed_fields")
+                        if dt is not None:
+                            cur["dts"].append(dt)
+                            cur["end_dt"] = dt
+                    else:
+                        incidents.append(cur)
+                        cur = _new_incident(entry)
+
+            if cur is not None:
+                incidents.append(cur)
+
+            for inc in incidents:
+                duration_ms: int | None = None
+                if inc["make_before_break"]:
+                    duration_ms = 0
+                elif inc["stop_dt"] is not None and inc["start_dt"] is not None:
+                    duration_ms = max(
+                        0, int(round((inc["start_dt"] - inc["stop_dt"]).total_seconds() * 1000.0))
+                    )
+                elif inc["restart_ts"] is not None and inc["stop_ts"] is None:
+                    duration_ms = 0
+
+                dts = inc["dts"]
+                win_start = (min(dts) - timedelta(seconds=5.0)) if dts else None
+                win_end = (max(dts) + timedelta(seconds=5.0)) if dts else None
+
+                matched_fails: list[dict[str, Any]] = []
+                for tf in tunnel_failures:
+                    if tf["idx"] in consumed_fail_indices:
+                        continue
+                    if tf["proxy"] != proxy:
+                        continue
+                    tf_dt = tf["dt"]
+                    if win_start is not None and win_end is not None and tf_dt is not None:
+                        if not (win_start <= tf_dt <= win_end):
+                            continue
+                    consumed_fail_indices.add(tf["idx"])
+                    matched_fails.append(tf)
+
+                proc_counts: Counter[str] = Counter(tf["process"] for tf in matched_fails)
+                sorted_procs = sorted(proc_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+                procs_summary = ", ".join(f"{p} ×{c}" for p, c in sorted_procs)
+                fail_total = len(matched_fails)
+
+                reason = inc["restart_reason"] or inc["stop_reason"] or "unknown"
+                if duration_ms is not None:
+                    dur_label = f"{duration_ms} мс"
+                else:
+                    dur_label = "остановлен без перезапуска"
+
+                if fail_total > 0:
+                    message = (
+                        f"Неожиданный перезапуск моста «{proxy}» ({dur_label}, reason={reason}); "
+                        f"затронуто соединений: {fail_total} ({procs_summary})"
+                    )
+                    severity = "ERROR"
+                else:
+                    message = (
+                        f"Неожиданный перезапуск моста «{proxy}» ({dur_label}, reason={reason}); "
+                        "затронуто соединений: 0"
+                    )
+                    severity = "WARN"
+
+                findings.append(
+                    self._masked_anomaly(
+                        scenario=scenario,
+                        kind="unexpected_bridge_restart",
+                        severity=severity,
+                        message=message,
+                        ts=str(inc["stop_ts"] or inc["restart_ts"] or inc["start_ts"] or inc["first_ts"]),
+                        seed=seed,
+                        step=step,
+                        event=str(inc["events"][-1] if inc["events"] else "vless.bridge.restart"),
+                        details={
+                            "proxy": proxy,
+                            "reason": reason,
+                            "mode": inc["mode"],
+                            "duration_ms": duration_ms,
+                            "stop_ts": inc["stop_ts"],
+                            "start_ts": inc["start_ts"],
+                            "restart_ts": inc["restart_ts"],
+                            "fail_count": fail_total,
+                            "affected_processes": dict(sorted_procs),
+                            "events": list(inc["events"]),
+                            "changed_fields": inc["changed_fields"],
+                        },
+                    )
+                )
+
+        # Aggregate remaining tunnel.connect.failed events into 5s bursts per proxy without losing count
+        remaining_fails = [
+            tf for tf in tunnel_failures if tf["idx"] not in consumed_fail_indices
+        ]
+        burst_groups: list[list[dict[str, Any]]] = []
+        last_group_by_proxy: dict[str, list[dict[str, Any]]] = {}
+        for tf in remaining_fails:
+            pkey = tf["proxy"]
+            prev_group = last_group_by_proxy.get(pkey)
+            tf_dt = tf["dt"]
+            if prev_group is not None:
+                prev_dt = prev_group[-1]["dt"]
+                if prev_dt is not None and tf_dt is not None and abs((tf_dt - prev_dt).total_seconds()) <= 5.0:
+                    prev_group.append(tf)
+                    continue
+                if prev_dt is None and tf_dt is None:
+                    prev_group.append(tf)
+                    continue
+            new_group = [tf]
+            burst_groups.append(new_group)
+            last_group_by_proxy[pkey] = new_group
+
+        for grp in burst_groups:
+            first = grp[0]
+            count = len(grp)
+            if count == 1:
+                rec = first["rec"]
+                base_msg = first["msg"]
+                err = first["err"]
+                full_msg = f"{base_msg}: {err}" if err else base_msg
+                details = {
+                    k: v
+                    for k, v in rec.items()
+                    if k not in ("ts", "ts_local", "level", "event", "msg")
+                }
+                details.setdefault("count", 1)
+                findings.append(
+                    self._masked_anomaly(
+                        scenario=scenario,
+                        kind="tunnel_connect_failed",
+                        severity="ERROR",
+                        message=full_msg,
+                        ts=first["ts"],
+                        seed=seed,
+                        step=step,
+                        event="tunnel.connect.failed",
+                        details=details,
+                    )
+                )
+            else:
+                proc_counts = Counter(tf["process"] for tf in grp)
+                sorted_procs = sorted(proc_counts.items(), key=lambda kv: (-kv[1], kv[0].lower()))
+                procs_summary = ", ".join(f"{p} ×{c}" for p, c in sorted_procs)
+                sample_dests = list(dict.fromkeys(tf["dest"] for tf in grp if tf["dest"]))[:10]
+                proxy_label = f" [{first['proxy']}]" if first["proxy"] else ""
+                base_msg = f"{first['msg']}: {first['err']}" if first["err"] else first["msg"]
+                findings.append(
+                    self._masked_anomaly(
+                        scenario=scenario,
+                        kind="tunnel_connect_failed",
+                        severity="ERROR",
+                        message=f"{base_msg}{proxy_label} (×{count}: {procs_summary})",
+                        ts=first["ts"],
+                        seed=seed,
+                        step=step,
+                        event="tunnel.connect.failed",
+                        details={
+                            "proxy": first["proxy"],
+                            "count": count,
+                            "affected_processes": dict(sorted_procs),
+                            "sample_dests": sample_dests,
+                            "err": first["err"],
+                        },
+                    )
+                )
+
+        return findings
+
     def scan_log_anomalies(
         self,
         scenario: str,
@@ -463,9 +767,19 @@ class LeakDetector:
         *,
         seed: int | None = None,
         step: int | None = None,
+        expected_bridge_proxies: set[str] | None = None,
     ) -> list[AnomalyFinding]:
         """Scan structured JSONL records (and optional legacy lines) for runtime anomalies."""
         anomalies: list[AnomalyFinding] = []
+        anomalies.extend(
+            self._analyze_bridge_and_tunnel_events(
+                scenario,
+                records,
+                expected_bridge_proxies=expected_bridge_proxies,
+                seed=seed,
+                step=step,
+            )
+        )
         for rec in records:
             if not isinstance(rec, dict):
                 continue
@@ -474,6 +788,9 @@ class LeakDetector:
             ts = str(rec.get("ts") or utc_now_iso())
             msg = str(rec.get("msg") or event)
             err = str(rec.get("err") or "")
+
+            if event in _BRIDGE_LIFECYCLE_EVENTS or event == "tunnel.connect.failed":
+                continue
 
             if event in _ANOMALY_EVENT_MAP:
                 severity, kind = _ANOMALY_EVENT_MAP[event]
@@ -619,6 +936,8 @@ class LeakDetector:
         excluded_prefixes: list[str] | None = None,
         seed: int | None = None,
         step: int | None = None,
+        expected_bridge_proxies: set[str] | None = None,
+        ru_resolved_ips: dict[str, str] | None = None,
     ) -> WindowVerdict:
         """Inspect JSONL, legacy log, ruStats delta, external IPs, and classification mismatches."""
         raw_jsonl_lines = self.logs.read_new_jsonl_lines(before.log_cursor, advance=False)
@@ -640,6 +959,28 @@ class LeakDetector:
         if excluded_prefixes:
             combined_excludes.extend(excluded_prefixes)
         excl_domains, excl_prefixes = _split_excludes(combined_excludes)
+
+        ru_ip_to_domain: dict[str, str] = {}
+        for ip_k, dom_v in (ru_resolved_ips or {}).items():
+            clean_k = str(ip_k or "").strip().strip("[]").split("%", 1)[0]
+            clean_d = str(dom_v or "").strip()
+            if clean_k and clean_d:
+                ru_ip_to_domain.setdefault(clean_k, clean_d)
+        for v in visits or []:
+            if not v.expected_ru:
+                continue
+            dom_v = str(v.target or "").strip()
+            if not dom_v or _extract_ip_from_dest(dom_v):
+                continue
+            cand_ip = str(getattr(v, "resolved_ip", "") or "").strip().strip("[]").split("%", 1)[0]
+            if not cand_ip:
+                cand_ip = _extract_ip_from_dest(v.ip_masked or "")
+            if cand_ip:
+                try:
+                    ipaddress.ip_address(cand_ip)
+                    ru_ip_to_domain.setdefault(cand_ip, dom_v)
+                except ValueError:
+                    pass
 
         # Pre-scan dns.redirected events in this window so redirected RU DNS:53 probes are treated as SAFE
         dns_redirected_count = 0
@@ -769,9 +1110,13 @@ class LeakDetector:
                     reason = str(rec.get("reason") or f"{ev}:proxy_on_ru")
                     if _is_redirected_dns(dest, proto, proc_pid, process_name, reason):
                         continue
-                    if not _is_excluded_target(dest_ip, domain, excl_domains, excl_prefixes):
-                        is_ru = (bool(dest_ip) and self.rubypass.is_russian_ip(dest_ip)) or (
-                            bool(domain) and self.rubypass.is_russian_domain(domain)
+                    mapped_domain = ru_ip_to_domain.get(dest_ip, "") if dest_ip else ""
+                    eff_domain = domain or mapped_domain
+                    if not _is_excluded_target(dest_ip, eff_domain, excl_domains, excl_prefixes):
+                        is_ru = (
+                            (bool(dest_ip) and self.rubypass.is_russian_ip(dest_ip))
+                            or (bool(eff_domain) and self.rubypass.is_russian_domain(eff_domain))
+                            or (bool(dest_ip) and dest_ip in ru_ip_to_domain)
                         )
                         if is_ru:
                             bytes_up = _safe_opt_int(
@@ -791,7 +1136,7 @@ class LeakDetector:
                                 scenario=scenario,
                                 process=process_name,
                                 dest=dest,
-                                domain=domain,
+                                domain=eff_domain,
                                 proxy=str(rec.get("proxy") or ""),
                                 reason=reason,
                                 source="jsonl",
@@ -840,11 +1185,14 @@ class LeakDetector:
                 ru_via_proxy = bool(parsed.get("ruViaProxy", False))
                 ru_bypassed = bool(parsed.get("ruBypassed", False))
                 dest_ip = _extract_ip_from_dest(dest)
+                mapped_domain = ru_ip_to_domain.get(dest_ip, "") if dest_ip else ""
+                eff_domain = domain or mapped_domain
                 is_ru = (
                     (bool(dest_ip) and self.rubypass.is_russian_ip(dest_ip))
-                    or (bool(domain) and self.rubypass.is_russian_domain(domain))
+                    or (bool(eff_domain) and self.rubypass.is_russian_domain(eff_domain))
+                    or (bool(dest_ip) and dest_ip in ru_ip_to_domain)
                 )
-                excluded = _is_excluded_target(dest_ip, domain, excl_domains, excl_prefixes)
+                excluded = _is_excluded_target(dest_ip, eff_domain, excl_domains, excl_prefixes)
                 if _is_redirected_dns(dest, proto, proc_pid, process_name, reason):
                     continue
                 if ru_via_proxy or (
@@ -869,7 +1217,7 @@ class LeakDetector:
                             scenario=scenario,
                             process=process_name,
                             dest=dest,
-                            domain=domain,
+                            domain=eff_domain,
                             proxy=via,
                             reason=reason or ("ruViaProxy" if ru_via_proxy else "legacy_ru_via_proxy"),
                             source="legacy:ashgate.log",
@@ -1001,7 +1349,12 @@ class LeakDetector:
 
         # General log anomalies + classification discrepancies
         anomalies = self.scan_log_anomalies(
-            scenario, records, raw_legacy_lines, seed=seed, step=step
+            scenario,
+            records,
+            raw_legacy_lines,
+            seed=seed,
+            step=step,
+            expected_bridge_proxies=expected_bridge_proxies,
         )
 
         for v in visits or []:

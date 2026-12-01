@@ -40,6 +40,17 @@ if not exist ".venv\Scripts\python.exe" (
         pause
         exit /b 1
     )
+) else (
+    ".venv\Scripts\python.exe" -c "import aioquic" >nul 2>&1
+    if errorlevel 1 (
+        echo Обновление .venv: устанавливаю недостающие зависимости ^(aioquic^)...
+        ".venv\Scripts\python.exe" -m pip install -q -r requirements.txt
+        if errorlevel 1 (
+            echo [Ошибка] Не удалось обновить зависимости из requirements.txt.
+            pause
+            exit /b 1
+        )
+    )
 )
 
 ".venv\Scripts\python.exe" -m stress run --scenarios all %*

@@ -383,12 +383,37 @@ class ConsoleUI:
         self.console.print(line)
 
     def _format_metrics_cell(self, result: ScenarioResult) -> str:
+        skip_keys = {"conn_snapshots_sample", "growth_summary", "errors_sample", "echo_checks"}
         parts: list[str] = []
         if result.apply_ms is not None:
             parts.append(f"apply={result.apply_ms} мс")
+        if getattr(result, "probe_noise_count", 0) > 0:
+            parts.append(f"шум={result.probe_noise_count}")
+        if getattr(result, "quic_fallback_used", False):
+            parts.append("QUIC=fallback")
         if result.metrics:
-            for key, val in list(result.metrics.items())[:4]:
-                parts.append(f"{key}={val}")
+            shown = 0
+            for key, val in result.metrics.items():
+                if key in skip_keys or key in ("probe_noise_count", "quic_fallback_used"):
+                    continue
+                if val is None or val == "" or val == []:
+                    continue
+                if isinstance(val, bool):
+                    v_str = "да" if val else "нет"
+                elif isinstance(val, (list, tuple)):
+                    v_str = (
+                        ", ".join(str(x) for x in val[:4])
+                        if all(isinstance(x, (str, int, float, bool)) for x in val)
+                        else f"{len(val)} записей"
+                    )
+                elif isinstance(val, dict):
+                    v_str = f"{len(val)} полей"
+                else:
+                    v_str = str(val)
+                parts.append(f"{key}={v_str}")
+                shown += 1
+                if shown >= 4:
+                    break
         if not parts:
             return "—"
         return self._mask(", ".join(parts))
@@ -427,8 +452,10 @@ class ConsoleUI:
             prot_str = f"+{r.protected_delta}" if r.protected_delta > 0 else str(r.protected_delta)
             prot_text = Text(prot_str, style="cyan" if r.protected_delta > 0 else "dim")
             p95_str = f"{r.p95_ms:.1f}" if r.p95_ms is not None else "—"
+            noise_n = int(getattr(r, "probe_noise_count", 0) or 0)
+            err_label = f"{r.errors_count} (+{noise_n} шум)" if noise_n > 0 else str(r.errors_count)
             err_text = Text(
-                str(r.errors_count),
+                err_label,
                 style="bold red" if r.errors_count > 0 else "dim",
             )
 

@@ -89,6 +89,7 @@ class ResourceSampler:
         self._lock = threading.Lock()
         self._samples: list[PerfSample] = []
         self._proc_cache: dict[int, psutil.Process] = {}
+        self._last_cpu_mono: dict[int, float] = {}
         self._started_monotonic: float | None = None
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
@@ -120,6 +121,13 @@ class ResourceSampler:
             return list(self._samples)
 
     def _run_loop(self) -> None:
+        # If a baseline sample was already captured right before start(), wait
+        # one sampling interval first so we never measure a ~15-20 ms sub-tick
+        # window that produces a bogus CPU spike on sample #1.
+        with self._lock:
+            has_baseline = len(self._samples) > 0
+        if has_baseline and self._stop_event.wait(self.interval_sec):
+            return
         while not self._stop_event.is_set():
             try:
                 self.sample_once()
@@ -160,10 +168,17 @@ class ResourceSampler:
         vms_bytes = 0
         handles = 0
         proc_sampled = 0
+        active_pids = set(procs.keys())
 
-        for proc in procs.values():
+        for pid, proc in procs.items():
             try:
-                cpu_pct += float(proc.cpu_percent(interval=None))
+                raw_cpu = float(proc.cpu_percent(interval=None))
+                prev_t = self._last_cpu_mono.get(pid)
+                self._last_cpu_mono[pid] = now_mono
+                # Guard against priming calls and ultra-short (<100 ms) windows
+                # where Windows' 15.6 ms scheduler tick inflates cpu_percent.
+                if prev_t is not None and (now_mono - prev_t) >= 0.1:
+                    cpu_pct += raw_cpu
                 mem = proc.memory_info()
                 rss_bytes += int(mem.rss)
                 vms_bytes += int(mem.vms)
@@ -171,6 +186,10 @@ class ResourceSampler:
                 proc_sampled += 1
             except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
                 continue
+
+        for stale_pid in list(self._last_cpu_mono.keys()):
+            if stale_pid not in active_pids:
+                self._last_cpu_mono.pop(stale_pid, None)
 
         goroutines: int | None = None
         active_tcp: int | None = None
@@ -243,7 +262,10 @@ class ResourceSampler:
                 "goroutines_delta": None,
             }
 
-        cpu_vals = [s.cpu_pct for s in items]
+        if len(items) > 1 and items[0].t_sec == 0.0 and items[0].cpu_pct == 0.0:
+            cpu_vals = [s.cpu_pct for s in items[1:]]
+        else:
+            cpu_vals = [s.cpu_pct for s in items]
         rss_vals = [s.rss_mb for s in items]
         handle_vals = [s.handles for s in items]
         g_vals = [s.goroutines for s in items if s.goroutines is not None]

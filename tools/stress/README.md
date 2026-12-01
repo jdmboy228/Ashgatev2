@@ -29,15 +29,11 @@ python -m venv .venv
 pip install -r requirements.txt
 ```
 
-Опционально — полная поддержка HTTP/3 / QUIC:
+Полная поддержка HTTP/3 / QUIC (`aioquic>=1.2`) входит в `requirements.txt` и устанавливается автоматически:
+- при первом запуске `Ashgate Stress Test.cmd` (или через `pip install -r requirements.txt`);
+- при повторных запусках в существующем `.venv` скрипт проверяет `import aioquic` и при необходимости доустанавливает зависимости.
 
-```bash
-pip install aioquic
-```
-
-Без `aioquic` стенд деградирует штатно: вместо полного QUIC-хендшейка отправляется валидный
-**RFC 9000 QUIC v1 Initial** UDP-пакет (`stress/worker_entry.py`). Это по-прежнему проверяет, что пакет ушёл
-напрямую, а не в туннель.
+С `aioquic` пробы `h3` отправляют полноценный **RFC 9000 QUIC v1 Initial** с реальным **TLS 1.3 ClientHello** (SNI + ALPN `h3`) и выполняют QUIC-хендшейк / HTTP/3 `HEAD`. Если в нестандартном окружении `aioquic` отсутствует, стенд автоматически деградирует в заглушку `quic-initial-fallback` с пометкой `quic_fallback_used=True` в отчёте.
 
 ---
 

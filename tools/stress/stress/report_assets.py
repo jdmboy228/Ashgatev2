@@ -547,7 +547,7 @@ _TS_METRICS: tuple[tuple[str, str, str, str], ...] = (
 
 def render_timeseries_svg(
     samples: list[dict],
-    title: str = "Ресурсы ashgate.exe (CPU / RAM / Handles)",
+    title: str = "Ресурсы ashgate.exe (CPU / RAM / Handles / Горутины)",
 ) -> str:
     """Панели CPU/RAM/handles/goroutines во времени.
 
