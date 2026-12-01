@@ -334,6 +334,7 @@ type State struct {
 		Missing         []string `json:"missing"`
 		Error           string   `json:"error"`
 		FirewallWarning string   `json:"firewallWarning"`
+		FirewallNote    string   `json:"firewallNote"`
 	} `json:"killSwitch"`
 	Subs       map[string]SubView `json:"subs"`
 	Events     []Event            `json:"events"`

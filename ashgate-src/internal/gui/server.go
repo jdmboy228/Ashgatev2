@@ -146,10 +146,13 @@ type controller struct {
 	guardStop func()
 	ksMissing []string
 	ksErr     string
-	// ksFirewallWarn is the warning shown in the window; ksLastFWWarn and
-	// ksLastFWWarnAt debounce the log record so the 15-second sync loop does
-	// not repeat the same warning. Guarded by mu.
+	// ksFirewallWarn is shown as a yellow warning when Windows Firewall is
+	// confirmed disabled; ksFirewallNote is a neutral grey note when status
+	// could not be queried (e.g. access denied). ksLastFWWarn and ksLastFWWarnAt
+	// debounce the log record so the 15-second sync loop does not spam the log.
+	// Guarded by mu.
 	ksFirewallWarn string
+	ksFirewallNote string
 	ksLastFWWarn   string
 	ksLastFWWarnAt time.Time
 	// ksPending/ksRunning coalesce kill-switch syncs requested by saves.

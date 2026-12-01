@@ -3,6 +3,7 @@ package gui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -25,6 +26,7 @@ type ksView struct {
 	Missing         []string `json:"missing,omitempty"`
 	Error           string   `json:"error,omitempty"`
 	FirewallWarning string   `json:"firewallWarning,omitempty"`
+	FirewallNote    string   `json:"firewallNote,omitempty"`
 }
 
 const (
@@ -147,6 +149,7 @@ func (c *controller) checkFirewallStatus(cfg *config.Config) {
 	if c.hooks.firewallStatus == nil || !killWanted(cfg) {
 		c.mu.Lock()
 		c.ksFirewallWarn = ""
+		c.ksFirewallNote = ""
 		c.ksLastFWWarn = ""
 		c.ksLastFWWarnAt = time.Time{}
 		c.mu.Unlock()
@@ -154,25 +157,50 @@ func (c *controller) checkFirewallStatus(cfg *config.Config) {
 	}
 	st := c.hooks.firewallStatus()
 	warn := st.Warning()
+	note := st.Notice()
+	key := ""
+	switch {
+	case warn != "":
+		key = "warn:" + warn
+	case st.Unknown():
+		key = fmt.Sprintf("err:%s:%d:%v", st.Stage, st.ErrCode, st.Err)
+	}
 	c.mu.Lock()
 	c.ksFirewallWarn = warn
+	c.ksFirewallNote = note
 	due := false
 	switch {
-	case warn == "":
+	case key == "":
 		c.ksLastFWWarn = ""
 		c.ksLastFWWarnAt = time.Time{}
-	case warn != c.ksLastFWWarn || time.Since(c.ksLastFWWarnAt) >= ksFirewallWarnEvery:
-		c.ksLastFWWarn = warn
+	case key != c.ksLastFWWarn || time.Since(c.ksLastFWWarnAt) >= ksFirewallWarnEvery:
+		c.ksLastFWWarn = key
 		c.ksLastFWWarnAt = time.Now()
 		due = true
 	}
 	c.mu.Unlock()
-	if due {
+	if !due {
+		return
+	}
+	if warn != "" {
 		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchFirewallDisabled,
 			"Windows Firewall is disabled; kill switch will not block traffic",
 			"service_running", st.ServiceRunning,
 			"disabled_profiles", st.DisabledProfiles,
 			"warning", warn)
+		return
+	}
+	if st.Unknown() {
+		attrs := []any{
+			"operation", "killswitch.firewall_status",
+			"stage", st.Stage,
+			"err", st.Err,
+		}
+		if st.ErrCode != 0 {
+			attrs = append(attrs, "err_code", fmt.Sprintf("win32:%d", st.ErrCode))
+		}
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventSysWinAPIError,
+			"failed to check Windows Firewall status", attrs...)
 	}
 }
 
@@ -720,6 +748,7 @@ func (c *controller) ksSnapshot(on bool) ksView {
 	v.Missing = append(v.Missing, c.ksMissing...)
 	v.Error = c.ksErr
 	v.FirewallWarning = c.ksFirewallWarn
+	v.FirewallNote = c.ksFirewallNote
 	return v
 }
 

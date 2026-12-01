@@ -1218,6 +1218,84 @@ func TestKillSwitchFirewallWarning(t *testing.T) {
 	}
 }
 
+// When the firewall status check fails (e.g. access denied), the UI shows a
+// neutral note instead of a yellow warning, and a single WARN record with stage
+// and err_code is written to the structured log.
+func TestKillSwitchFirewallAccessDeniedIsNeutralAndLogsStage(t *testing.T) {
+	dir := initTestLogging(t)
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+	st := killswitch.FirewallStatus{
+		Stage:   "open_service",
+		ErrCode: 5,
+		Err:     errors.New("Access is denied."),
+	}
+	c := &controller{
+		path: filepath.Join(dir, "config.json"),
+		cfg:  cfg,
+		hooks: hooks{
+			firewall:       fw,
+			firewallStatus: func() killswitch.FirewallStatus { return st },
+		},
+	}
+
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill: %v", err)
+	}
+	snap := c.ksSnapshot(true)
+	if snap.FirewallWarning != "" {
+		t.Fatalf("FirewallWarning = %q on access denied, want empty", snap.FirewallWarning)
+	}
+	if snap.FirewallNote != "Состояние брандмауэра проверить не удалось" {
+		t.Fatalf("FirewallNote = %q, want neutral message", snap.FirewallNote)
+	}
+
+	findCheckWarns := func() []map[string]any {
+		var out []map[string]any
+		for _, rec := range readLogRecords(t, dir) {
+			if rec["event"] == logging.EventSysWinAPIError && rec["operation"] == "killswitch.firewall_status" {
+				out = append(out, rec)
+			}
+			if rec["event"] == logging.EventKillSwitchFirewallDisabled {
+				t.Fatalf("unexpected %s record on check error: %+v", logging.EventKillSwitchFirewallDisabled, rec)
+			}
+		}
+		return out
+	}
+	warns := findCheckWarns()
+	if len(warns) != 1 {
+		t.Fatalf("check error WARN records = %d, want 1", len(warns))
+	}
+	if warns[0]["level"] != "WARN" {
+		t.Fatalf("level = %v, want WARN", warns[0]["level"])
+	}
+	if warns[0]["stage"] != "open_service" {
+		t.Fatalf("stage = %v, want open_service", warns[0]["stage"])
+	}
+	if warns[0]["err_code"] != "win32:5" {
+		t.Fatalf("err_code = %v, want win32:5", warns[0]["err_code"])
+	}
+
+	// Second tick with the same error must not spam the log.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("second syncKill: %v", err)
+	}
+	if n := len(findCheckWarns()); n != 1 {
+		t.Fatalf("check error WARN records after second sync = %d, want 1", n)
+	}
+
+	// Firewall check recovers: neutral note disappears.
+	st = killswitch.FirewallStatus{ServiceRunning: true}
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill after recovery: %v", err)
+	}
+	if snap := c.ksSnapshot(true); snap.FirewallNote != "" || snap.FirewallWarning != "" {
+		t.Fatalf("after recovery: note=%q warning=%q, want both empty", snap.FirewallNote, snap.FirewallWarning)
+	}
+}
+
 // The window drives the kill switch through the HTTP API. A firewall block
 // that fails must refuse to stop capture, keep the guard alive, and surface
 // the problem in /api/state; a Windows Firewall that cannot enforce the
@@ -1292,6 +1370,7 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 			Blocked         []string `json:"blocked"`
 			Error           string   `json:"error"`
 			FirewallWarning string   `json:"firewallWarning"`
+			FirewallNote    string   `json:"firewallNote"`
 		} `json:"killSwitch"`
 	}
 	getState := func() apiState {
@@ -1331,14 +1410,26 @@ func TestAPIStopFailClosedAndStateFirewallWarning(t *testing.T) {
 			t.Fatalf("%s: killSwitch.firewallWarning = %q, want a mention of %s", tc.name, st.KillSwitch.FirewallWarning, tc.want)
 		}
 	}
+	// An access-denied check error must surface only as a neutral note, never
+	// as a yellow firewall warning.
+	statusMu.Lock()
+	status = killswitch.FirewallStatus{Stage: "open_service", ErrCode: 5, Err: errors.New("Access is denied.")}
+	statusMu.Unlock()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill with access denied: %v", err)
+	}
+	if st := getState(); st.KillSwitch.FirewallWarning != "" || st.KillSwitch.FirewallNote != "Состояние брандмауэра проверить не удалось" {
+		t.Fatalf("access denied state: warning=%q note=%q", st.KillSwitch.FirewallWarning, st.KillSwitch.FirewallNote)
+	}
+
 	statusMu.Lock()
 	status = killswitch.FirewallStatus{ServiceRunning: true}
 	statusMu.Unlock()
 	if err := c.syncKill(); err != nil {
 		t.Fatalf("syncKill with the firewall back: %v", err)
 	}
-	if st := getState(); st.KillSwitch.FirewallWarning != "" {
-		t.Fatalf("killSwitch.firewallWarning = %q after the firewall came back", st.KillSwitch.FirewallWarning)
+	if st := getState(); st.KillSwitch.FirewallWarning != "" || st.KillSwitch.FirewallNote != "" {
+		t.Fatalf("killSwitch warning=%q note=%q after the firewall came back", st.KillSwitch.FirewallWarning, st.KillSwitch.FirewallNote)
 	}
 
 	// Start capture: the guard is up and the rules are lifted.
