@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import shlex
 import sys
 import time
 from datetime import datetime, timezone
@@ -74,6 +75,8 @@ def _build_replay_cmd(args: argparse.Namespace, seed: int) -> str:
         parts.append("--launch")
     if getattr(args, "log_only", False):
         parts.append("--log-only")
+    if getattr(args, "proxy", None):
+        parts.append(f"--proxy {shlex.quote(str(args.proxy))}")
     return " ".join(parts)
 
 
@@ -81,6 +84,10 @@ def _compute_verdict(
     results: list[ScenarioResult],
     extra_leaks: list[LeakFinding] | None = None,
     policy_rollback_ok: bool | None = None,
+    *,
+    proxy_route_verified: bool = True,
+    incomplete_run: bool = False,
+    incomplete_reason: str = "",
 ) -> tuple[str, int, int]:
     all_leaks: list[LeakFinding] = list(extra_leaks or [])
     for r in results:
@@ -93,7 +100,15 @@ def _compute_verdict(
     if policy_rollback_ok is False:
         return "УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ПОЛИТИКИ HKLM", 0, 1
     if has_fail:
+        if incomplete_run:
+            return "ПРОГОН НЕПОЛНЫЙ, ЕСТЬ ПРОВАЛЕННЫЕ СЦЕНАРИИ", 0, 1
         return "УТЕЧЕК НЕТ, НО ЕСТЬ ПРОВАЛЕННЫЕ СЦЕНАРИИ", 0, 1
+    if incomplete_run or not proxy_route_verified:
+        return (
+            "ПРОГОН НЕПОЛНЫЙ: маршрут тестового клиента через прокси не установлен (утечки не проверялись)",
+            0,
+            1,
+        )
     return "УТЕЧЕК НЕТ", 0, 0
 
 
@@ -149,6 +164,12 @@ def _add_common_connection_args(parser: argparse.ArgumentParser) -> None:
         type=str,
         default=None,
         help="Не добавлять временное правило — использовать существующий путь/exe в конфиге",
+    )
+    parser.add_argument(
+        "--proxy",
+        type=str,
+        default=None,
+        help="Имя прокси из конфигурации Ashgate для тестовых правил (по умолчанию — прокси первого включённого правила)",
     )
     parser.add_argument(
         "--ru-count",
@@ -298,6 +319,7 @@ def generate_sample_report(out_dir: Path, run_dir_name: str = "sample-masked-dem
         published_http="127.0.0.1:18081",
         bridge_ip_masked="198.51.*.*:443",
         hklm_policy_verified_clean=True,
+        active_proxy_reason="из первого включённого правила (chrome.exe)",
     )
 
     sample_visits = [
@@ -526,6 +548,8 @@ def generate_sample_report(out_dir: Path, run_dir_name: str = "sample-masked-dem
         total_leaks=0,
         exit_code=0,
         policy_rollback_ok=True,
+        active_proxy_name=caps.active_proxy_name,
+        active_proxy_reason=caps.active_proxy_reason,
     )
 
     builder = ReportBuilder(reports_root=out_dir, masker=masker)
@@ -581,6 +605,9 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
     caps: Capabilities | None = None
     policy_rollback_ok: bool | None = None
     used_launch = bool(getattr(args, "launch", False))
+    preferred_proxy = getattr(args, "proxy", None)
+    ctx: RunContext | None = None
+    requested_names: list[str] = []
 
     try:
         try:
@@ -600,24 +627,24 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         except Exception as exc:
             masked_exc = masker.mask_text(str(exc))
             record_action(f"Не удалось подключиться к локальному API Ashgate: {masked_exc}")
-            ui.console.print(
-                "[bold yellow]Включи в Ashgate: Настройки → Разрешить локальные тесты[/bold yellow]\n"
-                f"[bold red]Ошибка подключения к локальному API Ashgate:[/bold red] {masked_exc}\n"
-                "[dim]Либо запустите стенд с --launch (от администратора), --cdp-port, "
-                "--api-url/--api-token или --log-only.[/dim]"
-            )
-            api_client = AshgateAPIClient(log_only=True, masker=masker)
+            ui.print_api_unavailable_error(masked_exc)
+            return 1
 
         initial_state: dict[str, Any] | None = None
         if api_client.available:
             try:
                 initial_state = api_client.get_state()
-                caps = api_client.probe_capabilities()
+                caps = api_client.probe_capabilities(preferred_proxy=preferred_proxy)
+            except ValueError as exc:
+                masked_exc = masker.mask_text(str(exc))
+                record_action(f"Ошибка выбора прокси (--proxy): {masked_exc}")
+                ui.console.print(f"[bold red]Ошибка выбора прокси:[/bold red] {masked_exc}")
+                return 1
             except Exception as exc:
                 record_action(f"Ошибка первичного опроса /api/state: {exc}")
 
         if caps is None:
-            caps = api_client.probe_capabilities()
+            caps = api_client.probe_capabilities(preferred_proxy=preferred_proxy)
 
         log_watcher = LogWatcher(state=initial_state)
         log_watcher.mark_start()
@@ -635,7 +662,13 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
             except Exception as exc:
                 record_action(f"Не удалось создать бэкап конфига: {exc}")
 
-        bridge_ips = api_client.extract_bridge_ips(initial_state) if initial_state else []
+        bridge_ips = (
+            api_client.extract_bridge_ips(
+                initial_state, preferred_proxy=caps.active_proxy_name
+            )
+            if initial_state
+            else []
+        )
         leak_detector = LeakDetector(
             api_client=api_client if api_client.available else None,
             log_watcher=log_watcher,
@@ -665,6 +698,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
             "ashgate_exe": args.ashgate_exe,
             "cdp_port": args.cdp_port,
             "allow_network": not bool(args.no_network),
+            "proxy": preferred_proxy,
         }
 
         ctx = RunContext(
@@ -685,6 +719,9 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
             perf_samples=perf_samples,
             action_log=action_log,
             on_leak=ui.print_leak_alert,
+            on_incomplete_banner=lambda reason, skipped: ui.print_incomplete_run_banner(
+                reason=reason, skipped_scenarios=skipped
+            ),
         )
 
         targets_summary = (
@@ -707,6 +744,8 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
             ru_protection=caps.ru_protection if caps.has_ru_stats else None,
             bridge_ip_masked=caps.bridge_ip_masked or "не определён",
             targets_summary=targets_summary,
+            active_proxy_name=caps.active_proxy_name,
+            active_proxy_reason=caps.active_proxy_reason,
         )
 
         if args.command == "run":
@@ -716,6 +755,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                 rng=rng,
                 randomize_order=not bool(args.no_shuffle),
             )
+            requested_names = [s.name for s in scenarios]
             total = len(scenarios)
             with ui.progress_context(total) as progress:
                 for idx, sc in enumerate(scenarios, start=1):
@@ -806,10 +846,34 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
 
     finished_at = utc_now_iso()
     duration_sec = round(time.monotonic() - started_mono, 2)
+
+    routed_via_proxy = bool(ctx.client_routed_via_proxy) if ctx is not None else False
+    leak_testing_requested = args.command == "fuzz" or any(
+        name in ("ru_traffic", "foreign_control") for name in requested_names
+    )
+    if bool(args.log_only) and not routed_via_proxy:
+        incomplete_run = True
+        proxy_route_verified = False
+        incomplete_reason = (
+            "Режим --log-only без локального API: тестовый клиент не добавлен в прокси-правило Ashgate, "
+            "утечки РФ не проверялись."
+        )
+    elif leak_testing_requested and not routed_via_proxy:
+        incomplete_run = True
+        proxy_route_verified = False
+        incomplete_reason = "Маршрут тестового клиента через прокси Ashgate не был установлен."
+    else:
+        proxy_route_verified = True
+        incomplete_run = False
+        incomplete_reason = ""
+
     verdict, total_leaks, exit_code = _compute_verdict(
         results,
         extra_leaks=fuzz_leaks,
         policy_rollback_ok=policy_rollback_ok,
+        proxy_route_verified=proxy_route_verified,
+        incomplete_run=incomplete_run,
+        incomplete_reason=incomplete_reason,
     )
 
     meta = RunMetadata(
@@ -830,6 +894,11 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         total_leaks=total_leaks,
         exit_code=exit_code,
         policy_rollback_ok=policy_rollback_ok,
+        proxy_route_verified=proxy_route_verified,
+        incomplete_run=incomplete_run,
+        incomplete_reason=incomplete_reason,
+        active_proxy_name=(caps.active_proxy_name if caps else ""),
+        active_proxy_reason=(caps.active_proxy_reason if caps else ""),
     )
 
     builder = ReportBuilder(reports_root=reports_dir, masker=masker)

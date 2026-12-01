@@ -18,20 +18,20 @@ class ChildInheritScenario(BaseScenario):
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
         caps = ctx.capabilities
-        if caps is not None and caps.api_available and not caps.has_ru_stats:
+        if not ctx.api_client.available or (caps is not None and not caps.api_available):
+            return make_skip_result(
+                self,
+                what_done="Проверена доступность API Ashgate.",
+                expected="Доступный API для добавления временного правила браузера с children=true.",
+                actual="Локальный API Ashgate недоступен (режим --log-only); включите в Ashgate: Настройки → Разрешить локальные тесты",
+                started_at=started,
+            )
+        if caps is not None and not caps.has_ru_stats:
             return make_skip_result(
                 self,
                 what_done="Проверены возможности версии Ashgate.",
                 expected="Защита наследования из Downloads/Temp (0.9.19+).",
                 actual="Защита наследования из Downloads/Temp появилась в 0.9.19",
-                started_at=started,
-            )
-        if not ctx.api_client.available:
-            return make_skip_result(
-                self,
-                what_done="Проверена доступность API Ashgate.",
-                expected="Доступный API для добавления временного правила браузера с children=true.",
-                actual="API недоступен (--log-only) — проверка наследования пропущена",
                 started_at=started,
             )
         if caps is None or not caps.active_proxy_name or not caps.running:

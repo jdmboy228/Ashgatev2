@@ -145,6 +145,9 @@ class Capabilities(_SerializableMixin):
     published_http: str = ""
     bridge_ip_masked: str = ""
     hklm_policy_verified_clean: bool | None = None
+    active_proxy_reason: str = ""
+    available_proxies: list[str] = field(default_factory=list)
+    client_routed_via_proxy: bool = False
 
 
 @dataclass
@@ -191,6 +194,11 @@ class RunMetadata(_SerializableMixin):
     total_leaks: int
     exit_code: int
     policy_rollback_ok: bool | None = None
+    proxy_route_verified: bool = True
+    incomplete_run: bool = False
+    incomplete_reason: str = ""
+    active_proxy_name: str = ""
+    active_proxy_reason: str = ""
 
 
 __all__ = [

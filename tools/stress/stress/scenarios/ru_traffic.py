@@ -6,7 +6,7 @@ from typing import Any
 
 from ..fixtures import FIXED_RU_ECHO_URLS, YANDEX_DOH_IPS, is_stop_listed
 from ..metrics import calc_percentiles
-from ..models import AnomalyFinding, ScenarioResult, Status, Target
+from ..models import AnomalyFinding, ScenarioResult, Status, Target, utc_now_iso
 from .base import (
     BaseScenario,
     RunContext,
@@ -163,6 +163,16 @@ class RuTrafficScenario(BaseScenario):
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
         caps = ctx.capabilities
+        if not ctx.client_routed_via_proxy or (
+            caps is not None and not caps.api_available and not ctx.client_routed_via_proxy
+        ):
+            return make_skip_result(
+                self,
+                what_done="Проверен маршрут тестового клиента через Ashgate.",
+                expected="Тестовый клиент добавлен в прокси-правило Ashgate для проверки утечек РФ.",
+                actual="Тестовый клиент не добавлен в прокси-правило (режим --log-only без API или правило не создано) — трафик идёт напрямую мимо Ashgate, проверка утечек РФ невозможна.",
+                started_at=started,
+            )
         if caps is not None and caps.api_available and not caps.has_ru_stats:
             return make_skip_result(
                 self,
@@ -221,10 +231,12 @@ class RuTrafficScenario(BaseScenario):
                 "requests": requests,
                 "max_workers": min(16, max(4, len(requests))),
             },
-            timeout=max(60.0, len(requests) * 1.5),
+            timeout=None,
             on_pid=_on_pid,
+            allow_partial_on_timeout=True,
         )
         raw_results = list(job_res.get("results") or [])
+        timed_out = bool(job_res.get("timed_out"))
 
         # Небольшая пауза на дозапись буферов логов Ashgate
         time.sleep(0.5)
@@ -239,6 +251,39 @@ class RuTrafficScenario(BaseScenario):
         ctx.emit_leaks(verdict.leaks)
 
         anomalies.extend(verdict.anomalies)
+        if timed_out:
+            timeout_sec = float(job_res.get("timeout_sec") or 0.0)
+            completed = int(
+                job_res.get("completed_count")
+                if job_res.get("completed_count") is not None
+                else len(raw_results)
+            )
+            requested = int(
+                job_res.get("requested_count")
+                if job_res.get("requested_count") is not None
+                else len(requests)
+            )
+            anomalies.append(
+                AnomalyFinding(
+                    scenario=self.name,
+                    kind="worker_timeout",
+                    severity="WARN",
+                    message=(
+                        f"Воркер превысил таймаут ({timeout_sec:.0f} с); сохранены частичные результаты "
+                        f"({completed}/{requested}), ΔruViaProxy={verdict.ru_via_proxy_delta}, "
+                        f"ru_bypassed={verdict.ru_bypassed_count}"
+                    ),
+                    ts=utc_now_iso(),
+                    details={
+                        "timeout_sec": timeout_sec,
+                        "completed": completed,
+                        "requested": requested,
+                        "ru_via_proxy_delta": verdict.ru_via_proxy_delta,
+                        "ru_bypassed_count": verdict.ru_bypassed_count,
+                    },
+                )
+            )
+
         p50, p95, p99 = calc_percentiles(latencies)
         err_count = sum(1 for v in visits if v.status_code is None and v.error)
         ok_count = len(visits) - err_count
@@ -255,7 +300,7 @@ class RuTrafficScenario(BaseScenario):
                     kind="all_ru_probes_errored",
                     severity="WARN",
                     message="Ни один RU-запрос не получил успешного ответа (проверьте доступность сети).",
-                    ts="",
+                    ts=utc_now_iso(),
                 )
             )
         elif anomalies:
@@ -275,6 +320,7 @@ class RuTrafficScenario(BaseScenario):
         actual = (
             f"Успешных ответов: {ok_count}/{len(visits)}, ошибок: {err_count}, "
             f"ΔruViaProxy={verdict.ru_via_proxy_delta}, Δprotected={verdict.protected_delta}, "
+            f"ru_bypassed={verdict.ru_bypassed_count}, "
             f"утечек={len(verdict.leaks)}, аномалий={len(anomalies)}."
         )
         ctx.log_action(f"Сценарий {self.name}: {status.value} ({actual})")
@@ -303,5 +349,7 @@ class RuTrafficScenario(BaseScenario):
                 "echo_ips_checked": len(external_ru_ips),
                 "conn_snapshots_count": len(conn_snapshots),
                 "conn_snapshots_sample": conn_snapshots[:15],
+                "ru_bypassed_count": verdict.ru_bypassed_count,
+                "timed_out": timed_out,
             },
         )

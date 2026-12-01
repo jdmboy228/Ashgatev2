@@ -654,6 +654,7 @@ class AshgateAPIClient:
         self.mechanism: str = "none"
         self.test_api_info: dict[str, Any] | None = None
         self.bridge_ips: list[str] = []
+        self._preferred_proxy: str | None = None
         self.launched_exe: Path | None = None
         self._launched_proc: subprocess.Popen[bytes] | None = None
         self._policy_applied = False
@@ -970,41 +971,80 @@ class AshgateAPIClient:
         status, data = self._request("GET", path, allow_404=True)
         return status, data if isinstance(data, dict) else None
 
-    def extract_bridge_ips(self, state: dict[str, Any]) -> list[str]:
+    def extract_bridge_ips(
+        self, state: dict[str, Any], preferred_proxy: str | None = None
+    ) -> list[str]:
         """Extract bridge server IP/host strings in memory ONLY and register them for masking."""
-        found: list[str] = []
-        seen: set[str] = set()
+        preferred_found: list[str] = []
+        preferred_seen: set[str] = set()
+        other_found: list[str] = []
+        other_seen: set[str] = set()
 
-        def add_addr(addr: Any) -> None:
+        pref_target = (
+            preferred_proxy if preferred_proxy is not None else self._preferred_proxy
+        )
+        pref_clean = (pref_target or "").strip()
+
+        def add_addr(addr: Any, *, is_preferred: bool = False) -> None:
             if not isinstance(addr, str) or not addr.strip():
                 return
             self.masker.register_bridge_ip(addr)
             host, _ = split_host_port(addr.strip())
             clean = host.strip("[]").strip()
-            if clean and clean not in seen:
-                seen.add(clean)
-                found.append(clean)
+            if not clean:
+                return
+            if is_preferred:
+                if clean not in preferred_seen:
+                    preferred_seen.add(clean)
+                    preferred_found.append(clean)
+            else:
+                if clean not in other_seen:
+                    other_seen.add(clean)
+                    other_found.append(clean)
 
         cfg = state.get("config")
+        matched_proxy_name = ""
         if isinstance(cfg, dict):
-            for p in cfg.get("proxies") or []:
-                if not isinstance(p, dict):
-                    continue
-                add_addr(p.get("address"))
+            proxies = [p for p in (cfg.get("proxies") or []) if isinstance(p, dict)]
+            if pref_clean:
+                for p in proxies:
+                    if str(p.get("name") or "") == pref_clean:
+                        matched_proxy_name = str(p.get("name") or "")
+                        break
+                if not matched_proxy_name:
+                    for p in proxies:
+                        pname = str(p.get("name") or "")
+                        if pname.lower() == pref_clean.lower():
+                            matched_proxy_name = pname
+                            break
+            for p in proxies:
+                pname = str(p.get("name") or "")
+                is_pref = bool(matched_proxy_name and pname == matched_proxy_name)
+                add_addr(p.get("address"), is_preferred=is_pref)
                 sub = p.get("subscription")
                 if isinstance(sub, dict):
-                    add_addr(sub.get("host"))
+                    add_addr(sub.get("host"), is_preferred=is_pref)
 
         bridges = state.get("bridges")
         if isinstance(bridges, dict):
-            for b in bridges.values():
+            bridge_pref_key = matched_proxy_name or pref_clean
+            for bname, b in bridges.items():
                 if isinstance(b, dict):
-                    add_addr(b.get("server"))
+                    bname_str = str(bname or "")
+                    is_pref = bool(
+                        bridge_pref_key
+                        and (
+                            bname_str == bridge_pref_key
+                            or bname_str.lower() == bridge_pref_key.lower()
+                        )
+                    )
+                    add_addr(b.get("server"), is_preferred=is_pref)
 
+        found = preferred_found + [ip for ip in other_found if ip not in preferred_seen]
         self.bridge_ips = found
         return list(found)
 
-    def probe_capabilities(self) -> Capabilities:
+    def probe_capabilities(self, preferred_proxy: str | None = None) -> Capabilities:
         """Probe Ashgate API capabilities, version, RU protection status, and active proxy."""
         if not self.available:
             clean, _ = verify_debug_policy_cleaned()
@@ -1056,26 +1096,64 @@ class AshgateAPIClient:
 
         active_proxy_name = ""
         active_proxy_type = ""
+        active_proxy_reason = ""
         proxies = cfg.get("proxies") or []
         rules = cfg.get("rules") or []
+        available_proxies = [
+            str(p.get("name"))
+            for p in proxies
+            if isinstance(p, dict) and p.get("name")
+        ]
         proxy_by_name = {
-            p.get("name"): p
+            str(p.get("name")): p
             for p in proxies
             if isinstance(p, dict) and p.get("name")
         }
-        for r in rules:
-            if not isinstance(r, dict):
-                continue
-            enabled = r.get("enabled")
-            if (enabled is None or enabled is True) and r.get("action") == "proxy":
-                pname = str(r.get("proxy") or "")
-                if pname in proxy_by_name:
-                    active_proxy_name = pname
-                    active_proxy_type = str(proxy_by_name[pname].get("type") or "")
-                    break
-        if not active_proxy_name and proxies and isinstance(proxies[0], dict):
-            active_proxy_name = str(proxies[0].get("name") or "")
-            active_proxy_type = str(proxies[0].get("type") or "")
+
+        pref_raw = (preferred_proxy or "").strip()
+        if pref_raw:
+            matched_name = ""
+            if pref_raw in proxy_by_name:
+                matched_name = pref_raw
+            else:
+                for pname in proxy_by_name:
+                    if pname.lower() == pref_raw.lower():
+                        matched_name = pname
+                        break
+            if not matched_name:
+                raise ValueError(
+                    f"Прокси «{preferred_proxy}» не найден в конфигурации Ashgate. "
+                    f"Доступные прокси: {', '.join(available_proxies) or 'нет'}"
+                )
+            active_proxy_name = matched_name
+            active_proxy_type = str(proxy_by_name[matched_name].get("type") or "")
+            active_proxy_reason = "задан флагом --proxy"
+        else:
+            for r in rules:
+                if not isinstance(r, dict):
+                    continue
+                enabled = r.get("enabled")
+                if (enabled is None or enabled is True) and r.get("action") == "proxy":
+                    pname = str(r.get("proxy") or "")
+                    if pname in proxy_by_name:
+                        active_proxy_name = pname
+                        active_proxy_type = str(proxy_by_name[pname].get("type") or "")
+                        raw_proc = str(r.get("process") or r.get("group") or "").strip()
+                        proc_label = (
+                            Path(raw_proc.replace("\\", "/")).name if raw_proc else "rule"
+                        )
+                        rule_proc = self.masker.mask_text(proc_label) or "rule"
+                        active_proxy_reason = f"из первого включённого правила ({rule_proc})"
+                        break
+            if not active_proxy_name and proxies and isinstance(proxies[0], dict):
+                active_proxy_name = str(proxies[0].get("name") or "")
+                active_proxy_type = str(proxies[0].get("type") or "")
+                active_proxy_reason = (
+                    "первый прокси в конфигурации (нет включённых прокси-правил)"
+                )
+
+        self._preferred_proxy = active_proxy_name or None
+        self.extract_bridge_ips(state, preferred_proxy=self._preferred_proxy)
 
         bridges = state.get("bridges") if isinstance(state.get("bridges"), dict) else {}
         bridge_st = bridges.get(active_proxy_name) if active_proxy_name else None
@@ -1088,9 +1166,15 @@ class AshgateAPIClient:
         bridge_ip_masked = ""
         if active_proxy_name in proxy_by_name:
             raw_addr = str(proxy_by_name[active_proxy_name].get("address") or "")
+            if not raw_addr and isinstance(bridge_st, dict):
+                raw_addr = str(bridge_st.get("server") or "")
+            if not raw_addr:
+                sub = proxy_by_name[active_proxy_name].get("subscription")
+                if isinstance(sub, dict):
+                    raw_addr = str(sub.get("host") or "")
             if raw_addr:
                 bridge_ip_masked = mask_ip_partial(raw_addr, force_mask_private=True)
-        elif self.bridge_ips:
+        if not bridge_ip_masked and self.bridge_ips:
             bridge_ip_masked = mask_ip_partial(self.bridge_ips[0], force_mask_private=True)
 
         return Capabilities(
@@ -1114,6 +1198,8 @@ class AshgateAPIClient:
             published_http=published_http,
             bridge_ip_masked=bridge_ip_masked,
             hklm_policy_verified_clean=self.policy_rollback_ok,
+            active_proxy_reason=active_proxy_reason,
+            available_proxies=available_proxies,
         )
 
 

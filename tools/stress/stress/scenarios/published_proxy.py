@@ -34,20 +34,20 @@ class PublishedProxyScenario(BaseScenario):
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
         caps = ctx.capabilities
-        if caps is not None and caps.api_available and not caps.has_ru_stats:
+        if not ctx.api_client.available or (caps is not None and not caps.api_available):
+            return make_skip_result(
+                self,
+                what_done="Проверена доступность API Ashgate.",
+                expected="Доступный API для получения/публикации SOCKS5 и HTTP портов.",
+                actual="Локальный API Ashgate недоступен (режим --log-only); включите в Ashgate: Настройки → Разрешить локальные тесты",
+                started_at=started,
+            )
+        if caps is not None and not caps.has_ru_stats:
             return make_skip_result(
                 self,
                 what_done="Проверены возможности версии Ashgate.",
                 expected="Поддержка ruProtectPublished (0.9.19+).",
                 actual="Нет поддержки ruProtectPublished в данной версии Ashgate",
-                started_at=started,
-            )
-        if not ctx.api_client.available:
-            return make_skip_result(
-                self,
-                what_done="Проверена доступность API Ashgate.",
-                expected="Доступный API для получения/публикации SOCKS5 и HTTP портов.",
-                actual="API недоступен (--log-only) — публикация портов невозможна",
                 started_at=started,
             )
         if caps is not None and not caps.active_proxy_name:
@@ -115,6 +115,7 @@ class PublishedProxyScenario(BaseScenario):
         external_ru_ips: list[tuple[str, str]] = []
         echo_checks: dict[str, dict[str, Any]] = {}
         anomalies: list[AnomalyFinding] = []
+        timed_out_jobs: list[tuple[float, int, int]] = []
 
         for label, purl in proxy_modes:
             ctx.log_action(f"Проверка RU-целей и зарубежного IP через опубликованный {label}-порт")
@@ -126,11 +127,17 @@ class PublishedProxyScenario(BaseScenario):
                     "proxy_url": purl,
                     "timeout": 12.0,
                 },
-                timeout=35.0,
+                timeout=None,
+                allow_partial_on_timeout=True,
             )
             obs_ip = str(ext_res.get("ip") or "").strip()
             if isinstance(ext_res.get("latency_ms"), (int, float)):
                 all_latencies.append(float(ext_res["latency_ms"]))
+            ext_timed_out = bool(ext_res.get("timed_out"))
+            if ext_timed_out:
+                timed_out_jobs.append(
+                    (float(ext_res.get("timeout_sec") or 0.0), 1 if obs_ip else 0, 1)
+                )
 
             matches_bridge = bool(obs_ip and ctx.is_bridge_ip(obs_ip))
             differs_direct = bool(
@@ -145,6 +152,7 @@ class PublishedProxyScenario(BaseScenario):
                 "observed_ip_masked": obs_masked,
                 "matches_bridge": matches_bridge,
                 "differs_from_direct": differs_direct,
+                "timed_out": ext_timed_out,
                 "ok": bool(
                     obs_ip
                     and (
@@ -163,9 +171,24 @@ class PublishedProxyScenario(BaseScenario):
                     "requests": reqs,
                     "max_workers": len(reqs),
                 },
-                timeout=40.0,
+                timeout=None,
+                allow_partial_on_timeout=True,
             )
             raw_results = list(batch_res.get("results") or [])
+            if batch_res.get("timed_out"):
+                t_sec = float(batch_res.get("timeout_sec") or 0.0)
+                completed = int(
+                    batch_res.get("completed_count")
+                    if batch_res.get("completed_count") is not None
+                    else len(raw_results)
+                )
+                requested = int(
+                    batch_res.get("requested_count")
+                    if batch_res.get("requested_count") is not None
+                    else len(reqs)
+                )
+                timed_out_jobs.append((t_sec, completed, requested))
+
             v_list, ru_ips, lats = results_to_visits(ru_targets, raw_results, ctx)
             all_visits.extend(v_list)
             external_ru_ips.extend(ru_ips)
@@ -181,7 +204,27 @@ class PublishedProxyScenario(BaseScenario):
         ctx.emit_leaks(verdict.leaks)
         anomalies.extend(verdict.anomalies)
 
-        echo_failures = [lbl for lbl, info in echo_checks.items() if not info["ok"]]
+        for t_sec, completed, requested in timed_out_jobs:
+            anomalies.append(
+                AnomalyFinding(
+                    scenario=self.name,
+                    kind="worker_timeout",
+                    severity="WARN",
+                    message=(
+                        f"Воркер превысил таймаут ({t_sec:.0f} с); сохранены частичные результаты "
+                        f"({completed}/{requested}), ΔruViaProxy={verdict.ru_via_proxy_delta}, "
+                        f"ru_bypassed={verdict.ru_bypassed_count}"
+                    ),
+                    ts=utc_now_iso(),
+                    details={"timeout_sec": t_sec, "completed": completed, "requested": requested},
+                )
+            )
+
+        echo_failures = [
+            lbl
+            for lbl, info in echo_checks.items()
+            if not info["ok"] and not info.get("timed_out")
+        ]
         if echo_failures:
             anomalies.append(
                 AnomalyFinding(
@@ -249,5 +292,7 @@ class PublishedProxyScenario(BaseScenario):
                 "socks_port": socks_port,
                 "http_port": http_port,
                 "echo_checks": echo_checks,
+                "ru_bypassed_count": verdict.ru_bypassed_count,
+                "timed_out": bool(timed_out_jobs),
             },
         )

@@ -76,6 +76,25 @@ class ReportBuilder:
                 combined.append(an)
         return combined
 
+    @staticmethod
+    def _is_incomplete(meta: RunMetadata) -> bool:
+        return bool(getattr(meta, "incomplete_run", False)) or not bool(
+            getattr(meta, "proxy_route_verified", True)
+        )
+
+    @staticmethod
+    def _resolve_active_proxy(meta: RunMetadata) -> tuple[str, str]:
+        caps = meta.capabilities if isinstance(meta.capabilities, dict) else {}
+        name = str(
+            getattr(meta, "active_proxy_name", "") or caps.get("active_proxy_name") or ""
+        ).strip()
+        reason = str(
+            getattr(meta, "active_proxy_reason", "")
+            or caps.get("active_proxy_reason")
+            or ""
+        ).strip()
+        return name, reason
+
     def _verdict_banner(
         self, meta: RunMetadata, results: list[ScenarioResult]
     ) -> tuple[str, str]:
@@ -86,6 +105,22 @@ class ReportBuilder:
                 "fail",
                 f"НАЙДЕНО {meta.total_leaks} УТЕЧЕК РФ ЧЕРЕЗ МОСТ • Код выхода: {code}",
             )
+        if self._is_incomplete(meta):
+            raw_verdict = self._m(str(getattr(meta, "verdict", "") or "").strip())
+            if not raw_verdict or "УТЕЧЕК НЕТ" in raw_verdict.upper():
+                if has_fail or meta.exit_code != 0:
+                    raw_verdict = (
+                        "ПРОГОН НЕПОЛНЫЙ И ЕСТЬ ОШИБКИ СЦЕНАРИЕВ — "
+                        "маршрут клиента через прокси не установлен"
+                    )
+                else:
+                    raw_verdict = (
+                        "ПРОГОН НЕПОЛНЫЙ — маршрут клиента через прокси не установлен, "
+                        "утечки РФ не проверялись"
+                    )
+            if raw_verdict.upper().startswith("ВЕРДИКТ:"):
+                raw_verdict = raw_verdict[len("ВЕРДИКТ:") :].strip()
+            return ("warn", f"{raw_verdict} • Код выхода: {meta.exit_code}")
         if has_fail or meta.exit_code != 0:
             code = meta.exit_code if meta.exit_code else 1
             return (
@@ -107,6 +142,8 @@ class ReportBuilder:
             parts.append(f"ru_protection={'ВКЛ' if masked_caps.get('ru_protection') else 'ВЫКЛ'}")
         if "driver" in masked_caps:
             parts.append(f"драйвер={'OK' if masked_caps.get('driver') else 'НЕТ'}")
+        if masked_caps.get("active_proxy_name"):
+            parts.append(f"прокси_имя={masked_caps['active_proxy_name']}")
         if masked_caps.get("active_proxy_type"):
             parts.append(f"прокси={masked_caps['active_proxy_type']}")
         if masked_caps.get("bridge_ip_masked"):
@@ -132,7 +169,33 @@ class ReportBuilder:
         else:
             rollback_html = '<span class="pill skip">Не применялось</span>'
 
-        leaks_style = "color: var(--fail);" if meta.total_leaks > 0 else "color: var(--pass);"
+        is_incomplete = self._is_incomplete(meta)
+        if meta.total_leaks > 0:
+            leaks_style = "color: var(--fail);"
+            leaks_note = "целевой порог: 0"
+        elif is_incomplete:
+            leaks_style = "color: var(--warn);"
+            leaks_note = "проверка неполная"
+        else:
+            leaks_style = "color: var(--pass);"
+            leaks_note = "целевой порог: 0"
+
+        proxy_name, proxy_reason = self._resolve_active_proxy(meta)
+        proxy_type = ""
+        if isinstance(meta.capabilities, dict):
+            proxy_type = str(meta.capabilities.get("active_proxy_type") or "").strip()
+        if proxy_name:
+            proxy_value_html = self._h(proxy_name)
+            sub_parts = [p for p in (proxy_reason, proxy_type) if p]
+            proxy_sub_html = (
+                self._h(" • ".join(sub_parts)) if sub_parts else "активный выход"
+            )
+        else:
+            proxy_value_html = '<span style="color: var(--warn);">не выбран</span>'
+            proxy_sub_html = (
+                self._h(proxy_reason) if proxy_reason else "прокси не определён"
+            )
+
         prot_str = f"{total_protected_delta:+d}" if total_protected_delta else "0"
         caps_html = self._render_capabilities_summary(meta.capabilities)
 
@@ -144,12 +207,17 @@ class ReportBuilder:
     Режим: <strong>{self._h(meta.mode)}</strong> •
     Сценариев: <strong>{len(results)}</strong>
   </p>
-  <div class="verdict {verdict_cls}">ВЕРДИКТ: {self._h(verdict_title)}</div>
+  <div class="verdict {verdict_cls} verdict-{verdict_cls}">ВЕРДИКТ: {self._h(verdict_title)}</div>
   <div class="grid" style="margin-top: 16px;">
     <div class="metric">
       <div class="label">Версия Ashgate</div>
       <div class="value" style="font-size: 20px;">{self._h(meta.ashgate_version or '—')}</div>
       <div class="muted small">сборка {self._h(meta.ashgate_build or '—')}</div>
+    </div>
+    <div class="metric">
+      <div class="label">Выбранный прокси</div>
+      <div class="value" style="font-size: 20px;">{proxy_value_html}</div>
+      <div class="muted small">{proxy_sub_html}</div>
     </div>
     <div class="metric">
       <div class="label">Длительность</div>
@@ -159,7 +227,7 @@ class ReportBuilder:
     <div class="metric">
       <div class="label">Утечки РФ через мост</div>
       <div class="value" style="{leaks_style}">{meta.total_leaks}</div>
-      <div class="muted small">целевой порог: 0</div>
+      <div class="muted small">{leaks_note}</div>
     </div>
     <div class="metric">
       <div class="label">Прирост protectedCount</div>
@@ -182,6 +250,23 @@ class ReportBuilder:
     <pre class="log" style="margin-top: 6px; padding: 8px 12px;">{self._h(meta.replay_cmd)}</pre>
   </div>
   {caps_html}
+</section>
+""".strip()
+
+    def _render_incomplete_alert(self, meta: RunMetadata) -> str:
+        if not self._is_incomplete(meta):
+            return ""
+        reason = str(getattr(meta, "incomplete_reason", "") or "").strip()
+        if not reason:
+            reason = (
+                "Маршрут тестового клиента через прокси не установлен — "
+                "проверка утечек РФ неполная"
+            )
+        return f"""
+<section class="card" style="border-color: rgba(240, 180, 41, 0.7);">
+  <div class="verdict warn verdict-warn" style="margin: 0;">
+    ⚠ ПРОГОН НЕПОЛНЫЙ: {self._h(reason)}
+  </div>
 </section>
 """.strip()
 
@@ -240,12 +325,21 @@ class ReportBuilder:
 </section>
 """.strip()
 
-    def _render_leaks_section(self, leaks: list[LeakFinding]) -> str:
+    def _render_leaks_section(
+        self, leaks: list[LeakFinding], meta: RunMetadata | None = None
+    ) -> str:
         if not leaks:
+            if meta is not None and self._is_incomplete(meta):
+                return """
+<section class="card" style="border-color: rgba(240, 180, 41, 0.7);">
+  <h2>Обнаруженные утечки РФ</h2>
+  <div class="verdict warn verdict-warn">⚠ Утечки не проверялись полноценно: маршрут тестового клиента через прокси не был установлен.</div>
+</section>
+""".strip()
             return """
 <section class="card">
   <h2>Обнаруженные утечки РФ</h2>
-  <div class="verdict pass">Утечек российского трафика через зарубежный мост не обнаружено.</div>
+  <div class="verdict pass verdict-pass">Утечек российского трафика через зарубежный мост не обнаружено.</div>
 </section>
 """.strip()
 
@@ -529,8 +623,9 @@ class ReportBuilder:
         total_protected_delta = sum(r.protected_delta for r in results)
         sections = [
             self._render_header_card(meta, results, total_protected_delta),
+            self._render_incomplete_alert(meta),
             self._render_scenarios_table(results),
-            self._render_leaks_section(leaks),
+            self._render_leaks_section(leaks, meta=meta),
             self._render_anomalies_section(anomalies),
             self._render_charts_section(results, perf_samples),
             self._render_scenario_cards(results),

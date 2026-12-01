@@ -36,16 +36,20 @@ class RuClassifyScenario(BaseScenario):
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
         caps = ctx.capabilities
-        if (
-            not ctx.api_client.available
-            or caps is None
-            or not caps.has_ru_classify_process
-        ):
+        if not ctx.api_client.available or caps is None or not caps.api_available:
+            return make_skip_result(
+                self,
+                what_done="Проверена доступность API Ashgate.",
+                expected="Доступный API /api/ru/classify?process=...",
+                actual="Локальный API Ashgate недоступен (режим --log-only); включите в Ashgate: Настройки → Разрешить локальные тесты",
+                started_at=started,
+            )
+        if not caps.has_ru_classify_process:
             return make_skip_result(
                 self,
                 what_done="Проверена доступность эндпоинта /api/ru/classify.",
                 expected="Доступный API /api/ru/classify?process=...",
-                actual="Эндпоинт /api/ru/classify недоступен в данной версии Ashgate",
+                actual=f"Эндпоинт /api/ru/classify недоступен в данной версии Ashgate ({caps.version or 'н/д'})",
                 started_at=started,
             )
 
@@ -287,7 +291,8 @@ class RuClassifyScenario(BaseScenario):
         batch_res = ctx.worker.run_job(
             exe,
             {"mode": "batch_requests", "requests": reqs, "max_workers": len(reqs)},
-            timeout=35.0,
+            timeout=None,
+            allow_partial_on_timeout=True,
         )
         time.sleep(0.4)
         visits, _, latencies = results_to_visits(

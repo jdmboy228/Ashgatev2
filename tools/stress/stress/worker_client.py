@@ -3,18 +3,60 @@
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 from pathlib import Path
 from typing import Any, Callable
 
 from .sanitizer import SecretMasker, default_masker
 
-__all__ = ["WorkerClient"]
+__all__ = ["WorkerClient", "estimate_job_timeout"]
+
+
+def estimate_job_timeout(job: dict[str, Any]) -> float:
+    """Estimate a generous, workload-aware subprocess timeout (in seconds) for a worker job."""
+    mode = str(job.get("mode") or "")
+    if mode == "batch_requests":
+        reqs = job.get("requests") or []
+        default_timeout = float(job.get("timeout") or 8.0)
+        eff_timeouts: list[float] = []
+        for req in reqs:
+            if isinstance(req, dict):
+                rt = float(req.get("timeout") or default_timeout)
+                proto = str(req.get("protocol") or "h2").lower()
+            else:
+                rt = default_timeout
+                proto = "h2"
+            eff_timeouts.append(min(rt, 3.5) if proto in ("udp", "h3") else rt)
+        mw = max(1, min(int(job.get("max_workers") or 8), 16))
+        eff_par = max(1.0, min(float(mw), float(max(1, len(reqs)))) * 0.65)
+        total_work = sum(eff_timeouts) + (len(reqs) * 0.35)
+        return round(max(60.0, (total_work / eff_par) + 35.0), 1)
+
+    if mode == "load_stress":
+        conc = max(1, int(job.get("concurrency") or 60))
+        long_c = max(0, int(job.get("long_conns") or 0))
+        hold = max(0.0, float(job.get("hold_sec") or 0.0))
+        reconn = max(0, int(job.get("reconnects") or 0))
+        rt = float(job.get("timeout") or 10.0)
+        parallel_workers = min(32, conc)
+        phase1 = math.ceil(conc / max(1, parallel_workers)) * rt
+        phase2 = (hold + rt) if long_c > 0 else 0.0
+        phase3 = math.ceil(reconn / max(1, min(16, reconn))) * rt if reconn > 0 else 0.0
+        return round(max(90.0, phase1 + phase2 + phase3 + 45.0), 1)
+
+    if mode in ("external_ip", "spawn_download_child"):
+        urls = job.get("urls") or []
+        rt = float(job.get("timeout") or 10.0)
+        return round(max(30.0, max(1, len(urls)) * rt + 20.0), 1)
+
+    return round(max(60.0, float(job.get("timeout") or 60.0)), 1)
 
 
 def _resolve_base_python() -> tuple[Path, Path]:
@@ -138,18 +180,107 @@ class WorkerClient:
         env["PYTHONUTF8"] = "1"
         return env
 
+    def _recover_partial_timeout(
+        self,
+        exe_name: str,
+        job: dict[str, Any],
+        timeout: float,
+        progress_file: Path | None,
+    ) -> dict[str, Any]:
+        mode = str(job.get("mode") or "")
+        lines: list[str] = []
+        if progress_file is not None and progress_file.is_file():
+            try:
+                raw_text = progress_file.read_text(encoding="utf-8", errors="replace")
+                lines = [self.masker.mask_text(ln) for ln in raw_text.splitlines() if ln.strip()]
+            except OSError:
+                lines = []
+
+        if mode == "batch_requests":
+            reqs = job.get("requests") or []
+            completed: dict[int, dict[str, Any]] = {}
+            for ln in lines:
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if (
+                    isinstance(obj, dict)
+                    and isinstance(obj.get("idx"), int)
+                    and isinstance(obj.get("result"), dict)
+                ):
+                    completed[obj["idx"]] = self.masker.mask_value(obj["result"])
+            ordered_partial_results = [completed[i] for i in sorted(completed)]
+            return {
+                "mode": "batch_requests",
+                "ok": False,
+                "timed_out": True,
+                "timeout_sec": timeout,
+                "requested_count": len(reqs),
+                "completed_count": len(completed),
+                "results": ordered_partial_results,
+                "error": (
+                    f"Worker {exe_name} timed out after {timeout:.1f}s "
+                    f"({len(completed)}/{len(reqs)} probes completed)"
+                ),
+            }
+
+        if mode == "load_stress":
+            last_prog: dict[str, Any] = {}
+            for ln in lines:
+                try:
+                    obj = json.loads(ln)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict) and obj.get("type") == "load_progress":
+                    last_prog = obj
+            return {
+                "mode": "load_stress",
+                "ok": False,
+                "timed_out": True,
+                "timeout_sec": timeout,
+                "latencies_ms": list(last_prog.get("latencies_ms") or []),
+                "ok_count": int(last_prog.get("ok_count") or 0),
+                "error_count": int(last_prog.get("error_count") or 0),
+                "timeout_count": int(last_prog.get("timeout_count") or 0),
+                "errors_sample": list(
+                    self.masker.mask_value(last_prog.get("errors_sample") or [])
+                ),
+                "error": f"Worker {exe_name} timed out after {timeout:.1f}s (partial metrics recovered)",
+            }
+
+        return {
+            "mode": mode,
+            "ok": False,
+            "timed_out": True,
+            "timeout_sec": timeout,
+            "error": f"Worker {exe_name} timed out after {timeout:.1f}s",
+        }
+
     def run_job(
         self,
         exe_path: Path,
         job: dict[str, Any],
         *,
-        timeout: float = 60.0,
+        timeout: float | None = None,
         on_pid: Callable[[int], None] | None = None,
+        allow_partial_on_timeout: bool = True,
     ) -> dict[str, Any]:
         """Run ``exe_path -m stress.worker_entry`` with ``job`` on stdin and parse JSON stdout."""
         exe = Path(exe_path)
         env = self._build_worker_env()
-        payload = json.dumps(job, ensure_ascii=False)
+        if timeout is None:
+            timeout = estimate_job_timeout(job)
+
+        mode = str(job.get("mode") or "")
+        job_to_send = dict(job)
+        progress_file: Path | None = None
+        if mode in ("batch_requests", "load_stress"):
+            self.runtime_dir.mkdir(parents=True, exist_ok=True)
+            progress_file = self.runtime_dir / f".worker_progress_{uuid.uuid4().hex}.jsonl"
+            job_to_send["progress_file"] = str(progress_file)
+
+        payload = json.dumps(job_to_send, ensure_ascii=False)
 
         proc = subprocess.Popen(
             [str(exe), "-m", "stress.worker_entry"],
@@ -182,6 +313,10 @@ class WorkerClient:
                     proc.communicate(timeout=2.0)
                 except Exception:
                     pass
+                if allow_partial_on_timeout:
+                    return self._recover_partial_timeout(
+                        exe.name, job, timeout, progress_file
+                    )
                 raise TimeoutError(
                     f"Worker {exe.name} (pid={proc.pid}) timed out after {timeout}s"
                 ) from exc
@@ -208,6 +343,11 @@ class WorkerClient:
         finally:
             with self._lock:
                 self._active_procs.discard(proc)
+            if progress_file is not None:
+                try:
+                    progress_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def cleanup(self) -> None:
         """Terminate any active worker processes and remove prepared worker artifacts."""

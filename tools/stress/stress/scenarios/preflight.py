@@ -22,7 +22,7 @@ class PreflightScenario(BaseScenario):
         ctx.log_action("Запуск предпроверки Ashgate и тестового окружения")
 
         pids = find_ashgate_pids()
-        caps = ctx.api_client.probe_capabilities()
+        caps = ctx.api_client.probe_capabilities(preferred_proxy=ctx.options.get("proxy"))
         ctx.capabilities = caps
 
         jsonl_path = ctx.log_watcher.jsonl_path
@@ -38,7 +38,9 @@ class PreflightScenario(BaseScenario):
             try:
                 state = ctx.api_client.get_state()
                 ctx.masker.register_from_state(state)
-                bridge_ips = ctx.api_client.extract_bridge_ips(state)
+                bridge_ips = ctx.api_client.extract_bridge_ips(
+                    state, preferred_proxy=caps.active_proxy_name
+                )
                 ctx.bridge_ips = list(bridge_ips)
                 for bip in bridge_ips:
                     ctx.leak_detector.add_bridge_ip(bip)
@@ -132,6 +134,50 @@ class PreflightScenario(BaseScenario):
                     )
                 )
 
+        ctx.client_routed_via_proxy = bool(temp_rule_added or use_existing_rule)
+        caps.client_routed_via_proxy = ctx.client_routed_via_proxy
+
+        if not caps.api_available:
+            if use_existing_rule:
+                skipped_scenarios = [
+                    "published_proxy",
+                    "child_inherit",
+                    "ru_classify",
+                    "killswitch",
+                ]
+                incomplete_reason = (
+                    "Локальный API Ashgate недоступен (режим --log-only); используется --use-existing-rule, "
+                    "но API-сценарии будут пропущены."
+                )
+            else:
+                skipped_scenarios = [
+                    "ru_traffic",
+                    "foreign_control",
+                    "published_proxy",
+                    "child_inherit",
+                    "ru_classify",
+                    "load_stress",
+                    "killswitch",
+                ]
+                incomplete_reason = (
+                    "Локальный API Ashgate недоступен (режим --log-only) и тестовый клиент не добавлен "
+                    "в прокси-правило — трафик идёт мимо Ashgate, проверка утечек РФ неполная."
+                )
+            anomalies.append(
+                AnomalyFinding(
+                    scenario=self.name,
+                    kind="incomplete_log_only",
+                    severity="WARN",
+                    message=incomplete_reason,
+                    ts=utc_now_iso(),
+                )
+            )
+            if ctx.on_incomplete_banner is not None:
+                try:
+                    ctx.on_incomplete_banner(incomplete_reason, skipped_scenarios)
+                except Exception:
+                    pass
+
         direct_ip_masked = (
             mask_ip_partial(
                 ctx.direct_external_ip,
@@ -143,13 +189,17 @@ class PreflightScenario(BaseScenario):
             else "не определён"
         )
 
+        proxy_detail = f"{caps.active_proxy_name or 'нет'} ({caps.active_proxy_type or '-'})"
+        if caps.active_proxy_reason:
+            proxy_detail += f" [{caps.active_proxy_reason}]"
+
         details = [
             f"PID Ashgate: {pids if pids else 'не найден'}",
             f"API: {'доступен' if caps.api_available else 'недоступен (--log-only)'}",
             f"версия: {caps.version or 'н/д'}",
             f"перехват: {'вкл' if caps.running else 'выкл'}",
             f"драйвер WinDivert: {'ок' if caps.driver else 'нет'}",
-            f"активный прокси: {caps.active_proxy_name or 'нет'} ({caps.active_proxy_type or '-'})",
+            f"активный прокси: {proxy_detail}",
             f"мост: {caps.bridge_ip_masked or 'не задан'}",
             f"защита РФ: {'вкл' if caps.ru_protection else 'выкл'}",
             f"защита опубликованных портов: {'вкл' if caps.ru_protect_published else 'выкл'}",
@@ -188,12 +238,11 @@ class PreflightScenario(BaseScenario):
             elif anomalies:
                 status = Status.WARN
         else:
+            status = Status.WARN
             if jsonl_exists or legacy_exists:
-                status = Status.WARN
-                actual = f"Режим без API (--log-only): проверка идёт только по логам ({actual})"
+                actual = f"Режим без API (--log-only): проверка неполная, маршрут тестового клиента через прокси не установлен ({actual})"
             else:
-                status = Status.FAIL
-                actual = f"API недоступен и файлы логов Ashgate не найдены ({actual})"
+                actual = f"Режим без API (--log-only): файлы логов Ashgate не найдены, маршрут клиента не установлен ({actual})"
 
         ctx.log_action(f"Предпроверка завершена со статусом {status.value}")
         return ScenarioResult(
@@ -219,5 +268,8 @@ class PreflightScenario(BaseScenario):
                 "jsonl_exists": jsonl_exists,
                 "legacy_exists": legacy_exists,
                 "temp_rule_added": temp_rule_added,
+                "client_routed_via_proxy": ctx.client_routed_via_proxy,
+                "active_proxy_name": caps.active_proxy_name,
+                "active_proxy_reason": caps.active_proxy_reason,
             },
         )

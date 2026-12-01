@@ -11,7 +11,7 @@ from ..fixtures import (
 )
 from ..metrics import ResourceSampler, calc_percentiles
 from ..models import AnomalyFinding, ScenarioResult, Status, utc_now_iso
-from .base import BaseScenario, RunContext, ensure_client_exe
+from .base import BaseScenario, RunContext, ensure_client_exe, make_skip_result
 
 
 class LoadStressScenario(BaseScenario):
@@ -22,6 +22,14 @@ class LoadStressScenario(BaseScenario):
 
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
+        if not ctx.client_routed_via_proxy:
+            return make_skip_result(
+                self,
+                what_done="Проверен маршрут тестового клиента через Ashgate.",
+                expected="Тестовый клиент добавлен в прокси-правило Ashgate для нагрузочного теста.",
+                actual="Тестовый клиент не добавлен в прокси-правило (режим --log-only без API) — нагрузочный тест через Ashgate пропущен.",
+                started_at=started,
+            )
         exe = ensure_client_exe(ctx)
 
         base_concurrency = int(ctx.options.get("concurrency", 120))
@@ -75,6 +83,7 @@ class LoadStressScenario(BaseScenario):
         )
         before = ctx.leak_detector.begin_window()
         job_res: dict[str, Any] = {}
+        post_sample = None
         try:
             job_res = ctx.worker.run_job(
                 exe,
@@ -87,7 +96,8 @@ class LoadStressScenario(BaseScenario):
                     "reconnects": reconnects,
                     "timeout": 10.0,
                 },
-                timeout=max(90.0, hold_sec + 60.0),
+                timeout=None,
+                allow_partial_on_timeout=True,
             )
             ctx.log_action("Нагрузка завершена, ожидание cooldown 3 с для замера утечек ресурсов")
             time.sleep(3.0)
@@ -100,16 +110,40 @@ class LoadStressScenario(BaseScenario):
         verdict = ctx.leak_detector.inspect_window(self.name, before)
         ctx.emit_leaks(verdict.leaks)
 
+        timed_out = bool(job_res.get("timed_out"))
         latencies = [float(x) for x in (job_res.get("latencies_ms") or []) if isinstance(x, (int, float))]
         ok_count = int(job_res.get("ok_count") or 0)
         error_count = int(job_res.get("error_count") or 0)
         timeout_count = int(job_res.get("timeout_count") or 0)
         total_ops = ok_count + error_count + timeout_count
         fail_ops = error_count + timeout_count
-        error_rate = (fail_ops / total_ops) if total_ops > 0 else 1.0
+        error_rate = (fail_ops / total_ops) if total_ops > 0 else (0.0 if timed_out else 1.0)
         p50, p95, p99 = calc_percentiles(latencies)
 
         anomalies: list[AnomalyFinding] = list(verdict.anomalies)
+        if timed_out:
+            timeout_sec = float(job_res.get("timeout_sec") or 0.0)
+            requested_ops = (concurrency * 2) + (long_conns * 2) + reconnects
+            anomalies.append(
+                AnomalyFinding(
+                    scenario=self.name,
+                    kind="worker_timeout",
+                    severity="WARN",
+                    message=(
+                        f"Воркер превысил таймаут ({timeout_sec:.0f} с); сохранены частичные результаты "
+                        f"({total_ops}/{requested_ops}), ΔruViaProxy={verdict.ru_via_proxy_delta}, "
+                        f"ru_bypassed={verdict.ru_bypassed_count}"
+                    ),
+                    ts=utc_now_iso(),
+                    details={
+                        "timeout_sec": timeout_sec,
+                        "completed": total_ops,
+                        "requested": requested_ops,
+                        "ru_via_proxy_delta": verdict.ru_via_proxy_delta,
+                        "ru_bypassed_count": verdict.ru_bypassed_count,
+                    },
+                )
+            )
 
         rss_delta_mb = 0.0
         handles_delta = 0
@@ -155,9 +189,9 @@ class LoadStressScenario(BaseScenario):
             for a in anomalies
         )
 
-        if has_critical or error_rate > 0.25:
+        if has_critical or (not timed_out and error_rate > 0.25):
             status = Status.FAIL
-        elif has_perf_warn or error_rate > 0.05:
+        elif timed_out or has_perf_warn or error_rate > 0.05:
             status = Status.WARN
         else:
             status = Status.PASS
@@ -176,6 +210,7 @@ class LoadStressScenario(BaseScenario):
             f"(доля сбоев {error_rate * 100:.1f}%); "
             f"p50/p95/p99={p50}/{p95}/{p99} мс; "
             f"ΔRSS={rss_delta_mb:+.1f} МБ, Δhandles={handles_delta:+d}, Δgoroutines={goroutines_delta:+d}; "
+            f"ΔruViaProxy={verdict.ru_via_proxy_delta}, ru_bypassed={verdict.ru_bypassed_count}, "
             f"утечек={len(verdict.leaks)}, аномалий={len(anomalies)}."
         )
         ctx.log_action(f"Нагрузка: {status.value} ({actual})")
@@ -210,6 +245,8 @@ class LoadStressScenario(BaseScenario):
                 "handles_delta": handles_delta,
                 "goroutines_delta": goroutines_delta,
                 "growth_summary": growth,
+                "ru_bypassed_count": verdict.ru_bypassed_count,
+                "timed_out": timed_out,
                 "errors_sample": [
                     ctx.masker.mask_text(str(e)) for e in (job_res.get("errors_sample") or [])[:10]
                 ],

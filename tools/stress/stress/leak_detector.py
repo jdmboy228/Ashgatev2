@@ -51,6 +51,7 @@ class WindowVerdict:
     log_excerpt: list[str] = field(default_factory=list)
     new_jsonl_count: int = 0
     new_legacy_count: int = 0
+    ru_bypassed_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -62,6 +63,7 @@ class WindowVerdict:
             "log_excerpt": list(self.log_excerpt),
             "new_jsonl_count": self.new_jsonl_count,
             "new_legacy_count": self.new_legacy_count,
+            "ru_bypassed_count": self.ru_bypassed_count,
         }
 
 
@@ -422,12 +424,17 @@ class LeakDetector:
 
         leaks: list[LeakFinding] = []
         jsonl_leak_count = 0
+        ru_bypassed_count = 0
         excerpt_raw: list[str] = []
 
         # Layer 1a: Structured JSONL
         for rec, raw_ln in zip(records, raw_jsonl_lines):
             ev = str(rec.get("event") or "")
             ts = str(rec.get("ts") or utc_now_iso())
+
+            if ev == "routing.ru_bypassed":
+                ru_bypassed_count += 1
+                continue
 
             if ev == "routing.ru_via_proxy":
                 jsonl_leak_count += 1
@@ -664,6 +671,7 @@ class LeakDetector:
             log_excerpt=masked_excerpt,
             new_jsonl_count=len(raw_jsonl_lines),
             new_legacy_count=len(raw_legacy_lines),
+            ru_bypassed_count=ru_bypassed_count,
         )
 
 

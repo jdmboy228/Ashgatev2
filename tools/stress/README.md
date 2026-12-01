@@ -52,10 +52,11 @@ pip install aioquic
 | `python -m stress run --scenarios all` | Полный прогон (автоподключение через `test-api.json`, резерв — CDP 9222) |
 | `python -m stress run --scenarios preflight,ru_traffic,ru_classify` | Выбранные сценарии |
 | `python -m stress run --scenarios all --seed <число>` | Точное воспроизведение прогона (порядок, цели) |
+| `python -m stress run --scenarios all --proxy <имя>` | Явный выбор прокси из конфигурации Ashgate для тестовых правил |
 | `python -m stress run --scenarios all --test-api-file <путь>` | Явный путь к `test-api.json` |
 | `python -m stress run --scenarios all --launch` | Автозапуск Ashgate с WebView2 remote debugging |
 | `python -m stress run --scenarios all --killswitch` | Деструктивная проверка Kill Switch |
-| `python -m stress run --scenarios all --log-only` | Без локального API — только анализ журналов |
+| `python -m stress run --scenarios all --log-only` | Явный неполный режим без API — только анализ журналов (утечки не проверяются, код возврата `1`) |
 | `python -m stress fuzz --minutes 15` | Длительный случайный поиск проблем, утечек и аномалий |
 | `python -m stress sample-report` | Демонстрационный отчёт с замаскированными данными |
 
@@ -86,7 +87,11 @@ set WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222
 ashgate.exe
 ```
 
-3. **Явные параметры / `--launch` / `--log-only`** — `--api-url` и `--api-token` (или переменные `ASHGATE_API_URL` / `ASHGATE_API_TOKEN`), либо `--launch` (запускает Ashgate с временной HKLM-политикой remote debugging и **гарантированно откатывает её в `finally`** с проверкой чистоты отката), либо режим `--log-only`.
+3. **Явные параметры / `--launch` / `--log-only`** — `--api-url` и `--api-token` (или переменные `ASHGATE_API_URL` / `ASHGATE_API_TOKEN`), либо `--launch` (запускает Ashgate с временной HKLM-политикой remote debugging и **гарантированно откатывает её в `finally`** с проверкой чистоты отката). Если локальный API недоступен, стенд **не** переходит молча в `--log-only`, а сразу завершается с кодом `1` и подсказкой включить **Настройки → Разрешить локальные тесты**. Неполный режим `--log-only` включается только явным флагом; маршрутизация через `--proxy <имя>` по умолчанию берёт прокси первого включённого правила.
+
+### Таймауты воркера
+
+Таймауты подпроцессов (`batch_requests`, `load_stress`, `external_ip`) вычисляются динамически (`estimate_job_timeout`) исходя из числа целей и параметров нагрузки. При превышении таймаута стенд сохраняет частичные результаты прогресса, фиксирует `ΔruViaProxy`, `ru_bypassed` и аномалию `worker_timeout` (`WARN`), а при утечке возвращает `FAIL`.
 
 ---
 

@@ -128,6 +128,8 @@ class ConsoleUI:
         ru_protection: bool | None,
         bridge_ip_masked: str,
         targets_summary: str,
+        active_proxy_name: str = "",
+        active_proxy_reason: str = "",
     ) -> None:
         """Выводит стартовую панель с параметрами прогона и командой повтора."""
         grid = Table.grid(padding=(0, 2))
@@ -141,6 +143,18 @@ class ConsoleUI:
         replay_str = self._mask(replay_cmd)
         bridge_str = self._mask(bridge_ip_masked or "не задан")
         targets_str = self._mask(targets_summary or "—")
+
+        proxy_name_clean = str(active_proxy_name or "").strip()
+        proxy_reason_clean = str(active_proxy_reason or "").strip()
+        if proxy_name_clean and proxy_reason_clean:
+            proxy_display = f"{proxy_name_clean} ({proxy_reason_clean})"
+        elif proxy_name_clean:
+            proxy_display = proxy_name_clean
+        elif proxy_reason_clean:
+            proxy_display = f"не выбран ({proxy_reason_clean})"
+        else:
+            proxy_display = "не выбран"
+        proxy_str = self._mask(proxy_display)
 
         capture_text = (
             Text("ВКЛ", style="bold green")
@@ -165,6 +179,10 @@ class ConsoleUI:
         grid.add_row(Text("Seed / Повтор:"), seed_line)
         grid.add_row(Text("Перехват трафика:"), capture_text)
         grid.add_row(Text("Защита РФ:"), ru_text)
+        grid.add_row(
+            Text("Прокси:"),
+            Text(proxy_str, style="cyan" if proxy_name_clean else "yellow"),
+        )
         grid.add_row(Text("IP моста (маска):"), Text(bridge_str, style="cyan"))
         grid.add_row(Text("Цели:"), Text(targets_str))
 
@@ -174,6 +192,73 @@ class ConsoleUI:
             title_align="left",
             box=box.ROUNDED,
             border_style="cyan",
+            padding=(1, 2),
+        )
+        self.console.print(panel)
+
+    def print_api_unavailable_error(self, detail: str) -> None:
+        """Выводит красную панель ошибки при недоступности локального API Ashgate."""
+        body = Text()
+        body.append("Включи в Ashgate: ", style="bold white")
+        body.append("Настройки → Разрешить локальные тесты", style="bold yellow")
+        body.append("\n\n")
+        body.append("Альтернативные способы:\n", style="bold cyan")
+        body.append("  • ")
+        body.append("--launch", style="bold")
+        body.append(" (от администратора)\n")
+        body.append("  • ")
+        body.append("--cdp-port 9222", style="bold")
+        body.append("\n")
+        body.append("  • ")
+        body.append("--api-url", style="bold")
+        body.append(" + ")
+        body.append("--api-token", style="bold")
+        body.append("\n")
+        body.append("  • либо явный ")
+        body.append("--log-only", style="bold yellow")
+        body.append(" для неполной проверки только по журналам.")
+
+        masked_detail = self._mask(detail or "").strip()
+        if masked_detail:
+            body.append("\n\nДетали ошибки: ", style="dim")
+            body.append(masked_detail, style="red")
+
+        panel = Panel(
+            body,
+            title="✖ ЛОКАЛЬНЫЙ API ASHGATE НЕДОСТУПЕН",
+            title_align="left",
+            box=box.HEAVY,
+            border_style="bold red",
+            padding=(1, 2),
+        )
+        self.console.print(panel)
+
+    def print_incomplete_run_banner(
+        self, *, reason: str, skipped_scenarios: list[str]
+    ) -> None:
+        """Выводит заметную жёлтую панель предупреждения о неполном прогоне."""
+        body = Text()
+        masked_reason = self._mask(
+            reason
+            or "Маршрут тестового клиента через прокси не установлен — проверка утечек РФ неполная."
+        )
+        body.append("Причина: ", style="bold yellow")
+        body.append(masked_reason)
+
+        cleaned_skipped = [
+            self._mask(str(s).strip()) for s in skipped_scenarios if str(s).strip()
+        ]
+        if cleaned_skipped:
+            body.append("\n")
+            body.append("Пропускаемые сценарии: ", style="bold")
+            body.append(", ".join(cleaned_skipped))
+
+        panel = Panel(
+            body,
+            title="⚠ ПРОГОН НЕПОЛНЫЙ",
+            title_align="left",
+            box=box.HEAVY,
+            border_style="bold yellow",
             padding=(1, 2),
         )
         self.console.print(panel)
@@ -340,26 +425,53 @@ class ConsoleUI:
             f" • Seed: {meta.seed}"
         )
 
-        if meta.total_leaks == 0 and not has_fail:
-            verdict_str = self._mask(
-                f"ВЕРДИКТ: УТЕЧЕК НЕТ • Код выхода: {meta.exit_code} • {details}"
-            )
-            verdict_style = "bold green"
-            border_style = "bold green"
-        elif meta.total_leaks > 0:
+        incomplete_run = bool(getattr(meta, "incomplete_run", False))
+        proxy_route_verified = bool(getattr(meta, "proxy_route_verified", True))
+        is_incomplete = incomplete_run or not proxy_route_verified
+
+        if meta.total_leaks > 0:
             code = meta.exit_code if meta.exit_code else 2
             verdict_str = self._mask(
                 f"ВЕРДИКТ: НАЙДЕНО {meta.total_leaks} УТЕЧЕК • Код выхода: {code} • {details}"
             )
             verdict_style = "bold red"
             border_style = "bold red"
-        else:
+        elif is_incomplete:
+            raw_verdict = self._mask(str(getattr(meta, "verdict", "") or "").strip())
+            if not raw_verdict or "УТЕЧЕК НЕТ" in raw_verdict.upper():
+                if has_fail:
+                    raw_verdict = (
+                        "ПРОГОН НЕПОЛНЫЙ И ЕСТЬ ОШИБКИ СЦЕНАРИЕВ — "
+                        "маршрут клиента через прокси не установлен"
+                    )
+                else:
+                    raw_verdict = (
+                        "ПРОГОН НЕПОЛНЫЙ — маршрут клиента через прокси не установлен, "
+                        "утечки РФ не проверялись"
+                    )
+            verdict_head = (
+                raw_verdict
+                if raw_verdict.upper().startswith("ВЕРДИКТ:")
+                else f"ВЕРДИКТ: {raw_verdict}"
+            )
+            verdict_str = self._mask(
+                f"{verdict_head} • Код выхода: {meta.exit_code} • {details}"
+            )
+            verdict_style = "bold yellow"
+            border_style = "bold yellow"
+        elif has_fail:
             code = meta.exit_code if meta.exit_code else 1
             verdict_str = self._mask(
                 f"ВЕРДИКТ: УТЕЧЕК НЕТ, НО ЕСТЬ ОШИБКИ СЦЕНАРИЕВ • Код выхода: {code} • {details}"
             )
             verdict_style = "bold yellow"
             border_style = "bold yellow"
+        else:
+            verdict_str = self._mask(
+                f"ВЕРДИКТ: УТЕЧЕК НЕТ • Код выхода: {meta.exit_code} • {details}"
+            )
+            verdict_style = "bold green"
+            border_style = "bold green"
 
         self.console.print(
             Panel(

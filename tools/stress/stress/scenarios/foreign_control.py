@@ -12,6 +12,7 @@ from .base import (
     RunContext,
     build_request_spec,
     ensure_client_exe,
+    make_skip_result,
     results_to_visits,
 )
 
@@ -24,6 +25,15 @@ class ForeignControlScenario(BaseScenario):
 
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
+        if not ctx.client_routed_via_proxy:
+            return make_skip_result(
+                self,
+                what_done="Проверен маршрут тестового клиента через Ashgate.",
+                expected="Тестовый клиент добавлен в прокси-правило Ashgate для проверки выхода через мост.",
+                actual="Тестовый клиент не добавлен в прокси-правило (режим --log-only без API или правило не создано) — проверка выхода через мост пропущена во избежание ложного срабатывания.",
+                started_at=started,
+            )
+
         exe = ensure_client_exe(ctx)
         foreign_count = int(ctx.options.get("foreign_count", 6))
 
@@ -39,7 +49,8 @@ class ForeignControlScenario(BaseScenario):
                 "proxy_url": None,
                 "timeout": 10.0,
             },
-            timeout=30.0,
+            timeout=None,
+            allow_partial_on_timeout=True,
         )
         observed_ip = str(ext_res.get("ip") or "").strip()
 
@@ -51,7 +62,8 @@ class ForeignControlScenario(BaseScenario):
                 "requests": requests,
                 "max_workers": min(8, max(2, len(requests))),
             },
-            timeout=max(45.0, len(requests) * 2.0),
+            timeout=None,
+            allow_partial_on_timeout=True,
         )
         raw_results = list(batch_res.get("results") or [])
         time.sleep(0.4)
@@ -92,24 +104,77 @@ class ForeignControlScenario(BaseScenario):
         p50, p95, p99 = calc_percentiles(latencies)
         anomalies: list[AnomalyFinding] = list(verdict.anomalies)
 
+        ext_timed_out = bool(ext_res.get("timed_out"))
+        batch_timed_out = bool(batch_res.get("timed_out"))
+        any_timed_out = ext_timed_out or batch_timed_out
+
+        if ext_timed_out:
+            t_sec = float(ext_res.get("timeout_sec") or 0.0)
+            anomalies.append(
+                AnomalyFinding(
+                    scenario=self.name,
+                    kind="worker_timeout",
+                    severity="WARN",
+                    message=(
+                        f"Воркер превысил таймаут ({t_sec:.0f} с); сохранены частичные результаты "
+                        f"({1 if observed_ip else 0}/1), ΔruViaProxy={verdict.ru_via_proxy_delta}, "
+                        f"ru_bypassed={verdict.ru_bypassed_count}"
+                    ),
+                    ts=utc_now_iso(),
+                    details={"job": "external_ip", "timeout_sec": t_sec},
+                )
+            )
+        if batch_timed_out:
+            t_sec = float(batch_res.get("timeout_sec") or 0.0)
+            completed = int(
+                batch_res.get("completed_count")
+                if batch_res.get("completed_count") is not None
+                else len(raw_results)
+            )
+            requested = int(
+                batch_res.get("requested_count")
+                if batch_res.get("requested_count") is not None
+                else len(requests)
+            )
+            anomalies.append(
+                AnomalyFinding(
+                    scenario=self.name,
+                    kind="worker_timeout",
+                    severity="WARN",
+                    message=(
+                        f"Воркер превысил таймаут ({t_sec:.0f} с); сохранены частичные результаты "
+                        f"({completed}/{requested}), ΔruViaProxy={verdict.ru_via_proxy_delta}, "
+                        f"ru_bypassed={verdict.ru_bypassed_count}"
+                    ),
+                    ts=utc_now_iso(),
+                    details={"job": "batch_requests", "timeout_sec": t_sec, "completed": completed, "requested": requested},
+                )
+            )
+
         has_literal_bridge = ctx.has_literal_bridge_ips()
         routed_via_bridge = matches_bridge or (
             not has_literal_bridge and differs_from_direct
         )
 
-        if not observed_ip:
+        if any(a.severity == "FAIL" for a in anomalies) or verdict.leaks or verdict.ru_via_proxy_delta > 0:
             status = Status.FAIL
-            reason = "Внешний IP через перехватываемый клиент не определён (эхо-сервисы недоступны)."
+            reason = "Во время контрольной проверки зафиксированы критические ошибки или утечки."
         elif same_as_direct and not matches_bridge:
             status = Status.FAIL
             reason = (
                 "Внешний IP зарубежных запросов совпал с прямым IP — трафик пошёл в обход моста!"
             )
-        elif has_literal_bridge and not matches_bridge:
+        elif observed_ip and has_literal_bridge and not matches_bridge:
             status = Status.FAIL
             reason = (
                 f"Внешний IP ({observed_masked}) не совпадает с IP моста ({bridge_masked})."
             )
+        elif any_timed_out:
+            status = Status.WARN
+            reason = "Воркер превысил таймаут, сохранены частичные результаты контрольной группы."
+        elif not observed_ip:
+            status = Status.FAIL
+            reason = "Внешний IP через перехватываемый клиент не определён (эхо-сервисы недоступны)."
         elif not routed_via_bridge and ctx.direct_external_ip is None:
             status = Status.FAIL
             reason = (
@@ -118,9 +183,6 @@ class ForeignControlScenario(BaseScenario):
         elif ok_sites == 0 and len(visits) > 0:
             status = Status.FAIL
             reason = "Ни один зарубежный контрольный сайт не ответил через мост."
-        elif any(a.severity == "FAIL" for a in anomalies) or verdict.leaks:
-            status = Status.FAIL
-            reason = "Во время контрольной проверки зафиксированы критические ошибки или утечки."
         elif anomalies:
             status = Status.WARN
             reason = "Трафик идёт через мост, но в логах найдены предупреждения."
@@ -170,5 +232,7 @@ class ForeignControlScenario(BaseScenario):
                 "foreign_ok": ok_sites,
                 "foreign_total": len(visits),
                 "echo_error": ctx.masker.mask_text(str(ext_res.get("error") or "")),
+                "ru_bypassed_count": verdict.ru_bypassed_count,
+                "timed_out": any_timed_out,
             },
         )

@@ -21,7 +21,7 @@ STRESS_ROOT = Path(__file__).resolve().parents[1]
 if str(STRESS_ROOT) not in sys.path:
     sys.path.insert(0, str(STRESS_ROOT))
 
-from stress import cli  # noqa: E402
+from stress import cli, worker_entry  # noqa: E402
 from stress.api_client import (  # noqa: E402
     AshgateAPIClient,
     default_test_api_path,
@@ -61,12 +61,15 @@ from stress.scenarios.base import RunContext  # noqa: E402
 from stress.scenarios.child_inherit import ChildInheritScenario  # noqa: E402
 from stress.scenarios.foreign_control import ForeignControlScenario  # noqa: E402
 from stress.scenarios.killswitch_test import KillSwitchScenario  # noqa: E402
+from stress.scenarios.load_stress import LoadStressScenario  # noqa: E402
+from stress.scenarios.preflight import PreflightScenario  # noqa: E402
 from stress.scenarios.published_proxy import PublishedProxyScenario  # noqa: E402
 from stress.scenarios.ru_classify import RuClassifyScenario  # noqa: E402
 from stress.scenarios.ru_traffic import RuTrafficScenario  # noqa: E402
 from stress.state_store import StateStore  # noqa: E402
 from stress.target_discovery import TargetDiscovery  # noqa: E402
 from stress.tranco import load_tranco_domains, parse_tranco_csv  # noqa: E402
+from stress.worker_client import WorkerClient, estimate_job_timeout  # noqa: E402
 
 
 # ---------------------------------------------------------------------------
@@ -109,8 +112,22 @@ class _FakeAPIClient:
             return self._states_sequence[0]
         return self._state
 
-    def extract_bridge_ips(self, state: dict[str, Any] | None) -> list[str]:
+    def extract_bridge_ips(
+        self, state: dict[str, Any] | None, preferred_proxy: str | None = None
+    ) -> list[str]:
         return list(self.bridge_ips)
+
+    def probe_capabilities(self, preferred_proxy: str | None = None) -> Capabilities:
+        return Capabilities(
+            api_available=self.available,
+            version="0.9.19" if self.available else "",
+            running=self.available,
+            driver=self.available,
+            has_ru_stats=self.available,
+            active_proxy_name=preferred_proxy or ("vless-main" if self.available else ""),
+            active_proxy_type="vless" if self.available else "",
+            active_proxy_reason="mock" if self.available else "",
+        )
 
     def classify_ru(
         self, *, process: str = "", domain: str = "", ip: str = ""
@@ -169,11 +186,18 @@ class _FakeWorkerClient:
         external_ip_resp: dict[str, Any] | None = None,
         batch_route_ip: str | None = None,
         batch_status: int = 200,
+        batch_resp: dict[str, Any] | None = None,
+        load_resp: dict[str, Any] | None = None,
+        on_job: Any = None,
     ) -> None:
         self.external_ip_resp = external_ip_resp or {"ip": "198.51.100.77", "latency_ms": 25.0}
         self.batch_route_ip = batch_route_ip
         self.batch_status = batch_status
+        self.batch_resp = batch_resp
+        self.load_resp = load_resp
+        self.on_job = on_job
         self.jobs: list[dict[str, Any]] = []
+        self.run_kwargs: list[dict[str, Any]] = []
 
     def prepare_client_exe(self, name: str = "ashgate_stress_client.exe") -> Path:
         return Path(f"C:/mock_runtime/{name}")
@@ -183,14 +207,22 @@ class _FakeWorkerClient:
         exe_path: Path,
         job: dict[str, Any],
         *,
-        timeout: float = 60.0,
+        timeout: float | None = None,
         on_pid: Any = None,
+        allow_partial_on_timeout: bool = True,
     ) -> dict[str, Any]:
         self.jobs.append(job)
+        self.run_kwargs.append(
+            {"timeout": timeout, "allow_partial_on_timeout": allow_partial_on_timeout}
+        )
+        if self.on_job is not None:
+            self.on_job(job)
         mode = job.get("mode")
         if mode == "external_ip":
             return dict(self.external_ip_resp)
         if mode == "batch_requests":
+            if self.batch_resp is not None:
+                return dict(self.batch_resp)
             results = []
             for req in job.get("requests", []):
                 results.append(
@@ -206,6 +238,18 @@ class _FakeWorkerClient:
                     }
                 )
             return {"results": results}
+        if mode == "load_stress":
+            if self.load_resp is not None:
+                return dict(self.load_resp)
+            return {
+                "mode": "load_stress",
+                "ok": True,
+                "latencies_ms": [20.0, 30.0],
+                "ok_count": 2,
+                "error_count": 0,
+                "timeout_count": 0,
+                "errors_sample": [],
+            }
         return {}
 
 
@@ -897,6 +941,8 @@ def _make_ctx(
     options: dict[str, Any] | None = None,
     bridge_ips: list[str] | None = None,
     direct_external_ip: str | None = "203.0.113.9",
+    client_routed_via_proxy: bool | None = None,
+    on_incomplete_banner: Any = None,
 ) -> RunContext:
     masker = getattr(api_client, "masker", None) or SecretMasker()
     for bip in bridge_ips or []:
@@ -947,6 +993,12 @@ def _make_ctx(
         client_exe=Path("C:/mock_runtime/ashgate_stress_client.exe"),
         direct_external_ip=direct_external_ip,
         bridge_ips=list(bridge_ips or []),
+        client_routed_via_proxy=(
+            bool(api_client.available)
+            if client_routed_via_proxy is None
+            else client_routed_via_proxy
+        ),
+        on_incomplete_banner=on_incomplete_banner,
     )
 
 
@@ -1643,6 +1695,524 @@ def test_test_api_token_never_leaks_across_outputs(
         store.save()
         history_text = (state_dir / "history.json").read_text(encoding="utf-8")
         assert secret_token not in history_text
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 10. Real-Run Bug Fixes (Points 1-5)
+# ---------------------------------------------------------------------------
+
+
+def test_estimate_job_timeout_scaling() -> None:
+    small_batch = {
+        "mode": "batch_requests",
+        "requests": [{"protocol": "h2", "timeout": 8.0} for _ in range(3)],
+        "max_workers": 8,
+    }
+    large_batch = {
+        "mode": "batch_requests",
+        "requests": [{"protocol": "h2", "timeout": 8.0} for _ in range(50)],
+        "max_workers": 8,
+    }
+    h3_batch = {
+        "mode": "batch_requests",
+        "requests": [{"protocol": "h3", "timeout": 12.0} for _ in range(50)],
+        "max_workers": 8,
+    }
+    t_small = estimate_job_timeout(small_batch)
+    t_large = estimate_job_timeout(large_batch)
+    t_h3 = estimate_job_timeout(h3_batch)
+    assert t_small == 60.0
+    assert t_large > 90.0
+    assert t_h3 < t_large  # h3/udp capped at 3.5s per probe
+
+    small_load = {
+        "mode": "load_stress",
+        "concurrency": 10,
+        "long_conns": 0,
+        "hold_sec": 0.0,
+        "reconnects": 0,
+        "timeout": 5.0,
+    }
+    heavy_load = {
+        "mode": "load_stress",
+        "concurrency": 120,
+        "long_conns": 15,
+        "hold_sec": 6.0,
+        "reconnects": 40,
+        "timeout": 10.0,
+    }
+    assert estimate_job_timeout(small_load) == 90.0
+    assert estimate_job_timeout(heavy_load) > 120.0
+
+
+def test_worker_batch_requests_parallel_ordering_and_partial_timeout(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Parallel batch_requests preserves original input order even when probes finish out-of-order
+    delays = {"slow.ru": 0.08, "mid.ru": 0.04, "fast.ru": 0.005}
+
+    def _fake_http(spec: dict[str, Any], *, protocol: str, masker: SecretMasker) -> dict[str, Any]:
+        host = str(spec["host"])
+        time.sleep(delays.get(host, 0.01))
+        return {
+            "host": host,
+            "ip": spec.get("ip") or "77.88.8.8",
+            "ip_masked": "77.88.*.*",
+            "port": 443,
+            "scheme": "https",
+            "protocol": protocol,
+            "ok": True,
+            "status_code": 200,
+            "http_version": "HTTP/2",
+            "bytes_read": 128,
+            "latency_ms": 10.0,
+            "error": None,
+            "ts": "2026-12-01T00:00:00Z",
+        }
+
+    monkeypatch.setattr(worker_entry, "_run_http_request", _fake_http)
+
+    prog_path = tmp_path / "progress.jsonl"
+    masker = SecretMasker()
+    res = worker_entry._handle_batch_requests(
+        {
+            "mode": "batch_requests",
+            "enforce_rate_limit": False,
+            "max_workers": 3,
+            "progress_file": str(prog_path),
+            "requests": [
+                {"host": "slow.ru", "protocol": "h2"},
+                {"host": "mid.ru", "protocol": "h2"},
+                {"host": "fast.ru", "protocol": "h2"},
+            ],
+        },
+        masker,
+    )
+    assert res["ok"] is True
+    assert [r["host"] for r in res["results"]] == ["slow.ru", "mid.ru", "fast.ru"]
+    assert prog_path.is_file()
+    prog_lines = [json.loads(ln) for ln in prog_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert {entry["idx"] for entry in prog_lines} == {0, 1, 2}
+
+    # Partial timeout recovery reassembles completed results ordered by idx and masks secrets
+    secret_tok = "tok-worker-partial-secret-777"
+    masker.register_secret(secret_tok)
+    wc = WorkerClient(tmp_path, masker=masker)
+    partial_file = tmp_path / "partial.jsonl"
+    partial_file.write_text(
+        "\n".join(
+            [
+                json.dumps({"idx": 2, "result": {"host": "fast.ru", "protocol": "h2", "status_code": 200, "latency_ms": 15.0}}),
+                json.dumps({"idx": 0, "result": {"host": "slow.ru", "protocol": "h2", "status_code": None, "error": f"err {secret_tok}", "latency_ms": 8000.0}}),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    recovered = wc._recover_partial_timeout(
+        "ashgate_stress_client.exe",
+        {"mode": "batch_requests", "requests": [{"host": "slow.ru"}, {"host": "mid.ru"}, {"host": "fast.ru"}, {"host": "tail.ru"}]},
+        75.0,
+        partial_file,
+    )
+    assert recovered["timed_out"] is True
+    assert recovered["requested_count"] == 4
+    assert recovered["completed_count"] == 2
+    assert [r["host"] for r in recovered["results"]] == ["slow.ru", "fast.ru"]
+    assert secret_tok not in json.dumps(recovered)
+
+
+def test_ru_traffic_and_load_stress_partial_timeout_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("stress.scenarios.ru_traffic.time.sleep", lambda _: None)
+    monkeypatch.setattr("stress.scenarios.load_stress.time.sleep", lambda _: None)
+
+    caps = Capabilities(
+        api_available=True,
+        version="0.9.19",
+        running=True,
+        driver=True,
+        has_ru_stats=True,
+        ru_protection=True,
+        active_proxy_name="vless-main",
+    )
+
+    # 1) ru_traffic partial timeout WITHOUT leak -> Status.WARN + worker_timeout + ru_bypassed_count
+    api_clean = _FakeAPIClient(
+        available=True,
+        states_sequence=[
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 5}, "config": {}},
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 9}, "config": {}},
+        ],
+    )
+    jsonl_ru = tmp_path / "ru_ok" / "logs" / "ashgate.jsonl"
+    worker_ru = _FakeWorkerClient(
+        batch_resp={
+            "mode": "batch_requests",
+            "ok": False,
+            "timed_out": True,
+            "timeout_sec": 75.0,
+            "requested_count": 20,
+            "completed_count": 2,
+            "results": [
+                {"host": "ya.ru", "ip": "77.88.55.242", "protocol": "h2", "status_code": 200, "latency_ms": 20.0, "bytes_read": 512, "error": None},
+                {"host": "yastatic.net", "ip": "213.180.193.250", "protocol": "h2", "status_code": 200, "latency_ms": 40.0, "bytes_read": 512, "error": None},
+            ],
+        },
+        on_job=lambda _job: jsonl_ru.open("a", encoding="utf-8").write(
+            json.dumps({"ts": "2026-12-01T12:00:00Z", "level": "INFO", "event": "routing.ru_bypassed", "domain": "ya.ru"}) + "\n"
+        ),
+    )
+    ctx_ru = _make_ctx(
+        tmp_path / "ru_ok",
+        api_client=api_clean,
+        caps=caps,
+        worker=worker_ru,
+        options={"ru_count": 2},
+        client_routed_via_proxy=True,
+    )
+    res_ru = RuTrafficScenario().run(ctx_ru)
+    assert worker_ru.run_kwargs[0]["timeout"] is None
+    assert worker_ru.run_kwargs[0]["allow_partial_on_timeout"] is True
+    assert res_ru.status == Status.WARN
+    assert len(res_ru.visits) == 2
+    assert res_ru.p50_ms == 30.0
+    assert res_ru.ru_via_proxy_delta == 0
+    assert res_ru.metrics["ru_bypassed_count"] == 1
+    assert res_ru.metrics["timed_out"] is True
+    assert "ru_bypassed=1" in res_ru.actual
+    assert any(a.kind == "worker_timeout" and a.severity == "WARN" for a in res_ru.anomalies)
+
+    # 2) ru_traffic partial timeout WITH ruViaProxy leak -> Status.FAIL
+    api_leak = _FakeAPIClient(
+        available=True,
+        states_sequence=[
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 5}, "config": {}},
+            {"ruStats": {"ruViaProxy": 1, "protectedCount": 6}, "config": {}},
+        ],
+    )
+    ctx_ru_leak = _make_ctx(
+        tmp_path / "ru_leak",
+        api_client=api_leak,
+        caps=caps,
+        worker=_FakeWorkerClient(batch_resp=worker_ru.batch_resp),
+        options={"ru_count": 2},
+        client_routed_via_proxy=True,
+    )
+    res_ru_leak = RuTrafficScenario().run(ctx_ru_leak)
+    assert res_ru_leak.status == Status.FAIL
+    assert res_ru_leak.ru_via_proxy_delta == 1
+    assert len(res_ru_leak.leaks) == 1
+    assert any(a.kind == "worker_timeout" for a in res_ru_leak.anomalies)
+
+    # 3) load_stress partial timeout -> Status.WARN + preserved latencies + ru_bypassed_count
+    api_load = _FakeAPIClient(
+        available=True,
+        states_sequence=[
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 1}, "config": {}},
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 4}, "config": {}},
+        ],
+    )
+    jsonl_load = tmp_path / "load" / "logs" / "ashgate.jsonl"
+    worker_load = _FakeWorkerClient(
+        load_resp={
+            "mode": "load_stress",
+            "ok": False,
+            "timed_out": True,
+            "timeout_sec": 135.0,
+            "latencies_ms": [12.0, 24.0, 36.0],
+            "ok_count": 3,
+            "error_count": 0,
+            "timeout_count": 0,
+            "errors_sample": [],
+        },
+        on_job=lambda _job: jsonl_load.open("a", encoding="utf-8").write(
+            json.dumps({"ts": "2026-12-01T12:00:00Z", "level": "INFO", "event": "routing.ru_bypassed", "domain": "ya.ru"}) + "\n"
+        ),
+    )
+    ctx_load = _make_ctx(
+        tmp_path / "load",
+        api_client=api_load,
+        caps=caps,
+        worker=worker_load,
+        options={"concurrency": 10, "long_conns": 0, "hold_sec": 0.0, "reconnects": 0},
+        client_routed_via_proxy=True,
+    )
+    res_load = LoadStressScenario().run(ctx_load)
+    assert worker_load.run_kwargs[0]["timeout"] is None
+    assert worker_load.run_kwargs[0]["allow_partial_on_timeout"] is True
+    assert res_load.status == Status.WARN
+    assert res_load.p50_ms == 24.0
+    assert res_load.metrics["ok_count"] == 3
+    assert res_load.metrics["ru_bypassed_count"] == 1
+    assert res_load.metrics["timed_out"] is True
+    assert any(a.kind == "worker_timeout" and a.severity == "WARN" for a in res_load.anomalies)
+
+
+def test_cli_refuses_silent_log_only_fallback_on_unavailable_api(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    missing = tmp_path / "missing-test-api.json"
+    monkeypatch.setattr(
+        "stress.api_client.discover_via_cdp",
+        lambda **kwargs: (_ for _ in ()).throw(ConnectionError("CDP refused")),
+    )
+    scenario_called = False
+
+    def _boom(*args: Any, **kwargs: Any) -> Any:
+        nonlocal scenario_called
+        scenario_called = True
+        raise AssertionError("Scenarios must not run when API is unavailable without --log-only")
+
+    monkeypatch.setattr(cli, "get_scenarios", _boom)
+
+    reports_dir = tmp_path / "reports"
+    state_dir = tmp_path / "state"
+    rc = cli.main(
+        [
+            "run",
+            "--scenarios",
+            "all",
+            "--test-api-file",
+            str(missing),
+            "--cdp-port",
+            "1",
+            "--reports-dir",
+            str(reports_dir),
+            "--state-dir",
+            str(state_dir),
+        ]
+    )
+    captured = capsys.readouterr().out
+    assert rc == 1
+    assert scenario_called is False
+    assert "Включи в Ashgate: Настройки → Разрешить локальные тесты" in captured
+    assert not list(reports_dir.glob("*/report.html"))
+
+
+def test_log_only_mode_honest_skips_banner_and_verdict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("stress.scenarios.preflight.probe_direct_external_ip", lambda **kw: "203.0.113.9")
+    caps_off = Capabilities(api_available=False)
+    api_off = _FakeAPIClient(available=False)
+    banner_calls: list[tuple[str, list[str]]] = []
+
+    ctx = _make_ctx(
+        tmp_path,
+        api_client=api_off,
+        caps=caps_off,
+        options={"allow_network": True},
+        client_routed_via_proxy=False,
+        on_incomplete_banner=lambda reason, skipped: banner_calls.append((reason, skipped)),
+    )
+
+    res_pre = PreflightScenario().run(ctx)
+    assert res_pre.status == Status.WARN
+    assert ctx.client_routed_via_proxy is False
+    assert len(banner_calls) == 1
+    assert banner_calls[0][1] == [
+        "ru_traffic",
+        "foreign_control",
+        "published_proxy",
+        "child_inherit",
+        "ru_classify",
+        "load_stress",
+        "killswitch",
+    ]
+    assert any(a.kind == "incomplete_log_only" and a.severity == "WARN" for a in res_pre.anomalies)
+
+    res_ru = RuTrafficScenario().run(ctx)
+    res_fc = ForeignControlScenario().run(ctx)
+    res_pub = PublishedProxyScenario().run(ctx)
+    res_ch = ChildInheritScenario().run(ctx)
+    res_ls = LoadStressScenario().run(ctx)
+
+    for res in (res_ru, res_fc, res_pub, res_ch, res_ls):
+        assert res.status == Status.SKIP, f"{res.name} should SKIP in --log-only, got {res.status}"
+    assert "трафик идёт напрямую" in res_ru.actual
+    assert "во избежание ложного срабатывания" in res_fc.actual
+
+    all_results = [res_pre, res_ru, res_fc, res_pub, res_ch, res_ls]
+    verdict, leaks, exit_code = cli._compute_verdict(
+        all_results,
+        proxy_route_verified=False,
+        incomplete_run=True,
+        incomplete_reason=banner_calls[0][0],
+    )
+    assert leaks == 0
+    assert exit_code == 1
+    assert "УТЕЧЕК НЕТ" not in verdict
+    assert "ПРОГОН НЕПОЛНЫЙ" in verdict
+
+    meta = RunMetadata(
+        run_id="log-only-check",
+        started_at="2026-12-01T12:00:00Z",
+        finished_at="2026-12-01T12:00:05Z",
+        duration_sec=5.0,
+        mode="run (all)",
+        seed=42,
+        replay_cmd="python -m stress run --scenarios all --log-only",
+        scenarios_requested=["preflight", "ru_traffic", "foreign_control"],
+        ashgate_version="",
+        ashgate_build="",
+        capabilities=ctx.capabilities.to_dict() if ctx.capabilities else {},
+        verdict=verdict,
+        total_leaks=0,
+        exit_code=exit_code,
+        proxy_route_verified=False,
+        incomplete_run=True,
+        incomplete_reason=banner_calls[0][0],
+    )
+    paths = ReportBuilder(tmp_path / "reports", ctx.masker).build_report(
+        meta=meta,
+        results=all_results,
+        perf_samples=[],
+        action_log=[],
+        log_watcher=ctx.log_watcher,
+        run_dir_name="log-only-html",
+    )
+    html_text = paths["html"].read_text(encoding="utf-8")
+    assert "verdict-warn" in html_text
+    assert "ПРОГОН НЕПОЛНЫЙ" in html_text
+    assert "verdict-pass" not in html_text
+
+
+def test_ru_classify_distinguishes_log_only_vs_old_version(tmp_path: Path) -> None:
+    # 1) --log-only (API unavailable)
+    ctx_off = _make_ctx(
+        tmp_path / "off",
+        api_client=_FakeAPIClient(available=False),
+        caps=Capabilities(api_available=False),
+        client_routed_via_proxy=False,
+    )
+    res_off = RuClassifyScenario().run(ctx_off)
+    assert res_off.status == Status.SKIP
+    assert "Локальный API Ashgate недоступен" in res_off.actual
+    assert "в данной версии Ashgate" not in res_off.actual
+
+    # 2) Old version 0.9.18 (API available, no /api/ru/classify)
+    ctx_old = _make_ctx(
+        tmp_path / "old",
+        api_client=_FakeAPIClient(available=True),
+        caps=Capabilities(api_available=True, version="0.9.18", has_ru_classify_process=False),
+    )
+    res_old = RuClassifyScenario().run(ctx_old)
+    assert res_old.status == Status.SKIP
+    assert "недоступен в данной версии Ashgate (0.9.18)" in res_old.actual
+
+
+def test_probe_capabilities_proxy_selection_and_display(tmp_path: Path) -> None:
+    secret_uuid = "123e4567-e89b-12d3-a456-426614174000"
+    state_payload = {
+        "version": "0.9.19",
+        "running": True,
+        "admin": True,
+        "driver": True,
+        "ruStats": {"ruViaProxy": 0, "protectedCount": 0},
+        "config": {
+            "proxies": [
+                {"name": "proxy-alpha", "type": "vless", "address": "198.51.100.10:443", "uuid": secret_uuid},
+                {"name": "proxy-beta", "type": "vless", "address": "198.51.100.20:443", "uuid": secret_uuid},
+            ],
+            "rules": [
+                {"enabled": False, "action": "proxy", "proxy": "proxy-beta", "process": "disabled.exe"},
+                {
+                    "enabled": True,
+                    "action": "proxy",
+                    "proxy": "proxy-alpha",
+                    "process": r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                },
+            ],
+        },
+    }
+    server, base_url = _start_mock_api_server(
+        expected_token="proxy-test-token",
+        state_payload=state_payload,
+    )
+    try:
+        masker = SecretMasker()
+        client = AshgateAPIClient(
+            api_url=base_url,
+            api_token="proxy-test-token",
+            masker=masker,
+        )
+
+        # Auto selection picks first enabled proxy rule and records reason
+        caps_auto = client.probe_capabilities()
+        assert caps_auto.active_proxy_name == "proxy-alpha"
+        assert caps_auto.active_proxy_reason == "из первого включённого правила (chrome.exe)"
+        assert caps_auto.available_proxies == ["proxy-alpha", "proxy-beta"]
+
+        # Explicit --proxy selects requested proxy and records flag reason
+        caps_explicit = client.probe_capabilities(preferred_proxy="proxy-beta")
+        assert caps_explicit.active_proxy_name == "proxy-beta"
+        assert caps_explicit.active_proxy_reason == "задан флагом --proxy"
+
+        # Unknown --proxy raises clear Russian ValueError with names only (no IPs/UUIDs)
+        with pytest.raises(ValueError) as exc_info:
+            client.probe_capabilities(preferred_proxy="unknown-node")
+        err_msg = str(exc_info.value)
+        assert "unknown-node" in err_msg
+        assert "proxy-alpha" in err_msg
+        assert "proxy-beta" in err_msg
+        assert "198.51.100.10" not in err_msg
+        assert "198.51.100.20" not in err_msg
+        assert secret_uuid not in err_msg
+
+        # ConsoleUI.print_header displays chosen proxy name & selection reason
+        buf = io.StringIO()
+        ui = ConsoleUI(masker=masker, console=Console(file=buf, width=260, no_color=True))
+        ui.print_header(
+            version="0.9.19",
+            build="test",
+            mode="run (all)",
+            seed=42,
+            replay_cmd="python -m stress run --scenarios all --proxy proxy-beta",
+            running=True,
+            ru_protection=True,
+            bridge_ip_masked=caps_explicit.bridge_ip_masked,
+            targets_summary="test",
+            active_proxy_name=caps_explicit.active_proxy_name,
+            active_proxy_reason=caps_explicit.active_proxy_reason,
+        )
+        header_out = buf.getvalue()
+        assert "proxy-beta" in header_out
+        assert "задан флагом --proxy" in header_out
+
+        # ReportBuilder renders chosen proxy name & selection reason
+        meta = RunMetadata(
+            run_id="proxy-display-check",
+            started_at="2026-12-01T12:00:00Z",
+            finished_at="2026-12-01T12:00:05Z",
+            duration_sec=5.0,
+            mode="run (all)",
+            seed=42,
+            replay_cmd="python -m stress run --scenarios all --proxy proxy-beta",
+            scenarios_requested=["preflight"],
+            ashgate_version="0.9.19",
+            ashgate_build="test",
+            capabilities=caps_explicit.to_dict(),
+            verdict="УТЕЧЕК НЕТ",
+            total_leaks=0,
+            exit_code=0,
+            active_proxy_name=caps_explicit.active_proxy_name,
+            active_proxy_reason=caps_explicit.active_proxy_reason,
+        )
+        paths = ReportBuilder(tmp_path / "reports", masker).build_report(
+            meta=meta,
+            results=[],
+            perf_samples=[],
+            action_log=[],
+            run_dir_name="proxy-html",
+        )
+        html_text = paths["html"].read_text(encoding="utf-8")
+        assert "proxy-beta" in html_text
+        assert "задан флагом --proxy" in html_text
     finally:
         server.shutdown()
         server.server_close()

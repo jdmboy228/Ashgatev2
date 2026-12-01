@@ -13,6 +13,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -285,7 +286,7 @@ def _run_udp_or_h3_probe(
     if protocol == "h3" and importlib.util.find_spec("aioquic") is not None and host:
         try:
             status_code, bytes_read = asyncio.run(
-                _h3_aioquic_probe(host, port or 443, path, timeout)
+                _h3_aioquic_probe(host, port or 443, path, min(timeout, 5.0))
             )
             ok = True
             latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
@@ -319,7 +320,7 @@ def _run_udp_or_h3_probe(
             raise OSError(f"Could not resolve UDP target {target}")
         fam, sa = resolved
         with socket.socket(fam, socket.SOCK_DGRAM) as sock:
-            sock.settimeout(timeout)
+            sock.settimeout(min(timeout, 3.0))
             sock.sendto(pkt, sa)
             try:
                 data, _ = sock.recvfrom(4096)
@@ -426,8 +427,11 @@ def _handle_batch_requests(job: dict[str, Any], masker: SecretMasker) -> dict[st
     default_proxy = job.get("proxy_url")
     default_timeout = float(job.get("timeout") or 8.0)
     default_max_bytes = int(job.get("max_bytes") or _DEFAULT_MAX_BYTES)
+    max_workers = max(1, min(int(job.get("max_workers") or 8), 16))
+    progress_file = job.get("progress_file")
+    progress_lock = threading.Lock()
 
-    results: list[dict[str, Any]] = []
+    valid_specs: list[dict[str, Any]] = []
     for raw_spec in requests_list:
         if not isinstance(raw_spec, dict):
             continue
@@ -436,7 +440,17 @@ def _handle_batch_requests(job: dict[str, Any], masker: SecretMasker) -> dict[st
             spec["proxy_url"] = default_proxy
         spec.setdefault("timeout", default_timeout)
         spec.setdefault("max_bytes", default_max_bytes)
+        valid_specs.append(spec)
 
+    if not valid_specs:
+        return {
+            "mode": "batch_requests",
+            "ok": True,
+            "count": 0,
+            "results": [],
+        }
+
+    def _run_one(idx: int, spec: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         host = str(spec.get("host") or "")
         ip = str(spec.get("ip") or "")
         if limiter is not None:
@@ -451,8 +465,27 @@ def _handle_batch_requests(job: dict[str, Any], masker: SecretMasker) -> dict[st
             res = _run_raw_tcp_probe(spec, masker=masker)
         else:
             res = _run_http_request(spec, protocol="h2", masker=masker)
-        results.append(res)
 
+        masked_res = masker.mask_value(res)
+        if progress_file:
+            line = masker.mask_json({"idx": idx, "result": masked_res}) + "\n"
+            try:
+                with progress_lock:
+                    with open(progress_file, "a", encoding="utf-8") as pf:
+                        pf.write(line)
+                        pf.flush()
+            except OSError:
+                pass
+        return idx, masked_res
+
+    ordered_results: list[dict[str, Any] | None] = [None] * len(valid_specs)
+    with ThreadPoolExecutor(max_workers=min(max_workers, len(valid_specs))) as pool:
+        futs = [pool.submit(_run_one, i, spec) for i, spec in enumerate(valid_specs)]
+        for fut in as_completed(futs):
+            idx, res = fut.result()
+            ordered_results[idx] = res
+
+    results = [r for r in ordered_results if r is not None]
     return {
         "mode": "batch_requests",
         "ok": True,
@@ -622,6 +655,30 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
     error_count = 0
     timeout_count = 0
     errors_sample: list[str] = []
+    completed_ops = 0
+    progress_file = job.get("progress_file")
+
+    def _emit_progress(phase: str, *, force: bool = False) -> None:
+        if not progress_file:
+            return
+        if not force and (completed_ops == 0 or completed_ops % 10 != 0):
+            return
+        payload = {
+            "type": "load_progress",
+            "latencies_ms": list(latencies_ms),
+            "ok_count": ok_count,
+            "error_count": error_count,
+            "timeout_count": timeout_count,
+            "errors_sample": list(errors_sample),
+            "phase": phase,
+        }
+        line = masker.mask_json(payload) + "\n"
+        try:
+            with open(progress_file, "a", encoding="utf-8") as pf:
+                pf.write(line)
+                pf.flush()
+        except OSError:
+            pass
 
     def _record_err(exc: Exception) -> None:
         nonlocal error_count, timeout_count
@@ -664,6 +721,9 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
                 ok_count += 1
             elif exc is not None:
                 _record_err(exc)
+            completed_ops += 1
+            _emit_progress("parallel_burst")
+    _emit_progress("parallel_burst", force=True)
 
     # 2) Long keep-alive connections held for hold_sec
     if long_conns > 0:
@@ -709,16 +769,23 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
                         ok_count += 1
                     elif exc is not None:
                         _record_err(exc)
+                    completed_ops += 1
+                    _emit_progress("long_conns")
+        _emit_progress("long_conns", force=True)
 
     # 3) Rapid connect/close reconnect cycles
-    for i in range(reconnects):
-        url = urls[i % len(urls)]
-        ok, lat, exc = _short_probe(url)
-        latencies_ms.append(lat)
-        if ok:
-            ok_count += 1
-        elif exc is not None:
-            _record_err(exc)
+    if reconnects > 0:
+        for i in range(reconnects):
+            url = urls[i % len(urls)]
+            ok, lat, exc = _short_probe(url)
+            latencies_ms.append(lat)
+            if ok:
+                ok_count += 1
+            elif exc is not None:
+                _record_err(exc)
+            completed_ops += 1
+            _emit_progress("reconnects")
+        _emit_progress("reconnects", force=True)
 
     return {
         "mode": "load_stress",

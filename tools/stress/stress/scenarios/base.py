@@ -64,8 +64,10 @@ class RunContext:
     bridge_ips: list[str] = field(default_factory=list)
     perf_samples: list[PerfSample] = field(default_factory=list)
     action_log: list[str] = field(default_factory=list)
+    client_routed_via_proxy: bool = False
     on_step: Callable[[str], None] | None = None
     on_leak: Callable[[LeakFinding], None] | None = None
+    on_incomplete_banner: Callable[[str, list[str]], None] | None = None
 
     def log_action(self, msg: str) -> str:
         """Timestamp, mask secrets/bridge IPs, record in action_log, and notify on_step."""
@@ -289,8 +291,27 @@ def results_to_visits(
     external_ru_ips: list[tuple[str, str]] = []
     latencies: list[float] = []
 
+    target_by_key: dict[tuple[str, str], Target] = {}
+    target_by_host: dict[str, Target] = {}
+    for t in targets:
+        target_by_key.setdefault((t.host.lower(), t.protocol.lower()), t)
+        target_by_host.setdefault(t.host.lower(), t)
+
     for idx, res in enumerate(results):
-        tgt = targets[idx] if idx < len(targets) else Target(host=str(res.get("host") or ""))
+        res_host = str(res.get("host") or "").strip().lower()
+        res_proto = str(res.get("protocol") or "").strip().lower()
+        if idx < len(targets) and (not res_host or targets[idx].host.lower() == res_host):
+            tgt = targets[idx]
+        elif (res_host, res_proto) in target_by_key:
+            tgt = target_by_key[(res_host, res_proto)]
+        elif res_host in target_by_host:
+            tgt = target_by_host[res_host]
+        else:
+            tgt = Target(
+                host=str(res.get("host") or ""),
+                ip=res.get("ip"),
+                protocol=str(res.get("protocol") or "h2"),
+            )
         obs_ip = res.get("observed_ip")
         obs_ip_str = str(obs_ip).strip() if obs_ip else ""
         res_ip = str(res.get("ip") or tgt.ip or "")
