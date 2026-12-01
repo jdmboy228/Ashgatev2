@@ -321,3 +321,166 @@ func (c *excludedIPCache) clear() {
 func (e *Engine) isExcludedResolvedIP(addr netip.Addr) bool {
 	return e.excludedIPs.has(addr, e.now())
 }
+
+const (
+	ruResolvedMinTTL = 30 * time.Second
+	ruResolvedMaxTTL = 15 * time.Minute
+	maxRUResolvedIPs = 2048
+)
+
+type ruResolvedEntry struct {
+	ruDomain     string
+	ruExpires    time.Time
+	nonRUDomain  string
+	nonRUExpires time.Time
+}
+
+func (ent ruResolvedEntry) latestExpiry() time.Time {
+	if ent.nonRUExpires.After(ent.ruExpires) {
+		return ent.nonRUExpires
+	}
+	return ent.ruExpires
+}
+
+// ruResolvedIPCache tracks IP addresses resolved from DNS A/AAAA answers with
+// bounded size and per-record DNS TTL (clamped to <= 15m). If the same IP
+// resolves for both an RU/bypass domain and a non-RU domain within active TTLs
+// (shared CDN edge IP), lookup refuses to bypass it direct.
+type ruResolvedIPCache struct {
+	mu      sync.Mutex
+	entries map[netip.Addr]ruResolvedEntry
+}
+
+func clampRUResolvedTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 {
+		return ruResolvedMinTTL
+	}
+	if ttl > ruResolvedMaxTTL {
+		return ruResolvedMaxTTL
+	}
+	return ttl
+}
+
+// note records that domain (isRU or non-RU) resolved to addr with the given
+// DNS TTL. It returns conflict=true and the conflicting domain name when the
+// opposite class is already active for addr within its TTL.
+func (c *ruResolvedIPCache) note(addr netip.Addr, domain string, isRU bool, ttl time.Duration, now time.Time) (conflict bool, otherDomain string) {
+	if !addr.IsValid() || domain == "" {
+		return false, ""
+	}
+	addr = addr.Unmap()
+	exp := now.Add(clampRUResolvedTTL(ttl))
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[netip.Addr]ruResolvedEntry, 64)
+	}
+	ent, exists := c.entries[addr]
+	if exists {
+		if !ent.ruExpires.IsZero() && now.After(ent.ruExpires) {
+			ent.ruDomain = ""
+			ent.ruExpires = time.Time{}
+		}
+		if !ent.nonRUExpires.IsZero() && now.After(ent.nonRUExpires) {
+			ent.nonRUDomain = ""
+			ent.nonRUExpires = time.Time{}
+		}
+	} else if len(c.entries) >= maxRUResolvedIPs {
+		for k, v := range c.entries {
+			if now.After(v.latestExpiry()) {
+				delete(c.entries, k)
+			}
+		}
+		if len(c.entries) >= maxRUResolvedIPs {
+			var oldestKey netip.Addr
+			var oldestTime time.Time
+			first := true
+			for k, v := range c.entries {
+				t := v.latestExpiry()
+				if first || t.Before(oldestTime) {
+					oldestKey, oldestTime, first = k, t, false
+				}
+			}
+			if !first {
+				delete(c.entries, oldestKey)
+			}
+		}
+	}
+
+	if isRU {
+		ent.ruDomain = domain
+		ent.ruExpires = exp
+		if ent.nonRUDomain != "" && !now.After(ent.nonRUExpires) {
+			conflict = true
+			otherDomain = ent.nonRUDomain
+		}
+	} else {
+		ent.nonRUDomain = domain
+		ent.nonRUExpires = exp
+		if ent.ruDomain != "" && !now.After(ent.ruExpires) {
+			conflict = true
+			otherDomain = ent.ruDomain
+		}
+	}
+	c.entries[addr] = ent
+	return conflict, otherDomain
+}
+
+// lookup returns the active RU domain for addr when addr was resolved for an
+// RU/bypass domain within TTL and has NO active non-RU domain conflict.
+func (c *ruResolvedIPCache) lookup(addr netip.Addr, now time.Time) (string, bool) {
+	if !addr.IsValid() {
+		return "", false
+	}
+	addr = addr.Unmap()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) == 0 {
+		return "", false
+	}
+	ent, ok := c.entries[addr]
+	if !ok {
+		return "", false
+	}
+	ruActive := ent.ruDomain != "" && !now.After(ent.ruExpires)
+	nonRUActive := ent.nonRUDomain != "" && !now.After(ent.nonRUExpires)
+	if !ruActive && !nonRUActive {
+		delete(c.entries, addr)
+		return "", false
+	}
+	if !ruActive || nonRUActive {
+		return "", false
+	}
+	return ent.ruDomain, true
+}
+
+func (c *ruResolvedIPCache) clear() {
+	c.mu.Lock()
+	clear(c.entries)
+	c.mu.Unlock()
+}
+
+func (e *Engine) lookupRUResolvedIP(addr netip.Addr) (string, bool) {
+	return e.ruResolved.lookup(addr, e.now())
+}
+
+func (e *Engine) logRUIPConflict(addr netip.Addr, domain, other string, domainIsRU bool) {
+	if logging.Default() == nil {
+		return
+	}
+	ruDom, nonRUDom := other, domain
+	if domainIsRU {
+		ruDom, nonRUDom = domain, other
+	}
+	ipStr := addr.String()
+	key := "ru_ip_conflict|" + ipStr + "|" + ruDom + "|" + nonRUDom
+	if e.ruRL != nil && !e.ruRL.Record(key) {
+		return
+	}
+	logging.Debug(context.Background(), "routing", logging.EventRoutingRUIPConflict,
+		"IP resolved for both Russian and non-Russian domains; skipping RU IP cache bypass",
+		"ip", ipStr,
+		"ru_domain", ruDom,
+		"non_ru_domain", nonRUDom)
+}

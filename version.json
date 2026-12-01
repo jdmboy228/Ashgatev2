@@ -1,5 +1,5 @@
 {
-  "version": "0.9.20",
+  "version": "0.9.21",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Перенаправление UDP/TCP DNS:53 проксируемых приложений к российским резолверам на зарубежный резолвер внутри туннеля (событие dns.redirected без утечки открытого DNS и без попадания RU DNS через мост), усиление детектора утечек RU IP в startTCP/startUDP, поля proto и process_pid в routing.ru_via_proxy, параметр ?domain=/?ip= в GET /api/ru/classify и опция локального тестового API allowLocalTests."
+  "release_notes": "Бесшовный перезапуск локальных мостов VLESS без окна простоя (make-before-break для приватных мостов, предрезолв и ожидание переключения для фиксированных портов, событие vless.bridge.restart, защита от ложного failover при смене моста) и DNS-кэш ruResolvedIPs с защитой от конфликтов общих CDN (событие routing.ru_ip_conflict) для RU-доменов вне RIPE RU CIDR."
 }

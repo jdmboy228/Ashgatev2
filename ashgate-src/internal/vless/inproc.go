@@ -26,15 +26,38 @@ import (
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
+// ErrBridgeNotRunning reports that no local VLESS bridge is registered for the
+// requested private address.
+var ErrBridgeNotRunning = errors.New("VLESS: локальный мост не запущен")
+
+const (
+	// supersededTTL keeps an old private bridge address aliased to its
+	// replacement so flows that captured the old Proxy.Local before Engine.Apply
+	// still dial seamlessly through the new bridge.
+	supersededTTL = 30 * time.Second
+	maxSuperseded = 256
+	// swapWaitTimeout caps how long a dial waits for a fixed-port bridge
+	// restart to publish its replacement before failing.
+	swapWaitTimeout = 3 * time.Second
+)
+
+type supersededEntry struct {
+	nextAddr string
+	expires  time.Time
+}
+
 // Running bridges by their private SOCKS5 address, for DialTCP and DialUDP.
 var (
-	bridgesMu sync.Mutex
-	bridges   = map[string]*Bridge{}
+	bridgesMu  sync.Mutex
+	bridges    = map[string]*Bridge{}
+	superseded = map[string]supersededEntry{}
+	swapping   = map[string]chan struct{}{}
 )
 
 func register(b *Bridge) {
 	bridgesMu.Lock()
 	bridges[b.Addr] = b
+	delete(superseded, b.Addr)
 	bridgesMu.Unlock()
 	gateAdd(b.server)
 }
@@ -48,20 +71,136 @@ func unregister(b *Bridge) {
 	gateRemove(b.server)
 }
 
-// dispatcherAt is the Xray dispatcher of the bridge whose private SOCKS5
-// inbound is addr.
-func dispatcherAt(addr string) (*Bridge, routing.Dispatcher, error) {
+// beginSwap marks oldAddr as being restarted (break-before-make for fixed
+// published ports). Concurrent dials to oldAddr wait until the returned done
+// function is called (after markSuperseded registers the replacement).
+func beginSwap(oldAddr string) func() {
+	if oldAddr == "" {
+		return func() {}
+	}
+	ch := make(chan struct{})
 	bridgesMu.Lock()
-	b := bridges[addr]
+	swapping[oldAddr] = ch
 	bridgesMu.Unlock()
-	if b == nil || b.inst == nil {
-		return nil, nil, errors.New("VLESS: локальный мост не запущен")
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			bridgesMu.Lock()
+			if swapping[oldAddr] == ch {
+				delete(swapping, oldAddr)
+			}
+			bridgesMu.Unlock()
+			close(ch)
+		})
 	}
-	d, ok := b.inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
-	if !ok {
-		return nil, nil, errors.New("VLESS: локальный мост не запущен")
+}
+
+// markSuperseded aliases oldAddr to newAddr for supersededTTL so in-flight
+// flows holding the previous Proxy.Local route straight to the new bridge.
+func markSuperseded(oldAddr, newAddr string) {
+	if oldAddr == "" || newAddr == "" || oldAddr == newAddr {
+		return
 	}
-	return b, d, nil
+	now := time.Now()
+	exp := now.Add(supersededTTL)
+	bridgesMu.Lock()
+	if _, exists := superseded[oldAddr]; !exists && len(superseded) >= maxSuperseded {
+		for k, v := range superseded {
+			if now.After(v.expires) {
+				delete(superseded, k)
+			}
+		}
+		if len(superseded) >= maxSuperseded {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range superseded {
+				if first || v.expires.Before(oldestExp) {
+					oldestKey, oldestExp, first = k, v.expires, false
+				}
+			}
+			if !first {
+				delete(superseded, oldestKey)
+			}
+		}
+	}
+	superseded[oldAddr] = supersededEntry{nextAddr: newAddr, expires: exp}
+	// Path compression: repoint any active aliases that targeted oldAddr.
+	for k, v := range superseded {
+		if k != oldAddr && v.nextAddr == oldAddr {
+			v.nextAddr = newAddr
+			superseded[k] = v
+		}
+	}
+	bridgesMu.Unlock()
+}
+
+func resolveBridgeLocked(addr string, now time.Time) (*Bridge, chan struct{}) {
+	cur := addr
+	for hops := 0; hops < 8; hops++ {
+		ent, ok := superseded[cur]
+		if !ok {
+			break
+		}
+		if now.After(ent.expires) {
+			delete(superseded, cur)
+			break
+		}
+		cur = ent.nextAddr
+	}
+	if b := bridges[cur]; b != nil && b.inst != nil {
+		return b, nil
+	}
+	if ch := swapping[cur]; ch != nil {
+		return nil, ch
+	}
+	if cur != addr {
+		if ch := swapping[addr]; ch != nil {
+			return nil, ch
+		}
+	}
+	return nil, nil
+}
+
+// dispatcherAt is the Xray dispatcher of the bridge whose private SOCKS5
+// inbound is addr, following active replacement aliases and waiting briefly
+// if a fixed-port bridge is mid-swap.
+func dispatcherAt(ctx context.Context, addr string) (*Bridge, routing.Dispatcher, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		bridgesMu.Lock()
+		b, waitCh := resolveBridgeLocked(addr, time.Now())
+		bridgesMu.Unlock()
+		if b != nil {
+			d, ok := b.inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+			if ok {
+				return b, d, nil
+			}
+			return nil, nil, ErrBridgeNotRunning
+		}
+		if waitCh == nil {
+			return nil, nil, ErrBridgeNotRunning
+		}
+		if timer == nil {
+			timer = time.NewTimer(swapWaitTimeout)
+		}
+		select {
+		case <-waitCh:
+			continue
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-timer.C:
+			return nil, nil, ErrBridgeNotRunning
+		}
+	}
 }
 
 // inboundContext is what Xray's SOCKS inbound gives a connection: the
@@ -92,7 +231,13 @@ func (b *Bridge) inboundContext(ctx context.Context, sniff ...string) context.Co
 // Like the inbound, it succeeds before Xray reaches the server: a server
 // that cannot be reached shows as a read error with nothing read.
 func DialTCP(addr, host string, port uint16) (net.Conn, error) {
-	b, d, err := dispatcherAt(addr)
+	return DialTCPContext(context.Background(), addr, host, port)
+}
+
+// DialTCPContext is DialTCP with a caller context used while waiting for an
+// in-flight fixed-port bridge swap.
+func DialTCPContext(ctx context.Context, addr, host string, port uint16) (net.Conn, error) {
+	b, d, err := dispatcherAt(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
@@ -101,12 +246,12 @@ func DialTCP(addr, host string, port uint16) (net.Conn, error) {
 	}
 	// The connection's context lives until Close or until the bridge itself
 	// closes (for example on failover), so replaced-server relays end at once.
-	ctx, cancel := context.WithCancel(b.parentCtx())
-	c := &tcpConn{cancel: cancel, ob: &session.Outbound{}}
-	ctx = b.inboundContext(ctx, "http", "tls", "quic")
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{c.ob})
-	ctx = session.TrackedConnectionError(ctx, c)
-	link, err := d.Dispatch(ctx, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
+	connCtx, cancel := context.WithCancel(b.parentCtx())
+	c := &tcpConn{cancel: cancel, ob: &session.Outbound{}, bridge: b}
+	connCtx = b.inboundContext(connCtx, "http", "tls", "quic")
+	connCtx = session.ContextWithOutbounds(connCtx, []*session.Outbound{c.ob})
+	connCtx = session.TrackedConnectionError(connCtx, c)
+	link, err := d.Dispatch(connCtx, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
 	if err != nil {
 		cancel()
 		return nil, err
@@ -142,6 +287,7 @@ type tcpConn struct {
 	r      *pipe.Reader
 	w      buf.Writer
 	ob     *session.Outbound
+	bridge *Bridge
 	cancel context.CancelFunc
 	remote net.Addr
 
@@ -235,6 +381,11 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 // Direct domain), so its answers say nothing about the VLESS server. It is
 // known once something was read.
 func (c *tcpConn) Direct() bool { return c.direct.Load() }
+
+// BridgeClosed reports that the local VLESS bridge carrying this connection
+// was explicitly closed by Ashgate (for example during a planned bridge swap
+// or shutdown), so an unanswered close must not be blamed on the remote server.
+func (c *tcpConn) BridgeClosed() bool { return c.bridge.isClosed() }
 
 // Domain reports the sniffed or requested domain for the connection, if known
 // once something was read.
@@ -451,13 +602,19 @@ type UDPSession struct {
 // inbound is addr. It is routed like that inbound: port 53 to Xray's DNS,
 // Direct domains (QUIC) to the direct outbound.
 func DialUDP(addr string) (*UDPSession, error) {
-	b, d, err := dispatcherAt(addr)
+	return DialUDPContext(context.Background(), addr)
+}
+
+// DialUDPContext is DialUDP with a caller context used while waiting for an
+// in-flight fixed-port bridge swap.
+func DialUDPContext(ctx context.Context, addr string) (*UDPSession, error) {
+	b, d, err := dispatcherAt(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	// The session lives until Close or until the bridge closes.
-	ctx, cancel := context.WithCancel(b.parentCtx())
-	s := newUDPSession(b.inboundContext(ctx, "quic"), cancel, d)
+	sessCtx, cancel := context.WithCancel(b.parentCtx())
+	s := newUDPSession(b.inboundContext(sessCtx, "quic"), cancel, d)
 	s.afterMu.Lock()
 	if !s.closed {
 		s.stopAfter = context.AfterFunc(b.parentCtx(), func() {

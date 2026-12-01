@@ -1,15 +1,23 @@
 package vless
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+
+	"ashgate/internal/logging"
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -548,4 +556,218 @@ func TestRUProtectionLoadTiming(t *testing.T) {
 	loadDur := time.Since(t1)
 	_ = inst.Close()
 	t.Logf("RUProtection JSON len=%d bytes, ClientJSON=%v, loadAndStart=%v", len(raw), jsonDur, loadDur)
+}
+
+func readVLESSLogRecords(t *testing.T, dir string) []map[string]any {
+	t.Helper()
+	logging.Flush(5 * time.Second)
+	f, err := os.Open(filepath.Join(dir, "ashgate.jsonl"))
+	if err != nil {
+		t.Fatalf("open ashgate.jsonl: %v", err)
+	}
+	defer f.Close()
+	var out []map[string]any
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for sc.Scan() {
+		var rec map[string]any
+		if err := json.Unmarshal(sc.Bytes(), &rec); err == nil {
+			out = append(out, rec)
+		}
+	}
+	return out
+}
+
+func TestManagerSelectiveRestartAndZeroDowntimeSwap(t *testing.T) {
+	dir := t.TempDir()
+	if err := logging.Init(logging.Options{
+		Dir:   dir,
+		Level: slog.LevelInfo,
+	}); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	t.Cleanup(func() { _ = logging.Close() })
+
+	pubPort := freePortPair(t)
+	ep := func(name, addr string, port int) Endpoint {
+		return Endpoint{
+			Name:    name,
+			Address: addr,
+			Params:  Params{UUID: sampleUUID, Network: "tcp", Security: "none"},
+			Inbound: Inbound{Port: port},
+		}
+	}
+
+	m := NewManager()
+	defer m.Close()
+
+	st0, err := m.Sync(context.Background(), []Endpoint{
+		ep("p-priv", "127.0.0.1:443", 0),
+		ep("p-fixed", "127.0.0.1:444", pubPort),
+	})
+	if err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+	privAddr0 := st0["p-priv"].SOCKS
+	fixedAddr0 := st0["p-fixed"].SOCKS
+	if privAddr0 == "" || fixedAddr0 == "" {
+		t.Fatalf("missing SOCKS addrs: %+v", st0)
+	}
+
+	// 1. Identical Sync must NOT restart either bridge.
+	stSame, err := m.Sync(context.Background(), []Endpoint{
+		ep("p-priv", "127.0.0.1:443", 0),
+		ep("p-fixed", "127.0.0.1:444", pubPort),
+	})
+	if err != nil {
+		t.Fatalf("same Sync: %v", err)
+	}
+	if stSame["p-priv"].SOCKS != privAddr0 || stSame["p-fixed"].SOCKS != fixedAddr0 {
+		t.Fatalf("unchanged bridges restarted: before=(%s,%s) after=(%s,%s)", privAddr0, fixedAddr0, stSame["p-priv"].SOCKS, stSame["p-fixed"].SOCKS)
+	}
+	for _, rec := range readVLESSLogRecords(t, dir) {
+		if rec["event"] == logging.EventVLESSBridgeRestart || rec["event"] == logging.EventVLESSBridgeStop {
+			t.Fatalf("unexpected restart/stop on unchanged Sync: %+v", rec)
+		}
+	}
+
+	// Helper that continuously dials oldAddr across concurrent goroutines while
+	// fn runs, asserting zero ErrBridgeNotRunning failures.
+	hammerDuring := func(oldAddr string, fn func()) int64 {
+		t.Helper()
+		stop := make(chan struct{})
+		var dialCount atomic.Int64
+		var notRunningCount atomic.Int64
+		var wg sync.WaitGroup
+		for i := 0; i < 4; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for {
+					select {
+					case <-stop:
+						return
+					default:
+					}
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+					c, err := DialTCPContext(ctx, oldAddr, "127.0.0.1", 80)
+					cancel()
+					dialCount.Add(1)
+					if err != nil {
+						if errors.Is(err, ErrBridgeNotRunning) {
+							notRunningCount.Add(1)
+						}
+					} else {
+						_ = c.Close()
+					}
+					time.Sleep(time.Millisecond)
+				}
+			}()
+		}
+		time.Sleep(10 * time.Millisecond)
+		fn()
+		time.Sleep(10 * time.Millisecond)
+		close(stop)
+		wg.Wait()
+		if n := notRunningCount.Load(); n != 0 {
+			t.Fatalf("saw %d ErrBridgeNotRunning errors out of %d concurrent dials during swap", n, dialCount.Load())
+		}
+		return dialCount.Load()
+	}
+
+	// 2. Edit ONLY p-priv (private port -> make-before-break): p-fixed stays untouched.
+	var st1 map[string]Status
+	var syncErr error
+	nPrivDials := hammerDuring(privAddr0, func() {
+		st1, syncErr = m.Sync(context.Background(), []Endpoint{
+			ep("p-priv", "127.0.0.1:445", 0),
+			ep("p-fixed", "127.0.0.1:444", pubPort),
+		})
+	})
+	if syncErr != nil {
+		t.Fatalf("p-priv swap Sync: %v", syncErr)
+	}
+	if nPrivDials == 0 {
+		t.Fatal("expected concurrent dials during p-priv swap")
+	}
+	if st1["p-fixed"].SOCKS != fixedAddr0 {
+		t.Fatalf("unrelated bridge p-fixed restarted: %s -> %s", fixedAddr0, st1["p-fixed"].SOCKS)
+	}
+	if st1["p-priv"].SOCKS == privAddr0 || st1["p-priv"].SOCKS == "" {
+		t.Fatalf("p-priv did not swap to a new bridge: %+v", st1["p-priv"])
+	}
+	// Stale old address must still dial via superseded alias after Sync completes.
+	if c, err := DialTCPContext(context.Background(), privAddr0, "127.0.0.1", 80); err != nil {
+		t.Fatalf("DialTCPContext on superseded old addr failed: %v", err)
+	} else {
+		_ = c.Close()
+	}
+
+	// 3. Edit ONLY p-fixed (same fixed published port -> break-before-make with swap waiter):
+	// p-priv stays untouched and concurrent dials see 0 ErrBridgeNotRunning.
+	privAddr1 := st1["p-priv"].SOCKS
+	var st2 map[string]Status
+	nFixedDials := hammerDuring(fixedAddr0, func() {
+		st2, syncErr = m.Sync(context.Background(), []Endpoint{
+			ep("p-priv", "127.0.0.1:445", 0),
+			ep("p-fixed", "127.0.0.1:446", pubPort),
+		})
+	})
+	if syncErr != nil {
+		t.Fatalf("p-fixed swap Sync: %v", syncErr)
+	}
+	if nFixedDials == 0 {
+		t.Fatal("expected concurrent dials during p-fixed swap")
+	}
+	if st2["p-priv"].SOCKS != privAddr1 {
+		t.Fatalf("unrelated bridge p-priv restarted: %s -> %s", privAddr1, st2["p-priv"].SOCKS)
+	}
+	if st2["p-fixed"].Published != fmt.Sprintf("127.0.0.1:%d", pubPort) {
+		t.Fatalf("p-fixed lost published port: %+v", st2["p-fixed"])
+	}
+
+	// 4. Edit vless.network and inbound.port separately to verify exact reason strings and no secrets.
+	epNet := ep("p-priv", "127.0.0.1:445", 0)
+	epNet.Params = Params{UUID: sampleUUID, Network: "xhttp", Security: "none"}
+	if _, err := m.Sync(context.Background(), []Endpoint{
+		epNet,
+		ep("p-fixed", "127.0.0.1:446", pubPort),
+	}); err != nil {
+		t.Fatalf("p-priv network Sync: %v", err)
+	}
+
+	pubPort2 := freePortPair(t, pubPort)
+	if _, err := m.Sync(context.Background(), []Endpoint{
+		epNet,
+		ep("p-fixed", "127.0.0.1:446", pubPort2),
+	}); err != nil {
+		t.Fatalf("p-fixed port Sync: %v", err)
+	}
+
+	// Verify vless.bridge.restart logs recorded both modes, exact reasons, and no secrets.
+	recs := readVLESSLogRecords(t, dir)
+	var sawMakeBeforeBreakAddr, sawBreakBeforeMakeAddr, sawNetwork, sawPort bool
+	for _, rec := range recs {
+		rawRec, _ := json.Marshal(rec)
+		if strings.Contains(string(rawRec), sampleUUID) {
+			t.Fatalf("secret UUID leaked into log record: %s", rawRec)
+		}
+		if rec["event"] != logging.EventVLESSBridgeRestart {
+			continue
+		}
+		switch {
+		case rec["proxy"] == "p-priv" && rec["mode"] == "make_before_break" && rec["reason"] == "address":
+			sawMakeBeforeBreakAddr = true
+		case rec["proxy"] == "p-fixed" && rec["mode"] == "break_before_make" && rec["reason"] == "address":
+			sawBreakBeforeMakeAddr = true
+		case rec["proxy"] == "p-priv" && rec["mode"] == "make_before_break" && rec["reason"] == "vless.network":
+			sawNetwork = true
+		case rec["proxy"] == "p-fixed" && rec["mode"] == "make_before_break" && rec["reason"] == "inbound.port":
+			sawPort = true
+		}
+	}
+	if !sawMakeBeforeBreakAddr || !sawBreakBeforeMakeAddr || !sawNetwork || !sawPort {
+		t.Fatalf("missing expected vless.bridge.restart events: mbb_addr=%v bbm_addr=%v net=%v port=%v",
+			sawMakeBeforeBreakAddr, sawBreakBeforeMakeAddr, sawNetwork, sawPort)
+	}
 }

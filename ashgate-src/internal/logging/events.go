@@ -70,6 +70,7 @@ const (
 	EventRoutingConfigApply        = "routing.config.apply"
 	EventRoutingRUViaProxy         = "routing.ru_via_proxy"
 	EventRoutingRUBypassed         = "routing.ru_bypassed"
+	EventRoutingRUIPConflict       = "routing.ru_ip_conflict"
 	EventRoutingChildDownloadBlock = "routing.rule.child_download_skip"
 )
 
@@ -86,6 +87,7 @@ const (
 	EventTunnelTrafficStats       = "tunnel.traffic.stats"
 	EventVLESSBridgeStart         = "vless.bridge.start"
 	EventVLESSBridgeStop          = "vless.bridge.stop"
+	EventVLESSBridgeRestart       = "vless.bridge.restart"
 	EventVLESSBridgeFailed        = "vless.bridge.failed"
 	EventFailoverSuspect          = "failover.suspect"
 	EventFailoverCheckStart       = "failover.check.start"
@@ -203,6 +205,7 @@ var Catalog = []EventDef{
 	{EventRoutingConfigApply, "routing", slog.LevelInfo, "routing configuration applied"},
 	{EventRoutingRUViaProxy, "routing", slog.LevelWarn, "Russian IP or domain routed through a proxy"},
 	{EventRoutingRUBypassed, "routing", slog.LevelDebug, "Russian IP or domain bypassed directly by RU protection"},
+	{EventRoutingRUIPConflict, "routing", slog.LevelDebug, "IP resolved for both Russian and non-Russian domains; skipping RU IP cache bypass"},
 	{EventRoutingChildDownloadBlock, "routing", slog.LevelInfo, "process from Downloads/Temp skipped browser proxy inheritance"},
 
 	// Tunnels, VLESS, failover and subscriptions.
@@ -217,6 +220,7 @@ var Catalog = []EventDef{
 	{EventTunnelTrafficStats, "tunnel", slog.LevelDebug, "tunnel traffic statistics"},
 	{EventVLESSBridgeStart, "vless", slog.LevelInfo, "VLESS bridge started"},
 	{EventVLESSBridgeStop, "vless", slog.LevelInfo, "VLESS bridge stopped"},
+	{EventVLESSBridgeRestart, "vless", slog.LevelInfo, "VLESS bridge restarting due to configuration change"},
 	{EventVLESSBridgeFailed, "vless", slog.LevelError, "VLESS bridge failure"},
 	{EventFailoverSuspect, "failover", slog.LevelWarn, "server suspected unhealthy"},
 	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started (INFO after a suspicion)"},

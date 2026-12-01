@@ -3,6 +3,7 @@ package engine
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
@@ -13,10 +14,12 @@ import (
 
 	"ashgate/internal/config"
 	"ashgate/internal/dialer"
+	"ashgate/internal/failover"
 	"ashgate/internal/logbuf"
 	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
+	"ashgate/internal/vless"
 )
 
 func ruTestConfig(proxyType, proxyAddr string, ruProt *bool, excludes ...string) *config.Config {
@@ -963,5 +966,261 @@ func TestRUDetectorCatchesMisconfiguredRUDNSServer(t *testing.T) {
 	warns := findByEvent(lines, logging.EventRoutingRUViaProxy)
 	if len(warns) != 1 || str(t, warns[0], "reason") != "ru_ip_via_proxy" || str(t, warns[0], "dest") != "77.88.8.8:53" {
 		t.Fatalf("warns = %+v", warns)
+	}
+}
+
+func buildDNSAnswerPacketWithTTL(id uint16, name string, ttl uint32, a []netip.Addr) []byte {
+	q := dnsQuery(id, name, 1)
+	out := make([]byte, len(q))
+	copy(out, q)
+	out[2] = 0x81 // QR=1, RD=1
+	out[3] = 0x80 // RA=1, RCODE=0
+	binary.BigEndian.PutUint16(out[6:8], uint16(len(a)))
+	var ttlBuf [4]byte
+	binary.BigEndian.PutUint32(ttlBuf[:], ttl)
+	for _, ip := range a {
+		out = append(out, 0xc0, 0x0c)
+		if ip.Is4() {
+			b4 := ip.As4()
+			out = append(out, 0, 1, 0, 1, ttlBuf[0], ttlBuf[1], ttlBuf[2], ttlBuf[3], 0, 4, b4[0], b4[1], b4[2], b4[3])
+		} else {
+			b16 := ip.As16()
+			out = append(out, 0, 28, 0, 1, ttlBuf[0], ttlBuf[1], ttlBuf[2], ttlBuf[3], 0, 16)
+			out = append(out, b16[:]...)
+		}
+	}
+	return out
+}
+
+func TestRUResolvedIPCacheBypassTTLAndSharedCDNConflict(t *testing.T) {
+	dir := initTestLogging(t, slog.LevelDebug)
+	cfg := ruTestConfig("vless", "127.0.0.1:1080", nil)
+	proc := rules.Process{PID: 660, Name: "curl.exe"}
+
+	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	logs, err := logbuf.New(128, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := New(cfg, Options{
+		Resolver: fixedRes{p: proc, ok: true},
+		Alloc:    &seqAlloc{},
+		Dialer:   &fakeDial{},
+		Logs:     logs,
+		SkipSelf: true,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(e.Close)
+
+	// 1. Non-CIDR RU domain (wbbasket.net -> 185.53.177.10, TTL 300s) is bypassed direct
+	// for both TCP and UDP after DNS resolution.
+	wbIP := netip.MustParseAddr("185.53.177.10")
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(1, "wbbasket.net", 300, []netip.Addr{wbIP}))
+
+	synWB, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52001), packet.V4(185, 53, 177, 10, 443), 0x02)
+	if res := e.HandlePacket(synWB, Meta{}, true); res.Action != ActionPass {
+		t.Fatalf("TCP to wbbasket.net resolved IP = %v, want ActionPass", res.Action)
+	}
+	udpWB, _ := packet.BuildUDP(packet.V4(10, 0, 0, 10, 52002), packet.V4(185, 53, 177, 10, 443), []byte("quic"))
+	if res := e.HandlePacket(udpWB, Meta{}, true); res.Action != ActionPass {
+		t.Fatalf("UDP to wbbasket.net resolved IP = %v, want ActionPass", res.Action)
+	}
+	if st := e.RUStats(); st.ProtectedCount != 2 || st.ViaProxyTotal != 0 {
+		t.Fatalf("RUStats = %+v, want ProtectedCount=2 ViaProxyTotal=0", st)
+	}
+
+	// 2. Shared CDN conflict (RU -> non-RU): once example.com also resolves to the same IP,
+	// cache bypass MUST NOT trigger and DEBUG routing.ru_ip_conflict is emitted.
+	cdn1 := netip.MustParseAddr("185.53.177.20")
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(2, "wbbasket.net", 300, []netip.Addr{cdn1}))
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(3, "example.com", 300, []netip.Addr{cdn1}))
+	synCDN1, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52003), packet.V4(185, 53, 177, 20, 443), 0x02)
+	if res := e.HandlePacket(synCDN1, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("conflicted CDN IP (RU->non-RU) = %v, want ActionModified (proxied)", res.Action)
+	}
+
+	// 3. Shared CDN conflict (non-RU -> RU): reverse order also refuses cache bypass.
+	cdn2 := netip.MustParseAddr("185.53.177.21")
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(4, "cdn.example.org", 300, []netip.Addr{cdn2}))
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(5, "wbbasket.net", 300, []netip.Addr{cdn2}))
+	synCDN2, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52004), packet.V4(185, 53, 177, 21, 443), 0x02)
+	if res := e.HandlePacket(synCDN2, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("conflicted CDN IP (non-RU->RU) = %v, want ActionModified (proxied)", res.Action)
+	}
+
+	// 4. Huge DNS TTL (3600s) is clamped to <= 15m; 300s TTL expires after 301s.
+	longIP := netip.MustParseAddr("185.53.177.11")
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(6, "cdn.wbbasket.net", 3600, []netip.Addr{longIP}))
+
+	mu.Lock()
+	now = now.Add(301 * time.Second)
+	mu.Unlock()
+	synWBExpired, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52005), packet.V4(185, 53, 177, 10, 443), 0x02)
+	if res := e.HandlePacket(synWBExpired, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("expired 300s RU IP = %v, want ActionModified", res.Action)
+	}
+	synLongStillValid, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52006), packet.V4(185, 53, 177, 11, 443), 0x02)
+	if res := e.HandlePacket(synLongStillValid, Meta{}, true); res.Action != ActionPass {
+		t.Fatalf("clamped 15m IP at +5m = %v, want ActionPass", res.Action)
+	}
+
+	mu.Lock()
+	now = now.Add(10 * time.Minute) // total +15m01s
+	mu.Unlock()
+	synLongExpired, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52007), packet.V4(185, 53, 177, 11, 443), 0x02)
+	if res := e.HandlePacket(synLongExpired, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("clamped 15m IP at +15m01s = %v, want ActionModified", res.Action)
+	}
+
+	// 5. DNS RR TTL == 0 uses 30s minimum floor.
+	zeroIP := netip.MustParseAddr("185.53.177.12")
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(7, "wbbasket.net", 0, []netip.Addr{zeroIP}))
+	mu.Lock()
+	now = now.Add(15 * time.Second)
+	mu.Unlock()
+	synZeroValid, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52008), packet.V4(185, 53, 177, 12, 443), 0x02)
+	if res := e.HandlePacket(synZeroValid, Meta{}, true); res.Action != ActionPass {
+		t.Fatalf("TTL=0 RU IP at +15s = %v, want ActionPass", res.Action)
+	}
+	mu.Lock()
+	now = now.Add(16 * time.Second) // +31s
+	mu.Unlock()
+	synZeroExpired, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52009), packet.V4(185, 53, 177, 12, 443), 0x02)
+	if res := e.HandlePacket(synZeroExpired, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("TTL=0 RU IP at +31s = %v, want ActionModified", res.Action)
+	}
+
+	lines := readLogs(t, dir)
+	var sawRUDomainBypass bool
+	for _, rec := range findByEvent(lines, logging.EventRoutingRUBypassed) {
+		if rec["reason"] == "ru_domain_ip" && rec["domain_if_known"] == "wbbasket.net" {
+			sawRUDomainBypass = true
+			break
+		}
+	}
+	if !sawRUDomainBypass {
+		t.Fatalf("expected routing.ru_bypassed with reason=ru_domain_ip and domain_if_known=wbbasket.net")
+	}
+	conflicts := findByEvent(lines, logging.EventRoutingRUIPConflict)
+	if len(conflicts) != 2 {
+		t.Fatalf("routing.ru_ip_conflict count = %d, want 2: %+v", len(conflicts), conflicts)
+	}
+	for _, rec := range conflicts {
+		if str(t, rec, "level") != "DEBUG" {
+			t.Fatalf("conflict log level = %q, want DEBUG", rec["level"])
+		}
+	}
+}
+
+func TestRUResolvedIPProtectionDisabledLogsLeak(t *testing.T) {
+	dir := initTestLogging(t, slog.LevelDebug)
+	off := false
+	cfg := ruTestConfig("vless", "127.0.0.1:1080", &off)
+	proc := rules.Process{PID: 661, Name: "curl.exe"}
+	e, _ := newEngine(t, cfg, fixedRes{p: proc, ok: true}, &fakeDial{}, nil)
+	t.Cleanup(e.Close)
+
+	wbIP := netip.MustParseAddr("185.53.177.15")
+	e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(1, "wbbasket.net", 120, []netip.Addr{wbIP}))
+
+	syn, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 52100), packet.V4(185, 53, 177, 15, 443), 0x02)
+	if res := e.HandlePacket(syn, Meta{}, true); res.Action != ActionModified {
+		t.Fatalf("TCP to wbbasket.net IP with ruProtection=false = %v, want ActionModified", res.Action)
+	}
+	st := e.RUStats()
+	if st.ViaProxyTotal != 1 || st.LastLeak == nil || st.LastLeak.Domain != "wbbasket.net" || st.LastLeak.Reason != "protection_disabled" {
+		t.Fatalf("RUStats = %+v", st)
+	}
+	lines := readLogs(t, dir)
+	warns := findByEvent(lines, logging.EventRoutingRUViaProxy)
+	if len(warns) != 1 || str(t, warns[0], "domain_if_known") != "wbbasket.net" {
+		t.Fatalf("routing.ru_via_proxy = %+v", warns)
+	}
+}
+
+type bridgeClosedConn struct{ net.Conn }
+
+func (bridgeClosedConn) BridgeClosed() bool { return true }
+
+// TestBridgeSwapNeverMarksRelaysDeadOrTriggersFailover verifies that neither
+// ErrBridgeNotRunning on dial nor an active connection closed by a local VLESS
+// bridge restart/swap ever increments e.relays.dead or triggers failover.
+func TestBridgeSwapNeverMarksRelaysDeadOrTriggersFailover(t *testing.T) {
+	clk := &clock{t: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	pd := &pipeDial{next: make(chan net.Conn, 4)}
+	e, _ := newEngine(t, testConfig(), fixedRes{}, pd, nil)
+	t.Cleanup(e.Close)
+	e.now = clk.now
+
+	var none time.Time
+	fo := failover.New(2, clk.now(), failover.Defaults, nil)
+
+	// 1. Dial returns ErrBridgeNotRunning (direct and wrapped) -> Dead stays 0.
+	for _, dialErr := range []error{vless.ErrBridgeNotRunning, errors.Join(vless.ErrBridgeNotRunning, errors.New("swap"))} {
+		pd.fail = dialErr
+		appSide, relaySide := net.Pipe()
+		e.serveFlow(context.Background(), relaySide, &tcpFlow{proxy: config.Proxy{Name: "sub-p"}, created: clk.now()})
+		_ = appSide.Close()
+	}
+	pd.fail = nil
+
+	if h := e.RelayHealth("sub-p", none); h.Dead != 0 {
+		t.Fatalf("ErrBridgeNotRunning incremented Dead: %+v", h)
+	}
+
+	// 2. Active relay closed because Ashgate stopped/swapped the local bridge
+	// (BridgeClosed() == true) after app wrote bytes with 0 bytes back -> Dead stays 0.
+	for i := 0; i < 4; i++ {
+		near, far := net.Pipe()
+		pd.next <- bridgeClosedConn{near}
+		go func() {
+			buf := make([]byte, 5)
+			_, _ = io.ReadFull(far, buf)
+			_ = far.Close()
+		}()
+		appSide, relaySide := net.Pipe()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			e.serveFlow(context.Background(), relaySide, &tcpFlow{proxy: config.Proxy{Name: "sub-p"}, created: clk.now()})
+		}()
+		_, _ = appSide.Write([]byte("GET /"))
+		_, _ = io.Copy(io.Discard, appSide)
+		_ = appSide.Close()
+		<-done
+	}
+
+	h := e.RelayHealth("sub-p", none)
+	if h.Dead != 0 || h.Waiting != 0 {
+		t.Fatalf("BridgeClosed relays marked dead/waiting: %+v", h)
+	}
+
+	// Feed RelayHealth into failover.Group: must NOT suspect or switch servers.
+	clk.add(1 * time.Second)
+	shouldCheck := fo.Observe(clk.now(), failover.Evidence{
+		WaitingSince: h.WaitingSince,
+		LastDead:     h.LastDead,
+		LastGood:     h.LastGood,
+		LastUse:      h.LastAsk,
+	})
+	if fo.Active != 0 || shouldCheck {
+		t.Fatalf("bridge swap triggered failover: active=%d shouldCheck=%v", fo.Active, shouldCheck)
+	}
+
+	// 3. Contrast check: a genuine remote server dial failure STILL marks Dead=1.
+	pd.fail = errors.New("VLESS: сервер отклонил соединение")
+	appSide, relaySide := net.Pipe()
+	e.serveFlow(context.Background(), relaySide, &tcpFlow{proxy: config.Proxy{Name: "sub-p"}, created: clk.now()})
+	_ = appSide.Close()
+	if h := e.RelayHealth("sub-p", none); h.Dead != 1 {
+		t.Fatalf("real remote dial failure did not mark Dead=1: %+v", h)
 	}
 }

@@ -1480,14 +1480,16 @@ func (c *controller) start() error {
 		return errors.New("Ashgate завершает работу")
 	}
 	rcfg := c.runtimeCfg()
-	_ = c.syncBridges(rcfg)
+	wired, _ := c.syncBridgesWired(rcfg)
 	var applyErr error
 	if sess.Running() {
-		applyFn := c.applySession
-		if applyFn == nil {
-			applyFn = (*rt.Session).Apply
+		if c.applySession != nil {
+			applyErr = c.applySession(sess, wired)
+		} else if c.bridges != nil {
+			applyErr = sess.ApplyWired(wired)
+		} else {
+			applyErr = sess.Apply(rcfg)
 		}
-		applyErr = applyFn(sess, rcfg)
 	}
 	if applyErr != nil && !errors.Is(applyErr, rt.ErrNoEngine) {
 		c.mu.Lock()
@@ -1722,10 +1724,16 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 	sess := c.sess
 	running := sess != nil && sess.Running()
 	c.mu.Unlock()
-	syncErr := c.syncBridges(rcfg)
+	wired, syncErr := c.syncBridgesWired(rcfg)
 	c.kickKill()
 	if running {
-		if err := sess.Apply(rcfg); err != nil && syncErr == nil {
+		var err error
+		if c.bridges != nil {
+			err = sess.ApplyWired(wired)
+		} else {
+			err = sess.Apply(rcfg)
+		}
+		if err != nil && syncErr == nil {
 			syncErr = err
 		}
 	}
@@ -2055,8 +2063,13 @@ func unionKeys[V any](a, b map[string]V) []string {
 }
 
 func (c *controller) syncBridges(cfg *config.Config) error {
+	_, err := c.syncBridgesWired(cfg)
+	return err
+}
+
+func (c *controller) syncBridgesWired(cfg *config.Config) (*config.Config, error) {
 	if c == nil || c.bridges == nil || cfg == nil {
-		return nil
+		return cfg, nil
 	}
 	cp := cloneCfg(cfg)
 	c.mu.Lock()
@@ -2085,7 +2098,7 @@ func (c *controller) syncBridges(cfg *config.Config) error {
 			logs.Add(logbuf.Event{Process: "ashgate", Proto: "TCP", Dest: s.Published, Via: name, Status: "open"})
 		}
 	}
-	return err
+	return cp, err
 }
 
 const maxFallbackRUKeys = 512

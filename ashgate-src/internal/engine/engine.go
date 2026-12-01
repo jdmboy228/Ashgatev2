@@ -254,10 +254,11 @@ type Engine struct {
 	ksTargetCb atomic.Pointer[func(string)]
 	ksNotified map[string]struct{}
 
-	// RU traffic protection stats, resolved excluded-domain IP cache, and
+	// RU traffic protection stats, resolved domain IP caches, and
 	// rate limiting / one-time download-child notices.
 	ruStats            ruStatsTracker
 	excludedIPs        excludedIPCache
+	ruResolved         ruResolvedIPCache
 	ruRL               *logging.RateLimiter
 	downloadNoticeSeen map[pidKey]struct{}
 }
@@ -314,6 +315,9 @@ type snapshot struct {
 	sysProxy *config.Proxy
 	// bypassNames resolve with the provider's DNS even in system DNS.
 	bypassNames nameSet
+	// ruBypassNames holds effective RU/direct bypass domains (without local
+	// suffixes) for DNS answer IP classification.
+	ruBypassNames excludeNameSet
 	// excludeNames override bypassNames so excluded domains resolve via tunnel.
 	excludeNames excludeNameSet
 	// excludePrefixes override RU IP bypass so excluded IPs/CIDRs stay on proxy.
@@ -576,6 +580,11 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	if prevSnap == nil || !sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
 		e.excludedIPs.clear()
 	}
+	if prevSnap == nil || prevSnap.ruProtection != snap.ruProtection ||
+		!sameExcludeNames(prevSnap.ruBypassNames, snap.ruBypassNames) ||
+		!sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
+		e.ruResolved.clear()
+	}
 	clear(e.ksNotified)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
 	e.directUDP = newAgeMap[udpKey, *directProcEntry]()
@@ -758,6 +767,7 @@ func compile(cfg *config.Config) (*snapshot, error) {
 		ruleKeys:        keys,
 		dnsServers:      cfg.DNS.ProxyDNSServers(),
 		bypassNames:     newNameSet(cfg.EffectiveBypassDomains()),
+		ruBypassNames:   newExcludeNameSet(cfg.EffectiveBypassDomains()),
 		excludeNames:    newExcludeNameSet(cfg.ExcludedBypassDomains()),
 		excludePrefixes: cfg.ExcludedBypassPrefixes(),
 		ruProtection:    cfg.RUProtectionEnabled(),
@@ -1197,12 +1207,27 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			}
 		} else if !dns && !e.proxyServer(h.Dst) {
 			dstAddr := dstNetIP(h.Dst)
-			if rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr) {
+			ruByCIDR := rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr)
+			ruDomain := ""
+			ruByResolved := false
+			if !ruByCIDR {
+				if dom, ok := e.lookupRUResolvedIP(dstAddr); ok {
+					ruDomain = dom
+					ruByResolved = true
+				}
+			}
+			if ruByCIDR || ruByResolved {
 				excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
 				if snap.ruProtection && !excluded {
 					e.ruStats.noteProtected()
-					e.logDecision(h, proc, snap, dec, "direct", "ru protection: ip bypass")
-					e.logRUBypassed(display(proc), h.Dst.String(), "", "ru_ip")
+					reason := "ru_ip"
+					decReason := "ru protection: ip bypass"
+					if ruByResolved {
+						reason = "ru_domain_ip"
+						decReason = "ru protection: resolved domain ip bypass"
+					}
+					e.logDecision(h, proc, snap, dec, "direct", decReason)
+					e.logRUBypassed(display(proc), h.Dst.String(), ruDomain, reason)
 					e.rememberDirectExceptDNS(h, nil)
 					e.log(logbuf.Event{
 						Process:    display(proc),
@@ -1210,6 +1235,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 						PID:        proc.PID,
 						Proto:      protoName(h.Proto),
 						Dest:       h.Dst.String(),
+						Domain:     ruDomain,
 						Via:        "direct",
 						Status:     "direct",
 						Parent:     parent,
@@ -1221,7 +1247,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 				if excluded {
 					reason = "excluded"
 				}
-				e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), "", p.Name, reason)
+				e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), ruDomain, p.Name, reason)
 				ruViaProxy = true
 			}
 		}

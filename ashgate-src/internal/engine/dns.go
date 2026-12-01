@@ -607,15 +607,30 @@ func (e *Engine) pickForeignDNS(snap *snapshot) (packet.Addr, bool) {
 	return pickForeignFromList(config.DefaultDNSServers, n)
 }
 
-// noteDNSAnswer records A and AAAA answer records for queries whose name
-// matches snap.excludeNames so subsequent TCP/UDP flows to those RU IPs stay
-// on the proxy.
+func isLocalOrPrivateDNSName(name string) bool {
+	name = strings.TrimSuffix(strings.ToLower(name), ".")
+	if name == "" || !strings.Contains(name, ".") || privatePTR(name) {
+		return true
+	}
+	for _, suf := range localNames {
+		if name == suf || strings.HasSuffix(name, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteDNSAnswer records A and AAAA answer records with their DNS TTL:
+//   - excluded domains go into e.excludedIPs so subsequent flows stay on proxy;
+//   - RU/bypass and non-RU domains go into e.ruResolved so non-CIDR RU IPs
+//     (for example wbbasket.net on 185.53.*.*) bypass direct unless the same IP
+//     also resolves for a non-RU domain (shared CDN edge conflict).
 func (e *Engine) noteDNSAnswer(msg []byte) {
 	if len(msg) < 12 || msg[2]&0x80 == 0 || msg[3]&0x0f != 0 {
 		return
 	}
 	snap := e.snap.Load()
-	if snap == nil || len(snap.excludeNames) == 0 {
+	if snap == nil {
 		return
 	}
 	qdcount := int(binary.BigEndian.Uint16(msg[4:6]))
@@ -624,8 +639,25 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 		return
 	}
 	qname, off, ok := readDNSName(msg, 12)
-	if !ok || !snap.excludeNames.matches(qname) {
+	if !ok {
 		return
+	}
+	qname = strings.TrimSuffix(strings.ToLower(qname), ".")
+	if qname == "" {
+		return
+	}
+	isExcluded := snap.excludeNames.matches(qname)
+	localName := isLocalOrPrivateDNSName(qname)
+	if !isExcluded && localName {
+		return
+	}
+	isRU := false
+	if !isExcluded {
+		if snap.ruProtection {
+			isRU = snap.ruBypassNames.matches(qname)
+		} else {
+			isRU = rubypass.IsRussianDomain(qname)
+		}
 	}
 	if off+4 > len(msg) {
 		return
@@ -646,20 +678,35 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 		}
 		rtype := binary.BigEndian.Uint16(msg[off : off+2])
 		rclass := binary.BigEndian.Uint16(msg[off+2 : off+4])
+		ttlSec := binary.BigEndian.Uint32(msg[off+4 : off+8])
 		rdlen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
 		off += 10
 		if off+rdlen > len(msg) {
 			return
 		}
 		if rclass == 1 {
+			var addr netip.Addr
 			switch {
 			case rtype == 1 && rdlen == 4:
-				addr := netip.AddrFrom4([4]byte{msg[off], msg[off+1], msg[off+2], msg[off+3]})
-				e.excludedIPs.add(addr, now)
+				addr = netip.AddrFrom4([4]byte{msg[off], msg[off+1], msg[off+2], msg[off+3]})
 			case rtype == 28 && rdlen == 16:
 				var b [16]byte
 				copy(b[:], msg[off:off+16])
-				e.excludedIPs.add(netip.AddrFrom16(b).Unmap(), now)
+				addr = netip.AddrFrom16(b).Unmap()
+			}
+			if addr.IsValid() {
+				ttl := time.Duration(ttlSec) * time.Second
+				cacheable := addr.IsGlobalUnicast() && !addr.IsPrivate() && !rubypass.ContainsAddr(addr) && !rubypass.IsYandexDNSIP(addr)
+				if isExcluded {
+					e.excludedIPs.add(addr, now)
+					if cacheable {
+						e.ruResolved.note(addr, qname, false, ttl, now)
+					}
+				} else if cacheable {
+					if conflict, other := e.ruResolved.note(addr, qname, isRU, ttl, now); conflict {
+						e.logRUIPConflict(addr, qname, other, isRU)
+					}
+				}
 			}
 		}
 		off += rdlen

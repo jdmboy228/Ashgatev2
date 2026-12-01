@@ -517,7 +517,12 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 			}
 			if !dns {
 				dstAddr := dstNetIP(flow.orig)
-				if rubypass.ContainsAddr(dstAddr) {
+				ruByCIDR := rubypass.ContainsAddr(dstAddr)
+				ruByResolved := false
+				if !ruByCIDR {
+					_, ruByResolved = e.lookupRUResolvedIP(dstAddr)
+				}
+				if ruByCIDR || ruByResolved {
 					excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
 					if snap.ruProtection && !excluded {
 						return false

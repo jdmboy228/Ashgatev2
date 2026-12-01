@@ -2014,3 +2014,77 @@ func TestHandleRUTrafficFallbackWhenStopped(t *testing.T) {
 		t.Fatalf("structured log record = %+v", rec)
 	}
 }
+
+func TestConfigRuleEditsDoNotRestartVLESSBridges(t *testing.T) {
+	dir := initTestLogging(t)
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{
+			Name: "vless-a",
+			Type: "vless",
+			Link: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none&type=tcp#a",
+		},
+		{
+			Name: "vless-b",
+			Type: "vless",
+			Link: "vless://22222222-2222-2222-2222-222222222222@127.0.0.1:444?encryption=none&type=tcp#b",
+		},
+	}
+	cfg.Rules = []config.Rule{
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	logs, err := logbuf.New(64, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, logs, hooks{})
+	defer c.shutdown()
+
+	if err := c.syncBridges(c.runtimeCfg()); err != nil {
+		t.Fatalf("initial syncBridges: %v", err)
+	}
+	c.mu.Lock()
+	sockA0 := c.bridgeSt["vless-a"].SOCKS
+	sockB0 := c.bridgeSt["vless-b"].SOCKS
+	c.mu.Unlock()
+	if sockA0 == "" || sockB0 == "" {
+		t.Fatalf("initial bridges not up: a=%q b=%q", sockA0, sockB0)
+	}
+
+	// Add a rule pointing to vless-b, reorder rules, and toggle allowLocalTests.
+	next := cloneCfg(cfg)
+	next.AllowLocalTests = true
+	next.Rules = []config.Rule{
+		{Process: "stress_client.exe", Action: "proxy", Proxy: "vless-b"},
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	payload, _ := json.Marshal(map[string]any{"config": next})
+	code, resp := apiPost(t, c, "/api/config", string(payload))
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config (add rule): %d %s", code, resp)
+	}
+
+	// Edit/remove rule again.
+	next2 := cloneCfg(next)
+	next2.Rules = []config.Rule{
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	payload2, _ := json.Marshal(map[string]any{"config": next2})
+	code, resp = apiPost(t, c, "/api/config", string(payload2))
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config (remove rule): %d %s", code, resp)
+	}
+
+	c.mu.Lock()
+	sockA1 := c.bridgeSt["vless-a"].SOCKS
+	sockB1 := c.bridgeSt["vless-b"].SOCKS
+	c.mu.Unlock()
+	if sockA1 != sockA0 || sockB1 != sockB0 {
+		t.Fatalf("rule edits restarted VLESS bridges: a %q->%q, b %q->%q", sockA0, sockA1, sockB0, sockB1)
+	}
+	for _, rec := range readLogRecords(t, dir) {
+		if rec["event"] == logging.EventVLESSBridgeStop || rec["event"] == logging.EventVLESSBridgeRestart {
+			t.Fatalf("unexpected bridge stop/restart on rule edits: %+v", rec)
+		}
+	}
+}

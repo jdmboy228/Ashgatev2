@@ -324,9 +324,13 @@ func (c *controller) applySubs() {
 	sess := c.sess
 	running := sess != nil && sess.Running()
 	c.mu.Unlock()
-	_ = c.syncBridges(cfg)
+	wired, _ := c.syncBridgesWired(cfg)
 	if running {
-		_ = sess.Apply(cfg)
+		if c.bridges != nil {
+			_ = sess.ApplyWired(wired)
+		} else {
+			_ = sess.Apply(cfg)
+		}
 	}
 }
 

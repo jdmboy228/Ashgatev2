@@ -235,6 +235,7 @@ rg "tunnel.connect.failed" ashgate-src
 | `routing.config.apply` | `routing` | INFO | Конфигурация маршрутизации применена; повторное применение той же конфигурации не логируется. | `rules`, `proxies`, `groups`, `revision` |
 | `routing.ru_via_proxy` | `routing` | WARN | Российский IP-адрес или домен направлен через прокси — вероятная утечка RU-трафика. | `process`, `process_pid`, `proto`, `dest`, `domain_if_known`, `proxy`, `reason` |
 | `routing.ru_bypassed` | `routing` | DEBUG | Российский IP-адрес или домен направлен напрямую защитой RU-трафика. | `process`, `dest`, `domain_if_known`, `reason` |
+| `routing.ru_ip_conflict` | `routing` | DEBUG | Один и тот же IP резолвился для RU-домена и зарубежного домена за время TTL (общий CDN); кэш RU-обхода для него отключён. | `ip`, `ru_domain`, `non_ru_domain` |
 | `routing.rule.child_download_skip` | `routing` | INFO | Процесс, запущенный из Downloads/Temp, не унаследовал правило прокси браузера. | `process`, `path`, `parent`, `rule` |
 
 `routing.decision.summary` заменяет подавленные повторы, но сохраняет их
@@ -263,6 +264,7 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `tunnel.traffic.stats` | `tunnel` | DEBUG | Статистика трафика туннеля. | `proxy`, `bytes_in`, `bytes_out`, `rate_bps` |
 | `vless.bridge.start` | `vless` | INFO | Локальный мост VLESS запущен. | `proxy`, `listen`, `network` |
 | `vless.bridge.stop` | `vless` | INFO | Локальный мост VLESS остановлен. | `proxy`, `uptime_ms` |
+| `vless.bridge.restart` | `vless` | INFO | Локальный мост VLESS перезапущен из-за изменения его параметров. | `proxy`, `reason`, `changed_fields`, `mode`, `duration_ms`, `result` |
 | `vless.bridge.failed` | `vless` | ERROR | Сбой локального моста VLESS. | `proxy`, `err`, `err_chain` |
 | `failover.suspect` | `failover` | WARN | Сервер заподозрен в неработоспособности. | `proxy`, `reason` |
 | `failover.check.start` | `failover` | DEBUG/INFO | Начата проверка через туннель. | `proxy`, `server`, `trigger` |

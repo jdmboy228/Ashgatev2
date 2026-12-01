@@ -65,6 +65,17 @@ var ErrNoEngine = errors.New("движок не запущен")
 
 // Apply installs a new configuration. Existing TCP flows keep their proxy.
 func (s *Session) Apply(cfg *config.Config) error {
+	return s.apply(cfg, true)
+}
+
+// ApplyWired installs a new configuration whose VLESS bridges have already been
+// synchronized by the caller, preserving Proxy.Local and local auth fields
+// without re-running WireVLESSWithObserver.
+func (s *Session) ApplyWired(cfg *config.Config) error {
+	return s.apply(cfg, false)
+}
+
+func (s *Session) apply(cfg *config.Config, syncBridges bool) error {
 	if s == nil || s.eng == nil {
 		return ErrNoEngine
 	}
@@ -83,12 +94,14 @@ func (s *Session) Apply(cfg *config.Config) error {
 		cp.Relay.TCP6 = s.relay.TCP6
 	}
 	var syncErr error
-	if s.bridges != nil {
+	if s.bridges != nil && syncBridges {
 		ctx := s.bctx
 		if ctx == nil {
 			ctx = context.Background()
 		}
 		_, syncErr = WireVLESSWithObserver(ctx, s.bridges, cp, s.ruObserver())
+	} else if !syncBridges {
+		copyWiredProxyLocals(cp, cfg)
 	}
 	applyErr := s.eng.Apply(cp)
 	if applyErr == nil {
@@ -355,7 +368,7 @@ func WireVLESS(ctx context.Context, m *vless.Manager, cfg *config.Config) (map[s
 // attached to each bridge's routing configuration.
 func WireVLESSWithObserver(ctx context.Context, m *vless.Manager, cfg *config.Config, onRU func(vless.RUTrafficEvent)) (map[string]vless.Status, error) {
 	if m == nil || cfg == nil {
-		return nil, errors.New("VLESS: локальный мост не запущен")
+		return nil, vless.ErrBridgeNotRunning
 	}
 	items := make([]vless.Endpoint, 0)
 	// Server names below are looked up with these (test) resolvers.
@@ -467,4 +480,21 @@ func cloneConfig(cfg *config.Config) (*config.Config, error) {
 		return nil, err
 	}
 	return &out, nil
+}
+
+func copyWiredProxyLocals(dst, src *config.Config) {
+	if dst == nil || src == nil || len(src.Proxies) == 0 {
+		return
+	}
+	byName := make(map[string]config.Proxy, len(src.Proxies))
+	for _, p := range src.Proxies {
+		byName[p.Name] = p
+	}
+	for i := range dst.Proxies {
+		if sp, ok := byName[dst.Proxies[i].Name]; ok {
+			dst.Proxies[i].Local = sp.Local
+			dst.Proxies[i].LocalAuthUser = sp.LocalAuthUser
+			dst.Proxies[i].LocalAuthPass = sp.LocalAuthPass
+		}
+	}
 }
