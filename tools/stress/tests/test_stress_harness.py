@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import random
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import psutil
 import pytest
 from rich.console import Console
 
@@ -18,6 +22,11 @@ if str(STRESS_ROOT) not in sys.path:
     sys.path.insert(0, str(STRESS_ROOT))
 
 from stress import cli  # noqa: E402
+from stress.api_client import (  # noqa: E402
+    AshgateAPIClient,
+    default_test_api_path,
+    discover_via_test_api_file,
+)
 from stress.console_ui import ConsoleUI  # noqa: E402
 from stress.fixtures import (  # noqa: E402
     FIXED_FOREIGN_CONTROL_DOMAINS,
@@ -1180,3 +1189,460 @@ def test_compute_verdict_exit_codes() -> None:
     _, extra_cnt, code_extra = cli._compute_verdict([pass_res], extra_leaks=[leak])
     assert extra_cnt == 1
     assert code_extra == 2
+
+
+# ---------------------------------------------------------------------------
+# 9. test-api.json Discovery, Fallback & SecretMasker Leak Prevention
+# ---------------------------------------------------------------------------
+
+
+def _start_mock_api_server(
+    *,
+    expected_token: str,
+    state_payload: dict[str, Any],
+) -> tuple[ThreadingHTTPServer, str]:
+    class _Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            if self.headers.get("X-Ashgate-Token") != expected_token:
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"error":"unauthorized"}')
+                return
+            if self.path.startswith("/api/state"):
+                body = json.dumps(state_payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    return server, f"http://{host}:{port}"
+
+
+def _patch_ashgate_pid(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    valid_pid: int,
+    name: str = "Ashgate.exe",
+    access_denied_name: bool = False,
+) -> None:
+    class _FakeProc:
+        def __init__(self, pid: int) -> None:
+            if pid != valid_pid:
+                raise psutil.NoSuchProcess(pid)
+            self.pid = pid
+
+        def is_running(self) -> bool:
+            return True
+
+        def name(self) -> str:
+            if access_denied_name:
+                raise psutil.AccessDenied(self.pid)
+            return name
+
+    monkeypatch.setattr(psutil, "Process", _FakeProc)
+
+
+def test_default_test_api_path_uses_localappdata(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    assert default_test_api_path() == tmp_path / "Ashgate" / "test-api.json"
+
+
+def test_discover_via_test_api_file_success_and_client_mechanism(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_token = "test-api-tok-valid-1234567890"
+    pid = os.getpid()
+    _patch_ashgate_pid(monkeypatch, valid_pid=pid, name="Ashgate.exe")
+
+    server, base_url = _start_mock_api_server(
+        expected_token=secret_token,
+        state_payload={
+            "version": "0.9.19",
+            "running": True,
+            "ruStats": {"ruViaProxy": 0, "protectedCount": 0},
+            "config": {},
+        },
+    )
+    try:
+        test_api_path = tmp_path / "test-api.json"
+        test_api_path.write_text(
+            json.dumps(
+                {
+                    "url": base_url + "/",
+                    "token": secret_token,
+                    "pid": pid,
+                    "version": "0.9.19",
+                    "createdAt": "2026-12-01T20:00:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        masker = SecretMasker()
+        url, tok, info = discover_via_test_api_file(test_api_path, masker=masker)
+        assert url == base_url
+        assert tok == secret_token
+        assert info["pid"] == pid
+        assert info["version"] == "0.9.19"
+        assert secret_token not in json.dumps(info)
+        assert secret_token not in masker.mask_text(f"tok={secret_token}")
+
+        client = AshgateAPIClient(test_api_file=test_api_path, masker=masker)
+        assert client.available is True
+        assert client.mechanism == "test-api-file"
+        assert client.base_url == base_url
+        st = client.get_state()
+        assert st["version"] == "0.9.19"
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_discover_via_test_api_file_access_denied_tolerated_with_http(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_token = "test-api-tok-access-denied-112233"
+    pid = os.getpid()
+    _patch_ashgate_pid(monkeypatch, valid_pid=pid, access_denied_name=True)
+
+    server, base_url = _start_mock_api_server(
+        expected_token=secret_token,
+        state_payload={"version": "0.9.19", "running": True},
+    )
+    try:
+        test_api_path = tmp_path / "test-api.json"
+        test_api_path.write_text(
+            json.dumps(
+                {
+                    "url": base_url,
+                    "token": secret_token,
+                    "pid": pid,
+                    "version": "0.9.19",
+                }
+            ),
+            encoding="utf-8",
+        )
+        url, tok, info = discover_via_test_api_file(test_api_path, masker=SecretMasker())
+        assert url == base_url
+        assert tok == secret_token
+        assert info["pid_name_access_denied"] is True
+
+        with pytest.raises(PermissionError):
+            discover_via_test_api_file(
+                test_api_path, masker=SecretMasker(), verify_http=False
+            )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_discover_via_test_api_file_rejects_version_mismatch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_token = "test-api-tok-version-mismatch-9988"
+    pid = os.getpid()
+    _patch_ashgate_pid(monkeypatch, valid_pid=pid)
+
+    server, base_url = _start_mock_api_server(
+        expected_token=secret_token,
+        state_payload={"version": "0.9.20", "running": True},
+    )
+    try:
+        test_api_path = tmp_path / "test-api.json"
+        test_api_path.write_text(
+            json.dumps(
+                {
+                    "url": base_url,
+                    "token": secret_token,
+                    "pid": pid,
+                    "version": "0.9.19",
+                }
+            ),
+            encoding="utf-8",
+        )
+        masker = SecretMasker()
+        with pytest.raises(ConnectionError, match="version mismatch"):
+            discover_via_test_api_file(test_api_path, masker=masker)
+        # Token must still have been registered before validation failed
+        assert secret_token not in masker.mask_text(secret_token)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_stale_pid_test_api_file_falls_back_to_cdp_and_raises_hint_when_both_fail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_token = "test-api-tok-stale-pid-776655"
+    live_pid = os.getpid()
+    dead_pid = live_pid + 999999
+    _patch_ashgate_pid(monkeypatch, valid_pid=live_pid)
+
+    test_api_path = tmp_path / "test-api.json"
+    test_api_path.write_text(
+        json.dumps(
+            {
+                "url": "http://127.0.0.1:59999",
+                "token": secret_token,
+                "pid": dead_pid,
+                "version": "0.9.19",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # 1. Direct helper rejects dead PID cleanly
+    with pytest.raises(ConnectionError, match="Stale test-api.json"):
+        discover_via_test_api_file(test_api_path, masker=SecretMasker())
+
+    # 2. Fallback to CDP succeeds when CDP is available
+    monkeypatch.setattr(
+        "stress.api_client.discover_via_cdp",
+        lambda **kwargs: ("http://127.0.0.1:41234", "cdp-fallback-token-5555"),
+    )
+    client_cdp = AshgateAPIClient(test_api_file=test_api_path, masker=SecretMasker())
+    assert client_cdp.available is True
+    assert client_cdp.mechanism == "cdp"
+    assert client_cdp.base_url == "http://127.0.0.1:41234"
+
+    # 3. When CDP also fails, raises ConnectionError with Russian hint (and masked token)
+    def _fail_cdp(**kwargs: Any) -> tuple[str, str]:
+        raise ConnectionError(f"CDP unreachable (saw {secret_token})")
+
+    monkeypatch.setattr("stress.api_client.discover_via_cdp", _fail_cdp)
+    with pytest.raises(ConnectionError) as exc_info:
+        AshgateAPIClient(test_api_file=test_api_path, masker=SecretMasker())
+    msg = str(exc_info.value)
+    assert "Включи в Ashgate: Настройки → Разрешить локальные тесты" in msg
+    assert secret_token not in msg
+
+
+def test_missing_test_api_file_and_unreachable_cdp_raises_russian_hint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing_path = tmp_path / "does-not-exist-test-api.json"
+    monkeypatch.setattr(
+        "stress.api_client.discover_via_cdp",
+        lambda **kwargs: (_ for _ in ()).throw(ConnectionError("CDP connection refused")),
+    )
+    with pytest.raises(ConnectionError) as exc_info:
+        AshgateAPIClient(test_api_file=missing_path, cdp_port=59998, masker=SecretMasker())
+    msg = str(exc_info.value)
+    assert "Включи в Ashgate: Настройки → Разрешить локальные тесты" in msg
+    assert "--launch" in msg
+
+
+def test_test_api_token_never_leaks_across_outputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret_token = "test-api-secret-tok-9988776655443322"
+    pid = os.getpid()
+    _patch_ashgate_pid(monkeypatch, valid_pid=pid, name="ashgate.exe")
+
+    server, base_url = _start_mock_api_server(
+        expected_token=secret_token,
+        state_payload={
+            "version": "0.9.19",
+            "running": True,
+            "ruStats": {"ruViaProxy": 0, "protectedCount": 1},
+            "config": {},
+        },
+    )
+    try:
+        test_api_path = tmp_path / "test-api.json"
+        test_api_path.write_text(
+            json.dumps(
+                {
+                    "url": base_url,
+                    "token": secret_token,
+                    "pid": pid,
+                    "version": "0.9.19",
+                    "createdAt": "2026-12-01T20:10:00Z",
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        masker = SecretMasker()
+        client = AshgateAPIClient(test_api_file=test_api_path, masker=masker)
+        assert client.mechanism == "test-api-file"
+
+        # LogWatcher with token injected in both log files
+        log_dir = tmp_path / "logs"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        jsonl_path = log_dir / "ashgate.jsonl"
+        legacy_path = log_dir / "ashgate.log"
+        jsonl_path.write_text("", encoding="utf-8")
+        legacy_path.write_text("", encoding="utf-8")
+        watcher = LogWatcher(
+            jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(log_dir)
+        )
+        watcher.mark_start()
+        jsonl_path.open("a", encoding="utf-8").write(
+            json.dumps(
+                {
+                    "ts": "2026-12-01T20:10:05Z",
+                    "level": "ERROR",
+                    "event": "api.auth.debug",
+                    "token": secret_token,
+                    "msg": f"X-Ashgate-Token: {secret_token}",
+                }
+            )
+            + "\n"
+        )
+        legacy_path.open("a", encoding="utf-8").write(
+            f"2026-12-01T20:10:05Z [ERROR] header X-Ashgate-Token: {secret_token}\n"
+        )
+
+        leak = LeakFinding(
+            scenario="ru_traffic",
+            process="client.exe",
+            dest="77.88.*.*",
+            domain="ya.ru",
+            proxy="vless",
+            reason=f"auth error with {secret_token}",
+            source="jsonl",
+            ts="2026-12-01T20:10:05Z",
+            raw_line=f"X-Ashgate-Token: {secret_token}",
+        )
+        anomaly = AnomalyFinding(
+            scenario="preflight",
+            kind="api_error",
+            severity="WARN",
+            message=f"error carrying {secret_token}",
+            ts="2026-12-01T20:10:06Z",
+            details={"token": secret_token, "raw": f"tok={secret_token}"},
+        )
+        visit = VisitRecord(
+            target="ya.ru",
+            ip_masked="77.88.*.*",
+            source=f"src-{secret_token}",
+            protocol="h2",
+            expected_ru=True,
+            api_ru=True,
+            local_ru=True,
+            actual_route="direct",
+            error=f"failed with {secret_token}",
+            ts="2026-12-01T20:10:07Z",
+        )
+        result = ScenarioResult(
+            name="preflight",
+            title_ru=f"Проверка {secret_token}",
+            status=Status.FAIL,
+            duration_sec=0.5,
+            what_done=f"Connected using {secret_token}",
+            expected="No token in output",
+            actual=f"Saw {secret_token}",
+            leaks=[leak],
+            anomalies=[anomaly],
+            visits=[visit],
+            log_excerpt=[f"excerpt {secret_token}"],
+            metrics={"token": secret_token},
+        )
+        meta = RunMetadata(
+            run_id="test-api-leak-check",
+            started_at="2026-12-01T20:10:00Z",
+            finished_at="2026-12-01T20:10:10Z",
+            duration_sec=10.0,
+            mode="run (all)",
+            seed=12345,
+            replay_cmd=f"python -m stress run --api-token {secret_token}",
+            scenarios_requested=["preflight"],
+            ashgate_version="0.9.19",
+            ashgate_build="test",
+            capabilities={"token": secret_token, "test_api_info": client.test_api_info},
+            verdict="НАЙДЕНО УТЕЧЕК: 1",
+            total_leaks=1,
+            exit_code=2,
+            policy_rollback_ok=True,
+        )
+        action_log = [
+            f"2026-12-01T20:10:01Z action injected {secret_token} from test-api.json"
+        ]
+
+        reports_root = tmp_path / "reports"
+        paths = ReportBuilder(reports_root, masker).build_report(
+            meta=meta,
+            results=[result],
+            perf_samples=[
+                PerfSample(
+                    t_sec=0.0,
+                    ts="2026-12-01T20:10:00Z",
+                    cpu_pct=1.0,
+                    rss_mb=40.0,
+                    vms_mb=80.0,
+                    handles=100,
+                    goroutines=10,
+                )
+            ],
+            action_log=action_log,
+            log_watcher=watcher,
+            fuzz_anomalies=[anomaly],
+            run_dir_name="token-leak-check",
+        )
+
+        report_files = [
+            paths["html"],
+            paths["actions_log"],
+            paths["jsonl_slice"],
+            paths["legacy_slice"],
+            paths["results_json"],
+        ]
+        assert len(report_files) == 5
+        for fpath in report_files:
+            assert fpath.is_file()
+            text = fpath.read_text(encoding="utf-8")
+            assert secret_token not in text, f"Token leaked into {fpath.name}"
+
+        # ConsoleUI output
+        buf = io.StringIO()
+        ui = ConsoleUI(masker=masker, console=Console(file=buf, width=260, no_color=True))
+        ui.print_header(
+            version="0.9.19",
+            build="test",
+            mode="run (all)",
+            seed=12345,
+            replay_cmd=meta.replay_cmd,
+            running=True,
+            ru_protection=True,
+            bridge_ip_masked="198.51.*.*",
+            targets_summary=f"summary {secret_token}",
+        )
+        with ui.progress_context(1) as prog:
+            prog.update(1, 1, f"step {secret_token}")
+            prog.print_scenario_status(result)
+            prog.advance(1)
+        ui.print_leak_alert(leak)
+        ui.print_anomaly_notice(anomaly)
+        ui.print_summary([result], meta, report_html_path=paths["html"])
+        assert secret_token not in buf.getvalue()
+
+        # StateStore persistence
+        state_dir = tmp_path / "state"
+        store = StateStore(state_dir, masker=masker)
+        store.load()
+        store.record_visit(
+            "ya.ru",
+            leaked=True,
+            source=f"src-{secret_token}",
+            protocol="h2",
+        )
+        store.save()
+        history_text = (state_dir / "history.json").read_text(encoding="utf-8")
+        assert secret_token not in history_text
+    finally:
+        server.shutdown()
+        server.server_close()

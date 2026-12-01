@@ -351,6 +351,158 @@ def _cdp_eval(ws_url: str, expression: str, timeout: float = 5.0) -> Any:
     return result.get("result", {}).get("value")
 
 
+def default_test_api_path() -> Path:
+    """Return the default path to Ashgate's local test API discovery file."""
+    local_app = os.environ.get("LOCALAPPDATA")
+    if not local_app:
+        local_app = str(Path.home() / "AppData" / "Local")
+    return Path(local_app) / "Ashgate" / "test-api.json"
+
+
+def discover_via_test_api_file(
+    path: Path | str | None = None,
+    *,
+    timeout: float = 5.0,
+    masker: SecretMasker | None = None,
+    verify_pid: bool = True,
+    verify_http: bool = True,
+) -> tuple[str, str, dict[str, Any]]:
+    """Discover Ashgate's local API URL and token from test-api.json."""
+    m = masker or default_masker
+    target_path = Path(path) if path is not None else default_test_api_path()
+    if not target_path.is_file():
+        raise FileNotFoundError(f"test-api.json not found: {target_path}")
+
+    try:
+        raw_text = target_path.read_text(encoding="utf-8")
+        data = json.loads(raw_text)
+    except Exception as exc:
+        raise ValueError(
+            m.mask_text(f"Failed to read/parse {target_path}: {exc}")
+        ) from exc
+
+    if not isinstance(data, dict):
+        raise ValueError(f"Invalid test-api.json format in {target_path}: expected JSON object")
+
+    # Immediately register token BEFORE any validation, logging, or exceptions.
+    raw_token = data.get("token")
+    if isinstance(raw_token, str):
+        m.register_secret(raw_token)
+
+    if not isinstance(raw_token, str) or not raw_token.strip():
+        raise ValueError(f"Invalid or empty token in {target_path}")
+    token = raw_token.strip()
+
+    raw_url = data.get("url")
+    if not isinstance(raw_url, str) or not raw_url.strip():
+        raise ValueError(f"Invalid or missing url in {target_path}")
+    clean_url = raw_url.strip().rstrip("/")
+    parsed_url = urllib.parse.urlparse(clean_url)
+    host = (parsed_url.hostname or "").lower()
+    if (
+        parsed_url.scheme not in ("http", "https")
+        or not parsed_url.netloc
+        or host not in ("127.0.0.1", "localhost", "::1")
+        or parsed_url.username is not None
+        or parsed_url.password is not None
+    ):
+        raise ValueError(
+            m.mask_text(f"Non-loopback or invalid URL in {target_path}: {clean_url}")
+        )
+
+    pid = data.get("pid")
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        raise ValueError(f"Invalid pid in {target_path}: {pid!r}")
+
+    access_denied_on_name = False
+    if verify_pid:
+        import psutil  # type: ignore[import-not-found]
+
+        try:
+            proc = psutil.Process(pid)
+            if not proc.is_running():
+                raise ConnectionError(
+                    f"Stale test-api.json ({target_path}): PID {pid} is not running"
+                )
+        except psutil.NoSuchProcess as exc:
+            raise ConnectionError(
+                f"Stale test-api.json ({target_path}): PID {pid} does not exist"
+            ) from exc
+        except psutil.AccessDenied:
+            access_denied_on_name = True
+        else:
+            try:
+                proc_name = (proc.name() or "").strip().lower()
+            except psutil.NoSuchProcess as exc:
+                raise ConnectionError(
+                    f"Stale test-api.json ({target_path}): PID {pid} exited"
+                ) from exc
+            except psutil.AccessDenied:
+                access_denied_on_name = True
+            else:
+                if proc_name != "ashgate.exe":
+                    raise ConnectionError(
+                        f"Stale test-api.json ({target_path}): PID {pid} belongs to "
+                        f"{proc_name or 'unknown'}, expected ashgate.exe"
+                    )
+        if access_denied_on_name and not verify_http:
+            raise PermissionError(
+                f"Cannot verify PID {pid} process name (AccessDenied) without HTTP check"
+            )
+
+    file_version = str(data.get("version") or "").strip()
+    api_version = ""
+    if verify_http:
+        state_url = f"{clean_url}/api/state"
+        req = urllib.request.Request(
+            state_url,
+            headers={"X-Ashgate-Token": token},
+            method="GET",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw_body = resp.read().decode("utf-8", errors="replace")
+        except urllib.error.HTTPError as exc:
+            raw_err = exc.read().decode("utf-8", errors="replace")
+            raise ConnectionError(
+                m.mask_text(
+                    f"Ashgate test-api HTTP {exc.code} at {state_url}: {raw_err.strip()}"
+                )
+            ) from exc
+        except Exception as exc:
+            raise ConnectionError(
+                m.mask_text(f"Ashgate test-api HTTP check failed at {state_url}: {exc}")
+            ) from exc
+
+        try:
+            state_data = json.loads(raw_body)
+        except Exception as exc:
+            raise ConnectionError(
+                m.mask_text(f"Invalid JSON from {state_url}: {exc}")
+            ) from exc
+        if not isinstance(state_data, dict):
+            raise ConnectionError(f"Unexpected non-object response from {state_url}")
+        m.register_from_state(state_data)
+        api_version = str(state_data.get("version") or "").strip()
+        if file_version and api_version and file_version != api_version:
+            raise ConnectionError(
+                f"Stale test-api.json ({target_path}): version mismatch "
+                f"(file={file_version!r}, api={api_version!r})"
+            )
+
+    info_dict: dict[str, Any] = {
+        "path": str(target_path),
+        "url": clean_url,
+        "pid": pid,
+        "version": file_version or api_version,
+        "createdAt": str(data.get("createdAt") or ""),
+        "pid_verified": verify_pid,
+        "pid_name_access_denied": access_denied_on_name,
+        "http_verified": verify_http,
+    }
+    return clean_url, token, info_dict
+
+
 def discover_via_cdp(
     cdp_port: int = DEFAULT_CDP_PORT,
     timeout: float = 5.0,
@@ -474,13 +626,14 @@ def find_ashgate_exe(explicit_path: str | Path | None = None) -> Path:
 
 
 class AshgateAPIClient:
-    """Client for Ashgate's local loopback HTTP API with CDP discovery and safe launch/cleanup."""
+    """Client for Ashgate's local loopback HTTP API with test-api.json, CDP discovery, and safe launch/cleanup."""
 
     def __init__(
         self,
         *,
         api_url: str | None = None,
         api_token: str | None = None,
+        test_api_file: str | Path | None = None,
         cdp_port: int = DEFAULT_CDP_PORT,
         launch: bool = False,
         ashgate_exe: str | Path | None = None,
@@ -499,6 +652,7 @@ class AshgateAPIClient:
         self.base_url: str = ""
         self._token: str = ""
         self.mechanism: str = "none"
+        self.test_api_info: dict[str, Any] | None = None
         self.bridge_ips: list[str] = []
         self.launched_exe: Path | None = None
         self._launched_proc: subprocess.Popen[bytes] | None = None
@@ -527,14 +681,42 @@ class AshgateAPIClient:
             self._launch_and_connect(ashgate_exe)
             return
 
-        # Auto-CDP mode
-        base_url, tok = discover_via_cdp(
-            cdp_port=cdp_port, timeout=min(timeout, 5.0), masker=self.masker
-        )
-        self.base_url = base_url.rstrip("/")
-        self._token = tok
-        self.available = True
-        self.mechanism = "cdp"
+        # Auto-discovery: test-api.json first, then CDP fallback.
+        discover_timeout = min(timeout, 5.0)
+        file_err: Exception | None = None
+        try:
+            base_url, tok, info = discover_via_test_api_file(
+                path=test_api_file,
+                timeout=discover_timeout,
+                masker=self.masker,
+            )
+            self.base_url = base_url.rstrip("/")
+            self._token = tok
+            self.test_api_info = info
+            self.available = True
+            self.mechanism = "test-api-file"
+            return
+        except Exception as exc:
+            file_err = exc
+
+        try:
+            base_url, tok = discover_via_cdp(
+                cdp_port=cdp_port, timeout=discover_timeout, masker=self.masker
+            )
+            self.base_url = base_url.rstrip("/")
+            self._token = tok
+            self.available = True
+            self.mechanism = "cdp"
+            return
+        except Exception as cdp_err:
+            detail_file = self.masker.mask_text(str(file_err))
+            detail_cdp = self.masker.mask_text(str(cdp_err))
+            raise ConnectionError(
+                "Не удалось подключиться к локальному API Ashgate.\n"
+                "Включи в Ashgate: Настройки → Разрешить локальные тесты\n"
+                "(Либо запустите стенд с --launch, --cdp-port, --api-url/--api-token или --log-only.)\n"
+                f"Детали: test-api.json: {detail_file}; CDP ({cdp_port}): {detail_cdp}"
+            ) from cdp_err
 
     def __enter__(self) -> AshgateAPIClient:
         return self
@@ -942,7 +1124,9 @@ __all__ = [
     "DEFAULT_CDP_PORT",
     "POLICY_KEY",
     "POLICY_VALUE_NAME",
+    "default_test_api_path",
     "discover_via_cdp",
+    "discover_via_test_api_file",
     "find_ashgate_exe",
     "is_admin",
     "set_debug_policy",

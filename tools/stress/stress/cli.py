@@ -105,6 +105,12 @@ def _add_common_connection_args(parser: argparse.ArgumentParser) -> None:
         help="Seed генератора случайности для точного воспроизведения прогона",
     )
     parser.add_argument(
+        "--test-api-file",
+        type=str,
+        default=None,
+        help="Путь к test-api.json (по умолчанию %%LOCALAPPDATA%%\\Ashgate\\test-api.json)",
+    )
+    parser.add_argument(
         "--cdp-port",
         type=int,
         default=9222,
@@ -581,6 +587,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
             api_client = AshgateAPIClient(
                 api_url=args.api_url,
                 api_token=args.api_token,
+                test_api_file=getattr(args, "test_api_file", None),
                 cdp_port=args.cdp_port,
                 launch=used_launch,
                 ashgate_exe=args.ashgate_exe,
@@ -591,13 +598,13 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                 f"Клиент API инициализирован: available={api_client.available}, mechanism={api_client.mechanism}"
             )
         except Exception as exc:
-            record_action(f"Не удалось подключиться к локальному API Ashgate: {exc}")
+            masked_exc = masker.mask_text(str(exc))
+            record_action(f"Не удалось подключиться к локальному API Ashgate: {masked_exc}")
             ui.console.print(
-                f"[bold red]Ошибка подключения к локальному API Ashgate:[/bold red] "
-                f"{masker.mask_text(str(exc))}\n"
-                "[yellow]Подсказка:[/yellow] запустите Ashgate с "
-                "WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222, "
-                "передайте --launch (от администратора), --api-url/--api-token или --log-only."
+                "[bold yellow]Включи в Ashgate: Настройки → Разрешить локальные тесты[/bold yellow]\n"
+                f"[bold red]Ошибка подключения к локальному API Ashgate:[/bold red] {masked_exc}\n"
+                "[dim]Либо запустите стенд с --launch (от администратора), --cdp-port, "
+                "--api-url/--api-token или --log-only.[/dim]"
             )
             api_client = AshgateAPIClient(log_only=True, masker=masker)
 

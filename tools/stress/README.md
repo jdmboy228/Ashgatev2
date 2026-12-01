@@ -9,7 +9,16 @@
 
 ---
 
-## Установка
+## Быстрый старт (без перезапуска Ashgate)
+
+Рекомендуемый способ — через локальный файл автообнаружения `%LOCALAPPDATA%\Ashgate\test-api.json` и готовый UAC-лаунчер:
+
+1. В уже запущенном Ashgate включите **Настройки → Разрешить локальные тесты** (Ashgate создаст `%LOCALAPPDATA%\Ashgate\test-api.json` без перезапуска приложения).
+2. Запустите двойным кликом **`Ashgate Stress Test.cmd`** в каталоге `tools/stress/` (скрипт сам запросит права администратора через UAC, при первом запуске создаст `.venv` и установит зависимости, прогонит `run --scenarios all` и предложит открыть свежий `report.html` в браузере; дополнительные аргументы командной строки, например `--killswitch` или `--scenarios preflight,ru_traffic`, пробрасываются внутрь).
+
+---
+
+## Установка (вручную)
 
 Требуется **Python 3.11+** (Windows).
 
@@ -38,10 +47,12 @@ pip install aioquic
 
 | Команда | Назначение |
 | --- | --- |
+| `Ashgate Stress Test.cmd` | Быстрый запуск полного прогона с UAC-повышением и автоустановкой `.venv` |
 | `python -m stress list-scenarios` | Список всех сценариев с описаниями |
-| `python -m stress run --scenarios all` | Полный прогон (автоподключение по CDP-порту 9222) |
+| `python -m stress run --scenarios all` | Полный прогон (автоподключение через `test-api.json`, резерв — CDP 9222) |
 | `python -m stress run --scenarios preflight,ru_traffic,ru_classify` | Выбранные сценарии |
 | `python -m stress run --scenarios all --seed <число>` | Точное воспроизведение прогона (порядок, цели) |
+| `python -m stress run --scenarios all --test-api-file <путь>` | Явный путь к `test-api.json` |
 | `python -m stress run --scenarios all --launch` | Автозапуск Ashgate с WebView2 remote debugging |
 | `python -m stress run --scenarios all --killswitch` | Деструктивная проверка Kill Switch |
 | `python -m stress run --scenarios all --log-only` | Без локального API — только анализ журналов |
@@ -63,20 +74,19 @@ pip install aioquic
 | `load_stress` | Параллельные, долгие и быстрые переподключения; CPU/RAM/handles |
 | `killswitch` | WFP и сторожевой процесс (только с `--killswitch`) |
 
-### Подключение по CDP
+### Способы подключения к локальному API
 
-Без `--launch` стенд ищет уже запущенный Ashgate через WebView2 remote debugging на порту **9222**:
+По умолчанию (без `--launch` и `--api-url`/`--api-token`) стенд пробует подключиться в следующем порядке:
+
+1. **`%LOCALAPPDATA%\Ashgate\test-api.json`** (или `--test-api-file`) — включается в Ashgate через **Настройки → Разрешить локальные тесты** без перезапуска. Проверяются локальность URL, живой PID `ashgate.exe` и совпадение версии с `/api/state`.
+2. **WebView2 CDP (резервный вариант)** — если `test-api.json` отсутствует или устарел, стенд ищет уже запущенный Ashgate через remote debugging на порту **9222** (`--cdp-port`):
 
 ```bat
 set WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222
 ashgate.exe
 ```
 
-Альтернатива — явные параметры `--api-url` / `--api-token` (или переменные `ASHGATE_API_URL` /
-`ASHGATE_API_TOKEN`) либо режим `--log-only`.
-
-`--launch` запускает Ashgate сам: временно включает HKLM-политику remote debugging, поднимает приложение и
-**гарантированно откатывает политику в `finally`**, после чего проверяет чистоту отката в конце прогона.
+3. **Явные параметры / `--launch` / `--log-only`** — `--api-url` и `--api-token` (или переменные `ASHGATE_API_URL` / `ASHGATE_API_TOKEN`), либо `--launch` (запускает Ashgate с временной HKLM-политикой remote debugging и **гарантированно откатывает её в `finally`** с проверкой чистоты отката), либо режим `--log-only`.
 
 ---
 
@@ -84,7 +94,8 @@ ashgate.exe
 
 | Режим | Администратор |
 | --- | --- |
-| `run` по уже поднятому CDP (`--remote-debugging-port=9222`) | **Не требуется** |
+| `Ashgate Stress Test.cmd` | **Запрашивается автоматически через UAC** |
+| `run` через `test-api.json` или уже поднятый CDP (`9222`) | **Не требуется** (но желателен для полного чтения системных процессов/ETW) |
 | `run` с `--api-url` / `--api-token` | **Не требуется** |
 | `run --log-only` | **Не требуется** |
 | `run --launch` | **Требуется** |
