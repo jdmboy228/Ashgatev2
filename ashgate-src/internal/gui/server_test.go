@@ -1809,6 +1809,102 @@ func TestRUClassifyAPI(t *testing.T) {
 	}
 }
 
+func TestRUClassifyAPIDomainAndIP(t *testing.T) {
+	cfg := config.Default()
+	cfg.RUBypassExclude = []string{"excluded.ru", "77.88.55.66"}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	call := func(query string) ruClassifyView {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/ru/classify?"+query, nil)
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", query, rr.Code, rr.Body.String())
+		}
+		var got ruClassifyView
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: unmarshal: %v", query, err)
+		}
+		return got
+	}
+
+	// Process-only call omits domain/ip fields for backward compatibility.
+	procOnly := call("process=chrome.exe")
+	if procOnly.RussianDomain != nil || procOnly.RussianIP != nil || procOnly.ValidIP != nil {
+		t.Fatalf("process-only call unexpectedly populated domain/ip fields: %+v", procOnly)
+	}
+
+	// Domain cases: RU TLDs, non-.ru RU CDNs, IDN, exclusions, foreign lookalikes.
+	for _, tc := range []struct {
+		domain   string
+		ru       bool
+		direct   bool
+		excluded bool
+	}{
+		{"yandex.ru", true, true, false},
+		{"госуслуги.рф", true, true, false},
+		{"yastatic.net", true, true, false},
+		{"userapi.com", true, true, false},
+		{"mycdn.me", true, true, false},
+		{"excluded.ru", true, false, true},
+		{"mail.com", false, false, false},
+		{"tele2.com", false, false, false},
+		{"rbc.com", false, false, false},
+		{"mts.com", false, false, false},
+		{"beeline.com", false, false, false},
+		{"example.com", false, false, false},
+	} {
+		got := call("domain=" + url.QueryEscape(tc.domain))
+		if got.RussianDomain == nil || got.DirectDomain == nil || got.DomainExcluded == nil {
+			t.Fatalf("domain=%s: missing domain fields in %+v", tc.domain, got)
+		}
+		if *got.RussianDomain != tc.ru || *got.DirectDomain != tc.direct || *got.DomainExcluded != tc.excluded {
+			t.Fatalf("domain=%s: got ru=%v direct=%v excluded=%v, want ru=%v direct=%v excluded=%v",
+				tc.domain, *got.RussianDomain, *got.DirectDomain, *got.DomainExcluded,
+				tc.ru, tc.direct, tc.excluded)
+		}
+	}
+
+	// IP cases: RU IPs, Yandex DNS, excluded RU IP, foreign IP, invalid IP.
+	for _, tc := range []struct {
+		ip       string
+		valid    bool
+		ru       bool
+		excluded bool
+		yandex   bool
+	}{
+		{"77.88.8.8", true, true, false, true},
+		{"77.88.8.1", true, true, false, true},
+		{"2a02:6b8::feed:0ff", true, true, false, true},
+		{"77.88.55.66", true, true, true, false},
+		{"1.1.1.1", true, false, false, false},
+		{"8.8.8.8", true, false, false, false},
+		{"not-an-ip", false, false, false, false},
+	} {
+		got := call("ip=" + url.QueryEscape(tc.ip))
+		if got.ValidIP == nil || got.RussianIP == nil || got.IPExcluded == nil || got.YandexDNS == nil {
+			t.Fatalf("ip=%s: missing ip fields in %+v", tc.ip, got)
+		}
+		if *got.ValidIP != tc.valid || *got.RussianIP != tc.ru || *got.IPExcluded != tc.excluded || *got.YandexDNS != tc.yandex {
+			t.Fatalf("ip=%s: got valid=%v ru=%v excl=%v yandex=%v, want valid=%v ru=%v excl=%v yandex=%v",
+				tc.ip, *got.ValidIP, *got.RussianIP, *got.IPExcluded, *got.YandexDNS,
+				tc.valid, tc.ru, tc.excluded, tc.yandex)
+		}
+	}
+
+	// Combined process + domain + ip query.
+	comb := call("process=yandex.exe&domain=yastatic.net&ip=77.88.8.8")
+	if !comb.RussianApp || !comb.Browser || comb.RussianDomain == nil || !*comb.RussianDomain ||
+		comb.RussianIP == nil || !*comb.RussianIP || comb.YandexDNS == nil || !*comb.YandexDNS {
+		t.Fatalf("combined query unexpected response: %+v", comb)
+	}
+}
+
 func TestConfigRUProtectionRoundTripAndValidation(t *testing.T) {
 	dir := initTestLogging(t)
 	path := filepath.Join(t.TempDir(), "config.json")

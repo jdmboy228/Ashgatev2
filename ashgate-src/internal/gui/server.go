@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -690,12 +691,49 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
-		proc := r.URL.Query().Get("process")
-		writeJSON(w, http.StatusOK, ruClassifyView{
+		q := r.URL.Query()
+		proc := q.Get("process")
+		domain := strings.TrimSpace(q.Get("domain"))
+		ipStr := strings.TrimSpace(q.Get("ip"))
+		res := ruClassifyView{
 			RussianApp: rubypass.IsRussianApp(proc),
 			WebView2:   rubypass.IsWebView2(proc),
 			Browser:    rubypass.IsBrowserApp(proc),
-		})
+		}
+		if domain != "" || ipStr != "" {
+			cfg := c.runtimeCfg()
+			if domain != "" {
+				isRU := rubypass.IsRussianDomain(domain)
+				isExcluded := rubypass.IsExcludedDomain(domain, cfg.RUBypassExclude)
+				isDirect := !isExcluded && rubypass.MatchDomain(domain, cfg.EffectiveBypassDomains())
+				res.RussianDomain = &isRU
+				res.DirectDomain = &isDirect
+				res.DomainExcluded = &isExcluded
+			}
+			if ipStr != "" {
+				addr, err := netip.ParseAddr(ipStr)
+				valid := err == nil
+				res.ValidIP = &valid
+				isRU := false
+				isExcluded := false
+				isYandex := false
+				if valid {
+					addr = addr.Unmap()
+					isRU = rubypass.ContainsAddr(addr)
+					isYandex = rubypass.IsYandexDNSIP(addr)
+					for _, p := range cfg.ExcludedBypassPrefixes() {
+						if p.Contains(addr) {
+							isExcluded = true
+							break
+						}
+					}
+				}
+				res.RussianIP = &isRU
+				res.IPExcluded = &isExcluded
+				res.YandexDNS = &isYandex
+			}
+		}
+		writeJSON(w, http.StatusOK, res)
 	case "/api/icon":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
@@ -1189,9 +1227,16 @@ type ruPresetView struct {
 }
 
 type ruClassifyView struct {
-	RussianApp bool `json:"russianApp"`
-	WebView2   bool `json:"webView2"`
-	Browser    bool `json:"browser"`
+	RussianApp     bool  `json:"russianApp"`
+	WebView2       bool  `json:"webView2"`
+	Browser        bool  `json:"browser"`
+	RussianDomain  *bool `json:"russianDomain,omitempty"`
+	DirectDomain   *bool `json:"directDomain,omitempty"`
+	DomainExcluded *bool `json:"domainExcluded,omitempty"`
+	ValidIP        *bool `json:"validIP,omitempty"`
+	RussianIP      *bool `json:"russianIP,omitempty"`
+	IPExcluded     *bool `json:"ipExcluded,omitempty"`
+	YandexDNS      *bool `json:"yandexDNS,omitempty"`
 }
 
 type eventView struct {
