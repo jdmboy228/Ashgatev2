@@ -286,7 +286,7 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 		// through the tunnel. Windows uses TCP only after a truncated answer.
 		e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
 		e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system DNS")
-		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", true, false)
+		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", true, false, packet.Addr{})
 	}
 	if h.Frag {
 		e.dropFragment(h)
@@ -300,7 +300,7 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 	}
 	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
 	e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system DNS")
-	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", false, true, false)
+	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", false, true, false, packet.Addr{})
 }
 
 // logDNSRoute records one DNS routing decision. Only metadata is logged: the
@@ -322,6 +322,32 @@ func (e *Engine) logDNSRoute(event, msg string, h *packet.Header, proc rules.Pro
 	logging.Debug(context.Background(), "dns", event, msg,
 		"proto", protoName(h.Proto), "dest", h.Dst.String(), "proxy", proxy,
 		"reason", reason, "process", display(proc), "process_pid", proc.PID)
+}
+
+// logDNSRedirected records an INFO event when a proxied app's DNS query to a
+// Russian resolver is rewritten to a foreign resolver inside the tunnel.
+// Domain names are never logged at INFO level.
+func (e *Engine) logDNSRedirected(h *packet.Header, proc rules.Process, newDst packet.Addr, proxy, reason string) {
+	if logging.Default() == nil {
+		return
+	}
+	if e.dnsRL == nil {
+		e.dnsRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	procName := display(proc)
+	proto := protoName(h.Proto)
+	origDest := h.Dst.String()
+	newDest := newDst.String()
+	key := logging.EventDNSRedirected + "|" + proto + "|" + procName + "|" + strconv.FormatUint(uint64(proc.PID), 10) + "|" +
+		origDest + "|" + newDest + "|" + proxy + "|" + reason
+	if !e.dnsRL.Record(key) {
+		return
+	}
+	logging.Info(context.Background(), "dns", logging.EventDNSRedirected,
+		"DNS query to a Russian resolver redirected to a foreign tunnel resolver",
+		"orig_dest", origDest, "new_dest", newDest,
+		"proto", proto, "proxy", proxy,
+		"process", procName, "process_pid", proc.PID, "reason", reason)
 }
 
 // dohServers are public resolvers Windows can use with DNS over HTTPS
@@ -400,17 +426,17 @@ func (e *Engine) systemEncryptedDNS(pkt []byte, h *packet.Header, meta Meta, pro
 	}
 	ruViaProxy := false
 	if ruEncrypted {
-		e.recordRUViaProxy(proc, h.Dst, "", p.Name, "yandex_doh")
+		e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), "", p.Name, "yandex_doh")
 		ruViaProxy = true
 	}
 	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system encrypted dns")
 	e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system encrypted DNS")
 	if h.Proto == packet.ProtoTCP {
-		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", false, ruViaProxy)
+		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", false, ruViaProxy, packet.Addr{})
 	}
 	// QUIC that the proxy cannot carry is dropped, never sent direct:
 	// Windows then uses DoH over TCP.
-	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", true, false, ruViaProxy)
+	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", true, false, ruViaProxy, packet.Addr{})
 }
 
 // forwardDNSTCP sends one query as DNS over TCP through the flow's proxy:
@@ -515,12 +541,7 @@ func (e *Engine) failDNS(flow *udpFlow, query []byte) {
 	}
 }
 
-// dnsRelay picks the server a proxied query is sent to, as host:port.
-func dnsRelay(servers []string, n uint64) (packet.Addr, bool) {
-	if len(servers) == 0 {
-		return packet.Addr{}, false
-	}
-	s := servers[int(n%uint64(len(servers)))]
+func parseDNSServer(s string) (packet.Addr, bool) {
 	host, portStr, err := net.SplitHostPort(s)
 	if err != nil {
 		return packet.Addr{}, false
@@ -536,15 +557,80 @@ func dnsRelay(servers []string, n uint64) (packet.Addr, bool) {
 	return packet.FromIP(ip, uint16(port)), true
 }
 
-// noteDNSAnswer records A and AAAA answer records for queries whose name
-// matches snap.excludeNames so subsequent TCP/UDP flows to those RU IPs stay
-// on the proxy.
+// isRussianAddr reports whether a's IP belongs to a Russian range or Yandex.DNS.
+func isRussianAddr(a packet.Addr) bool {
+	ip := dstNetIP(a)
+	return rubypass.ContainsAddr(ip) || rubypass.IsYandexDNSIP(ip)
+}
+
+// dnsRelay picks the server a proxied query is sent to, as host:port.
+func dnsRelay(servers []string, n uint64) (packet.Addr, bool) {
+	if len(servers) == 0 {
+		return packet.Addr{}, false
+	}
+	return parseDNSServer(servers[int(n%uint64(len(servers)))])
+}
+
+func pickForeignFromList(servers []string, n uint64) (packet.Addr, bool) {
+	count := 0
+	for _, s := range servers {
+		if addr, ok := parseDNSServer(s); ok && !isRussianAddr(addr) {
+			count++
+		}
+	}
+	if count == 0 {
+		return packet.Addr{}, false
+	}
+	target := int(n % uint64(count))
+	seen := 0
+	for _, s := range servers {
+		if addr, ok := parseDNSServer(s); ok && !isRussianAddr(addr) {
+			if seen == target {
+				return addr, true
+			}
+			seen++
+		}
+	}
+	return packet.Addr{}, false
+}
+
+// pickForeignDNS picks a non-Russian DNS resolver via round-robin from
+// snap.dnsServers, falling back to config.DefaultDNSServers if every configured
+// entry is Russian or invalid.
+func (e *Engine) pickForeignDNS(snap *snapshot) (packet.Addr, bool) {
+	n := e.dnsRR.Add(1)
+	if snap != nil {
+		if addr, ok := pickForeignFromList(snap.dnsServers, n); ok {
+			return addr, true
+		}
+	}
+	return pickForeignFromList(config.DefaultDNSServers, n)
+}
+
+func isLocalOrPrivateDNSName(name string) bool {
+	name = strings.TrimSuffix(strings.ToLower(name), ".")
+	if name == "" || !strings.Contains(name, ".") || privatePTR(name) {
+		return true
+	}
+	for _, suf := range localNames {
+		if name == suf || strings.HasSuffix(name, "."+suf) {
+			return true
+		}
+	}
+	return false
+}
+
+// noteDNSAnswer records A and AAAA answer records with their DNS TTL:
+//   - excluded domains go into e.excludedIPs so subsequent flows stay on proxy;
+//   - RU/bypass and non-RU domains go into e.ruResolved so non-CIDR RU IPs
+//     (for example wbbasket.net on 185.53.*.*) bypass direct unless the same IP
+//     also resolves for a non-RU domain (shared CDN edge conflict).
 func (e *Engine) noteDNSAnswer(msg []byte) {
 	if len(msg) < 12 || msg[2]&0x80 == 0 || msg[3]&0x0f != 0 {
 		return
 	}
 	snap := e.snap.Load()
-	if snap == nil || len(snap.excludeNames) == 0 {
+	if snap == nil {
 		return
 	}
 	qdcount := int(binary.BigEndian.Uint16(msg[4:6]))
@@ -553,8 +639,25 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 		return
 	}
 	qname, off, ok := readDNSName(msg, 12)
-	if !ok || !snap.excludeNames.matches(qname) {
+	if !ok {
 		return
+	}
+	qname = strings.TrimSuffix(strings.ToLower(qname), ".")
+	if qname == "" {
+		return
+	}
+	isExcluded := snap.excludeNames.matches(qname)
+	localName := isLocalOrPrivateDNSName(qname)
+	if !isExcluded && localName {
+		return
+	}
+	isRU := false
+	if !isExcluded {
+		if snap.ruProtection {
+			isRU = snap.ruBypassNames.matches(qname)
+		} else {
+			isRU = rubypass.IsRussianDomain(qname)
+		}
 	}
 	if off+4 > len(msg) {
 		return
@@ -575,20 +678,35 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 		}
 		rtype := binary.BigEndian.Uint16(msg[off : off+2])
 		rclass := binary.BigEndian.Uint16(msg[off+2 : off+4])
+		ttlSec := binary.BigEndian.Uint32(msg[off+4 : off+8])
 		rdlen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
 		off += 10
 		if off+rdlen > len(msg) {
 			return
 		}
 		if rclass == 1 {
+			var addr netip.Addr
 			switch {
 			case rtype == 1 && rdlen == 4:
-				addr := netip.AddrFrom4([4]byte{msg[off], msg[off+1], msg[off+2], msg[off+3]})
-				e.excludedIPs.add(addr, now)
+				addr = netip.AddrFrom4([4]byte{msg[off], msg[off+1], msg[off+2], msg[off+3]})
 			case rtype == 28 && rdlen == 16:
 				var b [16]byte
 				copy(b[:], msg[off:off+16])
-				e.excludedIPs.add(netip.AddrFrom16(b).Unmap(), now)
+				addr = netip.AddrFrom16(b).Unmap()
+			}
+			if addr.IsValid() {
+				ttl := time.Duration(ttlSec) * time.Second
+				cacheable := addr.IsGlobalUnicast() && !addr.IsPrivate() && !rubypass.ContainsAddr(addr) && !rubypass.IsYandexDNSIP(addr)
+				if isExcluded {
+					e.excludedIPs.add(addr, now)
+					if cacheable {
+						e.ruResolved.note(addr, qname, false, ttl, now)
+					}
+				} else if cacheable {
+					if conflict, other := e.ruResolved.note(addr, qname, isRU, ttl, now); conflict {
+						e.logRUIPConflict(addr, qname, other, isRU)
+					}
+				}
 			}
 		}
 		off += rdlen

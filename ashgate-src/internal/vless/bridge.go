@@ -10,6 +10,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ashgate/internal/logging"
@@ -153,7 +154,12 @@ type Bridge struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
 	stop    chan struct{}
+	closed  atomic.Bool
 	once    sync.Once
+}
+
+func (b *Bridge) isClosed() bool {
+	return b != nil && b.closed.Load()
 }
 
 // parentCtx returns the bridge's lifetime context, cancelled on Close.
@@ -171,6 +177,7 @@ func (b *Bridge) Close() {
 		return
 	}
 	b.once.Do(func() {
+		b.closed.Store(true)
 		close(b.stop)
 		if b.cancel != nil {
 			b.cancel()
@@ -200,35 +207,56 @@ func ListenWith(ctx context.Context, serverAddr string, p Params, in Inbound, rt
 }
 
 func listen(ctx context.Context, serverAddr string, p Params, in Inbound, rt Routing) (*Bridge, error) {
+	cc, generated, err := prepareListen(ctx, serverAddr, p, in, rt)
+	if err != nil {
+		return nil, err
+	}
+	return listenPrepared(ctx, cc, generated)
+}
+
+func prepareListen(ctx context.Context, serverAddr string, p Params, in Inbound, rt Routing) (ClientConfig, bool, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return ClientConfig{}, false, err
+	}
+	if err := p.Normalize(); err != nil {
+		return ClientConfig{}, false, err
+	}
+	if in.Port < 0 || in.Port > 65535 {
+		return ClientConfig{}, false, errors.New("VLESS: неверный локальный SOCKS5-порт")
+	}
+	host, portStr, err := net.SplitHostPort(serverAddr)
+	if err != nil || host == "" {
+		return ClientConfig{}, false, errors.New("VLESS: неверный адрес сервера")
+	}
+	serverPort, err := net.LookupPort("tcp", portStr)
+	if err != nil || serverPort < 1 || serverPort > 65535 {
+		return ClientConfig{}, false, errors.New("VLESS: неверный адрес сервера")
+	}
+	dialHost, p, err := dialTarget(ctx, host, p)
+	if err != nil {
+		return ClientConfig{}, false, err
+	}
+	cc := ClientConfig{Server: dialHost, ServerPort: serverPort, Params: p, Published: in, Routing: rt, ProxyName: rt.ProxyName}
+	generated := false
+	if in.Port != 0 && in.User == "" {
+		cc.Published.User, cc.Published.Pass = randomToken(8), randomToken(16)
+		generated = true
+	}
+	return cc, generated, nil
+}
+
+func listenPrepared(ctx context.Context, cc ClientConfig, generated bool) (*Bridge, error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := p.Normalize(); err != nil {
-		return nil, err
-	}
-	if in.Port < 0 || in.Port > 65535 {
-		return nil, errors.New("VLESS: неверный локальный SOCKS5-порт")
-	}
-	host, portStr, err := net.SplitHostPort(serverAddr)
-	if err != nil || host == "" {
-		return nil, errors.New("VLESS: неверный адрес сервера")
-	}
-	serverPort, err := net.LookupPort("tcp", portStr)
-	if err != nil || serverPort < 1 || serverPort > 65535 {
-		return nil, errors.New("VLESS: неверный адрес сервера")
-	}
-	dialHost, p, err := dialTarget(ctx, host, p)
-	if err != nil {
-		return nil, err
-	}
-	cc := ClientConfig{Server: dialHost, ServerPort: serverPort, Params: p, Published: in, Routing: rt, ProxyName: rt.ProxyName}
+	in := cc.Published
 	if in.Port != 0 {
-		if in.User == "" {
-			cc.Published.User, cc.Published.Pass = randomToken(8), randomToken(16)
-		}
 		if err := portFree(in.Port, false); err != nil {
 			return nil, portBusy(in.Port)
 		}
@@ -247,7 +275,7 @@ func listen(ctx context.Context, serverAddr string, p Params, in Inbound, rt Rou
 		cc.Port, cc.User, cc.Pass = port, randomToken(8), randomToken(16)
 		b, err := startBridge(ctx, cc)
 		if err == nil {
-			b.Generated = in.Port != 0 && in.User == ""
+			b.Generated = generated
 			return b, nil
 		}
 		last = err

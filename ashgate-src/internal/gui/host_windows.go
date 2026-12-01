@@ -247,6 +247,7 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		alert(err.Error())
 		return err
 	}
+	h.ctrl.setLocalAPIURL("http://" + ln.Addr().String())
 	srv := &http.Server{
 		Handler:           h.ctrl.Handler(),
 		ReadHeaderTimeout: 5 * time.Second,

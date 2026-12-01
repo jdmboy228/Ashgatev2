@@ -1809,6 +1809,102 @@ func TestRUClassifyAPI(t *testing.T) {
 	}
 }
 
+func TestRUClassifyAPIDomainAndIP(t *testing.T) {
+	cfg := config.Default()
+	cfg.RUBypassExclude = []string{"excluded.ru", "77.88.55.66"}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	call := func(query string) ruClassifyView {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/ru/classify?"+query, nil)
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", query, rr.Code, rr.Body.String())
+		}
+		var got ruClassifyView
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: unmarshal: %v", query, err)
+		}
+		return got
+	}
+
+	// Process-only call omits domain/ip fields for backward compatibility.
+	procOnly := call("process=chrome.exe")
+	if procOnly.RussianDomain != nil || procOnly.RussianIP != nil || procOnly.ValidIP != nil {
+		t.Fatalf("process-only call unexpectedly populated domain/ip fields: %+v", procOnly)
+	}
+
+	// Domain cases: RU TLDs, non-.ru RU CDNs, IDN, exclusions, foreign lookalikes.
+	for _, tc := range []struct {
+		domain   string
+		ru       bool
+		direct   bool
+		excluded bool
+	}{
+		{"yandex.ru", true, true, false},
+		{"госуслуги.рф", true, true, false},
+		{"yastatic.net", true, true, false},
+		{"userapi.com", true, true, false},
+		{"mycdn.me", true, true, false},
+		{"excluded.ru", true, false, true},
+		{"mail.com", false, false, false},
+		{"tele2.com", false, false, false},
+		{"rbc.com", false, false, false},
+		{"mts.com", false, false, false},
+		{"beeline.com", false, false, false},
+		{"example.com", false, false, false},
+	} {
+		got := call("domain=" + url.QueryEscape(tc.domain))
+		if got.RussianDomain == nil || got.DirectDomain == nil || got.DomainExcluded == nil {
+			t.Fatalf("domain=%s: missing domain fields in %+v", tc.domain, got)
+		}
+		if *got.RussianDomain != tc.ru || *got.DirectDomain != tc.direct || *got.DomainExcluded != tc.excluded {
+			t.Fatalf("domain=%s: got ru=%v direct=%v excluded=%v, want ru=%v direct=%v excluded=%v",
+				tc.domain, *got.RussianDomain, *got.DirectDomain, *got.DomainExcluded,
+				tc.ru, tc.direct, tc.excluded)
+		}
+	}
+
+	// IP cases: RU IPs, Yandex DNS, excluded RU IP, foreign IP, invalid IP.
+	for _, tc := range []struct {
+		ip       string
+		valid    bool
+		ru       bool
+		excluded bool
+		yandex   bool
+	}{
+		{"77.88.8.8", true, true, false, true},
+		{"77.88.8.1", true, true, false, true},
+		{"2a02:6b8::feed:0ff", true, true, false, true},
+		{"77.88.55.66", true, true, true, false},
+		{"1.1.1.1", true, false, false, false},
+		{"8.8.8.8", true, false, false, false},
+		{"not-an-ip", false, false, false, false},
+	} {
+		got := call("ip=" + url.QueryEscape(tc.ip))
+		if got.ValidIP == nil || got.RussianIP == nil || got.IPExcluded == nil || got.YandexDNS == nil {
+			t.Fatalf("ip=%s: missing ip fields in %+v", tc.ip, got)
+		}
+		if *got.ValidIP != tc.valid || *got.RussianIP != tc.ru || *got.IPExcluded != tc.excluded || *got.YandexDNS != tc.yandex {
+			t.Fatalf("ip=%s: got valid=%v ru=%v excl=%v yandex=%v, want valid=%v ru=%v excl=%v yandex=%v",
+				tc.ip, *got.ValidIP, *got.RussianIP, *got.IPExcluded, *got.YandexDNS,
+				tc.valid, tc.ru, tc.excluded, tc.yandex)
+		}
+	}
+
+	// Combined process + domain + ip query.
+	comb := call("process=yandex.exe&domain=yastatic.net&ip=77.88.8.8")
+	if !comb.RussianApp || !comb.Browser || comb.RussianDomain == nil || !*comb.RussianDomain ||
+		comb.RussianIP == nil || !*comb.RussianIP || comb.YandexDNS == nil || !*comb.YandexDNS {
+		t.Fatalf("combined query unexpected response: %+v", comb)
+	}
+}
+
 func TestConfigRUProtectionRoundTripAndValidation(t *testing.T) {
 	dir := initTestLogging(t)
 	path := filepath.Join(t.TempDir(), "config.json")
@@ -1916,5 +2012,79 @@ func TestHandleRUTrafficFallbackWhenStopped(t *testing.T) {
 	rec := findRecord(readLogRecords(t, dir), logging.EventRoutingRUViaProxy)
 	if rec == nil || rec["level"] != "WARN" || rec["proxy"] != "v1" || rec["reason"] != "published_unprotected" {
 		t.Fatalf("structured log record = %+v", rec)
+	}
+}
+
+func TestConfigRuleEditsDoNotRestartVLESSBridges(t *testing.T) {
+	dir := initTestLogging(t)
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{
+			Name: "vless-a",
+			Type: "vless",
+			Link: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none&type=tcp#a",
+		},
+		{
+			Name: "vless-b",
+			Type: "vless",
+			Link: "vless://22222222-2222-2222-2222-222222222222@127.0.0.1:444?encryption=none&type=tcp#b",
+		},
+	}
+	cfg.Rules = []config.Rule{
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	logs, err := logbuf.New(64, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, logs, hooks{})
+	defer c.shutdown()
+
+	if err := c.syncBridges(c.runtimeCfg()); err != nil {
+		t.Fatalf("initial syncBridges: %v", err)
+	}
+	c.mu.Lock()
+	sockA0 := c.bridgeSt["vless-a"].SOCKS
+	sockB0 := c.bridgeSt["vless-b"].SOCKS
+	c.mu.Unlock()
+	if sockA0 == "" || sockB0 == "" {
+		t.Fatalf("initial bridges not up: a=%q b=%q", sockA0, sockB0)
+	}
+
+	// Add a rule pointing to vless-b, reorder rules, and toggle allowLocalTests.
+	next := cloneCfg(cfg)
+	next.AllowLocalTests = true
+	next.Rules = []config.Rule{
+		{Process: "stress_client.exe", Action: "proxy", Proxy: "vless-b"},
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	payload, _ := json.Marshal(map[string]any{"config": next})
+	code, resp := apiPost(t, c, "/api/config", string(payload))
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config (add rule): %d %s", code, resp)
+	}
+
+	// Edit/remove rule again.
+	next2 := cloneCfg(next)
+	next2.Rules = []config.Rule{
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	payload2, _ := json.Marshal(map[string]any{"config": next2})
+	code, resp = apiPost(t, c, "/api/config", string(payload2))
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config (remove rule): %d %s", code, resp)
+	}
+
+	c.mu.Lock()
+	sockA1 := c.bridgeSt["vless-a"].SOCKS
+	sockB1 := c.bridgeSt["vless-b"].SOCKS
+	c.mu.Unlock()
+	if sockA1 != sockA0 || sockB1 != sockB0 {
+		t.Fatalf("rule edits restarted VLESS bridges: a %q->%q, b %q->%q", sockA0, sockA1, sockB0, sockB1)
+	}
+	for _, rec := range readLogRecords(t, dir) {
+		if rec["event"] == logging.EventVLESSBridgeStop || rec["event"] == logging.EventVLESSBridgeRestart {
+			t.Fatalf("unexpected bridge stop/restart on rule edits: %+v", rec)
+		}
 	}
 }
