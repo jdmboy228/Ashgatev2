@@ -36,7 +36,11 @@ from stress.fixtures import (  # noqa: E402
     YANDEX_DOH_IPS,
     is_stop_listed,
 )
-from stress.leak_detector import LeakDetector  # noqa: E402
+from stress.leak_detector import (  # noqa: E402
+    LeakDetector,
+    WindowSnapshot,
+    deduplicate_leaks,
+)
 from stress.logs_watcher import LogWatcher  # noqa: E402
 from stress.models import (  # noqa: E402
     AnomalyFinding,
@@ -2216,3 +2220,423 @@ def test_probe_capabilities_proxy_selection_and_display(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+# ---------------------------------------------------------------------------
+# 11. Part B: Leak Deduplication, first_seen Attribution, dns.redirected, Cards
+# ---------------------------------------------------------------------------
+
+
+def test_b1_leak_deduplication_and_traffic_enrichment(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    rb = RuBypassLocal()
+    jsonl_path = tmp_path / "ashgate.jsonl"
+    legacy_path = tmp_path / "ashgate.log"
+    jsonl_path.write_text("", encoding="utf-8")
+    legacy_path.write_text("", encoding="utf-8")
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(tmp_path))
+    api = _FakeAPIClient(
+        state={"ruStats": {"ruViaProxy": 0, "protectedCount": 0}, "config": {}},
+        masker=masker,
+    )
+    det = LeakDetector(api, watcher, rb, masker=masker)
+    snap = det.begin_window()
+
+    jsonl_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-01T12:00:01Z",
+                "level": "WARN",
+                "event": "routing.decision",
+                "process": "client.exe",
+                "process_pid": 4242,
+                "proto": "udp",
+                "dest": "77.88.8.8:53",
+                "action": "proxy",
+                "proxy": "vless-main",
+                "reason": "rule proxy",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "time": "2026-12-01T12:00:02Z",
+                "pid": 4242,
+                "proto": "UDP",
+                "dest": "77.88.8.8:53",
+                "via": "vless-main",
+                "bytesUp": 64,
+                "bytesDown": 128,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    verdict = det.inspect_window("ru_traffic", snap)
+    assert len(verdict.leaks) == 1
+    leak = verdict.leaks[0]
+    assert leak.confirmations == 2
+    assert leak.sources == ["jsonl:routing.decision", "legacy:ashgate.log"]
+    assert leak.proto == "UDP"
+    assert leak.process_pid == 4242
+    assert leak.bytes_up == 64
+    assert leak.bytes_down == 128
+    assert leak.first_seen == "2026-12-01T12:00:01Z"
+
+    # Cross-check deduplicate_leaks edge cases: empty proto merges, >15s or diff proto stays separate
+    summary_no_proto = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        process_pid=4242,
+        proto="",
+        dest="77.88.8.8:53",
+        domain="",
+        proxy="vless-main",
+        reason="routing.decision.summary",
+        source="jsonl",
+        sources=["jsonl:routing.decision.summary"],
+        ts="2026-12-01T12:00:04Z",
+        first_seen="2026-12-01T12:00:01Z",
+        bytes_up=96,
+        bytes_down=256,
+    )
+    later_leak = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        process_pid=4242,
+        proto="UDP",
+        dest="77.88.8.8:53",
+        domain="",
+        proxy="vless-main",
+        reason="late",
+        source="jsonl",
+        sources=["jsonl:routing.decision"],
+        ts="2026-12-01T12:00:30Z",
+        first_seen="2026-12-01T12:00:30Z",
+    )
+    tcp_leak = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        process_pid=4242,
+        proto="TCP",
+        dest="77.88.8.8:53",
+        domain="",
+        proxy="vless-main",
+        reason="tcp",
+        source="jsonl",
+        sources=["jsonl:routing.decision"],
+        ts="2026-12-01T12:00:02Z",
+    )
+    merged = deduplicate_leaks([leak, summary_no_proto, later_leak, tcp_leak], window_sec=15.0)
+    assert len(merged) == 3
+    assert merged[0].confirmations == 3
+    assert merged[0].bytes_up == 96
+    assert merged[0].bytes_down == 256
+
+
+def test_b2_routing_decision_summary_attributed_by_first_seen(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    rb = RuBypassLocal()
+    jsonl_path = tmp_path / "ashgate.jsonl"
+    legacy_path = tmp_path / "ashgate.log"
+    jsonl_path.write_text("", encoding="utf-8")
+    legacy_path.write_text("", encoding="utf-8")
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path, log_dir=str(tmp_path))
+    api = _FakeAPIClient(
+        state={"ruStats": {"ruViaProxy": 0, "protectedCount": 0}, "config": {}},
+        masker=masker,
+    )
+    det = LeakDetector(api, watcher, rb, masker=masker)
+
+    # Window for published_proxy starts at T1 = 12:01:00Z
+    snap_pub = WindowSnapshot(
+        started_at="2026-12-01T12:01:00.000Z",
+        started_monotonic=100.0,
+        ru_stats={"ruViaProxy": 0, "protectedCount": 0},
+        log_cursor=watcher.cursor(),
+    )
+    jsonl_path.write_text(
+        json.dumps(
+            {
+                "ts": "2026-12-01T12:01:03Z",
+                "first_seen": "2026-12-01T12:00:02.123456789Z",
+                "level": "INFO",
+                "event": "routing.decision.summary",
+                "process": "client.exe",
+                "process_pid": 4242,
+                "dest": "77.88.8.8:443",
+                "domain": "ya.ru",
+                "action": "proxy",
+                "proxy": "vless-main",
+                "bytesUp": 100,
+                "bytesDown": 200,
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    verdict_pub = det.inspect_window("published_proxy", snap_pub)
+    assert len(verdict_pub.leaks) == 0
+    assert len(verdict_pub.deferred_leaks) == 1
+
+    res_ru = ScenarioResult(
+        name="ru_traffic",
+        title_ru="РФ-трафик",
+        status=Status.PASS,
+        duration_sec=60.0,
+        what_done="",
+        expected="",
+        actual="Успешных ответов: 10/10, ошибок: 0, ΔruViaProxy=0, Δprotected=10, ru_bypassed=10, dns_redirected=0, утечек=0, аномалий=0.",
+        started_at="2026-12-01T12:00:00.000Z",
+        finished_at="2026-12-01T12:01:00.000Z",
+    )
+    res_pub = ScenarioResult(
+        name="published_proxy",
+        title_ru="Опубликованный порт",
+        status=Status.PASS,
+        duration_sec=20.0,
+        what_done="",
+        expected="",
+        actual="OK",
+        leaks=verdict_pub.leaks,
+        started_at="2026-12-01T12:01:00.000Z",
+        finished_at="2026-12-01T12:01:20.000Z",
+    )
+
+    unmatched = cli.reattribute_deferred_leaks([res_ru, res_pub], det.drain_deferred_leaks())
+    assert unmatched == []
+    assert len(res_pub.leaks) == 0
+    assert res_pub.status == Status.PASS
+    assert len(res_ru.leaks) == 1
+    assert res_ru.status == Status.FAIL
+    assert res_ru.leaks[0].scenario == "ru_traffic"
+    assert res_ru.leaks[0].bytes_up == 100
+    assert res_ru.leaks[0].bytes_down == 200
+    assert "утечек=1" in res_ru.actual
+
+    # Also verify deduplication when ru_traffic already recorded routing.decision for same connection
+    existing_decision = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        process_pid=4242,
+        proto="TCP",
+        dest="77.88.8.8:443",
+        domain="ya.ru",
+        proxy="vless-main",
+        reason="rule proxy",
+        source="jsonl",
+        sources=["jsonl:routing.decision"],
+        ts="2026-12-01T12:00:02Z",
+        first_seen="2026-12-01T12:00:02Z",
+    )
+    res_ru_existing = ScenarioResult(
+        name="ru_traffic",
+        title_ru="РФ-трафик",
+        status=Status.FAIL,
+        duration_sec=60.0,
+        what_done="",
+        expected="",
+        actual="утечек=1",
+        leaks=[existing_decision],
+        started_at="2026-12-01T12:00:00.000Z",
+        finished_at="2026-12-01T12:01:00.000Z",
+    )
+    unmatched2 = cli.reattribute_deferred_leaks([res_ru_existing, res_pub], list(verdict_pub.deferred_leaks))
+    assert unmatched2 == []
+    assert len(res_ru_existing.leaks) == 1
+    assert res_ru_existing.leaks[0].confirmations == 2
+    assert set(res_ru_existing.leaks[0].sources) == {
+        "jsonl:routing.decision",
+        "jsonl:routing.decision.summary",
+    }
+    assert res_ru_existing.leaks[0].bytes_up == 100
+    assert res_ru_existing.leaks[0].bytes_down == 200
+
+
+def test_b3_dns_redirected_not_classified_as_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("stress.scenarios.ru_traffic.time.sleep", lambda _: None)
+    caps = Capabilities(
+        api_available=True,
+        version="0.9.19",
+        running=True,
+        driver=True,
+        has_ru_stats=True,
+        ru_protection=True,
+        active_proxy_name="vless-main",
+    )
+    api = _FakeAPIClient(
+        available=True,
+        rubypass=RuBypassLocal(),
+        states_sequence=[
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 1}, "config": {}},
+            {"ruStats": {"ruViaProxy": 0, "protectedCount": 2}, "config": {}},
+        ],
+    )
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = log_dir / "ashgate.jsonl"
+    legacy_path = log_dir / "ashgate.log"
+
+    def _emit_redirected_dns_logs(_job: dict[str, Any]) -> None:
+        with jsonl_path.open("a", encoding="utf-8") as jf:
+            jf.write(
+                json.dumps(
+                    {
+                        "ts": "2026-12-01T12:00:00Z",
+                        "level": "INFO",
+                        "event": "dns.redirected",
+                        "orig_dest": "77.88.8.8:53",
+                        "new_dest": "1.1.1.1:53",
+                        "proto": "UDP",
+                        "process_pid": 4242,
+                    }
+                )
+                + "\n"
+            )
+            jf.write(
+                json.dumps(
+                    {
+                        "ts": "2026-12-01T12:00:00Z",
+                        "level": "INFO",
+                        "event": "routing.decision",
+                        "dest": "77.88.8.8:53",
+                        "action": "proxy",
+                        "proto": "UDP",
+                        "process_pid": 4242,
+                        "reason": "rule proxy: ru dns redirected",
+                    }
+                )
+                + "\n"
+            )
+        with legacy_path.open("a", encoding="utf-8") as lf:
+            lf.write(
+                json.dumps(
+                    {
+                        "time": "2026-12-01T12:00:01Z",
+                        "dest": "77.88.8.8:53",
+                        "via": "vless-main",
+                    }
+                )
+                + "\n"
+            )
+
+    worker = _FakeWorkerClient(on_job=_emit_redirected_dns_logs)
+    ctx = _make_ctx(
+        tmp_path,
+        api_client=api,
+        caps=caps,
+        worker=worker,
+        options={"ru_count": 2},
+        client_routed_via_proxy=True,
+    )
+    res = RuTrafficScenario().run(ctx)
+    assert res.status == Status.PASS
+    assert len(res.leaks) == 0
+    assert res.metrics["dns_redirected_count"] == 1
+    assert "dns_redirected=1" in res.actual
+
+
+def test_b4_leak_card_rendering_and_masking(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    bridge_ip = "198.51.100.77"
+    secret_tok = "secret-tok-b4-leak-card-9988"
+    masker.register_bridge_ip(f"{bridge_ip}:443")
+    masker.register_secret(secret_tok)
+
+    leak = LeakFinding(
+        scenario="ru_traffic",
+        process="client.exe",
+        process_pid=4242,
+        proto="UDP",
+        dest="77.88.8.8:53",
+        domain="dns.yandex.ru",
+        proxy=f"vless-main ({bridge_ip}:443)",
+        reason=f"rule proxy tok={secret_tok}",
+        source="jsonl",
+        sources=["jsonl:routing.decision", "legacy:ashgate.log"],
+        confirmations=2,
+        bytes_up=64,
+        bytes_down=128,
+        first_seen="2026-12-01T12:00:01Z",
+        ts="2026-12-01T12:00:02Z",
+        raw_line=f"bridge={bridge_ip}:443 tok={secret_tok}",
+    )
+    res = ScenarioResult(
+        name="ru_traffic",
+        title_ru="РФ-трафик",
+        status=Status.FAIL,
+        duration_sec=1.2,
+        what_done="test",
+        expected="0 leaks",
+        actual="утечек=1",
+        leaks=[leak],
+    )
+    meta = RunMetadata(
+        run_id="b4-card-check",
+        started_at="2026-12-01T12:00:00Z",
+        finished_at="2026-12-01T12:00:05Z",
+        duration_sec=5.0,
+        mode="run (ru_traffic)",
+        seed=42,
+        replay_cmd="python -m stress run --scenarios ru_traffic",
+        scenarios_requested=["ru_traffic"],
+        ashgate_version="0.9.19",
+        ashgate_build="test",
+        capabilities={},
+        verdict="НАЙДЕНО УТЕЧЕК: 1",
+        total_leaks=1,
+        exit_code=2,
+    )
+
+    buf = io.StringIO()
+    ui = ConsoleUI(masker=masker, console=Console(file=buf, width=260, no_color=True))
+    ui.print_leak_alert(leak)
+    ui.print_summary([res], meta)
+    console_out = buf.getvalue()
+
+    for expected_piece in (
+        "UDP",
+        "4242",
+        "64",
+        "128",
+        "2 источн.",
+        "jsonl:routing.decision",
+        "legacy:ashgate.log",
+        "2026-12-01T12:00:01Z",
+        "НАЙДЕНО 1 УНИКАЛЬНЫХ УТЕЧЕК",
+        "подтверждений: 2",
+    ):
+        assert expected_piece in console_out, f"Missing {expected_piece!r} in ConsoleUI output"
+
+    paths = ReportBuilder(tmp_path / "reports", masker).build_report(
+        meta=meta,
+        results=[res],
+        perf_samples=[],
+        action_log=[],
+        run_dir_name="b4-html",
+    )
+    html_text = paths["html"].read_text(encoding="utf-8")
+    for expected_html in (
+        "Уникальных соединений с утечкой: 1",
+        "Подтверждений из источников: 2",
+        "UDP",
+        "4242",
+        "64 Б",
+        "128 Б",
+        "jsonl:routing.decision",
+        "legacy:ashgate.log",
+        "2026-12-01T12:00:01Z",
+    ):
+        assert expected_html in html_text, f"Missing {expected_html!r} in HTML report"
+
+    for secret in (bridge_ip, secret_tok):
+        assert secret not in console_out
+        assert secret not in html_text
+

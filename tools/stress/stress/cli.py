@@ -5,10 +5,12 @@ from __future__ import annotations
 import argparse
 import os
 import random
+import re
 import shlex
 import sys
 import time
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -19,7 +21,7 @@ from .api_client import AshgateAPIClient, verify_debug_policy_cleaned
 from .config_backup import ConfigGuard
 from .console_ui import ConsoleUI
 from .fuzz import run_fuzz
-from .leak_detector import LeakDetector
+from .leak_detector import LeakDetector, _parse_iso_ts, deduplicate_leaks
 from .logs_watcher import LogWatcher
 from .models import (
     AnomalyFinding,
@@ -78,6 +80,79 @@ def _build_replay_cmd(args: argparse.Namespace, seed: int) -> str:
     if getattr(args, "proxy", None):
         parts.append(f"--proxy {shlex.quote(str(args.proxy))}")
     return " ".join(parts)
+
+
+def reattribute_deferred_leaks(
+    results: list[ScenarioResult],
+    deferred: list[LeakFinding],
+    *,
+    tolerance_sec: float = 2.0,
+) -> list[LeakFinding]:
+    """Match deferred routing.decision.summary leaks by first_seen to their origin ScenarioResult."""
+    if not deferred:
+        return []
+
+    windows: list[tuple[ScenarioResult, datetime, datetime]] = []
+    for res in results:
+        s_dt = _parse_iso_ts(res.started_at)
+        f_dt = _parse_iso_ts(res.finished_at)
+        if s_dt is not None and f_dt is not None:
+            if f_dt < s_dt:
+                s_dt, f_dt = f_dt, s_dt
+            windows.append((res, s_dt, f_dt))
+
+    unmatched: list[LeakFinding] = []
+    tol = timedelta(seconds=max(0.0, tolerance_sec))
+    for leak in deferred:
+        leak_dt = _parse_iso_ts(leak.first_seen or leak.ts)
+        target_res: ScenarioResult | None = None
+        if leak_dt is not None and windows:
+            best_rank: tuple[int, float] | None = None
+            for res, s_dt, f_dt in windows:
+                exact = s_dt <= leak_dt <= f_dt
+                if exact:
+                    dist = 0.0
+                elif (s_dt - tol) <= leak_dt <= (f_dt + tol):
+                    dist = (
+                        (s_dt - leak_dt).total_seconds()
+                        if leak_dt < s_dt
+                        else (leak_dt - f_dt).total_seconds()
+                    )
+                else:
+                    continue
+                rank = (0 if exact else 1, dist)
+                if best_rank is None or rank < best_rank:
+                    best_rank = rank
+                    target_res = res
+
+        if target_res is None:
+            unmatched.append(leak)
+            continue
+
+        prev_len = len(target_res.leaks)
+        attributed = replace(leak, scenario=target_res.name)
+        target_res.leaks = deduplicate_leaks(
+            list(target_res.leaks) + [attributed],
+            window_sec=15.0,
+        )
+        new_len = len(target_res.leaks)
+        if target_res.status in (Status.PASS, Status.WARN):
+            target_res.status = Status.FAIL
+        if new_len > prev_len:
+            if re.search(r"утечек=\d+", target_res.actual or ""):
+                target_res.actual = re.sub(
+                    r"утечек=\d+",
+                    f"утечек={new_len}",
+                    target_res.actual,
+                )
+            elif target_res.actual:
+                target_res.actual = (
+                    f"{target_res.actual} (доатрибутировано по first_seen: утечек={new_len})"
+                )
+            else:
+                target_res.actual = f"Доатрибутировано по first_seen: утечек={new_len}."
+
+    return unmatched
 
 
 def _compute_verdict(
@@ -761,6 +836,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                 for idx, sc in enumerate(scenarios, start=1):
                     ctx.on_step = lambda msg, i=idx, t=total: progress.update(i, t, msg)
                     progress.update(idx, total, f"{sc.title_ru}...")
+                    sc_started_at = utc_now_iso()
                     try:
                         res = sc.run(ctx)
                     except KeyboardInterrupt:
@@ -778,6 +854,11 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                             actual=f"Исключение: {masker.mask_text(str(exc))}",
                             errors_count=1,
                         )
+                    sc_finished_at = utc_now_iso()
+                    if not res.started_at:
+                        res.started_at = sc_started_at
+                    if not res.finished_at:
+                        res.finished_at = sc_finished_at
                     results.append(res)
                     progress.print_scenario_status(res)
                     for anomaly in res.anomalies:
@@ -786,7 +867,13 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         else:
             # Fuzz mode: first run preflight so client_exe & temp proxy rule are ready
             preflight_sc = ALL_SCENARIOS["preflight"]
+            pre_started_at = utc_now_iso()
             pre_res = preflight_sc.run(ctx)
+            pre_finished_at = utc_now_iso()
+            if not pre_res.started_at:
+                pre_res.started_at = pre_started_at
+            if not pre_res.finished_at:
+                pre_res.finished_at = pre_finished_at
             results.append(pre_res)
             with ui.progress_context(1) as progress:
                 progress.print_scenario_status(pre_res)
@@ -802,6 +889,26 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                 for anomaly in fuzz_anomalies:
                     ui.print_anomaly_notice(anomaly)
                 progress.advance(1)
+
+        # Re-attribute delayed routing.decision.summary leaks by first_seen
+        deferred_all: list[LeakFinding] = leak_detector.drain_deferred_leaks()
+        for r in results:
+            if isinstance(r.metrics, dict) and "_deferred_leaks" in r.metrics:
+                extra_def = r.metrics.pop("_deferred_leaks")
+                if isinstance(extra_def, list):
+                    deferred_all.extend(x for x in extra_def if isinstance(x, LeakFinding))
+        if deferred_all:
+            before_counts = {id(r): len(r.leaks) for r in results}
+            unmatched_deferred = reattribute_deferred_leaks(results, deferred_all)
+            for r in results:
+                prev = before_counts.get(id(r), 0)
+                if len(r.leaks) > prev:
+                    for new_lk in r.leaks[prev:]:
+                        ui.print_leak_alert(new_lk)
+            if unmatched_deferred:
+                for ulk in unmatched_deferred:
+                    ui.print_leak_alert(ulk)
+                fuzz_leaks.extend(unmatched_deferred)
 
     except KeyboardInterrupt:
         record_action("Выполнение прервано пользователем, выполняется откат...")

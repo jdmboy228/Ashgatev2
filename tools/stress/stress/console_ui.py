@@ -50,6 +50,17 @@ def _one_line(text: str, max_len: int = 120) -> str:
     return collapsed[: max_len - 1] + "…"
 
 
+def _format_bytes_ru(value: int | None) -> str:
+    """Форматирует объём трафика в байтах/КиБ/МиБ для карточки утечки."""
+    if value is None:
+        return "н/д"
+    if value < 1024:
+        return f"{value} Б"
+    if value < 1024 * 1024:
+        return f"{value} Б ({value / 1024:.1f} КиБ)"
+    return f"{value} Б ({value / (1024 * 1024):.2f} МиБ)"
+
+
 class LiveProgress:
     """Помощник обновления прогресса и вывода статусов сценариев."""
 
@@ -295,12 +306,36 @@ class ConsoleUI:
             where = domain or dest or "неизвестно"
 
         grid.add_row(Text("Процесс:"), Text(self._mask(leak.process or "неизвестно"), style="bold"))
+        if leak.process_pid > 0:
+            grid.add_row(Text("PID:"), Text(self._mask(str(leak.process_pid))))
+        grid.add_row(Text("Протокол:"), Text(self._mask(leak.proto or "н/д")))
         grid.add_row(Text("Куда:"), Text(where, style="bold"))
+        if leak.bytes_up is not None or leak.bytes_down is not None:
+            traffic_str = (
+                f"↑ {_format_bytes_ru(leak.bytes_up)} / ↓ {_format_bytes_ru(leak.bytes_down)}"
+            )
+        else:
+            traffic_str = "н/д"
+        grid.add_row(Text("Трафик:"), Text(self._mask(traffic_str)))
         grid.add_row(Text("Через какой прокси:"), Text(self._mask(leak.proxy or "неизвестно")))
+        conf_count = max(
+            1,
+            int(getattr(leak, "confirmations", 1) or 1),
+            len(leak.sources or []),
+        )
+        if leak.sources:
+            conf_str = f"{conf_count} источн. ({', '.join(leak.sources)})"
+        elif leak.source:
+            conf_str = f"{conf_count} источн. ({leak.source})"
+        else:
+            conf_str = f"{conf_count} источн."
+        grid.add_row(Text("Подтверждения:"), Text(self._mask(conf_str)))
         grid.add_row(
             Text("Источник и причина:"),
             Text(self._mask(f"{leak.source}: {leak.reason}")),
         )
+        if leak.first_seen:
+            grid.add_row(Text("Первое появление:"), Text(self._mask(leak.first_seen)))
         if leak.scenario:
             grid.add_row(Text("Сценарий:"), Text(self._mask(leak.scenario)))
         grid.add_row(
@@ -431,8 +466,20 @@ class ConsoleUI:
 
         if meta.total_leaks > 0:
             code = meta.exit_code if meta.exit_code else 2
+            all_leaks = [lk for r in results for lk in r.leaks]
+            total_confirmations = sum(
+                max(1, int(getattr(lk, "confirmations", 1) or 1), len(lk.sources or []))
+                for lk in all_leaks
+            )
+            if total_confirmations > meta.total_leaks:
+                leaks_phrase = (
+                    f"НАЙДЕНО {meta.total_leaks} УНИКАЛЬНЫХ УТЕЧЕК "
+                    f"(подтверждений: {total_confirmations})"
+                )
+            else:
+                leaks_phrase = f"НАЙДЕНО {meta.total_leaks} УНИКАЛЬНЫХ УТЕЧЕК"
             verdict_str = self._mask(
-                f"ВЕРДИКТ: НАЙДЕНО {meta.total_leaks} УТЕЧЕК • Код выхода: {code} • {details}"
+                f"ВЕРДИКТ: {leaks_phrase} • Код выхода: {code} • {details}"
             )
             verdict_style = "bold red"
             border_style = "bold red"

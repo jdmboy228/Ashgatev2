@@ -162,6 +162,7 @@ class RuTrafficScenario(BaseScenario):
 
     def run(self, ctx: RunContext) -> ScenarioResult:
         started = time.monotonic()
+        started_iso = utc_now_iso()
         caps = ctx.capabilities
         if not ctx.client_routed_via_proxy or (
             caps is not None and not caps.api_available and not ctx.client_routed_via_proxy
@@ -292,7 +293,7 @@ class RuTrafficScenario(BaseScenario):
         has_fail_anomaly = any(a.severity == "FAIL" for a in anomalies)
         if verdict.leaks or verdict.ru_via_proxy_delta > 0 or has_fail_anomaly:
             status = Status.FAIL
-        elif ok_count == 0 and len(visits) > 0:
+        elif ok_count == 0 and len(visits) > 0 and verdict.dns_redirected_count == 0:
             status = Status.WARN
             anomalies.append(
                 AnomalyFinding(
@@ -321,6 +322,7 @@ class RuTrafficScenario(BaseScenario):
             f"Успешных ответов: {ok_count}/{len(visits)}, ошибок: {err_count}, "
             f"ΔruViaProxy={verdict.ru_via_proxy_delta}, Δprotected={verdict.protected_delta}, "
             f"ru_bypassed={verdict.ru_bypassed_count}, "
+            f"dns_redirected={verdict.dns_redirected_count}, "
             f"утечек={len(verdict.leaks)}, аномалий={len(anomalies)}."
         )
         ctx.log_action(f"Сценарий {self.name}: {status.value} ({actual})")
@@ -350,6 +352,9 @@ class RuTrafficScenario(BaseScenario):
                 "conn_snapshots_count": len(conn_snapshots),
                 "conn_snapshots_sample": conn_snapshots[:15],
                 "ru_bypassed_count": verdict.ru_bypassed_count,
+                "dns_redirected_count": verdict.dns_redirected_count,
                 "timed_out": timed_out,
             },
+            started_at=started_iso,
+            finished_at=utc_now_iso(),
         )

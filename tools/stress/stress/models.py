@@ -85,10 +85,17 @@ class LeakFinding(_SerializableMixin):
     domain: str
     proxy: str
     reason: str
-    source: str  # jsonl / ru_stats / external_ip / net_connections
+    source: str  # jsonl / legacy / ru_stats / external_ip / net_connections
     ts: str
     conn_id: str = ""
     raw_line: str = ""
+    process_pid: int = 0
+    proto: str = ""
+    bytes_up: int | None = None
+    bytes_down: int | None = None
+    first_seen: str = ""
+    sources: list[str] = field(default_factory=list)
+    confirmations: int = 1
 
 
 @dataclass
@@ -173,6 +180,8 @@ class ScenarioResult(_SerializableMixin):
     visits: list[VisitRecord] = field(default_factory=list)
     log_excerpt: list[str] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    started_at: str = ""
+    finished_at: str = ""
 
 
 @dataclass

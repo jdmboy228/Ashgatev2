@@ -37,6 +37,16 @@ def _fmt_ms(value: float | None) -> str:
     return f"{value:.1f}"
 
 
+def _fmt_bytes_ru(value: int | None) -> str:
+    if value is None:
+        return "н/д"
+    if value < 1024:
+        return f"{value} Б"
+    if value < 1024 * 1024:
+        return f"{value} Б ({value / 1024:.1f} КиБ)"
+    return f"{value} Б ({value / (1024 * 1024):.2f} МиБ)"
+
+
 class ReportBuilder:
     """Формирует self-contained HTML-отчёт, results.json и маскированные срезы логов."""
 
@@ -169,10 +179,16 @@ class ReportBuilder:
         else:
             rollback_html = '<span class="pill skip">Не применялось</span>'
 
+        all_leaks = [lk for r in results for lk in r.leaks]
+        total_confirmations = sum(
+            max(1, int(getattr(lk, "confirmations", 1) or 1), len(lk.sources or []))
+            for lk in all_leaks
+        )
         is_incomplete = self._is_incomplete(meta)
         if meta.total_leaks > 0:
             leaks_style = "color: var(--fail);"
-            leaks_note = "целевой порог: 0"
+            conf_val = max(total_confirmations, meta.total_leaks)
+            leaks_note = f"уникальных: {meta.total_leaks} • подтверждений: {conf_val}"
         elif is_incomplete:
             leaks_style = "color: var(--warn);"
             leaks_note = "проверка неполная"
@@ -343,48 +359,80 @@ class ReportBuilder:
 </section>
 """.strip()
 
-        rows: list[str] = []
+        total_confirmations = sum(
+            max(1, int(getattr(lk, "confirmations", 1) or 1), len(lk.sources or []))
+            for lk in leaks
+        )
+        cards: list[str] = []
         for lk in leaks:
             where = lk.domain
             if lk.dest and lk.dest != lk.domain:
                 where = f"{lk.domain} ({lk.dest})" if lk.domain else lk.dest
-            rows.append(
-                "<tr>"
-                f"<td>{self._h(lk.scenario)}</td>"
-                f'<td class="mono">{self._h(lk.process)}</td>'
-                f'<td class="mono">{self._h(where)}</td>'
-                f'<td class="mono">{self._h(lk.proxy)}</td>'
-                f"<td>{self._h(lk.source)}</td>"
-                f"<td>{self._h(lk.reason)}</td>"
-                f'<td class="mono small">{self._h(lk.ts)}</td>'
-                f'<td class="mono small">{self._h(lk.raw_line or "—")}</td>'
-                "</tr>"
+            where_display = where or "неизвестно"
+            proto_str = (lk.proto or "").strip().upper() or "н/д"
+            pid_str = str(lk.process_pid) if getattr(lk, "process_pid", 0) > 0 else "—"
+            if lk.bytes_up is not None or lk.bytes_down is not None:
+                traffic_str = f"↑ {_fmt_bytes_ru(lk.bytes_up)} / ↓ {_fmt_bytes_ru(lk.bytes_down)}"
+            else:
+                traffic_str = "н/д"
+            conf_count = max(
+                1,
+                int(getattr(lk, "confirmations", 1) or 1),
+                len(lk.sources or []),
+            )
+            src_items = list(lk.sources or []) or ([lk.source] if lk.source else [])
+            conf_str = (
+                f"{conf_count} источн.: {', '.join(src_items)}"
+                if src_items
+                else f"{conf_count} источн."
+            )
+            first_seen_html = ""
+            if getattr(lk, "first_seen", ""):
+                first_seen_html = (
+                    f'<div><span class="muted">first_seen:</span> '
+                    f'<span class="mono">{self._h(lk.first_seen)}</span></div>'
+                )
+            raw_html = ""
+            if lk.raw_line:
+                raw_html = (
+                    '<div style="margin-top: 10px;">'
+                    '<div class="muted small" style="margin-bottom: 4px;">Сырая строка:</div>'
+                    f'<pre class="log">{self._h(lk.raw_line)}</pre>'
+                    "</div>"
+                )
+            cards.append(
+                '<article class="card" style="margin-top: 12px; border-color: rgba(229, 83, 75, 0.55);">'
+                '<div style="display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 10px;">'
+                f'<span class="pill fail">{self._h(lk.scenario or "unknown")}</span>'
+                f'<span class="mono" style="font-weight: 700;">{self._h(where_display)}</span>'
+                f'<span class="pill warn">Протокол: {self._h(proto_str)}</span>'
+                f'<span class="pill skip">Подтверждения: {self._h(conf_count)}</span>'
+                "</div>"
+                '<div class="grid small" style="gap: 8px 16px;">'
+                f'<div><span class="muted">Процесс:</span> <span class="mono">{self._h(lk.process or "—")}</span></div>'
+                f'<div><span class="muted">PID:</span> <span class="mono">{self._h(pid_str)}</span></div>'
+                f'<div><span class="muted">Протокол:</span> <span class="mono">{self._h(proto_str)}</span></div>'
+                f'<div><span class="muted">Трафик:</span> <span class="mono">{self._h(traffic_str)}</span></div>'
+                f'<div><span class="muted">Прокси:</span> <span class="mono">{self._h(lk.proxy or "—")}</span></div>'
+                f'<div><span class="muted">Подтверждения:</span> <span class="mono">{self._h(conf_str)}</span></div>'
+                f'<div><span class="muted">Причина:</span> {self._h(lk.reason or "—")}</div>'
+                f"{first_seen_html}"
+                f'<div><span class="muted">Время (UTC):</span> <span class="mono">{self._h(lk.ts)}</span></div>'
+                "</div>"
+                f"{raw_html}"
+                "</article>"
             )
         return f"""
 <section class="card" style="border-color: rgba(229, 83, 75, 0.7);">
   <h2>Обнаруженные утечки РФ ({len(leaks)})</h2>
+  <p class="small" style="margin: 0 0 12px;">
+    <strong>Уникальных соединений с утечкой: {len(leaks)}</strong> •
+    <strong>Подтверждений из источников: {total_confirmations}</strong>
+  </p>
   <div class="verdict fail" style="margin-bottom: 14px;">
     ⚠ Зафиксирован выход российского трафика через мост! ТСПУ видит обращение зарубежного IP моста к российскому ресурсу — высокий риск блокировки IP моста.
   </div>
-  <div style="overflow-x: auto;">
-    <table>
-      <thead>
-        <tr>
-          <th>Сценарий</th>
-          <th>Процесс</th>
-          <th>Домен / Назначение</th>
-          <th>Прокси</th>
-          <th>Источник</th>
-          <th>Причина</th>
-          <th>Время (UTC)</th>
-          <th>Сырая строка</th>
-        </tr>
-      </thead>
-      <tbody>
-        {"".join(rows)}
-      </tbody>
-    </table>
-  </div>
+  {"".join(cards)}
 </section>
 """.strip()
 
