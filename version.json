@@ -1,5 +1,5 @@
 {
-  "version": "0.9.16",
+  "version": "0.9.17",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Приватность URL подписки (маскируется только хост, путь и токен скрываются) и идемпотентная маскировка адресов серверов; корректный rule_key для трафика без правила; корректное завершение сеанса Windows (app.stop с reason=session_end) и признак нештатного прошлого запуска prev_run_unclean; меньше шума в журнале (perf, unknown-drop, повторные экспорт и клик, ложный config.diff по dns.systemResolver)."
+  "release_notes": "Усиление Kill Switch в режиме fail-closed: отказ останавливать перехват и сохранение сторожевого процесса при сбое правил Брандмауэра Windows, закрыта гонка blockNow/Unblock, событийное обновление целей (включая дочерние процессы, компаньонов и glob-маски вида Discord\\app-*\\Discord.exe), мониторинг состояния службы MpsSvc и профилей Брандмауэра с предупреждением в UI и журнале, безопасное обновление (update.bat не завершает killswitch-guard) и cleanup, быстрая блокировка при WM_ENDSESSION и верификация правил при старте, а также исправление логирования аварийного срабатывания guard, ключа to_server в summary.md и причины reconnect в failover."
 }

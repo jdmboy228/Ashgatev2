@@ -3,6 +3,11 @@ package gui
 import (
 	"context"
 	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"sort"
 	"strings"
 	"time"
 
@@ -11,23 +16,33 @@ import (
 	"ashgate/internal/logging"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
+	rt "ashgate/internal/runtime"
 )
 
 // ksView is the kill switch as the window shows it.
 type ksView struct {
-	On      bool     `json:"on"`
-	Blocked []string `json:"blocked"`
-	Missing []string `json:"missing,omitempty"`
-	Error   string   `json:"error,omitempty"`
+	On              bool     `json:"on"`
+	Blocked         []string `json:"blocked"`
+	Missing         []string `json:"missing,omitempty"`
+	Error           string   `json:"error,omitempty"`
+	FirewallWarning string   `json:"firewallWarning,omitempty"`
+	FirewallNote    string   `json:"firewallNote,omitempty"`
 }
 
-const ksEvery = 15 * time.Second
+const (
+	ksEvery           = 15 * time.Second
+	defaultKSDebounce = 1500 * time.Millisecond
+	maxKSDiscovered   = 4096
+	// ksFirewallWarnEvery repeats an unchanged firewall warning in the log
+	// no more often than this.
+	ksFirewallWarnEvery = 5 * time.Minute
+)
 
 // ksLoop keeps the firewall rules in step with the config and with the
 // processes that start while capture is stopped.
 func (c *controller) ksLoop() {
 	defer logging.Recover(context.Background(), "gui.ks-loop")
-	c.syncKill()
+	_ = c.syncKill()
 	t := time.NewTicker(ksEvery)
 	defer t.Stop()
 	for {
@@ -35,7 +50,7 @@ func (c *controller) ksLoop() {
 		case <-c.done:
 			return
 		case <-t.C:
-			c.syncKill()
+			_ = c.syncKill()
 		}
 	}
 }
@@ -49,6 +64,7 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 	set := rules.Compile(eff)
 	seen := map[string]bool{}
 	add := func(p string) {
+		p = strings.TrimPrefix(strings.TrimSpace(p), `\\?\`)
 		if k := strings.ToLower(p); p != "" && !seen[k] {
 			seen[k] = true
 			paths = append(paths, p)
@@ -68,7 +84,7 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 		}
 		raw := strings.Trim(strings.TrimSpace(r.Process), `"`)
 		if rules.IsPath(raw) && !strings.ContainsAny(raw, "*?") {
-			add(strings.TrimPrefix(raw, `\\?\`))
+			add(raw)
 			continue
 		}
 		one := rules.Compile([]config.Rule{r})
@@ -91,10 +107,27 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 				found = true
 			}
 		}
+		if rules.IsPath(raw) && strings.ContainsAny(raw, "*?") {
+			pattern := strings.TrimPrefix(raw, `\\?\`)
+			if filepath.IsAbs(pattern) {
+				if matches, err := filepath.Glob(pattern); err == nil {
+					for _, m := range matches {
+						if !strings.HasSuffix(strings.ToLower(m), ".exe") {
+							continue
+						}
+						if st, err := os.Stat(m); err == nil && !st.IsDir() {
+							add(m)
+							found = true
+						}
+					}
+				}
+			}
+		}
 		if !found {
 			missing = append(missing, raw)
 		}
 	}
+	sort.Strings(paths)
 	return paths, missing
 }
 
@@ -108,28 +141,335 @@ func killWanted(cfg *config.Config) bool {
 	return false
 }
 
-// syncKill applies the kill switch for the current state: rules absent
-// while capture runs (they would block the proxy too), present otherwise.
-func (c *controller) syncKill() {
-	fw := c.hooks.firewall
-	if fw == nil {
+// checkFirewallStatus records whether Windows Firewall can enforce the kill
+// switch and warns in the log once when it cannot. The warning is repeated
+// at most every ksFirewallWarnEvery; the 15-second sync loop calls this
+// often, and a stopped firewall would otherwise flood the log.
+func (c *controller) checkFirewallStatus(cfg *config.Config) {
+	if c.hooks.firewallStatus == nil || !killWanted(cfg) {
+		c.mu.Lock()
+		c.ksFirewallWarn = ""
+		c.ksFirewallNote = ""
+		c.ksLastFWWarn = ""
+		c.ksLastFWWarnAt = time.Time{}
+		c.mu.Unlock()
+		return
+	}
+	st := c.hooks.firewallStatus()
+	warn := st.Warning()
+	note := st.Notice()
+	key := ""
+	switch {
+	case warn != "":
+		key = "warn:" + warn
+	case st.Unknown():
+		key = fmt.Sprintf("err:%s:%d:%v", st.Stage, st.ErrCode, st.Err)
+	}
+	c.mu.Lock()
+	c.ksFirewallWarn = warn
+	c.ksFirewallNote = note
+	due := false
+	switch {
+	case key == "":
+		c.ksLastFWWarn = ""
+		c.ksLastFWWarnAt = time.Time{}
+	case key != c.ksLastFWWarn || time.Since(c.ksLastFWWarnAt) >= ksFirewallWarnEvery:
+		c.ksLastFWWarn = key
+		c.ksLastFWWarnAt = time.Now()
+		due = true
+	}
+	c.mu.Unlock()
+	if !due {
+		return
+	}
+	if warn != "" {
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchFirewallDisabled,
+			"Windows Firewall is disabled; kill switch will not block traffic",
+			"service_running", st.ServiceRunning,
+			"disabled_profiles", st.DisabledProfiles,
+			"warning", warn)
+		return
+	}
+	if st.Unknown() {
+		attrs := []any{
+			"operation", "killswitch.firewall_status",
+			"stage", st.Stage,
+			"err", st.Err,
+		}
+		if st.ErrCode != 0 {
+			attrs = append(attrs, "err_code", fmt.Sprintf("win32:%d", st.ErrCode))
+		}
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventSysWinAPIError,
+			"failed to check Windows Firewall status", attrs...)
+	}
+}
+
+// captureActiveLocked reports whether sess is still the controller's active,
+// capturing session. A failed session still tears down (Running) but captures
+// nothing; a closing or stopping controller never lifts the block.
+// Callers hold c.mu.
+func (c *controller) captureActiveLocked(sess *rt.Session) bool {
+	return sess != nil && c.sess == sess && sess.Running() && !c.stopping && !c.closed && !closed(sess.Failed())
+}
+
+// currentActiveLocked returns c.sess and whether it is currently capturing.
+// Callers hold c.mu.
+func (c *controller) currentActiveLocked() (*rt.Session, bool) {
+	return c.sess, c.captureActiveLocked(c.sess)
+}
+
+func (c *controller) resolveKillTargets(cfg *config.Config) (paths, missing []string) {
+	c.mu.Lock()
+	fn := c.ksTargets
+	sess := c.sess
+	readAuto := sess != nil && sess.Running() && (!c.closed || c.stopping)
+	var extra []string
+	if len(c.ksDiscovered) > 0 {
+		extra = make([]string, 0, len(c.ksDiscovered))
+		for _, p := range c.ksDiscovered {
+			extra = append(extra, p)
+		}
+	}
+	c.mu.Unlock()
+	if fn != nil {
+		paths, missing = fn(cfg)
+	} else {
+		paths, missing = killTargets(cfg)
+	}
+	if readAuto {
+		for _, am := range sess.AutoMatches() {
+			if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+				extra = append(extra, am.Proc.Path)
+			}
+		}
+	}
+	if len(extra) > 0 {
+		paths = mergeTargetPaths(paths, extra)
+	}
+	return paths, missing
+}
+
+// mergeTargetPaths deduplicates executable paths case-insensitively and
+// returns them sorted so saveTargetsLocked keys stay stable across syncs.
+func mergeTargetPaths(groups ...[]string) []string {
+	seen := make(map[string]string)
+	for _, g := range groups {
+		for _, p := range g {
+			p = strings.TrimPrefix(strings.TrimSpace(p), `\\?\`)
+			if p == "" {
+				continue
+			}
+			k := strings.ToLower(p)
+			if _, ok := seen[k]; !ok {
+				seen[k] = p
+			}
+		}
+	}
+	if len(seen) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(seen))
+	for _, p := range seen {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// noteKillTarget records a runtime-discovered executable path and schedules a
+// debounced update of killswitch-targets.json so the guard stays current
+// without waiting for the 15-second sync tick.
+func (c *controller) noteKillTarget(path string) {
+	if c == nil {
+		return
+	}
+	path = strings.TrimPrefix(strings.TrimSpace(path), `\\?\`)
+	if path == "" {
+		return
+	}
+	key := strings.ToLower(path)
+	c.mu.Lock()
+	if _, ok := c.ksDiscovered[key]; ok {
+		c.mu.Unlock()
+		return
+	}
+	if !c.captureActiveLocked(c.sess) || !killWanted(c.cfg) {
+		c.mu.Unlock()
+		return
+	}
+	if c.ksDiscovered == nil {
+		c.ksDiscovered = make(map[string]string, 16)
+	} else if len(c.ksDiscovered) >= maxKSDiscovered {
+		c.mu.Unlock()
+		return
+	}
+	c.ksDiscovered[key] = path
+	c.scheduleKillFlushLocked()
+	c.mu.Unlock()
+}
+
+// scheduleKillFlushLocked arms the debounce timer to flush discovered targets.
+// Callers hold c.mu.
+func (c *controller) scheduleKillFlushLocked() {
+	if c.closed {
+		return
+	}
+	if c.ksFlushTimer != nil {
+		c.ksFlushTimer.Stop()
+	}
+	c.ksFlushGen++
+	gen := c.ksFlushGen
+	delay := c.ksDebounce
+	if delay <= 0 {
+		delay = defaultKSDebounce
+	}
+	c.ksFlushTimer = time.AfterFunc(delay, func() {
+		defer logging.Recover(context.Background(), "gui.ks-flush")
+		c.mu.Lock()
+		stale := c.closed || gen != c.ksFlushGen
+		c.mu.Unlock()
+		if stale {
+			return
+		}
+		c.flushDiscoveredTargets()
+	})
+}
+
+// stopKillFlushLocked cancels any pending debounced target flush.
+// Callers hold c.mu.
+func (c *controller) stopKillFlushLocked() {
+	c.ksFlushGen++
+	if c.ksFlushTimer != nil {
+		c.ksFlushTimer.Stop()
+		c.ksFlushTimer = nil
+	}
+}
+
+// flushDiscoveredTargets merges saved targets with runtime-discovered paths
+// and AutoMatches without running a heavy process/installed-apps scan.
+func (c *controller) flushDiscoveredTargets() {
+	if c == nil || c.path == "" {
 		return
 	}
 	c.ksMu.Lock()
 	defer c.ksMu.Unlock()
+
+	c.mu.Lock()
+	sess, running := c.currentActiveLocked()
+	wanted := running && killWanted(c.cfg)
+	var extra []string
+	if wanted && len(c.ksDiscovered) > 0 {
+		extra = make([]string, 0, len(c.ksDiscovered))
+		for _, p := range c.ksDiscovered {
+			extra = append(extra, p)
+		}
+	}
+	c.mu.Unlock()
+	if !wanted {
+		return
+	}
+
+	for _, am := range sess.AutoMatches() {
+		if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+			extra = append(extra, am.Proc.Path)
+		}
+	}
+	if len(extra) == 0 {
+		return
+	}
+
+	saved := loadTargets(c.ksState())
+	merged := mergeTargetPaths(saved, extra)
+	if err := c.saveTargetsLocked(merged); err != nil {
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch target flush failed", "err", err)
+	}
+}
+
+func (c *controller) beforeUnblockHook() func() {
+	c.mu.Lock()
+	fn := c.ksBeforeUnblock
+	c.mu.Unlock()
+	return fn
+}
+
+func sameKillRules(a, b *config.Config) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return reflect.DeepEqual(a.EffectiveRules(), b.EffectiveRules())
+}
+
+func joinKillErr(base, next error) error {
+	if next == nil {
+		return base
+	}
+	if base == nil || errors.Is(base, killswitch.ErrUnsupported) {
+		return next
+	}
+	if errors.Is(next, killswitch.ErrUnsupported) {
+		return base
+	}
+	return errors.Join(base, next)
+}
+
+// blockFailClosedLocked installs firewall block rules and stops the external
+// guard only when blocking succeeded (or killswitch is unsupported).
+// Callers hold c.ksMu.
+func (c *controller) blockFailClosedLocked(fw *killswitch.Firewall, paths []string) error {
+	c.ksClean = false
+	err := fw.Block(paths)
+	if err == nil || errors.Is(err, killswitch.ErrUnsupported) {
+		c.stopGuardLocked()
+	} else if c.guardStop != nil {
+		logging.Error(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch block failed; keeping guard active", err)
+	} else {
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch block failed", "err", err)
+	}
+	return err
+}
+
+// syncKill applies the kill switch for the current state: rules absent
+// while capture runs (they would block the proxy too), present otherwise.
+func (c *controller) syncKill() error {
+	fw := c.hooks.firewall
+	if fw == nil {
+		return nil
+	}
 	c.mu.Lock()
 	cfg := cloneCfg(c.cfg)
-	// A failed session still tears down (Running) but captures nothing. A
-	// closing controller never lifts the block: a start() that slipped past
-	// the closed check before publishing sess must not unblock either.
-	shuttingDown := c.closed
-	running := c.sess != nil && c.sess.Running() && !c.stopping && !shuttingDown && !closed(c.sess.Failed())
 	c.mu.Unlock()
+	wanted := killWanted(cfg)
+
+	// Scan targets before acquiring ksMu so a slow process/app scan never
+	// delays blockNow() when capture fails mid-sync.
+	var paths, missing []string
+	var resolved bool
+	if wanted {
+		paths, missing = c.resolveKillTargets(cfg)
+		resolved = true
+	}
+
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+
+	c.mu.Lock()
+	nowCfg := cloneCfg(c.cfg)
+	sess, running := c.currentActiveLocked()
+	c.mu.Unlock()
+	nowWanted := killWanted(nowCfg)
+	c.checkFirewallStatus(nowCfg)
+
+	if nowWanted && (!resolved || !sameKillRules(cfg, nowCfg)) {
+		paths, missing = c.resolveKillTargets(nowCfg)
+	}
 
 	var err error
-	var missing []string
 	switch {
-	case !killWanted(cfg):
+	case !nowWanted:
+		missing = nil
 		if !c.ksClean || len(fw.Blocked()) > 0 {
 			err = fw.Unblock()
 			if err == nil {
@@ -138,8 +478,6 @@ func (c *controller) syncKill() {
 		}
 		c.stopGuardLocked()
 	case running:
-		var paths []string
-		paths, missing = killTargets(cfg)
 		// The guard blocks these if Ashgate dies while capturing.
 		err = c.saveTargetsLocked(paths)
 		if c.guardStop == nil && err == nil {
@@ -150,31 +488,53 @@ func (c *controller) syncKill() {
 			}
 		}
 		guardOK := err == nil || errors.Is(err, killswitch.ErrUnsupported)
-		if guardOK && (!c.ksClean || len(fw.Blocked()) > 0) {
-			if uerr := fw.Unblock(); uerr != nil {
-				if errors.Is(err, killswitch.ErrUnsupported) {
-					err = uerr
-				} else {
-					err = errors.Join(err, uerr)
+		if fn := c.beforeUnblockHook(); fn != nil {
+			fn()
+		}
+		// Re-check capture liveness immediately before Unblock(): if capture
+		// failed, stopped, or began shutting down during target scan/guard
+		// startup, fail closed and never lift firewall rules.
+		c.mu.Lock()
+		stillRunning := c.captureActiveLocked(sess)
+		stillCfg := cloneCfg(c.cfg)
+		c.mu.Unlock()
+		stillWanted := killWanted(stillCfg)
+		switch {
+		case !stillRunning && !stillWanted:
+			missing = nil
+			if !c.ksClean || len(fw.Blocked()) > 0 {
+				uerr := fw.Unblock()
+				err = joinKillErr(err, uerr)
+				if uerr == nil {
+					c.ksClean = true
 				}
+			}
+			c.stopGuardLocked()
+		case !stillRunning && stillWanted:
+			if !sameKillRules(nowCfg, stillCfg) {
+				paths, missing = c.resolveKillTargets(stillCfg)
+			}
+			err = joinKillErr(err, c.blockFailClosedLocked(fw, paths))
+		case guardOK && (!c.ksClean || len(fw.Blocked()) > 0):
+			if uerr := fw.Unblock(); uerr != nil {
+				err = joinKillErr(err, uerr)
 			} else {
 				c.ksClean = true
 			}
 		}
 	default:
-		c.ksClean = false
-		var paths []string
-		paths, missing = killTargets(cfg)
-		err = fw.Block(paths)
-		c.stopGuardLocked()
+		err = c.blockFailClosedLocked(fw, paths)
 	}
+	var retErr error
 	c.mu.Lock()
 	c.ksMissing = missing
 	c.ksErr = ""
 	if err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
 		c.ksErr = err.Error()
+		retErr = err
 	}
 	c.mu.Unlock()
+	return retErr
 }
 
 // blockNow is the kill switch the moment capture fails. The teardown that
@@ -205,10 +565,136 @@ func (c *controller) blockNow() {
 	}
 	err := fw.Block(targets)
 	c.mu.Lock()
+	c.ksErr = ""
 	if err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
 		c.ksErr = err.Error()
 	}
 	c.mu.Unlock()
+}
+
+// blockFast installs firewall rules from the targets this process already
+// knows, without scanning installed applications. WM_ENDSESSION uses it:
+// Windows may kill the process within seconds, and the registry and
+// shortcuts scan inside killTargets can consume the whole budget before the
+// rules reach the firewall, leaving proxied applications unblocked after the
+// reboot.
+func (c *controller) blockFast() error {
+	fw := c.hooks.firewall
+	if fw == nil {
+		return nil
+	}
+	c.mu.Lock()
+	cfg := cloneCfg(c.cfg)
+	c.mu.Unlock()
+	if !killWanted(cfg) {
+		// Nothing is blocked when the kill switch is off, so the guard must
+		// not outlive this process and trigger on the saved targets after the
+		// user turned the switch off.
+		c.ksMu.Lock()
+		c.stopGuardLocked()
+		c.ksMu.Unlock()
+		return nil
+	}
+	// Collect before taking ksMu so a concurrent sync running netsh commands
+	// delays only the block itself, never the target collection.
+	targets := c.knownKillTargets(cfg)
+	if len(targets) == 0 {
+		// Nothing is known yet; an empty list would block nothing at all, so
+		// fall back to the full resolver even though it scans installed apps.
+		targets, _ = c.resolveKillTargets(cfg)
+	}
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+	err := c.blockFailClosedLocked(fw, targets)
+	var retErr error
+	c.mu.Lock()
+	c.ksErr = ""
+	if err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
+		c.ksErr = err.Error()
+		retErr = err
+	}
+	c.mu.Unlock()
+	return retErr
+}
+
+// knownKillTargets merges every program path this process already holds:
+// targets saved for the guard, rules the firewall currently has, targets
+// discovered while capturing, AutoMatches of the running session, and the
+// exact or glob paths written in the config rules. Unlike killTargets it
+// never scans installed applications.
+func (c *controller) knownKillTargets(cfg *config.Config) []string {
+	var saved, blocked []string
+	if fw := c.hooks.firewall; fw != nil {
+		blocked = fw.Blocked()
+	}
+	saved = loadTargets(c.ksState())
+	c.mu.Lock()
+	discovered := make([]string, 0, len(c.ksDiscovered))
+	for _, p := range c.ksDiscovered {
+		discovered = append(discovered, p)
+	}
+	sess := c.sess
+	c.mu.Unlock()
+	var auto []string
+	if sess != nil {
+		for _, am := range sess.AutoMatches() {
+			if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+				auto = append(auto, am.Proc.Path)
+			}
+		}
+	}
+	return mergeTargetPaths(saved, blocked, discovered, auto, fastKillTargets(cfg))
+}
+
+// fastKillTargets lists the paths named directly by kill-switch rules:
+// absolute paths as written, and glob patterns expanded on disk. It never
+// enumerates installed applications.
+func fastKillTargets(cfg *config.Config) []string {
+	var out []string
+	for _, r := range cfg.EffectiveRules() {
+		if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {
+			continue
+		}
+		raw := strings.Trim(strings.TrimSpace(r.Process), `"`)
+		if !rules.IsPath(raw) {
+			continue
+		}
+		if !strings.ContainsAny(raw, "*?") {
+			out = append(out, raw)
+			continue
+		}
+		pattern := strings.TrimPrefix(raw, `\\?\`)
+		if !filepath.IsAbs(pattern) {
+			continue
+		}
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			continue
+		}
+		for _, m := range matches {
+			if !strings.HasSuffix(strings.ToLower(m), ".exe") {
+				continue
+			}
+			if st, err := os.Stat(m); err == nil && !st.IsDir() {
+				out = append(out, m)
+			}
+		}
+	}
+	return out
+}
+
+// stopBlock installs the kill switch while a session stops. A session end
+// (non-zero shutdownDeadline) takes the fast path: Windows may end the
+// process at any moment, and the installed-apps scan in syncKill can eat the
+// budget before the rules reach the firewall.
+func (c *controller) stopBlock() error {
+	c.mu.Lock()
+	bounded := !c.shutdownDeadline.IsZero()
+	c.mu.Unlock()
+	if bounded {
+		return c.blockFast()
+	}
+	return c.syncKill()
 }
 
 // closed reports a closed channel; a nil one never closes.
@@ -261,6 +747,8 @@ func (c *controller) ksSnapshot(on bool) ksView {
 	}
 	v.Missing = append(v.Missing, c.ksMissing...)
 	v.Error = c.ksErr
+	v.FirewallWarning = c.ksFirewallWarn
+	v.FirewallNote = c.ksFirewallNote
 	return v
 }
 
@@ -290,7 +778,7 @@ func (c *controller) kickKill() {
 			}
 			c.ksPending = false
 			c.mu.Unlock()
-			c.syncKill()
+			_ = c.syncKill()
 		}
 	}()
 }

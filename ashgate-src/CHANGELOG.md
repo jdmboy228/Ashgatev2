@@ -1,5 +1,17 @@
 # История изменений
 
+## 0.9.17
+
+Усиление Kill Switch в режиме fail-closed, мониторинг состояния Брандмауэра Windows и устранение слепых зон логирования.
+
+- **Fail-closed при остановке перехвата (`internal/gui`):** `syncKill()` возвращает ошибку; при сбое `fw.Block` сторожевой процесс `killswitch-guard` больше не останавливается, а интерактивный `stop()` (`POST /api/stop`) отказывается выключать WinDivert и показывает ошибку в интерфейсе, не допуская прямого выхода проксируемых приложений в сеть. При закрытии окна и `WM_ENDSESSION` (`c.closed`) перехват завершается без зависания, но guard при ошибке `fw.Block` остаётся активным для последней попытки блокировки.
+- **Закрыта гонка `blockNow` / тиковый `syncKill` (`internal/gui`, `internal/runtime`):** медленный скан процессов и установленных приложений вынесен из-под `ksMu`, поэтому при падении сессии `blockNow()` выставляет правила немедленно; непосредственно перед `fw.Unblock()` повторно проверяется активность той же сессии (`Running && !stopping && !closed && !Failed()`), исключая снятие блокировки после сбоя или остановки.
+- **Событийное обновление целей Kill Switch и раскрытие glob-масок (`internal/engine`, `internal/runtime`, `internal/gui`):** при первом совпадении процесса с `Action=proxy` и `KillSwitch=true` (включая `child_inherit`, `companion`, `auto_match` и версионные пути) движок уведомляет контроллер, и `killswitch-targets.json` обновляется с debounce 1,5 с без ожидания 15-секундного тика и без скана `InstalledApps`; `killTargets` и быстрая блокировка раскрывают на диске маски вида `…\Discord\app-*\Discord.exe` через `filepath.Glob` даже для незапущенных приложений и учитывают `AutoMatches()`.
+- **Мониторинг состояния Брандмауэра Windows (`internal/killswitch`, `internal/gui`, `internal/logging`):** локаль-независимая проверка службы `MpsSvc` (SCM) и профилей `Domain`/`Private`/`Public` (реестр с приоритетом GPO) при старте и на тиках `ksLoop`; при выключенном брандмауэре при активном kill switch пишется `WARN` `killswitch.firewall.disabled` (с ограничением частоты) и показывается заметное предупреждение в баннере UI.
+- **Безопасное обновление и очистка (`update.bat`, `internal/app`):** `update.bat` при принудительном завершении убивает только PID главного процесса `ashgate.exe`, оставляя `killswitch-guard` в живых и давая ему до 10 с на блокировку сети и остановку драйвера; `ashgate cleanup` больше не снимает правила kill switch, если окно не удалось корректно закрыть.
+- **Переживание перезагрузки и `WM_ENDSESSION` (`internal/killswitch`, `internal/gui`):** при завершении сеанса Windows (`shutdownWithin`) применяется быстрая блокировка `blockFast()` без скана `InstalledApps` (в том числе при занятом `startMu`), а `Firewall.Block` один раз после старта проверяет фактическое наличие правил `"Ashgate kill switch"` в брандмауэре и пересоздаёт их при рассинхронизации с `killswitch.json`.
+- **Устранение слепых зон логирования (`internal/killswitch`, `internal/diag`, `internal/gui`, `internal/logging`):** `killswitch-guard` лениво инициализирует логгер при аварийном срабатывании (не держа открытые файлы логов при живом родителе) и пишет `WARN` `killswitch.guard.triggered` (`parent_pid`, `targets_count`, `apply_ms`, `result`, `err`); в `diag/summary.go` таблица failover читает ключ `to_server`; в `failover.reconnect.attempt` вместо захардкоженного `"connection refused"` пишется фактическая причина неудачи проверки.
+
 ## 0.9.16
 
 Приватность адресов в журнале, корректное завершение сеанса Windows и меньше шума в диагностике.

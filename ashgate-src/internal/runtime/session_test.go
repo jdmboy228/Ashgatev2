@@ -131,3 +131,44 @@ func TestSessionApplyPinsRelayAndSerializes(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestSessionSetOnKillSwitchTarget(t *testing.T) {
+	var nilSess *Session
+	nilSess.SetOnKillSwitchTarget(func(string) {})
+
+	done := make(chan struct{})
+	close(done)
+	NewFakeSession(func() {}, done).SetOnKillSwitchTarget(func(string) {})
+
+	base := &config.Config{
+		Relay:   config.Relay{TCP4: "127.0.0.1:34010", TCP6: "[::1]:34011"},
+		Proxies: []config.Proxy{{Name: "socks", Type: "socks5", Address: "127.0.0.1:1080"}},
+		Rules: []config.Rule{
+			{Process: "curl.exe", Action: "proxy", Proxy: "socks"},
+		},
+		KillSwitch: true,
+	}
+	eng, err := engine.New(base, engine.Options{
+		Resolver: stubRes{p: rules.Process{PID: 10, Name: "curl.exe", Path: `C:\Windows\System32\curl.exe`}},
+		Alloc:    &stubAlloc{},
+		SkipSelf: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+	s := &Session{eng: eng, relay: base.Relay}
+
+	var got string
+	s.SetOnKillSwitchTarget(func(path string) {
+		got = path
+	})
+	pkt, err := packet.BuildTCP(packet.V4(10, 0, 0, 8, 41001), packet.V4(9, 9, 9, 9, 443), 0x02)
+	if err != nil {
+		t.Fatal(err)
+	}
+	eng.HandlePacket(pkt, engine.Meta{IfIdx: 1}, true)
+	if got != `C:\Windows\System32\curl.exe` {
+		t.Fatalf("callback path = %q, want curl.exe path", got)
+	}
+}

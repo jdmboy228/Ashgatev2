@@ -200,15 +200,16 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 	}()
 	notice := retireService(configPath, logs)
 	h.ctrl = newController(configPath, cfg, logs, hooks{
-		admin:        isAdmin(),
-		window:       h.window,
-		browse:       h.browse,
-		saveZip:      h.saveZip,
-		autostart:    autostart.Enabled,
-		setAutostart: h.setAutostart,
-		firewall:     killswitch.New(killswitch.StatePath(configPath)),
-		guard:        killswitch.StartGuard,
-		visible:      h.onScreen,
+		admin:          isAdmin(),
+		window:         h.window,
+		browse:         h.browse,
+		saveZip:        h.saveZip,
+		autostart:      autostart.Enabled,
+		setAutostart:   h.setAutostart,
+		firewall:       killswitch.New(killswitch.StatePath(configPath)),
+		guard:          killswitch.StartGuard,
+		firewallStatus: killswitch.CheckFirewallStatus,
+		visible:        h.onScreen,
 	})
 	// From here on, the window token must never appear in a log record or a
 	// diagnostic ZIP, even if a handler formats a request by mistake.

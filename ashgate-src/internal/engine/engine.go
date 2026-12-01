@@ -130,6 +130,10 @@ type Options struct {
 	// AutoRefresh is how often the auto matcher re-reads the process list;
 	// zero uses defaultAutoRefresh. Tests shorten it.
 	AutoRefresh time.Duration
+	// OnKillSwitchTarget is called once per unique executable path when a
+	// process matches a proxy rule with KillSwitch enabled (in the packet
+	// path or via the auto matcher).
+	OnKillSwitchTarget func(path string)
 }
 
 // Engine is safe for one packet goroutine plus the accept and UDP goroutines.
@@ -242,6 +246,11 @@ type Engine struct {
 	// starts the engine and then applies the session config again; the log must
 	// not show the same apply twice. e.mu guards it.
 	appliedCfg []byte
+
+	// ksTargetCb is notified when a process matches a proxy rule with
+	// KillSwitch enabled; ksNotified deduplicates by lower-case path under e.mu.
+	ksTargetCb atomic.Pointer[func(string)]
+	ksNotified map[string]struct{}
 }
 
 // routingSummaryMeta is the latest context of one (process, rule, action)
@@ -348,6 +357,9 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 	if opt.Injector != nil {
 		e.SetInjector(opt.Injector)
 	}
+	if opt.OnKillSwitchTarget != nil {
+		e.SetOnKillSwitchTarget(opt.OnKillSwitchTarget)
+	}
 	e.startLogging()
 	if err := e.Apply(cfg); err != nil {
 		e.Close()
@@ -415,12 +427,20 @@ func (e *Engine) onAutoMatchAdded(am AutoMatch) {
 	if e == nil {
 		return
 	}
+	var ksFn func(string)
+	var ksPath string
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	e.directTCP.clear()
 	e.directUDP.clear()
 	e.directPorts = nil
 	e.direct.pruneKey(autoProcKey(am.Proc))
+	if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+		ksFn, ksPath = e.noteKillTargetLocked(am.Proc.Path)
+	}
+	e.mu.Unlock()
+	if ksFn != nil {
+		ksFn(ksPath)
+	}
 }
 
 // autoCompatible reports that am still names the same rule in snap. The table
@@ -443,6 +463,47 @@ func (e *Engine) autoCompatible(snap *snapshot, am AutoMatch) bool {
 // SetInjector installs the reply path used by UDP.
 func (e *Engine) SetInjector(inj Injector) {
 	e.inj.Store(&inj)
+}
+
+// SetOnKillSwitchTarget installs a callback invoked once per unique executable
+// path when a process matches a proxy rule with KillSwitch enabled.
+func (e *Engine) SetOnKillSwitchTarget(fn func(path string)) {
+	if e == nil {
+		return
+	}
+	e.ksTargetCb.Store(&fn)
+}
+
+func (e *Engine) killSwitchTargetCallback() func(path string) {
+	p := e.ksTargetCb.Load()
+	if p == nil || *p == nil {
+		return nil
+	}
+	return *p
+}
+
+// noteKillTargetLocked records path if not yet notified for the current
+// configuration and returns (fn, path) to invoke after releasing e.mu.
+// Caller holds e.mu.
+func (e *Engine) noteKillTargetLocked(path string) (func(string), string) {
+	fn := e.killSwitchTargetCallback()
+	if fn == nil {
+		return nil, ""
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, ""
+	}
+	key := strings.ToLower(path)
+	if e.ksNotified == nil {
+		e.ksNotified = make(map[string]struct{}, 16)
+	} else if _, ok := e.ksNotified[key]; ok {
+		return nil, ""
+	} else if len(e.ksNotified) >= maxKSNotified {
+		clear(e.ksNotified)
+	}
+	e.ksNotified[key] = struct{}{}
+	return fn, path
 }
 
 // Wait blocks until background UDP reader and DNS-over-TCP goroutines exit.
@@ -494,6 +555,7 @@ func (e *Engine) Apply(cfg *config.Config) error {
 		e.appliedCfg = sig
 	}
 	e.snap.Store(snap)
+	clear(e.ksNotified)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
 	e.directUDP = newAgeMap[udpKey, *directProcEntry]()
 	e.directPorts = nil
@@ -741,13 +803,18 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 		proc, found = e.lookup(&h, final)
 	}
 
+	var ksFn func(string)
+	var ksPath string
 	e.mu.Lock()
 	res, done := e.fastPath(pkt, &h)
 	if !done {
-		res = e.decide(pkt, &h, meta, proc, found, final || again)
+		res, ksFn, ksPath = e.decide(pkt, &h, meta, proc, found, final || again)
 	}
 	e.firstFragmentLocked(&h, res.Action)
 	e.mu.Unlock()
+	if ksFn != nil {
+		ksFn(ksPath)
+	}
 	if res.sendRST {
 		res.sendRST = false
 		if inj := e.injector(); inj != nil {
@@ -909,10 +976,10 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 	return Result{}, false
 }
 
-func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, found, final bool) Result {
+func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, found, final bool) (Result, func(string), string) {
 	snap := e.snap.Load()
 	if h.Frag && h.PayloadOff == 0 {
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, nil, ""
 	}
 	// DNS is never exempt as a private or link-local destination: a
 	// proxied app asking the router (192.168.1.1:53, fe80::1:53) would leak
@@ -926,20 +993,20 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		}
 		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "destination bypass")
 		e.rememberDirectExceptDNS(h, nil)
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, nil, ""
 	}
 	if !found {
 		if !final && (h.Proto == packet.ProtoUDP || h.Proto == packet.ProtoTCP) {
-			return Result{Action: ActionUnknown}
+			return Result{Action: ActionUnknown}, nil, ""
 		}
 		if e.proxyServer(h.Dst) {
 			e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "proxy server address")
 			e.rememberDirectExceptDNS(h, nil)
-			return Result{Action: ActionPass}
+			return Result{Action: ActionPass}, nil, ""
 		}
 		if dns {
 			// Any program may have sent it, a routed one included.
-			return e.systemDNS(pkt, h, meta, rules.Process{}, snap)
+			return e.systemDNS(pkt, h, meta, rules.Process{}, snap), nil, ""
 		}
 		if h.Proto == packet.ProtoTCP && !(h.SYN && !h.ACK) {
 			// A mid-connection packet with no process behind it: the app
@@ -949,7 +1016,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			// wire. A dead socket loses nothing by being dropped.
 			e.logDecision(h, proc, snap, rules.NoRule(""), "block", "dead socket")
 			e.rememberBlock(h)
-			return Result{Action: ActionDrop}
+			return Result{Action: ActionDrop}, nil, ""
 		}
 		if snap.strict {
 			// A new connection or UDP of a program still unknown after the
@@ -965,17 +1032,17 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			}
 			e.unknownDropLocked()
 			e.logDecision(h, proc, snap, rules.NoRule(""), "block", "process unknown")
-			return Result{Action: ActionDrop}
+			return Result{Action: ActionDrop}, nil, ""
 		}
 		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "process unknown")
 		e.rememberDirect(h, nil)
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, nil, ""
 	}
 	e.logProcessDiscovered(proc)
 	if e.selfPID != 0 && proc.PID == e.selfPID {
 		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "own traffic")
 		e.rememberDirectExceptDNS(h, nil)
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, nil, ""
 	}
 
 	dec := snap.rules.Match(proc)
@@ -1004,10 +1071,15 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 				// than leaking out direct.
 				e.auto.enqueue(proc)
 				if !final && (h.Proto == packet.ProtoTCP || h.Proto == packet.ProtoUDP) {
-					return Result{Action: ActionUnknown}
+					return Result{Action: ActionUnknown}, nil, ""
 				}
 			}
 		}
+	}
+	var ksFn func(string)
+	var ksPath string
+	if dec.Action == "proxy" && dec.KillSwitch && proc.Path != "" {
+		ksFn, ksPath = e.noteKillTargetLocked(proc.Path)
 	}
 	parent := dec.Parent
 	var stat *ruleStat
@@ -1022,10 +1094,10 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	// owner of the DNS client's long-lived socket (CI, leaks/Browser).
 	if action == "" && (rules.IsSystemDNS(proc.Name) || proc.PID == 4 || (proc.Name == "" && proc.Path == "")) {
 		if dns {
-			return e.systemDNS(pkt, h, meta, proc, snap)
+			return e.systemDNS(pkt, h, meta, proc, snap), ksFn, ksPath
 		}
 		if encryptedDNS(h) {
-			return e.systemEncryptedDNS(pkt, h, meta, proc, snap)
+			return e.systemEncryptedDNS(pkt, h, meta, proc, snap), ksFn, ksPath
 		}
 	}
 	switch action {
@@ -1042,7 +1114,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			Status:  "direct",
 			Parent:  parent,
 		})
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, ksFn, ksPath
 	case "block":
 		e.logDecision(h, proc, snap, dec, "block", "rule block")
 		e.rememberBlock(h)
@@ -1056,30 +1128,30 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			Status:  "blocked",
 			Parent:  parent,
 		})
-		return Result{Action: ActionDrop}
+		return Result{Action: ActionDrop}, ksFn, ksPath
 	case "proxy":
 		p, ok := snap.proxies[proxyName]
 		if !ok {
 			e.logDecision(h, proc, snap, dec, "block", "unknown proxy")
 			e.rememberBlock(h)
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: protoName(h.Proto), Dest: h.Dst.String(), Via: proxyName, Status: "error", Error: "unknown proxy"})
-			return Result{Action: ActionDrop}
+			return Result{Action: ActionDrop}, ksFn, ksPath
 		}
 		if h.Proto == packet.ProtoTCP {
 			if !(h.SYN && !h.ACK) {
 				if dec.KillSwitch {
 					e.logDecision(h, proc, snap, dec, "block", "kill switch: connection reset")
-					return e.resetExisting(h, meta, proc, p, parent)
+					return e.resetExisting(h, meta, proc, p, parent), ksFn, ksPath
 				}
 				e.logDecision(h, proc, snap, dec, "direct", "connection started before capture")
 				e.rememberDirect(h, nil)
-				return Result{Action: ActionPass}
+				return Result{Action: ActionPass}, ksFn, ksPath
 			}
 			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
 			if dns {
 				e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
 			}
-			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, false)
+			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, false), ksFn, ksPath
 		}
 		if dec.TCPOnly && h.Dst.Port != 53 {
 			// "Only TCP": drop UDP so QUIC and the like fall back to TCP,
@@ -1088,13 +1160,13 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			e.rememberBlock(h)
 			e.dropFragment(h)
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
-			return Result{Action: ActionDrop}
+			return Result{Action: ActionDrop}, ksFn, ksPath
 		}
 		e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
 		if dns {
 			e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
 		}
-		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, dec.KillSwitch, false)
+		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, dec.KillSwitch, false), ksFn, ksPath
 	default:
 		if dns {
 			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "program without a rule")
@@ -1105,7 +1177,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		// so it can be attached to an application as a companion.
 		dp := e.direct.record(proc, protoName(h.Proto), h.Dst.String(), len(pkt), e.now())
 		e.rememberDirectExceptDNS(h, dp)
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, ksFn, ksPath
 	}
 }
 
@@ -1197,6 +1269,9 @@ const (
 	unknownKeep = 30 * time.Second
 	// maxFragHeld bounds fragHeld; a full set ages at once.
 	maxFragHeld = 4096
+	// maxKSNotified bounds ksNotified; a full set resets so newly matched
+	// processes keep notifying without unbounded memory growth.
+	maxKSNotified = 4096
 )
 
 // parseDropLocked logs a dropped packet whose headers do not parse, at

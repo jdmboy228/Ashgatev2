@@ -49,6 +49,9 @@ type hooks struct {
 	// firewall part (the engine still never sends proxied apps direct).
 	firewall *killswitch.Firewall
 	guard    func(state string) (stop func(), err error)
+	// firewallStatus reports whether Windows Firewall can enforce the kill
+	// switch; nil skips the check.
+	firewallStatus func() killswitch.FirewallStatus
 	// visible reports whether the window is on screen; nil means always.
 	visible func() bool
 	// saveZip asks the user where to save the diagnostic ZIP and returns the
@@ -143,6 +146,15 @@ type controller struct {
 	guardStop func()
 	ksMissing []string
 	ksErr     string
+	// ksFirewallWarn is shown as a yellow warning when Windows Firewall is
+	// confirmed disabled; ksFirewallNote is a neutral grey note when status
+	// could not be queried (e.g. access denied). ksLastFWWarn and ksLastFWWarnAt
+	// debounce the log record so the 15-second sync loop does not spam the log.
+	// Guarded by mu.
+	ksFirewallWarn string
+	ksFirewallNote string
+	ksLastFWWarn   string
+	ksLastFWWarnAt time.Time
 	// ksPending/ksRunning coalesce kill-switch syncs requested by saves.
 	ksPending bool
 	ksRunning bool
@@ -151,6 +163,17 @@ type controller struct {
 	// block. Guarded by ksMu.
 	ksSaved string
 	ksClean bool
+	// ksDiscovered holds executable paths discovered at runtime while capture
+	// is active, flushed to killswitch-targets.json after ksDebounce.
+	// Guarded by mu.
+	ksDiscovered map[string]string
+	ksDebounce   time.Duration
+	ksFlushTimer *time.Timer
+	ksFlushGen   uint64
+	ksStopSynced *rt.Session
+	// Test hooks for kill-switch sync races (nil in production).
+	ksTargets       func(*config.Config) (paths, missing []string)
+	ksBeforeUnblock func()
 
 	// updateURL is the download page from the last update check that found
 	// a newer version. /api/update/open opens only this link, never one the
@@ -216,7 +239,8 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 		path: path, cfg: cfg, logs: logs, checks: map[string]probe.Report{},
 		bridges: vless.NewManager(), bridgeSt: map[string]vless.Status{}, hooks: h,
 		token: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
-		inspector: process.NewInspector(),
+		inspector:  process.NewInspector(),
+		ksDebounce: defaultKSDebounce,
 	}
 	c.syncSubsLocked(cfg, time.Now())
 	_ = c.syncBridges(c.runtimeCfg())
@@ -258,15 +282,18 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	// as soon as it returns and never lifts the kill switch.
 	c.mu.Lock()
 	c.closed = true
+	c.stopKillFlushLocked()
 	c.mu.Unlock()
 	if deadline.IsZero() {
 		c.startMu.Lock()
 	} else if !lockUntil(&c.startMu, deadline) {
 		// An in-flight start or stop still holds startMu past the budget.
-		// Leave its session and bridges alone rather than racing it: closed
-		// above already makes syncKill see the shutdown and keep the block
-		// (it never takes Unblock), so stopLocked need not run, and the
-		// caller still writes app.stop and flushes the log.
+		// Leave its session and bridges alone rather than racing it, but the
+		// firewall rules must still reach Windows before it restarts the
+		// process, or proxied applications would reconnect directly after the
+		// reboot. Block from the targets already known, without the slow
+		// installed-apps scan the start or stop may be running.
+		_ = c.blockFast()
 		return
 	}
 	_ = c.stopLocked()
@@ -1365,16 +1392,20 @@ func (c *controller) start() error {
 	}
 	c.sess = sess
 	c.errText = ""
+	c.ksDiscovered = nil
+	c.ksStopSynced = nil
+	c.stopKillFlushLocked()
 	// Unlock before anything below takes c.mu again: sync.Mutex is not
 	// reentrant, and holding it here froze the window on Start (0.7.1).
 	c.mu.Unlock()
 	c.applyMu.Unlock()
+	sess.SetOnKillSwitchTarget(c.noteKillTarget)
 	// Capture is up, so the firewall block can be lifted. Wait for it (and
 	// for the guard), like stop does: until then proxied apps are still
 	// blocked, and the window would already say "running". Persist targets
 	// before starting the failure watcher so blockNow has them on an early
 	// failure.
-	c.syncKill()
+	_ = c.syncKill()
 	c.sessWg.Add(1)
 	go func() {
 		defer c.sessWg.Done()
@@ -1392,11 +1423,22 @@ func (c *controller) start() error {
 			}
 		}
 		closed := c.closed
-		c.mu.Unlock()
-		if !closed {
-			// Capture ended, by Stop or by a failure: block proxied apps.
-			c.syncKill()
+		stopSynced := c.ksStopSynced == sess
+		if stopSynced {
+			c.ksStopSynced = nil
 		}
+		c.mu.Unlock()
+		if !closed && !stopSynced {
+			// Capture ended, by Stop or by a failure: block proxied apps
+			// before clearing discovered targets.
+			_ = c.syncKill()
+		}
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksDiscovered = nil
+			c.stopKillFlushLocked()
+		}
+		c.mu.Unlock()
 	}()
 	return nil
 }
@@ -1427,7 +1469,22 @@ func (c *controller) stopLocked() error {
 		return nil
 	}
 	if !sess.Running() {
-		c.syncKill()
+		err := c.stopBlock()
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksDiscovered = nil
+			c.stopKillFlushLocked()
+		}
+		closing := c.closed
+		c.mu.Unlock()
+		if err != nil {
+			if closing {
+				logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+					"kill switch sync failed during shutdown", "err", err)
+				return nil
+			}
+			return fmt.Errorf("не удалось синхронизировать kill switch: %w", err)
+		}
 		return nil
 	}
 	// Block before capture stops, so there is no moment when proxied
@@ -1435,18 +1492,39 @@ func (c *controller) stopLocked() error {
 	c.mu.Lock()
 	c.stopping = true
 	c.mu.Unlock()
-	c.syncKill()
 	defer func() {
 		c.mu.Lock()
 		c.stopping = false
 		c.mu.Unlock()
 	}()
+	if err := c.stopBlock(); err != nil {
+		c.mu.Lock()
+		closing := c.closed
+		c.mu.Unlock()
+		if !closing {
+			return fmt.Errorf("не удалось включить kill switch (%w) — перехват остаётся активным, чтобы избежать утечки трафика", err)
+		}
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch failed during shutdown; stopping capture anyway", "err", err)
+	} else {
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksStopSynced = sess
+		}
+		c.mu.Unlock()
+	}
 	sess.Stop()
 	select {
 	case <-sess.Done():
 	case <-time.After(c.waitLimit(8 * time.Second)):
 		return errors.New("движок не остановился за 8 секунд")
 	}
+	c.mu.Lock()
+	if c.sess == sess {
+		c.ksDiscovered = nil
+		c.stopKillFlushLocked()
+	}
+	c.mu.Unlock()
 	return nil
 }
 
@@ -1511,6 +1589,10 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 		}
 	}
 	c.syncSubsLocked(cp, time.Now())
+	if !c.captureActiveLocked(c.sess) || !sameKillRules(old, cp) {
+		c.ksDiscovered = nil
+		c.stopKillFlushLocked()
+	}
 	c.mu.Unlock()
 	if old != nil && engineView(old) == engineView(cp) {
 		// Only window settings changed (theme, a collapsed group): nothing

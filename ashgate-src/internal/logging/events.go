@@ -8,28 +8,30 @@ import "log/slog"
 //
 // Lifecycle.
 const (
-	EventAppStart             = "app.start"
-	EventAppStop              = "app.stop"
-	EventAppSingleInstance    = "app.single_instance.handoff"
-	EventConfigLoadStart      = "config.load.start"
-	EventConfigLoadEnd        = "config.load.end"
-	EventConfigSaveStart      = "config.save.start"
-	EventConfigSaveEnd        = "config.save.end"
-	EventConfigDiff           = "config.diff"
-	EventDriverStart          = "driver.start"
-	EventDriverStop           = "driver.stop"
-	EventDriverError          = "driver.error"
-	EventServiceStart         = "service.start"
-	EventServiceStop          = "service.stop"
-	EventServiceCommand       = "service.command"
-	EventKillSwitchEnable     = "killswitch.enable"
-	EventKillSwitchDisable    = "killswitch.disable"
-	EventKillSwitchSync       = "killswitch.sync"
-	EventKillSwitchGuardStart = "killswitch.guard.start"
-	EventKillSwitchGuardStop  = "killswitch.guard.stop"
-	EventUpdateCheckStart     = "update.check.start"
-	EventUpdateCheckEnd       = "update.check.end"
-	EventUpdateOpen           = "update.open"
+	EventAppStart                   = "app.start"
+	EventAppStop                    = "app.stop"
+	EventAppSingleInstance          = "app.single_instance.handoff"
+	EventConfigLoadStart            = "config.load.start"
+	EventConfigLoadEnd              = "config.load.end"
+	EventConfigSaveStart            = "config.save.start"
+	EventConfigSaveEnd              = "config.save.end"
+	EventConfigDiff                 = "config.diff"
+	EventDriverStart                = "driver.start"
+	EventDriverStop                 = "driver.stop"
+	EventDriverError                = "driver.error"
+	EventServiceStart               = "service.start"
+	EventServiceStop                = "service.stop"
+	EventServiceCommand             = "service.command"
+	EventKillSwitchEnable           = "killswitch.enable"
+	EventKillSwitchDisable          = "killswitch.disable"
+	EventKillSwitchSync             = "killswitch.sync"
+	EventKillSwitchGuardStart       = "killswitch.guard.start"
+	EventKillSwitchGuardStop        = "killswitch.guard.stop"
+	EventKillSwitchGuardTriggered   = "killswitch.guard.triggered"
+	EventKillSwitchFirewallDisabled = "killswitch.firewall.disabled"
+	EventUpdateCheckStart           = "update.check.start"
+	EventUpdateCheckEnd             = "update.check.end"
+	EventUpdateOpen                 = "update.open"
 )
 
 // UI.
@@ -155,6 +157,8 @@ var Catalog = []EventDef{
 	{EventKillSwitchSync, "killswitch", slog.LevelInfo, "kill switch rules synchronised"},
 	{EventKillSwitchGuardStart, "killswitch", slog.LevelInfo, "kill switch guard started"},
 	{EventKillSwitchGuardStop, "killswitch", slog.LevelInfo, "kill switch guard stopped"},
+	{EventKillSwitchGuardTriggered, "killswitch", slog.LevelWarn, "kill switch guard blocked traffic after the parent exited"},
+	{EventKillSwitchFirewallDisabled, "killswitch", slog.LevelWarn, "Windows Firewall is disabled while kill switch is enabled"},
 	{EventUpdateCheckStart, "update", slog.LevelInfo, "update check started"},
 	{EventUpdateCheckEnd, "update", slog.LevelInfo, "update check finished"},
 	{EventUpdateOpen, "update", slog.LevelInfo, "update page opened"},

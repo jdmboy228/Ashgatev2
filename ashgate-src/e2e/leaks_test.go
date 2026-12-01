@@ -14,12 +14,15 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"ashgate/e2e/harness"
 	"ashgate/internal/config"
+	"ashgate/internal/diag"
+	"ashgate/internal/logging"
 	"ashgate/internal/secret"
 )
 
@@ -694,6 +697,85 @@ func TestLeaks(t *testing.T) {
 	})
 
 	t.Run("SettingsACL", func(t *testing.T) { checkSettingsACL(t, env) })
+
+	// The guard is a separate ashgate.exe child. Killing only the main process
+	// by PID (no /T) is what update.bat and a crash look like: the guard must
+	// outlive it, restore the firewall block, and stop WinDivert.
+	t.Run("KillSwitchKillMainPID", func(t *testing.T) {
+		harness.EnsureQuit(env.Exe)
+		a2 := harness.Launch(t, env, env.Exe, harness.LaunchOpts{})
+		defer func() { harness.EnsureQuit(env.Exe) }()
+		if err := a2.StartCapture(); err != nil {
+			t.Fatalf("start capture: %v", err)
+		}
+		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
+			t.Fatalf("before the kill: %s", r)
+		}
+		mainPID := uint32(a2.PID)
+		if err := harness.Eventually(10*time.Second, 200*time.Millisecond, func() error {
+			if g := guards(mainPID); len(g) != 1 {
+				return fmt.Errorf("guards = %v, want exactly one kill-switch guard", g)
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		killedAt := time.Now()
+		cap, err := harness.StartCapture(env, "ks-kill-main-pid")
+		if err != nil {
+			t.Fatalf("pktmon: %v", err)
+		}
+		if out, err := harness.Run("taskkill", "/F", "/PID", strconv.Itoa(a2.PID)); err != nil {
+			t.Fatalf("taskkill: %v: %s", err, out)
+		}
+		<-a2.Done()
+		if err := waitKillRules(s.Client, 10*time.Second); err != nil {
+			t.Errorf("after the main process was killed the guard did not restore the rules: %v", err)
+		}
+		var tries []harness.ClientResult
+		for i := 0; i < 3; i++ {
+			tries = append(tries, harness.RunClient(s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"))
+		}
+		pkts, err := cap.Stop()
+		if err != nil {
+			t.Fatalf("pktmon: %v", err)
+		}
+		for _, r := range tries {
+			if r.OK {
+				t.Errorf("the proxied app connected while only the guard was left")
+			}
+		}
+		if leak := harness.Filter(pkts, harness.ToTestNet(directHost())); len(leak) > 0 {
+			t.Errorf("packets left after the main process was killed:%s", harness.Brief(leak, 10))
+		}
+		if err := waitDriverGone(20 * time.Second); err != nil {
+			t.Errorf("the guard did not stop WinDivert: %v", err)
+		}
+		if err := harness.Eventually(5*time.Second, 250*time.Millisecond, func() error {
+			recs, err := diag.Query(diag.QueryFilter{
+				Dirs:  []string{logging.DefaultLogDir()},
+				Event: logging.EventKillSwitchGuardTriggered,
+				Since: killedAt.Add(-2 * time.Second),
+			})
+			if err != nil {
+				return fmt.Errorf("structured logs: %v", err)
+			}
+			for _, rec := range recs {
+				if rec.Level != "WARN" || rec.Result != "ok" {
+					continue
+				}
+				parentPID, _ := rec.Fields["parent_pid"].(float64)
+				targets, _ := rec.Fields["targets_count"].(float64)
+				if uint32(parentPID) == mainPID && targets >= 1 {
+					return nil
+				}
+			}
+			return fmt.Errorf("no WARN %s record for parent_pid=%d with result=ok and targets_count >= 1 (%d records)",
+				logging.EventKillSwitchGuardTriggered, mainPID, len(recs))
+		}); err != nil {
+			t.Error(err)
+		}
+	})
 }
 
 func socksMethod(addr string, method byte) byte {

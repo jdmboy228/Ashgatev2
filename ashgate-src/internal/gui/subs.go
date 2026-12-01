@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"ashgate/internal/bootstrap"
@@ -663,10 +664,7 @@ func (c *controller) healthCheck(name, trigger string) {
 		}
 	}
 	c.mu.Unlock()
-	check, route := func(st vless.Status) failover.Result { return checkBridgeCtx(c.baseCtx(), st) }, hasRoute
-	if c.fo.check != nil {
-		check = c.fo.check
-	}
+	route := hasRoute
 	if c.fo.route != nil {
 		route = c.fo.route
 	}
@@ -680,9 +678,20 @@ func (c *controller) healthCheck(name, trigger string) {
 	_, op := logging.StartOpLevel(c.baseCtx(), level, "failover", "failover.check",
 		"checking the active server", "proxy", name, "server", logging.MaskServerAddr(server),
 		"trigger", trigger)
-	res := check(st)
+	var (
+		res         failover.Result
+		checkReason string
+	)
+	if c.fo.check != nil {
+		// A scripted check knows only its result; name that.
+		res = c.fo.check(st)
+		checkReason = checkResultName(res)
+	} else {
+		res, checkReason = checkBridgeReasonCtx(c.baseCtx(), st)
+	}
 	if res != failover.OK && !route(server) {
 		res = failover.NoNetwork
+		checkReason = checkResultName(res)
 	}
 	op.End(checkResultErr(res), "proxy", name, "server", logging.MaskServerAddr(server),
 		"check_result", checkResultName(res), "trigger", trigger)
@@ -735,7 +744,7 @@ func (c *controller) healthCheck(name, trigger string) {
 	} else if attempt > 0 {
 		logging.Warn(c.baseCtx(), "failover", logging.EventFailoverReconnectAttempt, "reconnect attempt",
 			"proxy", name, "server", logging.MaskServerAddr(server), "attempt", attempt,
-			"backoff_ms", failover.Defaults.RetryAfter.Milliseconds(), "reason", "connection refused")
+			"backoff_ms", failover.Defaults.RetryAfter.Milliseconds(), "reason", checkReason)
 	}
 }
 
@@ -746,10 +755,18 @@ func checkBridge(st vless.Status) failover.Result {
 }
 
 func checkBridgeCtx(ctx context.Context, st vless.Status) failover.Result {
+	res, _ := checkBridgeReasonCtx(ctx, st)
+	return res
+}
+
+// checkBridgeReasonCtx is checkBridgeCtx plus the reason the check failed,
+// for the failover.reconnect.attempt record. An empty bridge never reaches
+// the network.
+func checkBridgeReasonCtx(ctx context.Context, st vless.Status) (failover.Result, string) {
 	if !st.Up || st.SOCKS == "" {
-		return failover.Failed
+		return failover.Failed, "bridge_down"
 	}
-	return checkTunnel(ctx, st.SOCKS, st.User, st.Pass)
+	return checkTunnelReason(ctx, st.SOCKS, st.User, st.Pass)
 }
 
 // hasRoute reports whether this machine has a route to the server at addr
@@ -960,15 +977,26 @@ func subHost(raw string) string {
 // connection that ends without one, is a failure. A header of random
 // length keeps two checks from having the same size on the wire.
 func checkTunnel(ctx context.Context, addr, user, pass string) failover.Result {
+	res, _ := checkTunnelReason(ctx, addr, user, pass)
+	return res
+}
+
+// checkTunnelReason is checkTunnel plus a stable reason for the log. The
+// reason names the failure class rather than carrying a raw error: it never
+// includes an address.
+func checkTunnelReason(ctx context.Context, addr, user, pass string) (failover.Result, string) {
 	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
 	defer cancel()
 	// bad tells a check that ran out of time from one that was refused.
-	bad := func(err error) failover.Result {
+	bad := func(err error) (failover.Result, string) {
 		var ne net.Error
 		if ctx.Err() != nil || (errors.As(err, &ne) && ne.Timeout()) {
-			return failover.Frozen
+			if errors.Is(ctx.Err(), context.Canceled) {
+				return failover.Frozen, "cancelled"
+			}
+			return failover.Frozen, "timeout"
 		}
-		return failover.Failed
+		return failover.Failed, checkErrReason(err)
 	}
 	conn, err := socks5.Dial(ctx, config.Proxy{Address: addr, Username: user, Password: pass}, healthHost, healthPort)
 	if err != nil {
@@ -995,9 +1023,25 @@ func checkTunnel(ctx context.Context, addr, user, pass string) failover.Result {
 	}
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusNoContent {
-		return failover.Failed
+		return failover.Failed, "http_status_" + strconv.Itoa(resp.StatusCode)
 	}
-	return failover.OK
+	return failover.OK, "ok"
+}
+
+// checkErrReason names a network or SOCKS failure for the log's reason field.
+func checkErrReason(err error) string {
+	switch {
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "connection_refused"
+	case errors.Is(err, syscall.ECONNRESET), errors.Is(err, syscall.ECONNABORTED):
+		return "connection_reset"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+		return "eof"
+	case errors.Is(err, syscall.ENETUNREACH), errors.Is(err, syscall.EHOSTUNREACH):
+		return "unreachable"
+	default:
+		return "failed"
+	}
 }
 
 // addSub fetches a new subscription (directly: it has no tunnel yet) and

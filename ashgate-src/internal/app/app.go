@@ -111,6 +111,9 @@ func dispatch(args []string) int {
 		return cmdCheck(rest)
 	case killswitch.GuardCommand:
 		// Started by the window while capture runs; see killswitch.StartGuard.
+		// RunGuard opens the logger lazily, only if it has to block after the
+		// parent died: keeping the log files open while the parent is alive
+		// would block its rotation.
 		if err := killswitch.RunGuard(rest); err != nil {
 			return 1
 		}
@@ -184,30 +187,62 @@ func cmdCleanup(args []string) int {
 	if err != nil {
 		return 2
 	}
-	code := 0
-	// Close the window first: it would put the firewall rules back.
-	switch gui.Quit(20 * time.Second) {
+	return runCleanup(path, defaultCleanupDeps())
+}
+
+// cleanupDeps is the set of effects runCleanup performs, so its ordering and
+// fail-closed rules can be tested without a window, a driver or admin rights.
+type cleanupDeps struct {
+	quit             func(time.Duration) int
+	removeLegacy     func() (bool, bool, error)
+	unblock          func(string) error
+	disableAutostart func() error
+	stopDriver       func() error
+	removeWebView    func()
+}
+
+func defaultCleanupDeps() cleanupDeps {
+	return cleanupDeps{
+		quit:         gui.Quit,
+		removeLegacy: service.RemoveLegacy,
+		unblock: func(path string) error {
+			return killswitch.New(killswitch.StatePath(path)).Unblock()
+		},
+		disableAutostart: autostart.Disable,
+		stopDriver:       windivert.StopDriver,
+		removeWebView:    gui.RemoveWebViewData,
+	}
+}
+
+func runCleanup(path string, deps cleanupDeps) int {
+	// Close the window first: it would put the firewall rules back. If it
+	// stays up (it hung, it is too old to hear the quit signal, or there are
+	// no rights), leave the kill switch's rules in place: removing them while
+	// a window may still be capturing would let the programs it protects
+	// reach the network directly. The uninstaller reports the code.
+	switch deps.quit(20 * time.Second) {
 	case gui.QuitDone, gui.QuitNotRunning:
 	default:
+		return 1
+	}
+	code := 0
+	if _, _, err := deps.removeLegacy(); err != nil {
 		code = 1
 	}
-	if _, _, err := service.RemoveLegacy(); err != nil {
+	if err := deps.unblock(path); err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
 		code = 1
 	}
-	if err := killswitch.New(killswitch.StatePath(path)).Unblock(); err != nil && !errors.Is(err, killswitch.ErrUnsupported) {
-		code = 1
-	}
-	if err := autostart.Disable(); err != nil {
+	if err := deps.disableAutostart(); err != nil {
 		code = 1
 	}
 	// A loaded driver keeps WinDivert64.sys locked: the uninstaller could
 	// not delete it, and the next install would ask for a restart.
-	if err := windivert.StopDriver(); err != nil {
+	if err := deps.stopDriver(); err != nil {
 		code = 1
 	}
 	// The WebView2 profile lives in the user's AppData, outside the
 	// install folder, and can hold form data.
-	gui.RemoveWebViewData()
+	deps.removeWebView()
 	return code
 }
 

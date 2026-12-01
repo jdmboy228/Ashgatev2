@@ -43,6 +43,18 @@ func NewFakeSession(cancel context.CancelFunc, done chan struct{}) *Session {
 	return &Session{cancel: cancel, done: done}
 }
 
+// Fail marks a session (typically from NewFakeSession) as failed, closing
+// Failed(). Tests in other packages use it to exercise lifecycle races.
+func (s *Session) Fail(err error) {
+	if s == nil {
+		return
+	}
+	if err == nil {
+		err = errors.New("session failed")
+	}
+	s.setErr(err)
+}
+
 // ErrNoEngine is returned by Session.Apply when the session has no capture
 // engine attached (for example, a test double from NewFakeSession).
 var ErrNoEngine = errors.New("движок не запущен")
@@ -133,6 +145,15 @@ func (s *Session) AutoMatches() []engine.AutoMatch {
 		return nil
 	}
 	return s.eng.AutoMatches()
+}
+
+// SetOnKillSwitchTarget registers a callback invoked once per unique
+// executable path when a process matches a proxy rule with KillSwitch enabled.
+func (s *Session) SetOnKillSwitchTarget(fn func(path string)) {
+	if s == nil || s.eng == nil {
+		return
+	}
+	s.eng.SetOnKillSwitchTarget(fn)
 }
 
 // DirectSnapshot returns the programs whose traffic went direct without a

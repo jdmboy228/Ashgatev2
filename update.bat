@@ -59,6 +59,17 @@ $script:svcStopped = $false
 function Step($n, $t) { Write-Host ""; Write-Host "[$n/6] $t" -ForegroundColor Cyan }
 function Info($t) { Write-Host "      $t" -ForegroundColor Gray }
 function Warn($t) { Write-Host "      $t" -ForegroundColor Yellow }
+
+# All running ashgate.exe processes with their command line, so the main
+# window and its killswitch-guard child can be told apart. The guard must
+# never be killed while the main process may still be capturing: the guard
+# applies the firewall rules when its parent dies, which is the whole point.
+function Get-AshgateProcs {
+  @(Get-CimInstance Win32_Process -Filter "Name='ashgate.exe'" -ErrorAction SilentlyContinue)
+}
+function Test-AshgateGuard($p) {
+  return [bool]($p.CommandLine -match '(^|\s)killswitch-guard(\s|$)')
+}
 function Fail($t) {
   Write-Host ""
   Write-Host "Обновление остановлено: $t" -ForegroundColor Red
@@ -241,14 +252,36 @@ if ($svc -and $svc.State -eq 'Running') {
 if (Get-Process -Name ashgate -ErrorAction SilentlyContinue) {
   # The new exe asks the running window to exit like «Выход»: capture stops,
   # the kill switch is restored, and capture comes back after the restart.
-  $q = (Start-Process -FilePath (Join-Path $stage 'ashgate.exe') -ArgumentList 'quit' -NoNewWindow -Wait -PassThru).ExitCode
-  if ($q -eq 0) {
-    $deadline = (Get-Date).AddSeconds(15)
-    while ((Get-Process -Name ashgate -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+  # Only the main window is asked, and only it may be forced later: the
+  # killswitch-guard child applies the block rules right after its parent
+  # dies, so killing it first would leave the network open.
+  $procs = Get-AshgateProcs
+  $main = @($procs | Where-Object { -not (Test-AshgateGuard $_) })
+  $q = $null
+  if ($main.Count -gt 0) {
+    $q = (Start-Process -FilePath (Join-Path $stage 'ashgate.exe') -ArgumentList 'quit' -NoNewWindow -Wait -PassThru).ExitCode
+    if ($q -eq 0) {
+      $deadline = (Get-Date).AddSeconds(15)
+      while ((Get-Process -Name ashgate -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    }
+    $main = @(Get-AshgateProcs | Where-Object { -not (Test-AshgateGuard $_) })
+    if ($main.Count -gt 0) {
+      if ($q -eq 3) { Warn "Запущенная версия не умеет закрываться по команде (ashgate quit) — завершаю окно принудительно; killswitch-guard оставлен, он запретит сеть сразу после выхода." }
+      else { Warn "Ashgate не закрылся сам — завершаю окно принудительно; killswitch-guard оставлен, он запретит сеть сразу после выхода." }
+      $resumeUnknown = $true
+      foreach ($p in $main) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
+    }
+  } elseif ($procs.Count -gt 0) {
+    Warn "Окно Ashgate уже закрыто, но killswitch-guard ещё работает — жду, пока он снимет перехват, применит правила и выйдет."
   }
+  # The guard needs a moment to notice the parent is gone, install the
+  # firewall rules, stop WinDivert and exit by itself. Step 6 cannot replace
+  # the exe while any ashgate.exe still holds it, so only after 10 seconds is
+  # a stuck process terminated.
+  $deadline = (Get-Date).AddSeconds(10)
+  while ((Get-Process -Name ashgate -ErrorAction SilentlyContinue) -and (Get-Date) -lt $deadline) { Start-Sleep -Milliseconds 300 }
   if (Get-Process -Name ashgate -ErrorAction SilentlyContinue) {
-    if ($q -eq 3) { Warn "Запущенная версия не умеет закрываться по команде (ashgate quit) — завершаю её принудительно." }
-    else { Warn "Ashgate не закрылся сам — завершаю принудительно." }
+    Warn "killswitch-guard или другой процесс ashgate не завершился за 10 секунд — завершаю принудительно, иначе exe не заменить."
     $resumeUnknown = $true
     Stop-Process -Name ashgate -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
