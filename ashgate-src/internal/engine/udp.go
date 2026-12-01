@@ -13,6 +13,7 @@ import (
 	"ashgate/internal/logbuf"
 	"ashgate/internal/logging"
 	"ashgate/internal/packet"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 )
 
@@ -48,8 +49,9 @@ type udpFlow struct {
 	failedAt time.Time
 	// mu guards closed, sess and failedAt and is never held across I/O.
 	// dialMu serializes the dial and is.
-	mu     sync.Mutex
-	dialMu sync.Mutex
+	mu         sync.Mutex
+	dialMu     sync.Mutex
+	ruViaProxy bool
 }
 
 const (
@@ -117,7 +119,7 @@ func (e *Engine) forwardSOCKS(ctx context.Context, flow *udpFlow, d UDPDatagram)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		e.log(logbuf.Event{Process: display(flow.proc), PID: flow.proc.PID, Proto: "UDP", Dest: flow.orig.String(), Via: flow.proxy.Name, Status: "error", Error: err.Error()})
+		e.log(logbuf.Event{Process: display(flow.proc), PID: flow.proc.PID, Proto: "UDP", Dest: flow.orig.String(), Via: flow.proxy.Name, Status: "error", Error: err.Error(), RUViaProxy: flow.ruViaProxy})
 		e.failDNS(flow, d.Payload)
 		return err
 	}
@@ -171,7 +173,7 @@ func (e *Engine) udpSession(ctx context.Context, flow *udpFlow, payload []byte) 
 		flow.failedAt = e.now()
 		flow.mu.Unlock()
 		flow.stat.fail(err.Error(), e.now())
-		e.log(logbuf.Event{Process: procName, PID: procPID, Proto: "UDP", Dest: dest, Via: flow.proxy.Name, Status: "error", Error: err.Error()})
+		e.log(logbuf.Event{Process: procName, PID: procPID, Proto: "UDP", Dest: dest, Via: flow.proxy.Name, Status: "error", Error: err.Error(), RUViaProxy: flow.ruViaProxy})
 		failAttrs := []any{
 			"duration_ms", time.Since(start).Milliseconds(),
 			"result", logging.ClassifyResult(err),
@@ -226,6 +228,9 @@ func (e *Engine) readUDP(flow *udpFlow, sess dialer.Session) {
 			flow.owner.lastSeen.Store(e.now().UnixMilli())
 		}
 		flow.touch(e.now())
+		if flow.orig.Port == 53 {
+			e.noteDNSAnswer(payload)
+		}
 		// A reply that cannot be built (too big for one packet) or
 		// injected is lost like any UDP datagram; the flow goes on.
 		_ = e.injectUDP(flow, payload)
@@ -275,15 +280,16 @@ func (e *Engine) retireUDP(flow *udpFlow) {
 		e.active.Add(-1)
 	}
 	e.log(logbuf.Event{
-		Process:   display(flow.proc),
-		PID:       flow.proc.PID,
-		Proto:     "UDP",
-		Dest:      flow.orig.String(),
-		Via:       flow.proxy.Name,
-		Status:    "closed",
-		BytesUp:   flow.up.Load(),
-		BytesDown: flow.down.Load(),
-		Parent:    flow.parent,
+		Process:    display(flow.proc),
+		PID:        flow.proc.PID,
+		Proto:      "UDP",
+		Dest:       flow.orig.String(),
+		Via:        flow.proxy.Name,
+		Status:     "closed",
+		BytesUp:    flow.up.Load(),
+		BytesDown:  flow.down.Load(),
+		Parent:     flow.parent,
+		RUViaProxy: flow.ruViaProxy,
 	})
 	flow.mu.Lock()
 	connID, created := flow.connID, flow.created
@@ -494,6 +500,12 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 				if snap.sysProxy == nil {
 					return false
 				}
+				if snap.ruProtection {
+					dstAddr := dstNetIP(flow.orig)
+					if rubypass.IsYandexDNSIP(dstAddr) || rubypass.ContainsAddr(dstAddr) {
+						return false
+					}
+				}
 				wantProxy = *snap.sysProxy
 				wantSys = false
 			default:
@@ -502,6 +514,15 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 		} else {
 			if dec.Action != "proxy" || (dec.TCPOnly && !dns) {
 				return false
+			}
+			if !dns {
+				dstAddr := dstNetIP(flow.orig)
+				if rubypass.ContainsAddr(dstAddr) {
+					excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
+					if snap.ruProtection && !excluded {
+						return false
+					}
+				}
 			}
 			p, ok := snap.proxies[dec.Proxy]
 			if !ok {

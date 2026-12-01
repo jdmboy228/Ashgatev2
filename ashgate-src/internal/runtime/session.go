@@ -6,6 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
+	"strings"
 	"sync"
 	"time"
 
@@ -14,6 +16,7 @@ import (
 	"ashgate/internal/engine"
 	"ashgate/internal/logbuf"
 	"ashgate/internal/logging"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/vless"
 )
 
@@ -29,6 +32,7 @@ type Session struct {
 	udp *udpQueue
 	// started is when capture came up, for the session duration.
 	started time.Time
+	onRU    func(vless.RUTrafficEvent)
 
 	applyMu sync.Mutex
 	mu      sync.Mutex
@@ -84,7 +88,7 @@ func (s *Session) Apply(cfg *config.Config) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		_, syncErr = WireVLESS(ctx, s.bridges, cp)
+		_, syncErr = WireVLESSWithObserver(ctx, s.bridges, cp, s.ruObserver())
 	}
 	applyErr := s.eng.Apply(cp)
 	if applyErr == nil {
@@ -179,6 +183,74 @@ func (s *Session) ClearDirectEvents() {
 		return
 	}
 	s.eng.ClearDirectEvents()
+}
+
+// RUStats returns a thread-safe snapshot of RU protection and leak counters.
+func (s *Session) RUStats() engine.RUStats {
+	if s == nil || s.eng == nil {
+		return engine.RUStats{}
+	}
+	return s.eng.RUStats()
+}
+
+// RecordExternalRUTraffic feeds externally observed RU traffic into the
+// running engine's RU stats, structured logging, and connection log.
+func (s *Session) RecordExternalRUTraffic(process, dest, domain, proxy, reason string, viaProxy bool) {
+	if s == nil || s.eng == nil {
+		return
+	}
+	s.eng.RecordExternalRUTraffic(process, dest, domain, proxy, reason, viaProxy)
+}
+
+func (s *Session) ruObserver() func(vless.RUTrafficEvent) {
+	if s == nil {
+		return nil
+	}
+	if s.onRU != nil {
+		return s.onRU
+	}
+	if s.eng == nil {
+		return nil
+	}
+	return s.handleRUTraffic
+}
+
+func (s *Session) handleRUTraffic(ev vless.RUTrafficEvent) {
+	if s == nil || s.eng == nil {
+		return
+	}
+	if ShouldForwardRUTraffic(ev) {
+		s.eng.RecordExternalRUTraffic(ev.Inbound, ev.Dest, ev.Domain, ev.Proxy, ev.Reason, ev.ViaProxy)
+	}
+}
+
+// ShouldForwardRUTraffic reports whether an externally observed bridge
+// RUTrafficEvent should be forwarded to Engine.RecordExternalRUTraffic without
+// double-counting connections already recorded by the capture engine.
+func ShouldForwardRUTraffic(ev vless.RUTrafficEvent) bool {
+	if ev.Inbound != "ashgate" {
+		return true
+	}
+	if !ev.ViaProxy {
+		// engine/tcp.go already increments ProtectedCount when Direct() is true.
+		return false
+	}
+	// engine.decide already recorded RU IP leaks; forward only sniffed/domain
+	// leaks whose destination host is not already a Russian IP.
+	return ev.Domain != "" && !destIsRUIP(ev.Dest)
+}
+
+func destIsRUIP(dest string) bool {
+	host := dest
+	if h, _, err := net.SplitHostPort(dest); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return rubypass.ContainsAddr(addr)
 }
 
 // Traffic is bytes relayed by this session.
@@ -276,6 +348,12 @@ func (s *Session) setErr(err error) {
 // writes each SOCKS address into Proxy.Local. Proxies that fail to start
 // get an empty Local; their error is in the status map and the returned error.
 func WireVLESS(ctx context.Context, m *vless.Manager, cfg *config.Config) (map[string]vless.Status, error) {
+	return WireVLESSWithObserver(ctx, m, cfg, nil)
+}
+
+// WireVLESSWithObserver is WireVLESS with an optional RU-traffic observer
+// attached to each bridge's routing configuration.
+func WireVLESSWithObserver(ctx context.Context, m *vless.Manager, cfg *config.Config, onRU func(vless.RUTrafficEvent)) (map[string]vless.Status, error) {
 	if m == nil || cfg == nil {
 		return nil, errors.New("VLESS: локальный мост не запущен")
 	}
@@ -283,6 +361,7 @@ func WireVLESS(ctx context.Context, m *vless.Manager, cfg *config.Config) (map[s
 	// Server names below are looked up with these (test) resolvers.
 	bootstrap.Default.SetServers(cfg.DNS.Bootstrap)
 	routing := RoutingFor(cfg)
+	routing.OnRUTraffic = onRU
 	empty := map[string]bool{}
 	for i := range cfg.Proxies {
 		p := &cfg.Proxies[i]
@@ -298,10 +377,12 @@ func WireVLESS(ctx context.Context, m *vless.Manager, cfg *config.Config) (map[s
 		if err := p.Prepare(); err != nil {
 			return nil, fmt.Errorf("прокси %s: %w", p.Name, err)
 		}
+		rt := routing
+		rt.ProxyName = p.Name
 		items = append(items, vless.Endpoint{
 			Name: p.Name, Address: p.Address, Params: *p.VLESS,
 			Inbound: vless.Inbound{Port: p.SOCKSPort, User: p.LocalUser, Pass: p.LocalPass},
-			Routing: routing,
+			Routing: rt,
 		})
 	}
 	status, err := m.Sync(ctx, items)
@@ -324,13 +405,26 @@ func WireVLESS(ctx context.Context, m *vless.Manager, cfg *config.Config) (map[s
 }
 
 // RoutingFor is what every bridge does besides proxying: the bypass names
-// (Russian zones and direct domains) go direct, and port 53 goes to Xray's
-// DNS. In "original" mode too: the server an app chose (often the router)
-// cannot be reached from the VPS, and a failed lookup makes browsers ask
-// Windows instead.
+// (Russian zones, preset domains, and direct domains) go direct, built-in
+// Russian IP ranges go direct when RU protection is on, exclusions force the
+// VLESS proxy, and port 53 goes to Xray's DNS.
 func RoutingFor(cfg *config.Config) vless.Routing {
+	if cfg == nil {
+		return vless.Routing{}
+	}
 	servers := cfg.DNS.ProxyDNSServers()
-	rt := vless.Routing{Direct: cfg.BypassDomains(), DNS: vless.DNSServers(servers)}
+	var excludeIPs []string
+	for _, p := range cfg.ExcludedBypassPrefixes() {
+		excludeIPs = append(excludeIPs, p.String())
+	}
+	rt := vless.Routing{
+		Direct:           cfg.EffectiveBypassDomains(),
+		ExcludeDomains:   cfg.ExcludedBypassDomains(),
+		ExcludeIPs:       excludeIPs,
+		RUProtection:     cfg.RUProtectionEnabled(),
+		ProtectPublished: cfg.RUProtectPublishedEnabled(),
+		DNS:              vless.DNSServers(servers),
+	}
 	for _, s := range servers {
 		if host, _, err := net.SplitHostPort(s); err == nil && net.ParseIP(host) != nil {
 			rt.Raw = s

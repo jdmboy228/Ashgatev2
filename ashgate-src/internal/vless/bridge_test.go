@@ -6,9 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+
+	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 )
 
 // TestBuildXrayConfigBufferSize pins the per-connection pipe size to Xray's
@@ -208,4 +212,311 @@ func TestManagerCloseCancelsInFlightSync(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("Manager.Close hung")
 	}
+}
+
+func TestClientJSONRUProtectionAndPublished(t *testing.T) {
+	baseCfg := func(rt Routing, pub Inbound) map[string]any {
+		t.Helper()
+		raw, err := ClientJSON(ClientConfig{
+			Server: "203.0.113.10", ServerPort: 443,
+			Params:    Params{UUID: sampleUUID, Network: "tcp", Security: "none"},
+			Port:      20000, User: "u1", Pass: "p1",
+			Published: pub,
+			Routing:   rt,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		return doc
+	}
+
+	pub := Inbound{Port: 10808, User: "pubu", Pass: "pubp"}
+
+	t.Run("ProtectPublished=true with RUProtection and exclusions", func(t *testing.T) {
+		doc := baseCfg(Routing{
+			Direct:           []string{"ru", "yastatic.net"},
+			ExcludeDomains:   []string{"example.ru"},
+			ExcludeIPs:       []string{"77.88.8.8", "95.163.0.0/16"},
+			RUProtection:     true,
+			ProtectPublished: true,
+			DNS:              []string{"https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"},
+		}, pub)
+
+		// Sniffing enabled on all three inbounds.
+		inbounds := doc["inbounds"].([]any)
+		if len(inbounds) != 3 {
+			t.Fatalf("inbounds len = %d, want 3", len(inbounds))
+		}
+		for _, item := range inbounds {
+			inb := item.(map[string]any)
+			sniff, _ := inb["sniffing"].(map[string]any)
+			if sniff == nil || sniff["enabled"] != true || sniff["routeOnly"] != true {
+				t.Fatalf("inbound %v missing sniffing: %v", inb["tag"], inb["sniffing"])
+			}
+		}
+
+		// Outbounds include tagDirect.
+		var hasDirect bool
+		for _, item := range doc["outbounds"].([]any) {
+			if item.(map[string]any)["tag"] == tagDirect {
+				hasDirect = true
+			}
+		}
+		if !hasDirect {
+			t.Fatal("missing direct outbound")
+		}
+
+		// DNS exclusion priority: DNS[0] for ExcludeDomains BEFORE localhost for Direct.
+		dnsCfg := doc["dns"].(map[string]any)
+		servers := dnsCfg["servers"].([]any)
+		if len(servers) != 4 {
+			t.Fatalf("dns servers len = %d, want 4: %v", len(servers), servers)
+		}
+		exclDNS := servers[0].(map[string]any)
+		if exclDNS["address"] != "https://1.1.1.1/dns-query" {
+			t.Fatalf("servers[0].address = %v, want https://1.1.1.1/dns-query", exclDNS["address"])
+		}
+		if !reflect.DeepEqual(exclDNS["domains"], []any{"domain:example.ru"}) {
+			t.Fatalf("servers[0].domains = %v", exclDNS["domains"])
+		}
+		localDNS := servers[1].(map[string]any)
+		if localDNS["address"] != "localhost" {
+			t.Fatalf("servers[1].address = %v, want localhost", localDNS["address"])
+		}
+
+		// Routing rule priority:
+		// 0: port 53 ashgate -> dns-out
+		// 1: ExcludeDomains -> proxy (targetInbounds = ashgate, published, published-http)
+		// 2: ExcludeIPs -> proxy (targetInbounds)
+		// 3: Direct -> direct (targetInbounds)
+		// 4: RUProtection IPs -> direct (targetInbounds)
+		rules := doc["routing"].(map[string]any)["rules"].([]any)
+		if len(rules) != 5 {
+			t.Fatalf("rules len = %d, want 5", len(rules))
+		}
+		wantTags := []any{tagAshgate, tagPublished, tagPublishedHTTP}
+		r0 := rules[0].(map[string]any)
+		if r0["outboundTag"] != tagDNS || r0["port"] != "53" || !reflect.DeepEqual(r0["inboundTag"], []any{tagAshgate}) {
+			t.Fatalf("rule 0 = %v", r0)
+		}
+		r1 := rules[1].(map[string]any)
+		if r1["outboundTag"] != tagProxy || !reflect.DeepEqual(r1["domain"], []any{"domain:example.ru"}) || !reflect.DeepEqual(r1["inboundTag"], wantTags) {
+			t.Fatalf("rule 1 = %v", r1)
+		}
+		r2 := rules[2].(map[string]any)
+		if r2["outboundTag"] != tagProxy || !reflect.DeepEqual(r2["ip"], []any{"77.88.8.8", "95.163.0.0/16"}) || !reflect.DeepEqual(r2["inboundTag"], wantTags) {
+			t.Fatalf("rule 2 = %v", r2)
+		}
+		r3 := rules[3].(map[string]any)
+		if r3["outboundTag"] != tagDirect || !reflect.DeepEqual(r3["domain"], []any{"domain:ru", "domain:yastatic.net"}) || !reflect.DeepEqual(r3["inboundTag"], wantTags) {
+			t.Fatalf("rule 3 = %v", r3)
+		}
+		r4 := rules[4].(map[string]any)
+		if r4["outboundTag"] != tagDirect || !reflect.DeepEqual(r4["inboundTag"], wantTags) {
+			t.Fatalf("rule 4 = %v", r4)
+		}
+		if ips, ok := r4["ip"].([]any); !ok || len(ips) < 1000 {
+			t.Fatalf("rule 4 ip len = %d, want built-in RU CIDRs", len(ips))
+		}
+	})
+
+	t.Run("ProtectPublished=false without OnRUTraffic", func(t *testing.T) {
+		doc := baseCfg(Routing{
+			Direct:           []string{"ru"},
+			RUProtection:     true,
+			ProtectPublished: false,
+		}, pub)
+		inbounds := doc["inbounds"].([]any)
+		for _, item := range inbounds {
+			inb := item.(map[string]any)
+			hasSniff := inb["sniffing"] != nil
+			if inb["tag"] == tagAshgate && !hasSniff {
+				t.Fatal("ashgate missing sniffing")
+			}
+			if inb["tag"] != tagAshgate && hasSniff {
+				t.Fatalf("inbound %v unexpectedly has sniffing when ProtectPublished=false and OnRUTraffic=nil", inb["tag"])
+			}
+		}
+		rules := doc["routing"].(map[string]any)["rules"].([]any)
+		for i, item := range rules {
+			r := item.(map[string]any)
+			if !reflect.DeepEqual(r["inboundTag"], []any{tagAshgate}) {
+				t.Fatalf("rule %d inboundTag = %v, want [ashgate]", i, r["inboundTag"])
+			}
+		}
+	})
+
+	t.Run("OnRUTraffic enables sniffing even with RUProtection=false and ProtectPublished=false", func(t *testing.T) {
+		doc := baseCfg(Routing{
+			OnRUTraffic: func(RUTrafficEvent) {},
+		}, pub)
+		inbounds := doc["inbounds"].([]any)
+		for _, item := range inbounds {
+			inb := item.(map[string]any)
+			if inb["sniffing"] == nil {
+				t.Fatalf("inbound %v missing sniffing with OnRUTraffic set", inb["tag"])
+			}
+		}
+		if _, hasRouting := doc["routing"]; hasRouting {
+			t.Fatalf("unexpected routing rules: %v", doc["routing"])
+		}
+	})
+
+	t.Run("RUProtection=true without Direct includes direct outbound", func(t *testing.T) {
+		doc := baseCfg(Routing{RUProtection: true}, Inbound{})
+		var hasDirect bool
+		for _, item := range doc["outbounds"].([]any) {
+			if item.(map[string]any)["tag"] == tagDirect {
+				hasDirect = true
+			}
+		}
+		if !hasDirect {
+			t.Fatal("missing direct outbound when RUProtection=true")
+		}
+	})
+}
+
+func TestFingerprintIgnoresOnRUTrafficAndProxyName(t *testing.T) {
+	ep1 := Endpoint{
+		Name:    "srv",
+		Address: "203.0.113.10:443",
+		Params:  Params{UUID: sampleUUID, Network: "tcp", Security: "none"},
+		Inbound: Inbound{Port: 10808},
+		Routing: Routing{
+			Direct:           []string{"ru"},
+			ExcludeDomains:   []string{"example.ru"},
+			ExcludeIPs:       []string{"77.88.8.8"},
+			RUProtection:     true,
+			ProtectPublished: true,
+		},
+	}
+	ep2 := ep1
+	ep2.Routing.ProxyName = "srv"
+	ep2.Routing.OnRUTraffic = func(RUTrafficEvent) {}
+
+	if fp1, fp2 := fingerprint(ep1), fingerprint(ep2); fp1 != fp2 {
+		t.Fatalf("fingerprint changed when OnRUTraffic/ProxyName set: %s vs %s", fp1, fp2)
+	}
+
+	ep3 := ep1
+	ep3.Routing.ProtectPublished = false
+	if fingerprint(ep1) == fingerprint(ep3) {
+		t.Fatal("fingerprint did not change when ProtectPublished changed")
+	}
+}
+
+func TestRUObserverClassification(t *testing.T) {
+	var events []RUTrafficEvent
+	obs := newRUObserver(ClientConfig{
+		ProxyName: "aeza",
+		Routing: Routing{
+			Direct:           []string{"ru", "yastatic.net"},
+			ExcludeDomains:   []string{"example.ru"},
+			ExcludeIPs:       []string{"77.88.8.8", "95.163.0.0/16"},
+			RUProtection:     true,
+			ProtectPublished: false,
+			OnRUTraffic: func(ev RUTrafficEvent) {
+				events = append(events, ev)
+			},
+		},
+	})
+
+	fire := func(inboundTag, outTag, origHost string, origPort uint16, routeDomain string) {
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: inboundTag})
+		ob := &session.Outbound{
+			OriginalTarget: xnet.TCPDestination(xnet.ParseAddress(origHost), xnet.Port(origPort)),
+			Target:         xnet.TCPDestination(xnet.ParseAddress(origHost), xnet.Port(origPort)),
+		}
+		if routeDomain != "" {
+			ob.RouteTarget = xnet.TCPDestination(xnet.DomainAddress(routeDomain), xnet.Port(origPort))
+		}
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+		obs.observe(ctx, outTag)
+	}
+
+	// 1. Direct RU domain via sniffed SNI on ashgate.
+	fire(tagAshgate, tagDirect, "127.0.0.1", 443, "cdn.yastatic.net")
+	// 2. Direct RU IP without domain on ashgate.
+	fire(tagAshgate, tagDirect, "77.88.8.8", 443, "")
+	// 3. Excluded domain via proxy on ashgate.
+	fire(tagAshgate, tagProxy, "1.2.3.4", 443, "sub.example.ru")
+	// 4. Excluded IP via proxy on ashgate.
+	fire(tagAshgate, tagProxy, "95.163.10.1", 443, "")
+	// 5. Unprotected published inbound -> published_unprotected.
+	fire(tagPublished, tagProxy, "77.88.8.8", 443, "ya.ru")
+	fire(tagPublishedHTTP, tagProxy, "127.0.0.1", 80, "yastatic.net")
+	// 6. Non-RU domain & non-RU IP -> ignored.
+	fire(tagAshgate, tagProxy, "1.1.1.1", 443, "example.com")
+	// 7. Port 53 -> ignored.
+	fire(tagAshgate, tagDNS, "77.88.8.8", 53, "")
+
+	want := []RUTrafficEvent{
+		{Proxy: "aeza", Inbound: tagAshgate, Dest: "127.0.0.1:443", Domain: "cdn.yastatic.net", ViaProxy: false, Reason: "ru_domain"},
+		{Proxy: "aeza", Inbound: tagAshgate, Dest: "77.88.8.8:443", Domain: "", ViaProxy: false, Reason: "ru_ip"},
+		{Proxy: "aeza", Inbound: tagAshgate, Dest: "1.2.3.4:443", Domain: "sub.example.ru", ViaProxy: true, Reason: "excluded"},
+		{Proxy: "aeza", Inbound: tagAshgate, Dest: "95.163.10.1:443", Domain: "", ViaProxy: true, Reason: "excluded"},
+		{Proxy: "aeza", Inbound: tagPublished, Dest: "77.88.8.8:443", Domain: "ya.ru", ViaProxy: true, Reason: "published_unprotected"},
+		{Proxy: "aeza", Inbound: tagPublishedHTTP, Dest: "127.0.0.1:80", Domain: "yastatic.net", ViaProxy: true, Reason: "published_unprotected"},
+	}
+	if !reflect.DeepEqual(events, want) {
+		t.Fatalf("events mismatch:\ngot:  %+v\nwant: %+v", events, want)
+	}
+
+	// Protection disabled when ProtectPublished=true and routed to proxy.
+	events = nil
+	obsDisabled := newRUObserver(ClientConfig{
+		ProxyName: "aeza",
+		Routing: Routing{
+			RUProtection:     false,
+			ProtectPublished: true,
+			OnRUTraffic: func(ev RUTrafficEvent) {
+				events = append(events, ev)
+			},
+		},
+	})
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: tagPublished})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{{
+		OriginalTarget: xnet.TCPDestination(xnet.ParseAddress("77.88.8.8"), 443),
+		Target:         xnet.TCPDestination(xnet.ParseAddress("77.88.8.8"), 443),
+	}})
+	obsDisabled.observe(ctx, tagProxy)
+	if len(events) != 1 || events[0].Reason != "protection_disabled" || !events[0].ViaProxy {
+		t.Fatalf("got %+v, want protection_disabled", events)
+	}
+}
+
+func TestRUProtectionLoadTiming(t *testing.T) {
+	priv := freePortPair(t)
+	pub := freePortPair(t, priv)
+	t0 := time.Now()
+	raw, err := ClientJSON(ClientConfig{
+		Server: "127.0.0.1", ServerPort: 443,
+		Params:    Params{UUID: sampleUUID, Network: "tcp", Security: "none"},
+		Port:      priv, User: "u1", Pass: "p1",
+		Published: Inbound{Port: pub, User: "pubu", Pass: "pubp"},
+		Routing: Routing{
+			Direct:           []string{"ru", "yastatic.net"},
+			ExcludeDomains:   []string{"example.ru"},
+			ExcludeIPs:       []string{"77.88.8.8"},
+			RUProtection:     true,
+			ProtectPublished: true,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jsonDur := time.Since(t0)
+
+	t1 := time.Now()
+	inst, err := loadAndStart(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	loadDur := time.Since(t1)
+	_ = inst.Close()
+	t.Logf("RUProtection JSON len=%d bytes, ClientJSON=%v, loadAndStart=%v", len(raw), jsonDur, loadDur)
 }

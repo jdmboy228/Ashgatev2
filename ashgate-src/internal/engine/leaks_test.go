@@ -154,12 +154,12 @@ func TestSystemEncryptedDNSThroughTunnel(t *testing.T) {
 	if r.Action != ActionUDP || r.UDP.RelayDst != packet.V4(8, 8, 8, 8, 443) {
 		t.Fatalf("DoH over QUIC went %v %+v", r.Action, r.UDP)
 	}
-	// DoQ (UDP/853) and IPv6 AdGuard/Yandex DoH also route through the tunnel.
+	// DoQ (UDP/853) and IPv6 AdGuard DoH also route through the tunnel.
 	doq, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 4610), packet.V4(94, 140, 14, 14, 853), []byte("doq"))
 	if r := e.HandlePacket(doq, Meta{}, true); r.Action != ActionUDP {
 		t.Fatalf("DoQ (UDP/853) went %v, want ActionUDP", r.Action)
 	}
-	for i, ip := range []string{"2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff", "2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff"} {
+	for i, ip := range []string{"2a10:50c0::ad1:ff", "2a10:50c0::ad2:ff"} {
 		dst := packet.V6(net.ParseIP(ip), 443)
 		src := packet.V6(net.ParseIP("2001:db8:1::10"), uint16(4620+i))
 		syn, _ := packet.BuildTCP(src, dst, 0x02)
@@ -167,13 +167,39 @@ func TestSystemEncryptedDNSThroughTunnel(t *testing.T) {
 			t.Fatalf("IPv6 DoH %s went %v, want ActionModified", ip, r.Action)
 		}
 	}
+	// Yandex IPv6 DoH is blocked when RU protection is on (Windows falls back to port 53).
+	for i, ip := range []string{"2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff"} {
+		dst := packet.V6(net.ParseIP(ip), 443)
+		src := packet.V6(net.ParseIP("2001:db8:1::10"), uint16(4630+i))
+		syn, _ := packet.BuildTCP(src, dst, 0x02)
+		if r := e.HandlePacket(syn, Meta{}, true); r.Action != ActionDrop {
+			t.Fatalf("Yandex IPv6 DoH %s with RU protection went %v, want ActionDrop", ip, r.Action)
+		}
+	}
+	if !e.RUStats().YandexDoHBlocked {
+		t.Fatal("YandexDoHBlocked = false, want true")
+	}
+	// With RU protection off, Yandex IPv6 DoH routes through the tunnel and records a leak.
+	offRU := testConfig()
+	ruOff := false
+	offRU.RUProtection = &ruOff
+	eOff, _ := newEngine(t, offRU, svchost, &fakeDial{}, inj)
+	for i, ip := range []string{"2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff"} {
+		dst := packet.V6(net.ParseIP(ip), 443)
+		src := packet.V6(net.ParseIP("2001:db8:1::10"), uint16(4640+i))
+		syn, _ := packet.BuildTCP(src, dst, 0x02)
+		if r := eOff.HandlePacket(syn, Meta{}, true); r.Action != ActionModified {
+			t.Fatalf("Yandex IPv6 DoH %s with RU protection off went %v, want ActionModified", ip, r.Action)
+		}
+	}
 	update, _ := packet.BuildTCP(packet.V4(10, 0, 0, 2, 4601), packet.V4(13, 107, 4, 50, 443), 0x02)
 	if r := e.HandlePacket(update, Meta{}, true); r.Action != ActionPass {
 		t.Fatalf("other HTTPS of svchost went %v", r.Action)
 	}
+	resetsBefore := inj.count()
 	old, _ := packet.BuildTCP(packet.V4(10, 0, 0, 2, 4602), packet.V4(1, 1, 1, 1, 443), 0x18)
-	if r := e.HandlePacket(old, Meta{}, true); r.Action != ActionDrop || inj.count() != 1 {
-		t.Fatalf("DoH opened before capture went %v (%d resets)", r.Action, inj.count())
+	if r := e.HandlePacket(old, Meta{}, true); r.Action != ActionDrop || inj.count() != resetsBefore+1 {
+		t.Fatalf("DoH opened before capture went %v (%d resets)", r.Action, inj.count()-resetsBefore)
 	}
 
 	// An HTTP proxy has no UDP: QUIC is dropped, not sent direct, so

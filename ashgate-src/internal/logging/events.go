@@ -56,15 +56,18 @@ const (
 
 // Routing and process discovery.
 const (
-	EventProcessDiscover         = "process.discover"
-	EventProcessUnknownDrop      = "process.unknown.drop"
-	EventRoutingRuleMatch        = "routing.rule.match"
-	EventRoutingRuleAutoMatch    = "routing.rule.auto_match"
-	EventRoutingRuleChildInherit = "routing.rule.child_inherit"
-	EventRoutingRuleCompanion    = "routing.rule.companion"
-	EventRoutingDecision         = "routing.decision"
-	EventRoutingDecisionSummary  = "routing.decision.summary"
-	EventRoutingConfigApply      = "routing.config.apply"
+	EventProcessDiscover           = "process.discover"
+	EventProcessUnknownDrop        = "process.unknown.drop"
+	EventRoutingRuleMatch          = "routing.rule.match"
+	EventRoutingRuleAutoMatch      = "routing.rule.auto_match"
+	EventRoutingRuleChildInherit   = "routing.rule.child_inherit"
+	EventRoutingRuleCompanion      = "routing.rule.companion"
+	EventRoutingDecision           = "routing.decision"
+	EventRoutingDecisionSummary    = "routing.decision.summary"
+	EventRoutingConfigApply        = "routing.config.apply"
+	EventRoutingRUViaProxy         = "routing.ru_via_proxy"
+	EventRoutingRUBypassed         = "routing.ru_bypassed"
+	EventRoutingChildDownloadBlock = "routing.rule.child_download_skip"
 )
 
 // Tunnels, VLESS, failover and subscriptions.
@@ -191,6 +194,9 @@ var Catalog = []EventDef{
 	{EventRoutingDecision, "routing", slog.LevelDebug, "routing decision made"},
 	{EventRoutingDecisionSummary, "routing", slog.LevelInfo, "suppressed routing decisions summarised"},
 	{EventRoutingConfigApply, "routing", slog.LevelInfo, "routing configuration applied"},
+	{EventRoutingRUViaProxy, "routing", slog.LevelWarn, "Russian IP or domain routed through a proxy"},
+	{EventRoutingRUBypassed, "routing", slog.LevelDebug, "Russian IP or domain bypassed directly by RU protection"},
+	{EventRoutingChildDownloadBlock, "routing", slog.LevelInfo, "process from Downloads/Temp skipped browser proxy inheritance"},
 
 	// Tunnels, VLESS, failover and subscriptions.
 	{EventTunnelSessionStart, "tunnel", slog.LevelInfo, "tunnel session started"},

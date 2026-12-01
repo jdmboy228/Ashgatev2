@@ -967,6 +967,7 @@ func TestEventCatalog(t *testing.T) {
 		EventProcessDiscover, EventProcessUnknownDrop, EventRoutingRuleMatch,
 		EventRoutingRuleAutoMatch, EventRoutingRuleChildInherit, EventRoutingRuleCompanion,
 		EventRoutingDecision, EventRoutingDecisionSummary, EventRoutingConfigApply,
+		EventRoutingRUViaProxy, EventRoutingRUBypassed, EventRoutingChildDownloadBlock,
 		EventTunnelSessionStart, EventTunnelSessionStop, EventTunnelConnectStart,
 		EventTunnelConnectEnd, EventTunnelConnectFailed, EventTunnelHandshakeEnd,
 		EventTunnelDisconnect, EventTunnelTimeout, EventTunnelTrafficStats,

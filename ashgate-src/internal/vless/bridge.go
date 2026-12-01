@@ -13,7 +13,19 @@ import (
 	"time"
 
 	"ashgate/internal/logging"
+	"ashgate/internal/rubypass"
 )
+
+// RUTrafficEvent describes a connection whose destination is Russian (by domain
+// or IP) dispatched by an embedded Xray bridge.
+type RUTrafficEvent struct {
+	Proxy    string // Endpoint.Name (optional, set by Bridge/Manager)
+	Inbound  string // "ashgate", "published", "published-http"
+	Dest     string // host:port
+	Domain   string // sniffed or requested domain if known
+	ViaProxy bool   // true if sent via VLESS proxy (RU leak), false if redirected direct by RU protection
+	Reason   string // "protection_disabled", "excluded", "published_unprotected", "ru_domain", "ru_ip"
+}
 
 // Inbound is the published localhost SOCKS5 and HTTP listener of a bridge,
 // for other programs. Port 0 publishes nothing. A published port always
@@ -28,8 +40,21 @@ type Inbound struct {
 // proxying it.
 type Routing struct {
 	// Direct lists domains that leave through Xray's "direct" outbound,
-	// from Ashgate's own process, so capture does not take them again.
+	// so capture and protected published listeners do not tunnel them.
 	Direct []string `json:"direct,omitempty"`
+	// ExcludeDomains lists ASCII domains that MUST go to the VLESS proxy
+	// even if matched by Direct or RU IP.
+	ExcludeDomains []string `json:"excludeDomains,omitempty"`
+	// ExcludeIPs lists IP/CIDR strings that MUST go to the VLESS proxy
+	// even if matched by RU IP.
+	ExcludeIPs []string `json:"excludeIPs,omitempty"`
+	// RUProtection, when true, routes built-in RU IP ranges through
+	// Xray's "direct" outbound (in addition to Direct domains).
+	RUProtection bool `json:"ruProtection,omitempty"`
+	// ProtectPublished, when true, applies sniffing, Exclude*, Direct,
+	// and RU IP routing to published and published-http inbounds as well
+	// as ashgate.
+	ProtectPublished bool `json:"protectPublished,omitempty"`
 	// DNS, when set, answers port-53 queries with Xray's DNS: these
 	// servers (DoH) through the tunnel, Direct domains with the system
 	// resolver.
@@ -37,6 +62,11 @@ type Routing struct {
 	// Raw ("1.1.1.1:53") gets the other query types (HTTPS, SRV, TXT, MX)
 	// as they are, over TCP through the tunnel. Empty refuses them.
 	Raw string `json:"raw,omitempty"`
+	// ProxyName identifies the proxy in RUTrafficEvent.Proxy.
+	ProxyName string `json:"-"`
+	// OnRUTraffic, when set, is called for every connection whose
+	// destination is Russian (domain or IP).
+	OnRUTraffic func(RUTrafficEvent) `json:"-"`
 }
 
 // ResolveServer, when set, looks up a server host name without the system
@@ -194,7 +224,7 @@ func listen(ctx context.Context, serverAddr string, p Params, in Inbound, rt Rou
 	if err != nil {
 		return nil, err
 	}
-	cc := ClientConfig{Server: dialHost, ServerPort: serverPort, Params: p, Published: in, Routing: rt}
+	cc := ClientConfig{Server: dialHost, ServerPort: serverPort, Params: p, Published: in, Routing: rt, ProxyName: rt.ProxyName}
 	if in.Port != 0 {
 		if in.User == "" {
 			cc.Published.User, cc.Published.Pass = randomToken(8), randomToken(16)
@@ -239,7 +269,7 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 	if err != nil {
 		return nil, err
 	}
-	inst, err := loadAndStart(raw)
+	inst, err := loadAndStartWithObserver(raw, newRUObserver(cc))
 	if err != nil {
 		return nil, err
 	}
@@ -277,13 +307,14 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 	return b, nil
 }
 
-// Inbound tags. Routing exceptions apply to Ashgate's own inbound only:
-// programs using the published port get the plain tunnel.
+// Inbound tags and outbound tags.
 const (
-	tagAshgate = "ashgate"
-	tagProxy   = "proxy"
-	tagDirect  = "direct"
-	tagDNS     = "dns-out"
+	tagAshgate       = "ashgate"
+	tagPublished     = "published"
+	tagPublishedHTTP = "published-http"
+	tagProxy         = "proxy"
+	tagDirect        = "direct"
+	tagDNS           = "dns-out"
 )
 
 // ClientConfig describes one bridge's Xray document.
@@ -298,6 +329,8 @@ type ClientConfig struct {
 	// other programs. It always has User and Pass here.
 	Published Inbound
 	Routing   Routing
+	// ProxyName identifies the proxy in RUTrafficEvent.Proxy (optional).
+	ProxyName string
 }
 
 // ClientJSON is the Xray client document for one bridge.
@@ -401,6 +434,7 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 			}
 		}
 	}
+	sniff := map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
 	private := map[string]any{
 		"tag":      tagAshgate,
 		"listen":   "127.0.0.1",
@@ -408,22 +442,31 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		"protocol": "socks",
 		"settings": socksSettings(c.User, c.Pass),
 	}
-	if len(c.Routing.Direct) > 0 {
+	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection || c.Routing.OnRUTraffic != nil {
 		// Route by the name the program asked for (TLS SNI, HTTP Host,
 		// QUIC); the connection still goes to the IP it chose.
-		private["sniffing"] = map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
+		private["sniffing"] = sniff
 	}
 	inbounds := []any{private}
 	if pub := c.Published; pub.Port != 0 {
-		inbounds = append(inbounds, map[string]any{
-			"tag": "published", "listen": "127.0.0.1", "port": pub.Port,
+		pubSniff := (c.Routing.ProtectPublished && (len(c.Routing.Direct) > 0 || c.Routing.RUProtection)) || c.Routing.OnRUTraffic != nil
+		pubSOCKS := map[string]any{
+			"tag": tagPublished, "listen": "127.0.0.1", "port": pub.Port,
 			"protocol": "socks", "settings": socksSettings(pub.User, pub.Pass),
-		})
+		}
+		if pubSniff {
+			pubSOCKS["sniffing"] = sniff
+		}
+		inbounds = append(inbounds, pubSOCKS)
 		if pub.Port < 65535 {
-			inbounds = append(inbounds, map[string]any{
-				"tag": "published-http", "listen": "127.0.0.1", "port": pub.Port + 1,
+			pubHTTP := map[string]any{
+				"tag": tagPublishedHTTP, "listen": "127.0.0.1", "port": pub.Port + 1,
 				"protocol": "http", "settings": httpSettings(pub.User, pub.Pass),
-			})
+			}
+			if pubSniff {
+				pubHTTP["sniffing"] = sniff
+			}
+			inbounds = append(inbounds, pubHTTP)
 		}
 	}
 	outbounds := []any{map[string]any{
@@ -439,6 +482,13 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		"streamSettings": stream,
 	}}
 	var rules []any
+	targetInbounds := []string{tagAshgate}
+	if c.Routing.ProtectPublished && c.Published.Port != 0 {
+		targetInbounds = append(targetInbounds, tagPublished)
+		if c.Published.Port < 65535 {
+			targetInbounds = append(targetInbounds, tagPublishedHTTP)
+		}
+	}
 	doc := map[string]any{
 		"log":      map[string]any{"loglevel": "info"},
 		"inbounds": inbounds,
@@ -482,6 +532,14 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		outbounds = append(outbounds, dnsOut)
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{tagAshgate}, "port": "53", "outboundTag": tagDNS})
 		servers := []any{}
+		if len(c.Routing.ExcludeDomains) > 0 {
+			servers = append(servers, map[string]any{
+				"address":      c.Routing.DNS[0],
+				"domains":      domainRules(c.Routing.ExcludeDomains),
+				"skipFallback": true,
+				"finalQuery":   true,
+			})
+		}
 		if len(c.Routing.Direct) > 0 {
 			servers = append(servers, map[string]any{"address": "localhost", "domains": domainRules(c.Routing.Direct), "skipFallback": true})
 		}
@@ -490,9 +548,20 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		}
 		doc["dns"] = map[string]any{"servers": servers, "queryStrategy": "UseIP"}
 	}
+	if len(c.Routing.ExcludeDomains) > 0 {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.ExcludeDomains), "outboundTag": tagProxy})
+	}
+	if len(c.Routing.ExcludeIPs) > 0 {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": c.Routing.ExcludeIPs, "outboundTag": tagProxy})
+	}
 	if len(c.Routing.Direct) > 0 {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.Direct), "outboundTag": tagDirect})
+	}
+	if c.Routing.RUProtection {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": ruCIDRs(), "outboundTag": tagDirect})
+	}
+	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection {
 		outbounds = append(outbounds, map[string]any{"tag": tagDirect, "protocol": "freedom"})
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{tagAshgate}, "domain": domainRules(c.Routing.Direct), "outboundTag": tagDirect})
 	}
 	doc["outbounds"] = outbounds
 	if len(rules) > 0 {
@@ -501,12 +570,27 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 	return json.Marshal(doc)
 }
 
+var (
+	ruCIDRsOnce sync.Once
+	ruCIDRsList []string
+)
+
+func ruCIDRs() []string {
+	ruCIDRsOnce.Do(func() {
+		ruCIDRsList = rubypass.AllCIDRs()
+	})
+	return ruCIDRsList
+}
+
 // domainRules turns plain domains into Xray rules that also match
 // subdomains: "gosuslugi.ru" covers "www.gosuslugi.ru".
 func domainRules(domains []string) []string {
 	out := make([]string, 0, len(domains))
 	for _, d := range domains {
-		out = append(out, "domain:"+d)
+		d = strings.TrimSpace(d)
+		if d != "" {
+			out = append(out, "domain:"+d)
+		}
 	}
 	return out
 }

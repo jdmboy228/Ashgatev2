@@ -732,3 +732,141 @@ func TestAutoCloseIsFastWhileBusy(t *testing.T) {
 		t.Fatalf("Engine.Close took %s while busy, want <= 500ms", elapsed)
 	}
 }
+
+// TestAutoRejectsRussianPublishersAndAppsForProxy verifies that autoMatcher
+// refuses to pull Russian publishers (even on rank 3/4 cmdline/module signals)
+// or Russian apps into proxy rules, while direct rules remain unaffected.
+func TestAutoRejectsRussianPublishersAndAppsForProxy(t *testing.T) {
+	publishers := []string{
+		"YANDEX LLC",
+		"VK Company",
+		"Sberbank of Russia",
+		"Tinkoff Bank",
+		"T-Bank JSC",
+		"AO Kaspersky Lab",
+		"Doctor Web, Ltd.",
+		"CRYPTO-PRO LLC",
+		"DoubleGIS LLC",
+	}
+	for i, signer := range publishers {
+		t.Run("publisher/"+signer, func(t *testing.T) {
+			ins := newFakeAutoInspector()
+			ins.setFile(ldRuleExe, autoSigner, autoThumb)
+
+			pid := uint32(2000 + i)
+			candPath := `C:\Other\helper.exe`
+			cand := rules.Process{
+				PID:     pid,
+				Name:    "helper.exe",
+				Path:    candPath,
+				Started: autoBase,
+				Parents: []rules.Process{{PID: 500, Name: "svchost.exe"}},
+			}
+			// Give the candidate ALL strong signals: module in rule dir (rank 4),
+			// rule dir on cmdline (rank 3), and matching thumbprint (rank 2).
+			ins.setFile(candPath, signer, autoThumb)
+			ins.setModules(pid, `C:\LDPlayer\ldmutiplayer`)
+			ins.setCmd(pid, `helper.exe --home="C:\LDPlayer\ldmutiplayer"`)
+
+			snap := newAutoSnapshot()
+			snap.set(append(ldLiveProcs(), cand)...)
+			e := newAutoEngine(t, autoConfig(config.Rule{Process: ldRuleExe, Action: "proxy", Proxy: "socks"}), ins, snap)
+
+			waitAuto(t, func() bool {
+				_, _, decided, _ := e.auto.lookup(cand)
+				return decided
+			})
+			if _, ok, _, _ := e.auto.lookup(cand); ok {
+				t.Fatalf("Russian publisher %q was matched to proxy rule", signer)
+			}
+		})
+	}
+
+	t.Run("russian_apps", func(t *testing.T) {
+		apps := []rules.Process{
+			{PID: 3001, Name: "yandex_updater.exe", Path: `C:\Other\yandex_updater.exe`, Started: autoBase, Parents: []rules.Process{{PID: 500, Name: "svchost.exe"}}},
+			{PID: 3002, Name: "vk_messenger.exe", Path: `C:\Other\vk_messenger.exe`, Started: autoBase, Parents: []rules.Process{{PID: 500, Name: "svchost.exe"}}},
+			{PID: 3003, Name: "msedgewebview2.exe", Path: `C:\Program Files (x86)\Microsoft\EdgeWebView\msedgewebview2.exe`, Started: autoBase, Parents: []rules.Process{{PID: 500, Name: "svchost.exe"}}},
+		}
+		ins := newFakeAutoInspector()
+		ins.setFile(ldRuleExe, autoSigner, autoThumb)
+		for _, a := range apps {
+			ins.setModules(a.PID, `C:\LDPlayer\ldmutiplayer`)
+			ins.setCmd(a.PID, a.Name+` --dir="C:\LDPlayer\ldmutiplayer"`)
+		}
+		snap := newAutoSnapshot()
+		snap.set(append(ldLiveProcs(), apps...)...)
+		e := newAutoEngine(t, autoConfig(config.Rule{Process: ldRuleExe, Action: "proxy", Proxy: "socks"}), ins, snap)
+
+		for _, a := range apps {
+			waitAuto(t, func() bool {
+				_, _, decided, _ := e.auto.lookup(a)
+				return decided
+			})
+			if _, ok, _, _ := e.auto.lookup(a); ok {
+				t.Fatalf("Russian app %q was matched to proxy rule", a.Name)
+			}
+		}
+	})
+
+	t.Run("direct_rule_unaffected", func(t *testing.T) {
+		ins := newFakeAutoInspector()
+		candPath := `C:\Other\yandex_helper.exe`
+		cand := rules.Process{
+			PID:     3100,
+			Name:    "yandex_helper.exe",
+			Path:    candPath,
+			Started: autoBase,
+			Parents: []rules.Process{{PID: 500, Name: "svchost.exe"}},
+		}
+		ins.setFile(candPath, "YANDEX LLC", autoThumb)
+		ins.setModules(cand.PID, `C:\LDPlayer\ldmutiplayer`)
+
+		snap := newAutoSnapshot()
+		snap.set(append(ldLiveProcs(), cand)...)
+		e := newAutoEngine(t, autoConfig(config.Rule{Process: ldRuleExe, Action: "direct"}), ins, snap)
+
+		am := waitMatch(t, e, cand.PID)
+		if am.Action != "direct" {
+			t.Fatalf("direct auto match = %+v, want action=direct", am)
+		}
+	})
+
+	t.Run("buildProfile_ignores_unexplicit_ru_child", func(t *testing.T) {
+		ins := newFakeAutoInspector()
+		ins.setFile(ldRuleExe, autoSigner, autoThumb)
+		// Child spawned by rule's app in a Russian-signed helper folder.
+		ruChild := rules.Process{
+			PID:     3201,
+			Name:    "yandex_plugin.exe",
+			Path:    `C:\ThirdParty\YandexPlugin\yandex_plugin.exe`,
+			PPID:    100,
+			Started: autoBase,
+			Parents: []rules.Process{{PID: 100, Name: "dnmultiplayerex.exe", Path: ldRuleExe}},
+		}
+		ins.setFile(ruChild.Path, "YANDEX LLC", "ru-thumb-999")
+		// An unrelated foreign candidate that shares ru-thumb-999 / dir should NOT match
+		// because buildProfile must not learn from ruChild.
+		foreignCand := rules.Process{
+			PID:     3202,
+			Name:    "unrelated.exe",
+			Path:    `C:\Other\unrelated.exe`,
+			Started: autoBase,
+			Parents: []rules.Process{{PID: 500, Name: "svchost.exe"}},
+		}
+		ins.setFile(foreignCand.Path, "Some Vendor", "ru-thumb-999")
+		ins.setModules(foreignCand.PID, `C:\ThirdParty\YandexPlugin`)
+
+		snap := newAutoSnapshot()
+		snap.set(ldLiveProcs()[0], ruChild, foreignCand)
+		e := newAutoEngine(t, autoConfig(config.Rule{Process: ldRuleExe, Action: "proxy", Proxy: "socks"}), ins, snap)
+
+		waitAuto(t, func() bool {
+			_, _, decided, _ := e.auto.lookup(foreignCand)
+			return decided
+		})
+		if _, ok, _, _ := e.auto.lookup(foreignCand); ok {
+			t.Fatalf("buildProfile learned from unexplicit RU child and matched %+v", foreignCand)
+		}
+	})
+}

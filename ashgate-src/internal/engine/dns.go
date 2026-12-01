@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"ashgate/internal/logbuf"
 	"ashgate/internal/logging"
 	"ashgate/internal/packet"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 )
 
@@ -66,6 +68,61 @@ func (s nameSet) bypass(name string) bool {
 		}
 		n = n[i+1:]
 	}
+}
+
+// excludeNameSet holds domain suffixes excluded from bypass. Unlike nameSet,
+// it never includes localNames or private PTR checks.
+type excludeNameSet map[string]struct{}
+
+func newExcludeNameSet(domains []string) excludeNameSet {
+	if len(domains) == 0 {
+		return nil
+	}
+	s := make(excludeNameSet, len(domains))
+	for _, d := range domains {
+		d = strings.Trim(strings.ToLower(d), ".")
+		if d != "" {
+			s[d] = struct{}{}
+		}
+	}
+	return s
+}
+
+func (s excludeNameSet) matches(name string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	name = strings.TrimSuffix(strings.ToLower(name), ".")
+	if name == "" {
+		return false
+	}
+	for n := name; ; {
+		if _, ok := s[n]; ok {
+			return true
+		}
+		i := strings.IndexByte(n, '.')
+		if i < 0 {
+			return false
+		}
+		n = n[i+1:]
+	}
+}
+
+func (s *snapshot) isBypassDomain(name string) bool {
+	return s.bypassNames.bypass(name) && !s.excludeNames.matches(name)
+}
+
+func (s *snapshot) isExcludedIP(addr netip.Addr) bool {
+	if !addr.IsValid() || len(s.excludePrefixes) == 0 {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, p := range s.excludePrefixes {
+		if p.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 // privatePTR reports a reverse lookup of a loopback, private or link-local
@@ -229,13 +286,13 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 		// through the tunnel. Windows uses TCP only after a truncated answer.
 		e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
 		e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system DNS")
-		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", true)
+		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", true, false)
 	}
 	if h.Frag {
 		e.dropFragment(h)
 		return Result{Action: ActionDrop}
 	}
-	if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.bypassNames.bypass(name) {
+	if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.isBypassDomain(name) {
 		e.logDNSRoute(logging.EventDNSSystemRoute, "DNS query took the system path", h, proc, "", "bypass name")
 		e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "bypass name")
 		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "system DNS: bypass name")
@@ -243,7 +300,7 @@ func (e *Engine) systemDNS(pkt []byte, h *packet.Header, meta Meta, proc rules.P
 	}
 	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system dns")
 	e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system DNS")
-	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", false, true)
+	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", false, true, false)
 }
 
 // logDNSRoute records one DNS routing decision. Only metadata is logged: the
@@ -312,18 +369,48 @@ func (e *Engine) systemEncryptedDNS(pkt []byte, h *packet.Header, meta Meta, pro
 		return Result{Action: ActionPass}
 	}
 	p := *snap.sysProxy
+	dstAddr := dstNetIP(h.Dst)
+	ruEncrypted := rubypass.IsYandexDNSIP(dstAddr) || rubypass.ContainsAddr(dstAddr)
+	if ruEncrypted && snap.ruProtection {
+		e.ruStats.noteYandexDoHBlocked()
+		e.logYandexDoHBlocked(proc, h.Dst)
+		e.logDecision(h, proc, snap, rules.NoRule(p.Name), "block", "ru protection: yandex doh blocked")
+		e.log(logbuf.Event{
+			Process: display(proc),
+			Path:    proc.Path,
+			PID:     proc.PID,
+			Proto:   protoName(h.Proto),
+			Dest:    h.Dst.String(),
+			Via:     p.Name,
+			Status:  "blocked",
+			Error:   "Yandex DoH заблокирован для защиты IP моста (Windows переключится на DNS:53)",
+		})
+		if h.Proto == packet.ProtoTCP {
+			return e.reset(h)
+		}
+		e.rememberBlock(h)
+		e.dropFragment(h)
+		return Result{Action: ActionDrop}
+	}
+	if h.Proto == packet.ProtoTCP && !(h.SYN && !h.ACK) {
+		// Opened before capture: reset, Windows reconnects through the tunnel.
+		e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system encrypted dns")
+		e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system encrypted DNS")
+		return e.reset(h)
+	}
+	ruViaProxy := false
+	if ruEncrypted {
+		e.recordRUViaProxy(proc, h.Dst, "", p.Name, "yandex_doh")
+		ruViaProxy = true
+	}
 	e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "system encrypted dns")
 	e.logDecision(h, proc, snap, rules.NoRule(p.Name), "proxy", "system encrypted DNS")
 	if h.Proto == packet.ProtoTCP {
-		if !(h.SYN && !h.ACK) {
-			// Opened before capture: reset, Windows reconnects through the tunnel.
-			return e.reset(h)
-		}
-		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", false)
+		return e.startTCP(pkt, h, meta, proc, p, snap, "", nil, "", false, ruViaProxy)
 	}
 	// QUIC that the proxy cannot carry is dropped, never sent direct:
 	// Windows then uses DoH over TCP.
-	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", true, false)
+	return e.startUDP(pkt, h, meta, proc, p, snap, "", nil, "", true, false, ruViaProxy)
 }
 
 // forwardDNSTCP sends one query as DNS over TCP through the flow's proxy:
@@ -364,6 +451,9 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 	e.bytesDown.Add(n)
 	if flow.stat != nil {
 		flow.stat.down.Add(n)
+	}
+	if flow.orig.Port == 53 {
+		e.noteDNSAnswer(resp)
 	}
 	return e.injectUDP(flow, resp)
 }
@@ -444,4 +534,135 @@ func dnsRelay(servers []string, n uint64) (packet.Addr, bool) {
 		return packet.Addr{}, false
 	}
 	return packet.FromIP(ip, uint16(port)), true
+}
+
+// noteDNSAnswer records A and AAAA answer records for queries whose name
+// matches snap.excludeNames so subsequent TCP/UDP flows to those RU IPs stay
+// on the proxy.
+func (e *Engine) noteDNSAnswer(msg []byte) {
+	if len(msg) < 12 || msg[2]&0x80 == 0 || msg[3]&0x0f != 0 {
+		return
+	}
+	snap := e.snap.Load()
+	if snap == nil || len(snap.excludeNames) == 0 {
+		return
+	}
+	qdcount := int(binary.BigEndian.Uint16(msg[4:6]))
+	ancount := int(binary.BigEndian.Uint16(msg[6:8]))
+	if qdcount == 0 || ancount == 0 {
+		return
+	}
+	qname, off, ok := readDNSName(msg, 12)
+	if !ok || !snap.excludeNames.matches(qname) {
+		return
+	}
+	if off+4 > len(msg) {
+		return
+	}
+	off += 4
+	for i := 1; i < qdcount; i++ {
+		off, ok = skipDNSName(msg, off)
+		if !ok || off+4 > len(msg) {
+			return
+		}
+		off += 4
+	}
+	now := e.now()
+	for i := 0; i < ancount && off < len(msg); i++ {
+		off, ok = skipDNSName(msg, off)
+		if !ok || off+10 > len(msg) {
+			return
+		}
+		rtype := binary.BigEndian.Uint16(msg[off : off+2])
+		rclass := binary.BigEndian.Uint16(msg[off+2 : off+4])
+		rdlen := int(binary.BigEndian.Uint16(msg[off+8 : off+10]))
+		off += 10
+		if off+rdlen > len(msg) {
+			return
+		}
+		if rclass == 1 {
+			switch {
+			case rtype == 1 && rdlen == 4:
+				addr := netip.AddrFrom4([4]byte{msg[off], msg[off+1], msg[off+2], msg[off+3]})
+				e.excludedIPs.add(addr, now)
+			case rtype == 28 && rdlen == 16:
+				var b [16]byte
+				copy(b[:], msg[off:off+16])
+				e.excludedIPs.add(netip.AddrFrom16(b).Unmap(), now)
+			}
+		}
+		off += rdlen
+	}
+}
+
+func readDNSName(msg []byte, off int) (string, int, bool) {
+	var b strings.Builder
+	cur := off
+	next := 0
+	jumped := false
+	jumps := 0
+	for steps := 0; steps <= len(msg); steps++ {
+		if cur >= len(msg) {
+			return "", 0, false
+		}
+		l := int(msg[cur])
+		if l == 0 {
+			if !jumped {
+				next = cur + 1
+			}
+			return b.String(), next, true
+		}
+		if l&0xc0 == 0xc0 {
+			if cur+1 >= len(msg) || jumps >= 16 {
+				return "", 0, false
+			}
+			if !jumped {
+				next = cur + 2
+				jumped = true
+			}
+			jumps++
+			cur = int(l&0x3f)<<8 | int(msg[cur+1])
+			continue
+		}
+		if l&0xc0 != 0 {
+			return "", 0, false
+		}
+		cur++
+		if cur+l > len(msg) || b.Len()+l > 254 {
+			return "", 0, false
+		}
+		if b.Len() > 0 {
+			b.WriteByte('.')
+		}
+		b.Write(msg[cur : cur+l])
+		cur += l
+	}
+	return "", 0, false
+}
+
+func skipDNSName(msg []byte, off int) (int, bool) {
+	cur := off
+	for step := 0; step <= len(msg); step++ {
+		if cur >= len(msg) {
+			return 0, false
+		}
+		l := int(msg[cur])
+		if l == 0 {
+			return cur + 1, true
+		}
+		if l&0xc0 == 0xc0 {
+			if cur+1 >= len(msg) {
+				return 0, false
+			}
+			return cur + 2, true
+		}
+		if l&0xc0 != 0 {
+			return 0, false
+		}
+		cur += 1 + l
+		if cur > len(msg) {
+			return 0, false
+		}
+	}
+	return 0, false
 }

@@ -40,6 +40,10 @@ type Event struct {
 	Error     string    `json:"error,omitempty"`
 	// Parent is the application whose rule a child process inherited.
 	Parent string `json:"parent,omitempty"`
+	// Domain is the host name observed for Dest, when known.
+	Domain     string `json:"domain,omitempty"`
+	RUViaProxy bool   `json:"ruViaProxy,omitempty"`
+	RUBypassed bool   `json:"ruBypassed,omitempty"`
 }
 
 // Buffer keeps the newest events and optionally mirrors them to a JSON-lines

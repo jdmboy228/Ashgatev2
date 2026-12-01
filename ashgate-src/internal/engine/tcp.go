@@ -44,7 +44,8 @@ type tcpFlow struct {
 	mu  sync.Mutex
 	// settled is set when the relay got its first bytes back or ended; a
 	// relay asks at most once before that. Guarded by relayBook.mu.
-	settled bool
+	settled    bool
+	ruViaProxy bool
 }
 
 // ServeConn looks up the NAT entry for an accepted local connection and relays it.
@@ -116,14 +117,15 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		e.relays.dead(flow.proxy.Name, flow.created, e.now())
 		flow.stat.fail(err.Error(), e.now())
 		e.log(logbuf.Event{
-			Process: procName,
-			PID:     procPID,
-			Proto:   "TCP",
-			Dest:    dest,
-			Via:     flow.proxy.Name,
-			Status:  "error",
-			Error:   err.Error(),
-			Parent:  flow.parent,
+			Process:    procName,
+			PID:        procPID,
+			Proto:      "TCP",
+			Dest:       dest,
+			Via:        flow.proxy.Name,
+			Status:     "error",
+			Error:      err.Error(),
+			Parent:     flow.parent,
+			RUViaProxy: flow.ruViaProxy,
 		})
 		failAttrs := []any{
 			"duration_ms", time.Since(start).Milliseconds(),
@@ -149,13 +151,14 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 	})
 	defer stop()
 	e.log(logbuf.Event{
-		Process: display(flow.proc),
-		PID:     flow.proc.PID,
-		Proto:   "TCP",
-		Dest:    flow.orig.String(),
-		Via:     flow.proxy.Name,
-		Status:  "open",
-		Parent:  flow.parent,
+		Process:    display(flow.proc),
+		PID:        flow.proc.PID,
+		Proto:      "TCP",
+		Dest:       flow.orig.String(),
+		Via:        flow.proxy.Name,
+		Status:     "open",
+		Parent:     flow.parent,
+		RUViaProxy: flow.ruViaProxy,
 	})
 	var up, down atomic.Int64
 	// From the app's first bytes until the first ones back, the relay
@@ -178,16 +181,31 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		// The app spoke, or the upstream broke, and nothing came back.
 		e.relays.dead(flow.proxy.Name, flow.created, e.now())
 	}
+	var domain string
+	if dom, ok := upstream.(interface{ Domain() string }); ok {
+		domain = dom.Domain()
+	}
+	var ruBypassed bool
+	if d, ok := upstream.(interface{ Direct() bool }); ok && d.Direct() {
+		if snap := e.snap.Load(); snap != nil && snap.ruProtection {
+			e.ruStats.noteProtected()
+			ruBypassed = true
+			e.logRUBypassed(procName, dest, domain, "vless_direct")
+		}
+	}
 	e.log(logbuf.Event{
-		Process:   procName,
-		PID:       procPID,
-		Proto:     "TCP",
-		Dest:      dest,
-		Via:       flow.proxy.Name,
-		Status:    "closed",
-		BytesUp:   up.Load(),
-		BytesDown: down.Load(),
-		Parent:    flow.parent,
+		Process:    procName,
+		PID:        procPID,
+		Proto:      "TCP",
+		Dest:       dest,
+		Via:        flow.proxy.Name,
+		Status:     "closed",
+		BytesUp:    up.Load(),
+		BytesDown:  down.Load(),
+		Parent:     flow.parent,
+		Domain:     domain,
+		RUViaProxy: flow.ruViaProxy && !ruBypassed,
+		RUBypassed: ruBypassed,
 	})
 	logging.Debug(ctx, "tunnel", logging.EventTunnelDisconnect, "tunnel disconnected",
 		"duration_ms", time.Since(start).Milliseconds(),

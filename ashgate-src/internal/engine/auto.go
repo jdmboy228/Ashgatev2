@@ -12,6 +12,7 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/logging"
 	"ashgate/internal/process"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 )
 
@@ -648,12 +649,35 @@ func (m *autoMatcher) buildProfile(st *autoState, ridx int, live []rules.Process
 		if p.PID <= 4 || rules.IsShellOrSystem(p) || rules.IsSystemPath(p.Path) || rules.IsSystemDNS(p.Name) {
 			continue
 		}
+		var meta process.FileMeta
+		metaLoaded := false
+		if r.Action == "proxy" {
+			dec := st.set.Match(p)
+			if dec.MatchKind != rules.MatchExact && dec.MatchKind != rules.MatchCompanion {
+				if rubypass.IsRussianApp(p.Path) || rubypass.IsRussianApp(p.Name) {
+					continue
+				}
+				if p.Path != "" {
+					meta = m.ins.FileMetadata(p.Path)
+					metaLoaded = true
+					if rubypass.IsRussianPublisher(meta.Signer) {
+						continue
+					}
+				}
+			}
+		}
 		addDir(p.Path)
 		addExe(p.Name)
 		addExe(p.Path)
 		addTokens(p.Path)
 		addTokens(p.Name)
-		addThumb(p.Path)
+		if metaLoaded {
+			if meta.CertThumbprint != "" && !rules.IsCommonVendor(meta.Signer) {
+				prof.thumbprints[meta.CertThumbprint] = meta.Signer
+			}
+		} else {
+			addThumb(p.Path)
+		}
 		if p.Started != 0 {
 			prof.started = append(prof.started, p.Started)
 		}
@@ -676,8 +700,11 @@ func (m *autoMatcher) reject(set *rules.Set, p rules.Process) bool {
 	if rules.IsSystemPath(p.Path) {
 		return true
 	}
-	if set != nil && set.Match(p).Action != "" {
-		return true
+	if set != nil {
+		dec := set.Match(p)
+		if dec.Action != "" || dec.SkippedDownloadChild {
+			return true
+		}
 	}
 	return false
 }
@@ -728,7 +755,29 @@ func (m *autoMatcher) classifyOne(st *autoState, cand rules.Process, profiles ma
 //	   or a launch time within autoTimeWindow
 //	1  a shared uncommon signer plus a non-vendor path token
 func (m *autoMatcher) rankOf(prof *ruleProfile, cand rules.Process, meta *process.FileMeta, metaDone *bool, cmd *string, cmdDone *bool) (int, string) {
+	isRUProxyBlocked := func() bool {
+		if prof.action != "proxy" {
+			return false
+		}
+		if rubypass.IsRussianApp(cand.Path) || rubypass.IsRussianApp(cand.Name) {
+			return true
+		}
+		if cand.Path == "" {
+			return false
+		}
+		if !*metaDone {
+			*meta = m.ins.FileMetadata(cand.Path)
+			*metaDone = true
+		}
+		return rubypass.IsRussianPublisher(meta.Signer)
+	}
+	if prof.action == "proxy" && (rubypass.IsRussianApp(cand.Path) || rubypass.IsRussianApp(cand.Name)) {
+		return 0, ""
+	}
 	if len(prof.dirs) > 0 && m.ins.HasModuleInDirs(cand.PID, cand.Started, prof.dirs) {
+		if isRUProxyBlocked() {
+			return 0, ""
+		}
 		return 4, "загружает модуль из папки программы"
 	}
 	if len(prof.dirs) > 0 || len(prof.exes) > 0 {
@@ -737,6 +786,9 @@ func (m *autoMatcher) rankOf(prof *ruleProfile, cand rules.Process, meta *proces
 			*cmdDone = true
 		}
 		if rules.CommandLineMatches(*cmd, prof.dirs, prof.exes) {
+			if isRUProxyBlocked() {
+				return 0, ""
+			}
 			return 3, "ссылка в командной строке"
 		}
 	}
@@ -746,6 +798,9 @@ func (m *autoMatcher) rankOf(prof *ruleProfile, cand rules.Process, meta *proces
 	if !*metaDone {
 		*meta = m.ins.FileMetadata(cand.Path)
 		*metaDone = true
+	}
+	if prof.action == "proxy" && rubypass.IsRussianPublisher(meta.Signer) {
+		return 0, ""
 	}
 	if meta.CertThumbprint == "" || rules.IsCommonVendor(meta.Signer) || prof.thumbprints[meta.CertThumbprint] == "" {
 		return 0, ""

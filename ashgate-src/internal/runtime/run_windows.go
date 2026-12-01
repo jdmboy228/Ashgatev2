@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -73,7 +74,13 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 			windows.CloseHandle(mutex)
 		}
 	}()
-	statuses, err := WireVLESS(ctx, bridges, cp)
+	var engRef atomic.Pointer[engine.Engine]
+	onRU := func(ev vless.RUTrafficEvent) {
+		if eng := engRef.Load(); eng != nil && ShouldForwardRUTraffic(ev) {
+			eng.RecordExternalRUTraffic(ev.Inbound, ev.Dest, ev.Domain, ev.Proxy, ev.Reason, ev.ViaProxy)
+		}
+	}
+	statuses, err := WireVLESSWithObserver(ctx, bridges, cp, onRU)
 	if ownBridges {
 		LogBridges(logs, statuses)
 	}
@@ -87,8 +94,10 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	if err != nil {
 		return nil, err
 	}
+	engRef.Store(eng)
 	defer func() {
 		if !ok {
+			engRef.Store(nil)
 			eng.Close()
 		}
 	}()
@@ -156,7 +165,7 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	udp := newUDPQueue(udpShards, udpShardDepth, logs, func(d engine.UDPDatagram) {
 		_ = eng.ForwardUDP(ctx, d)
 	})
-	s := &Session{eng: eng, cancel: cancel, done: make(chan struct{}), bridges: bridges, bctx: ctx, relay: cp.Relay, udp: udp, started: time.Now()}
+	s := &Session{eng: eng, cancel: cancel, done: make(chan struct{}), bridges: bridges, bctx: ctx, relay: cp.Relay, udp: udp, started: time.Now(), onRU: onRU}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go readEvents(ctx, cancel, s, "сокетов", sockH, res, eng, &wg)
@@ -210,6 +219,7 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		}
 		wg.Wait()
 		_ = netH.Shutdown(windivert.ShutdownBoth)
+		engRef.Store(nil)
 		eng.Close()
 		eng.Wait()
 		res.Close()

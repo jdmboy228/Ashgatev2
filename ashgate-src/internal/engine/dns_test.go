@@ -507,3 +507,21 @@ func TestForwardDNSTCPCancelsWithContext(t *testing.T) {
 		t.Fatalf("logged %v on cancelled shutdown, want 0 errors", logs.Snapshot())
 	}
 }
+
+func TestExcludeNameSetDoesNotMatchLocalNames(t *testing.T) {
+	ex := newExcludeNameSet([]string{"example.ru"})
+	for name, want := range map[string]bool{
+		"example.ru":       true,
+		"sub.example.ru.":  true,
+		"notexample.ru":    false,
+		"ru":               false,
+		"localhost":        false,
+		"router.lan":       false,
+		"1.0.168.192.in-addr.arpa": false,
+		"":                 false,
+	} {
+		if got := ex.matches(name); got != want {
+			t.Errorf("excludeNameSet.matches(%q) = %v, want %v", name, got, want)
+		}
+	}
+}

@@ -435,6 +435,32 @@ table.table { min-width: 560px; }
 .hint { display: flex; gap: 8px; align-items: flex-start; margin: 0; color: var(--tx3); font-size: 12px; line-height: 16px; }
 .hint svg { flex: none; margin-top: 0; }
 
+/* ---- Защита РФ: banners, protected counter, rule-dialog warning ---- */
+#ru-banners { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
+#ru-banners:empty { display: none; }
+#ru-banners:not(:empty) + #ap-body { margin-top: 16px; }
+.ru-leak { align-items: flex-start; }
+.ru-leak .ru-last { color: var(--tx2); font-size: 12px; line-height: 16px; margin-top: 4px; overflow-wrap: anywhere; }
+.ru-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.ru-doh { align-items: flex-start; }
+.ru-doh p { margin: 0; }
+.ru-doh > svg { margin-top: 2px; }
+.ru-shield-pill {
+  display: inline-flex; align-items: center; gap: 6px; align-self: flex-start;
+  padding: 4px 11px; border-radius: 999px; background: var(--ok-bg); color: var(--tx);
+  border: 1px solid var(--stroke); font-size: 12px; line-height: 18px; white-space: nowrap;
+}
+.ru-shield-pill svg { color: var(--ok); flex: none; }
+.ru-dlg-warn { display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--stroke); background: var(--warn-bg); }
+.ru-dlg-warn[hidden] { display: none; }
+.ru-dlg-warn > svg { flex: none; color: var(--warn); margin-top: 1px; }
+.ru-dlg-warn.danger { background: var(--err-bg); }
+.ru-dlg-warn.danger > svg { color: var(--err); }
+.ru-dlg-warn .txt { flex: 1; min-width: 0; }
+.ru-dlg-warn strong { display: block; font-weight: 600; overflow-wrap: anywhere; }
+.ru-dlg-warn p { margin: 4px 0 0; font-size: 12px; line-height: 16px; color: var(--tx2); overflow-wrap: anywhere; }
+.ru-dlg-warn p.ru-wv { color: var(--warn); }
+
 /* ---- Apps tab ---- */
 .ap-search { width: 200px; }
 #ap-body { margin-top: 20px; display: flex; flex-direction: column; gap: 16px; }
@@ -1058,14 +1084,16 @@ table.table { min-width: 560px; }
   .ap-comp-item { flex-wrap: wrap; }
 }
 
-/* ---- log: unmatched mode ---- */
+/* ---- log: unmatched mode and the RU-through-proxy filter ---- */
 .log-unmatched.on { border-color: color-mix(in srgb, var(--acc) 55%, transparent); color: var(--acc); }
+.log-ru-filter.on { border-color: color-mix(in srgb, var(--warn) 55%, transparent); color: var(--warn); }
 .log-unmatched .cnt {
   display: inline-flex; align-items: center; justify-content: center;
   min-width: 18px; height: 18px; padding: 0 5px; border-radius: 9px; background: var(--acc); color: var(--acc-tx);
   font-size: 11px; line-height: 18px; text-align: center; font-variant-numeric: tabular-nums;
 }
 .log-unmatched .cnt[hidden] { display: none; }
+.log-unmatched.log-ru-filter .cnt { background: var(--warn); color: #1C1918; }
 .log-direct-strip { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin: -4px 0 12px; min-width: 0; }
 .log-direct-strip:empty { display: none; }
 .log-direct-strip .cap { margin-right: 2px; font-size: 12px; line-height: 16px; color: var(--tx3); }
@@ -1081,7 +1109,7 @@ table.table { min-width: 560px; }
   font-size: 12px; line-height: 16px; white-space: nowrap;
 }
 .log-attach-btn:hover { background: var(--ctl-h); }
-.log-st { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.log-st { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
 #menu .menu-sep { height: 1px; margin: 4px 6px; background: var(--div); }
 @container page (max-width: 759.98px) {
   .log-attach-btn span { display: none; }
