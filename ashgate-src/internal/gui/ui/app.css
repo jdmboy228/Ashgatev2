@@ -419,6 +419,8 @@ table.table { min-width: 560px; }
 .ks-banner strong { font-weight: 600; }
 .ks-banner p { margin: 2px 0 0; color: var(--tx); }
 .ks-banner p.miss { color: var(--tx2); font-size: 12px; line-height: 16px; margin-top: 4px; }
+.ks-banner p.fw { color: var(--warn); font-size: 13px; font-weight: 600; line-height: 18px; margin-top: 6px; display: flex; align-items: flex-start; gap: 6px; }
+.ks-banner p.fw > svg { flex: none; margin-top: 2px; }
 .ap-alert { background: var(--err-bg); }
 .ap-alert > svg { color: var(--err); flex: none; align-self: flex-start; margin-top: 2px; }
 .ap-alert .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }

@@ -329,10 +329,11 @@ type State struct {
 	Config     *config.Config          `json:"config"`
 	Bridges    map[string]BridgeStatus `json:"bridges"`
 	KillSwitch struct {
-		On      bool     `json:"on"`
-		Blocked []string `json:"blocked"`
-		Missing []string `json:"missing"`
-		Error   string   `json:"error"`
+		On              bool     `json:"on"`
+		Blocked         []string `json:"blocked"`
+		Missing         []string `json:"missing"`
+		Error           string   `json:"error"`
+		FirewallWarning string   `json:"firewallWarning"`
 	} `json:"killSwitch"`
 	Subs       map[string]SubView `json:"subs"`
 	Events     []Event            `json:"events"`

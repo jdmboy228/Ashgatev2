@@ -49,6 +49,9 @@ type hooks struct {
 	// firewall part (the engine still never sends proxied apps direct).
 	firewall *killswitch.Firewall
 	guard    func(state string) (stop func(), err error)
+	// firewallStatus reports whether Windows Firewall can enforce the kill
+	// switch; nil skips the check.
+	firewallStatus func() killswitch.FirewallStatus
 	// visible reports whether the window is on screen; nil means always.
 	visible func() bool
 	// saveZip asks the user where to save the diagnostic ZIP and returns the
@@ -143,6 +146,12 @@ type controller struct {
 	guardStop func()
 	ksMissing []string
 	ksErr     string
+	// ksFirewallWarn is the warning shown in the window; ksLastFWWarn and
+	// ksLastFWWarnAt debounce the log record so the 15-second sync loop does
+	// not repeat the same warning. Guarded by mu.
+	ksFirewallWarn string
+	ksLastFWWarn   string
+	ksLastFWWarnAt time.Time
 	// ksPending/ksRunning coalesce kill-switch syncs requested by saves.
 	ksPending bool
 	ksRunning bool

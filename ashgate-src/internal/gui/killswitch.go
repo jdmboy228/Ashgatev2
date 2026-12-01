@@ -20,16 +20,20 @@ import (
 
 // ksView is the kill switch as the window shows it.
 type ksView struct {
-	On      bool     `json:"on"`
-	Blocked []string `json:"blocked"`
-	Missing []string `json:"missing,omitempty"`
-	Error   string   `json:"error,omitempty"`
+	On              bool     `json:"on"`
+	Blocked         []string `json:"blocked"`
+	Missing         []string `json:"missing,omitempty"`
+	Error           string   `json:"error,omitempty"`
+	FirewallWarning string   `json:"firewallWarning,omitempty"`
 }
 
 const (
 	ksEvery           = 15 * time.Second
 	defaultKSDebounce = 1500 * time.Millisecond
 	maxKSDiscovered   = 4096
+	// ksFirewallWarnEvery repeats an unchanged firewall warning in the log
+	// no more often than this.
+	ksFirewallWarnEvery = 5 * time.Minute
 )
 
 // ksLoop keeps the firewall rules in step with the config and with the
@@ -133,6 +137,43 @@ func killWanted(cfg *config.Config) bool {
 		}
 	}
 	return false
+}
+
+// checkFirewallStatus records whether Windows Firewall can enforce the kill
+// switch and warns in the log once when it cannot. The warning is repeated
+// at most every ksFirewallWarnEvery; the 15-second sync loop calls this
+// often, and a stopped firewall would otherwise flood the log.
+func (c *controller) checkFirewallStatus(cfg *config.Config) {
+	if c.hooks.firewallStatus == nil || !killWanted(cfg) {
+		c.mu.Lock()
+		c.ksFirewallWarn = ""
+		c.ksLastFWWarn = ""
+		c.ksLastFWWarnAt = time.Time{}
+		c.mu.Unlock()
+		return
+	}
+	st := c.hooks.firewallStatus()
+	warn := st.Warning()
+	c.mu.Lock()
+	c.ksFirewallWarn = warn
+	due := false
+	switch {
+	case warn == "":
+		c.ksLastFWWarn = ""
+		c.ksLastFWWarnAt = time.Time{}
+	case warn != c.ksLastFWWarn || time.Since(c.ksLastFWWarnAt) >= ksFirewallWarnEvery:
+		c.ksLastFWWarn = warn
+		c.ksLastFWWarnAt = time.Now()
+		due = true
+	}
+	c.mu.Unlock()
+	if due {
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchFirewallDisabled,
+			"Windows Firewall is disabled; kill switch will not block traffic",
+			"service_running", st.ServiceRunning,
+			"disabled_profiles", st.DisabledProfiles,
+			"warning", warn)
+	}
 }
 
 // captureActiveLocked reports whether sess is still the controller's active,
@@ -391,6 +432,7 @@ func (c *controller) syncKill() error {
 	sess, running := c.currentActiveLocked()
 	c.mu.Unlock()
 	nowWanted := killWanted(nowCfg)
+	c.checkFirewallStatus(nowCfg)
 
 	if nowWanted && (!resolved || !sameKillRules(cfg, nowCfg)) {
 		paths, missing = c.resolveKillTargets(nowCfg)
@@ -552,6 +594,7 @@ func (c *controller) ksSnapshot(on bool) ksView {
 	}
 	v.Missing = append(v.Missing, c.ksMissing...)
 	v.Error = c.ksErr
+	v.FirewallWarning = c.ksFirewallWarn
 	return v
 }
 

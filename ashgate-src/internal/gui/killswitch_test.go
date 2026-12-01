@@ -15,6 +15,7 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/probe"
 	rt "ashgate/internal/runtime"
 	"ashgate/internal/vless"
@@ -966,5 +967,80 @@ func TestKillTargetsExpandsPathGlobOnDisk(t *testing.T) {
 	want := []string{exe1, exe2}
 	if !reflect.DeepEqual(paths, want) {
 		t.Fatalf("paths = %v, want %v", paths, want)
+	}
+}
+
+// A kill switch that runs with Windows Firewall off cannot block anything:
+// syncKill surfaces the problem in the window and warns once in the log,
+// and clears both when the firewall comes back or the switch is turned off.
+func TestKillSwitchFirewallWarning(t *testing.T) {
+	dir := initTestLogging(t)
+	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+	st := killswitch.FirewallStatus{ServiceRunning: true, DisabledProfiles: []string{"Public"}}
+	c := &controller{
+		path: filepath.Join(dir, "config.json"),
+		cfg:  cfg,
+		hooks: hooks{
+			firewall:       fw,
+			firewallStatus: func() killswitch.FirewallStatus { return st },
+		},
+	}
+	countWarns := func() int {
+		n := 0
+		for _, rec := range readLogRecords(t, dir) {
+			if rec["event"] == logging.EventKillSwitchFirewallDisabled {
+				n++
+			}
+		}
+		return n
+	}
+
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill: %v", err)
+	}
+	if got := c.ksSnapshot(true).FirewallWarning; !strings.Contains(got, "Public") {
+		t.Fatalf("FirewallWarning = %q, want a mention of Public", got)
+	}
+	if n := countWarns(); n != 1 {
+		t.Fatalf("firewall warnings = %d, want 1", n)
+	}
+
+	// The same status on the next tick must not repeat the WARN.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("second syncKill: %v", err)
+	}
+	if n := countWarns(); n != 1 {
+		t.Fatalf("firewall warnings after second sync = %d, want 1", n)
+	}
+
+	// The firewall comes back: the warning disappears.
+	st = killswitch.FirewallStatus{ServiceRunning: true}
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill with active firewall: %v", err)
+	}
+	if got := c.ksSnapshot(true).FirewallWarning; got != "" {
+		t.Fatalf("FirewallWarning = %q after the firewall came back", got)
+	}
+
+	// Turning the kill switch off clears a warning even while the firewall
+	// is still disabled.
+	st = killswitch.FirewallStatus{ServiceRunning: true, DisabledProfiles: []string{"Public"}}
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill with disabled firewall: %v", err)
+	}
+	if got := c.ksSnapshot(true).FirewallWarning; got == "" {
+		t.Fatal("FirewallWarning empty while the firewall is disabled")
+	}
+	c.mu.Lock()
+	c.cfg.KillSwitch = false
+	c.mu.Unlock()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill with kill switch off: %v", err)
+	}
+	if got := c.ksSnapshot(false).FirewallWarning; got != "" {
+		t.Fatalf("FirewallWarning = %q after the kill switch was turned off", got)
 	}
 }

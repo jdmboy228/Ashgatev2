@@ -497,7 +497,7 @@ function focusKey(el) {
 function ksNotice() {
   const ks = (state && state.killSwitch) || {};
   if (!ks.on) return "";
-  const need = (!state.running && (ks.blocked || []).length) || (ks.missing || []).length || ks.error;
+  const need = (!state.running && (ks.blocked || []).length) || (ks.missing || []).length || ks.error || ks.firewallWarning;
   return need ? killBanner(ks) : "";
 }
 // killBanner tells what the kill switch is doing right now.
@@ -505,6 +505,7 @@ function killBanner(ks) {
   if (!ks || !ks.on) return "";
   const blocked = ks.blocked || [];
   const missing = ks.missing || [];
+  const fwWarn = ks.firewallWarning || "";
   let title;
   let text;
   let cls = "ks-banner";
@@ -519,10 +520,12 @@ function killBanner(ks) {
     title = "Kill switch включён";
     text = "Блокировать пока нечего: нет включённых правил «прокси» с найденным exe.";
   }
+  if ((fwWarn || ks.error) && !cls.includes(" warn")) cls += " warn";
+  const fw = fwWarn ? `<p class="fw">${icon("shield", 14)}${esc(fwWarn)}</p>` : "";
   const miss = missing.length ? `<p class="miss">Не найден exe: ${esc(missing.join(", "))}. Пока перехват выключен, эти программы не блокируются — запустите их или укажите полный путь в правиле.</p>` : "";
   const err = ks.error ? `<p class="miss">Брандмауэр: ${esc(ks.error)}</p>` : "";
   const btn = !state.running ? `<button class="btn pri sm" type="button" data-act="ks-start"${powerBusy ? " disabled" : ""}>${icon("power", 14)}Старт</button>` : "";
-  return `<div class="${cls}">${icon("shield", 18)}<div class="txt"><strong>${esc(title)}</strong><p>${esc(text)}</p>${miss}${err}</div>${btn}</div>`;
+  return `<div class="${cls}">${icon("shield", 18)}<div class="txt"><strong>${esc(title)}</strong><p>${esc(text)}</p>${fw}${miss}${err}</div>${btn}</div>`;
 }
 function fillProxies() {
   const host = document.getElementById("proxy-table");

@@ -182,6 +182,7 @@ rg "tunnel.connect.failed" ashgate-src
 | `killswitch.sync` | `killswitch` | INFO | Правила kill switch синхронизированы. | `added`, `removed`, `rules_count` |
 | `killswitch.guard.start` | `killswitch` | INFO | Сторожевой процесс kill switch запущен. | `pid` |
 | `killswitch.guard.stop` | `killswitch` | INFO | Сторожевой процесс kill switch остановлен. | `pid` |
+| `killswitch.firewall.disabled` | `killswitch` | WARN | Брандмауэр Windows выключен или недоступен при включённом kill switch. | `service_running`, `disabled_profiles`, `warning` |
 | `update.check.start` | `update` | INFO | Начата проверка обновлений. | `current_version` |
 | `update.check.end` | `update` | INFO | Проверка обновлений завершена. | `latest_version`, `available`, `result` |
 | `update.open` | `update` | INFO | Открыта страница обновления. | `version` |
