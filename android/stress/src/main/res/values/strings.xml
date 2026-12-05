@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ashgate Stress</string>
+    <string name="app_subtitle">Проверка утечек IP/DNS и нагрузочный тест</string>
+    <string name="notif_channel_name">Выполнение проверок</string>
+    <string name="notif_running_default">Идёт проверка…</string>
+
+    <string name="status_idle">Готово к запуску</string>
+    <string name="missing_baseline_title">Нет эталона для текущей сети</string>
+    <string name="missing_baseline_body">Сначала отключите Ashgate VPN и снимите «Базовый замер» на этой сети (Wi-Fi и мобильная сеть снимаются отдельно), чтобы проверка сравнивала трафик с вашим реальным IP и DNS.</string>
+    <string name="btn_capture_baseline_now">Снять эталон сейчас</string>
+
+    <string name="ru_rule_title">Правило РФ-трафика (L1/L2/L8)</string>
+    <string name="ru_rule_explanation">Для российских сайтов (.ru, .рф, .su, rubypass) домашний IP — это PASS (трафик идёт напрямую и не подставляет зарубежный мост под блокировки). Туннельный IP на РФ-сайтах — FAIL. Для зарубежных сайтов и не-RU SNI на общем CDN норма — только туннельный IP (PASS).</string>
+
+    <string name="btn_baseline">Базовый замер (без VPN)</string>
+    <string name="btn_quick_check">Быстрая проверка утечек</string>
+    <string name="btn_full_stress">Полный стресс-тест</string>
+    <string name="btn_stop">Остановить</string>
+
+    <string name="options_toggle_show">Дополнительные параметры ▾</string>
+    <string name="options_toggle_hide">Дополнительные параметры ▴</string>
+    <string name="label_custom_dns_domain">Свой DNS-echo домен (необязательно)</string>
+    <string name="hint_custom_dns_domain">Например: leak.example.org</string>
+    <string name="label_window_sec">Длительность окна утечек (сек, 10–300)</string>
+    <string name="hint_window_sec">45</string>
+    <string name="chk_strict_kill_switch">Строгий kill-switch Android (считать проход при vpn_absent_window как FAIL)</string>
+    <string name="btn_clear_baseline">Сбросить сохранённые эталоны</string>
+
+    <string name="section_results">Сводка проверок (нажмите на строку для деталей)</string>
+    <string name="section_export">Экспорт обезличенного отчёта</string>
+    <string name="btn_export_json">Экспорт JSON</string>
+    <string name="btn_export_txt">Экспорт TXT</string>
+    <string name="btn_copy_txt">Копировать TXT</string>
+    <string name="btn_clear_log">Очистить лог</string>
+    <string name="section_log">Живой журнал (время MSK, без сырых IP)</string>
+    <string name="log_empty_placeholder">Нажмите кнопку выше для запуска замера или проверки…</string>
+
+    <string name="badge_pending">WAIT</string>
+    <string name="msg_no_report_yet">Сначала выполните хотя бы одну проверку.</string>
+    <string name="msg_copied_txt">Обезличенный TXT-отчёт скопирован.</string>
+    <string name="msg_baseline_cleared">Эталоны сетей очищены.</string>
+    <string name="msg_export_failed">Ошибка экспорта отчёта</string>
+    <string name="share_subject_json">Ashgate Stress отчёт (JSON)</string>
+    <string name="share_subject_txt">Ashgate Stress отчёт (TXT)</string>
+</resources>

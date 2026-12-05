@@ -13,4 +13,4 @@ dependencyResolutionManagement {
     }
 }
 rootProject.name = "ashgate-android"
-include(":app")
+include(":app", ":stress")

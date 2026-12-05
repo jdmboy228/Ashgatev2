@@ -145,7 +145,7 @@ jobs:
           ASHGATE_VERSION_CODE: ${{ github.run_number }}
         # Сначала JVM-тесты и lintRelease, затем релизный arm64 APK, затем clean и x86_64 APK для эмулятора.
         run: |
-          gradle --no-daemon testReleaseUnitTest lintRelease assembleRelease
+          gradle --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/app-release.apk
           # Убеждаемся, что релизный APK содержит только arm64-v8a libgojni.so.
@@ -153,7 +153,7 @@ jobs:
           if unzip -l dist/app-release.apk | grep -E 'lib/(armeabi-v7a|x86|x86_64)/'; then
             echo "::error::unexpected ABI found in arm64 release APK"; exit 1
           fi
-          gradle --no-daemon clean assembleRelease -Pashgate.abis=x86_64
+          gradle --no-daemon :app:clean :app:assembleRelease -Pashgate.abis=x86_64
           cp app/build/outputs/apk/release/app-release.apk dist/app-smoke-x86_64.apk
 
       - uses: actions/upload-artifact@v4
@@ -180,6 +180,64 @@ jobs:
         with:
           name: ashgate-android-smoke-apk
           path: android/dist/app-smoke-x86_64.apk
+          if-no-files-found: error
+
+  # Ashgate Stress (android/stress): a standalone, non-root, non-VPN checker
+  # for DNS/IP leaks and load. It has no Go core, so it builds on its own,
+  # in parallel with the main APK.
+  stress-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      # The same key as the main app, so both install side by side and
+      # an update keeps its data.
+      - name: Signing key
+        env:
+          KEYSTORE: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -z "$KEYSTORE" ]; then echo "::error::secret ANDROID_KEYSTORE_BASE64 is not set"; exit 1; fi
+          printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/ashgate.p12"
+          echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/ashgate.p12" >> "$GITHUB_ENV"
+
+      - name: Build & Test Stress APK
+        working-directory: android
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ASHGATE_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          gradle --no-daemon :stress:testReleaseUnitTest :stress:lintRelease :stress:assembleRelease
+          mkdir -p dist
+          cp stress/build/outputs/apk/release/stress-release.apk dist/ashgate-stress-release.apk
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-stress-lint-report
+          path: android/stress/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+
+      # The certificate's SHA-256 is public; a different one means a different key.
+      - name: Signature
+        run: |
+          apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$apksigner" verify --print-certs android/dist/ashgate-stress-release.apk | tee certs-stress.txt
+          grep -q "SHA-256 digest: 0a030808a89c00f3db1f73400deae24cb493b6bf9e1c12734f2aec96f24b1ebf" certs-stress.txt
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ashgate-stress-apk
+          path: android/dist/ashgate-stress-release.apk
           if-no-files-found: error
 
   # Installs the APK on an emulator and goes through it like a user: adds a
