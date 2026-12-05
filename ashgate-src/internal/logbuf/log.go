@@ -3,6 +3,7 @@ package logbuf
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"ashgate/internal/logging"
 )
 
 const (
@@ -26,6 +29,7 @@ var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
 type Event struct {
 	Time      time.Time `json:"time"`
 	Process   string    `json:"process"`
+	Path      string    `json:"path,omitempty"`
 	PID       uint32    `json:"pid"`
 	Proto     string    `json:"proto"`
 	Dest      string    `json:"dest"`
@@ -36,6 +40,10 @@ type Event struct {
 	Error     string    `json:"error,omitempty"`
 	// Parent is the application whose rule a child process inherited.
 	Parent string `json:"parent,omitempty"`
+	// Domain is the host name observed for Dest, when known.
+	Domain     string `json:"domain,omitempty"`
+	RUViaProxy bool   `json:"ruViaProxy,omitempty"`
+	RUBypassed bool   `json:"ruBypassed,omitempty"`
 }
 
 // Buffer keeps the newest events and optionally mirrors them to a JSON-lines
@@ -201,6 +209,7 @@ func (w *fileWriter) attach(f *os.File) {
 // waiting, and at least every flushEvery, then tells Flush how far it got.
 // Lines skipped while lines was full are reported once it drains.
 func (w *fileWriter) run(lines <-chan Event, skipped *atomic.Int64) {
+	defer logging.Recover(context.Background(), "logbuf.writer")
 	var done uint64
 	last := time.Now()
 	for e := range lines {

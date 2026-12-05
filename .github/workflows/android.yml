@@ -1,15 +1,14 @@
 # Builds the Android app (android/) and runs its tests. The Android SDK, NDK
 # and Gradle exist only here, never on the development server.
 #
-# Run it by hand (workflow_dispatch). GitHub only offers that for a workflow
-# on the default branch, so until this file is merged the branch's own pushes
-# build too; drop the push trigger at merge.
+# Runs on main: by hand (workflow_dispatch), on pushes to main, and on pull
+# requests to main filtered by the paths below.
 name: android
 
 on:
   workflow_dispatch:
   push:
-    branches: [android-mvp]
+    branches: [main]
     paths:
       - "android/**"
       - "ashgate-src/mobile/**"
@@ -27,7 +26,7 @@ on:
       - "ashgate-src/go.sum"
       - ".github/workflows/android.yml"
   pull_request:
-    branches: [android-mvp]
+    branches: [main]
     paths:
       - "android/**"
       - "ashgate-src/mobile/**"
@@ -91,7 +90,7 @@ jobs:
         run: |
           go vet ./mobile/ ./internal/mobilecfg/ ./internal/rubypass/ ./internal/logging/ ./internal/vless/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
           go test -race ./internal/mobilecfg/ ./internal/rubypass/ ./internal/logging/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
-          go test -v ./mobile/
+          go test -v -count=1 ./mobile/
           go test ./internal/vless/ -run 'Parse|ClientJSON|Outbound|TLSPinned|Fingerprint|Normalize|UnknownType|TestExplain|TestRunTrackerClosesLiveSockets|TestLogHookMarksTunDead|TestVerifyAndCheckXHTTPReality|TestMask|TestHost|TestObserveDNS|TestObserveGeneral|TestRUGuard|ExtraSanitization|TestExtractProxyServer|TestRunRegistersAndRemovesHandshakeGate|TestIsDiagnosticInfo'
 
       - name: Go core (AAR)

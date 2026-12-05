@@ -120,6 +120,9 @@ func testUpgrade(t *testing.T, env *harness.Env) {
 	if r := harness.RunClient(client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
 		t.Errorf("after upgrade: proxied client failed: %s", r)
 	}
+	if legacy, _ := harness.FirewallRules("Ashgate kill switch"); len(legacy) > 0 {
+		t.Errorf("after upgrade: %d legacy Windows Firewall rules \"Ashgate kill switch\" were not cleaned up", len(legacy))
+	}
 	// The new version may add fields with defaults; nothing else may change.
 	cfgNew, _ := os.ReadFile(harness.ConfigPath())
 	var o, n any

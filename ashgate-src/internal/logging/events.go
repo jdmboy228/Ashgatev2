@@ -8,28 +8,33 @@ import "log/slog"
 //
 // Lifecycle.
 const (
-	EventAppStart             = "app.start"
-	EventAppStop              = "app.stop"
-	EventAppSingleInstance    = "app.single_instance.handoff"
-	EventConfigLoadStart      = "config.load.start"
-	EventConfigLoadEnd        = "config.load.end"
-	EventConfigSaveStart      = "config.save.start"
-	EventConfigSaveEnd        = "config.save.end"
-	EventConfigDiff           = "config.diff"
-	EventDriverStart          = "driver.start"
-	EventDriverStop           = "driver.stop"
-	EventDriverError          = "driver.error"
-	EventServiceStart         = "service.start"
-	EventServiceStop          = "service.stop"
-	EventServiceCommand       = "service.command"
-	EventKillSwitchEnable     = "killswitch.enable"
-	EventKillSwitchDisable    = "killswitch.disable"
-	EventKillSwitchSync       = "killswitch.sync"
-	EventKillSwitchGuardStart = "killswitch.guard.start"
-	EventKillSwitchGuardStop  = "killswitch.guard.stop"
-	EventUpdateCheckStart     = "update.check.start"
-	EventUpdateCheckEnd       = "update.check.end"
-	EventUpdateOpen           = "update.open"
+	EventAppStart                   = "app.start"
+	EventAppStop                    = "app.stop"
+	EventAppSingleInstance          = "app.single_instance.handoff"
+	EventConfigLoadStart            = "config.load.start"
+	EventConfigLoadEnd              = "config.load.end"
+	EventConfigSaveStart            = "config.save.start"
+	EventConfigSaveEnd              = "config.save.end"
+	EventConfigDiff                 = "config.diff"
+	EventDriverStart                = "driver.start"
+	EventDriverStop                 = "driver.stop"
+	EventDriverError                = "driver.error"
+	EventServiceStart               = "service.start"
+	EventServiceStop                = "service.stop"
+	EventServiceCommand             = "service.command"
+	EventKillSwitchEnable           = "killswitch.enable"
+	EventKillSwitchDisable          = "killswitch.disable"
+	EventKillSwitchSync             = "killswitch.sync"
+	EventKillSwitchGuardStart       = "killswitch.guard.start"
+	EventKillSwitchGuardStop        = "killswitch.guard.stop"
+	EventKillSwitchGuardTriggered   = "killswitch.guard.triggered"
+	EventKillSwitchGuardDied        = "killswitch.guard.died"
+	EventKillSwitchFirewallDisabled = "killswitch.firewall.disabled"
+	EventUpdateCheckStart           = "update.check.start"
+	EventUpdateCheckEnd             = "update.check.end"
+	EventUpdateOpen                 = "update.open"
+	EventTestAPIEnabled             = "test_api.enabled"
+	EventTestAPIDisabled            = "test_api.disabled"
 )
 
 // UI.
@@ -54,17 +59,19 @@ const (
 
 // Routing and process discovery.
 const (
-	EventProcessDiscover         = "process.discover"
-	EventProcessUnknownDrop      = "process.unknown.drop"
-	EventRoutingRuleMatch        = "routing.rule.match"
-	EventRoutingRuleAutoMatch    = "routing.rule.auto_match"
-	EventRoutingRuleChildInherit = "routing.rule.child_inherit"
-	EventRoutingRuleCompanion    = "routing.rule.companion"
-	EventRoutingDecision         = "routing.decision"
-	EventRoutingDecisionSummary  = "routing.decision.summary"
-	EventRoutingConfigApply      = "routing.config.apply"
-	EventRoutingRUViaProxy       = "routing.ru_via_proxy"
-	EventRoutingRUIPConflict     = "routing.ru_ip_conflict"
+	EventProcessDiscover           = "process.discover"
+	EventProcessUnknownDrop        = "process.unknown.drop"
+	EventRoutingRuleMatch          = "routing.rule.match"
+	EventRoutingRuleAutoMatch      = "routing.rule.auto_match"
+	EventRoutingRuleChildInherit   = "routing.rule.child_inherit"
+	EventRoutingRuleCompanion      = "routing.rule.companion"
+	EventRoutingDecision           = "routing.decision"
+	EventRoutingDecisionSummary    = "routing.decision.summary"
+	EventRoutingConfigApply        = "routing.config.apply"
+	EventRoutingRUViaProxy         = "routing.ru_via_proxy"
+	EventRoutingRUBypassed         = "routing.ru_bypassed"
+	EventRoutingRUIPConflict       = "routing.ru_ip_conflict"
+	EventRoutingChildDownloadBlock = "routing.rule.child_download_skip"
 )
 
 // Tunnels, VLESS, failover and subscriptions.
@@ -80,6 +87,7 @@ const (
 	EventTunnelTrafficStats       = "tunnel.traffic.stats"
 	EventVLESSBridgeStart         = "vless.bridge.start"
 	EventVLESSBridgeStop          = "vless.bridge.stop"
+	EventVLESSBridgeRestart       = "vless.bridge.restart"
 	EventVLESSBridgeFailed        = "vless.bridge.failed"
 	EventFailoverSuspect          = "failover.suspect"
 	EventFailoverCheckStart       = "failover.check.start"
@@ -104,6 +112,7 @@ const (
 	EventDNSQueryDirect     = "dns.query.direct"
 	EventDNSQueryFailed     = "dns.query.failed"
 	EventDNSSystemRoute     = "dns.system.route"
+	EventDNSRedirected      = "dns.redirected"
 	EventSysPowerSuspend    = "sys.power.suspend"
 	EventSysPowerResume     = "sys.power.resume"
 	EventSysPrivilegeDenied = "sys.privilege.denied"
@@ -157,9 +166,14 @@ var Catalog = []EventDef{
 	{EventKillSwitchSync, "killswitch", slog.LevelInfo, "kill switch rules synchronised"},
 	{EventKillSwitchGuardStart, "killswitch", slog.LevelInfo, "kill switch guard started"},
 	{EventKillSwitchGuardStop, "killswitch", slog.LevelInfo, "kill switch guard stopped"},
+	{EventKillSwitchGuardTriggered, "killswitch", slog.LevelWarn, "kill switch guard blocked traffic after the parent exited"},
+	{EventKillSwitchGuardDied, "killswitch", slog.LevelWarn, "kill switch guard exited unexpectedly while capture was running"},
+	{EventKillSwitchFirewallDisabled, "killswitch", slog.LevelWarn, "Windows Base Filtering Engine (BFE) is stopped while kill switch is enabled"},
 	{EventUpdateCheckStart, "update", slog.LevelInfo, "update check started"},
 	{EventUpdateCheckEnd, "update", slog.LevelInfo, "update check finished"},
 	{EventUpdateOpen, "update", slog.LevelInfo, "update page opened"},
+	{EventTestAPIEnabled, "app", slog.LevelInfo, "local test API discovery file enabled"},
+	{EventTestAPIDisabled, "app", slog.LevelInfo, "local test API discovery file disabled"},
 
 	// UI.
 	{EventUIWindowOpen, "ui", slog.LevelInfo, "window opened"},
@@ -181,7 +195,7 @@ var Catalog = []EventDef{
 
 	// Routing and process discovery.
 	{EventProcessDiscover, "process", slog.LevelDebug, "process discovered"},
-	{EventProcessUnknownDrop, "process", slog.LevelWarn, "packet dropped for an unknown process"},
+	{EventProcessUnknownDrop, "process", slog.LevelInfo, "packet dropped for an unknown process (WARN for a burst)"},
 	{EventRoutingRuleMatch, "routing", slog.LevelDebug, "routing rule matched"},
 	{EventRoutingRuleAutoMatch, "routing", slog.LevelDebug, "automatic routing rule matched"},
 	{EventRoutingRuleChildInherit, "routing", slog.LevelDebug, "child process inherited a routing rule"},
@@ -190,7 +204,9 @@ var Catalog = []EventDef{
 	{EventRoutingDecisionSummary, "routing", slog.LevelInfo, "suppressed routing decisions summarised"},
 	{EventRoutingConfigApply, "routing", slog.LevelInfo, "routing configuration applied"},
 	{EventRoutingRUViaProxy, "routing", slog.LevelWarn, "Russian IP or domain routed through a proxy"},
+	{EventRoutingRUBypassed, "routing", slog.LevelDebug, "Russian IP or domain bypassed directly by RU protection"},
 	{EventRoutingRUIPConflict, "routing", slog.LevelDebug, "IP resolved for both Russian and non-Russian domains; skipping RU IP cache bypass"},
+	{EventRoutingChildDownloadBlock, "routing", slog.LevelInfo, "process from Downloads/Temp skipped browser proxy inheritance"},
 
 	// Tunnels, VLESS, failover and subscriptions.
 	{EventTunnelSessionStart, "tunnel", slog.LevelInfo, "tunnel session started"},
@@ -204,10 +220,11 @@ var Catalog = []EventDef{
 	{EventTunnelTrafficStats, "tunnel", slog.LevelDebug, "tunnel traffic statistics"},
 	{EventVLESSBridgeStart, "vless", slog.LevelInfo, "VLESS bridge started"},
 	{EventVLESSBridgeStop, "vless", slog.LevelInfo, "VLESS bridge stopped"},
+	{EventVLESSBridgeRestart, "vless", slog.LevelInfo, "VLESS bridge restarting due to configuration change"},
 	{EventVLESSBridgeFailed, "vless", slog.LevelError, "VLESS bridge failure"},
 	{EventFailoverSuspect, "failover", slog.LevelWarn, "server suspected unhealthy"},
-	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started"},
-	{EventFailoverCheckEnd, "failover", slog.LevelDebug, "failover check finished"},
+	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started (INFO after a suspicion)"},
+	{EventFailoverCheckEnd, "failover", slog.LevelDebug, "failover check finished (INFO after a suspicion)"},
 	{EventFailoverReconnectAttempt, "failover", slog.LevelWarn, "reconnect attempt"},
 	{EventFailoverServerSwitch, "failover", slog.LevelWarn, "switched to another server"},
 	{EventFailoverProbeStart, "failover", slog.LevelDebug, "probe started"},
@@ -226,6 +243,7 @@ var Catalog = []EventDef{
 	{EventDNSQueryDirect, "dns", slog.LevelDebug, "DNS query sent directly"},
 	{EventDNSQueryFailed, "dns", slog.LevelWarn, "DNS query failed"},
 	{EventDNSSystemRoute, "dns", slog.LevelDebug, "DNS query took the system path"},
+	{EventDNSRedirected, "dns", slog.LevelInfo, "DNS query to a Russian resolver redirected to a foreign tunnel resolver"},
 	{EventSysPowerSuspend, "diag", slog.LevelInfo, "system is suspending"},
 	{EventSysPowerResume, "diag", slog.LevelInfo, "system resumed"},
 	{EventSysPrivilegeDenied, "diag", slog.LevelWarn, "privilege denied"},

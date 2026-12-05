@@ -8,6 +8,9 @@ import { App, OUT, cleanupPolicy, desktop, fixtures, readConfig, type Problem } 
 
 const fx = fixtures();
 const CLIENT = "C:\\ashgate-e2e\\apps\\ashgate-e2e-client.exe";
+// A path companion that never runs here: it only has to be a valid path the
+// page and the server accept, so the drawer and the dialog can be driven.
+const COMPANION = "C:\\Program Files\\ldplayer9box\\Ld9BoxHeadless.exe";
 const SIZES: [number, number][] = [[1100, 720], [760, 520]];
 const findings: Problem[] = [];
 let app: App;
@@ -104,18 +107,112 @@ async function toast(re: RegExp) {
   await expect(page.locator("#toast")).toHaveText(re);
 }
 
+// The wrapper holds the rule card and its companion drawer as siblings, so
+// the drawer is found from the wrapper, not from the card.
+function clientUnit() {
+  return page.locator(".ap-unit-wrap", {
+    has: page.locator(".ap-card:not(.group)", { hasText: "ashgate-e2e-client" }),
+  }).first();
+}
+function clientRule(): any {
+  return readConfig().rules.find((r: any) => /ashgate-e2e-client/i.test(String(r.process)));
+}
+// Rule and group menus are portal popovers: they are drawn in #ap-portal on
+// <body>, never inside a card, so a card's overflow or a scrolled list can
+// never clip them.
+function portalMenu() {
+  return page.locator("#ap-portal .ap-pop.menu");
+}
+async function closePortal() {
+  if (await page.locator("#ap-portal:visible").count()) {
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#ap-portal"), "Escape did not close the portal menu").toBeHidden();
+  }
+}
+// dismissMenus closes an open row menu and portal popover: Escape closes the
+// row menu first, so it may take two presses.
+async function dismissMenus() {
+  for (let i = 0; i < 2; i++) {
+    if (!(await page.locator("#menu:visible").count()) && !(await page.locator("#ap-portal:visible").count())) return;
+    await page.keyboard.press("Escape");
+  }
+}
+// ruleUnit is one rule's wrapper; the companion drawer is its sibling, so it
+// is found from the wrapper and not from the card.
+function ruleUnit(name: string) {
+  return page.locator(".ap-unit-wrap", { has: page.locator(".ap-card:not(.group)", { hasText: name }) }).first();
+}
+// activeOrder is the text of the active units in display order: the page
+// sorts them by tier (traffic, waiting, not running), alphabetically inside
+// a tier, so no timer can shuffle equal cards.
+async function activeOrder(): Promise<string[]> {
+  return page.locator('[data-ap-list="active"] > [data-unit-key]').evaluateAll((els) =>
+    els.map((e) => (e.textContent || "").toLowerCase().replace(/\s+/g, " ").trim()));
+}
+async function expectAbove(above: string, below: string, why: string) {
+  const order = await activeOrder();
+  const a = order.findIndex((t) => t.includes(above));
+  const b = order.findIndex((t) => t.includes(below));
+  expect(a, `${why}: «${above}» is not in «Активные правила»`).toBeGreaterThanOrEqual(0);
+  expect(b, `${why}: «${below}» is not in «Активные правила»`).toBeGreaterThanOrEqual(0);
+  expect(a, `${why}: «${above}» must sort above «${below}» — ${JSON.stringify(order)}`).toBeLessThan(b);
+}
+// openRuleMenu opens a card's «…» menu (a rule's or a group's) in the portal.
+async function openRuleMenu(card: import("@playwright/test").Locator) {
+  await closePortal();
+  await card.locator('[data-act="ap-menu"]').first().click();
+  await expect(portalMenu(), "the menu did not open in #ap-portal").toBeVisible();
+  return portalMenu();
+}
+async function openCompanions() {
+  const card = clientUnit().locator(".ap-card:not(.group)").first();
+  await expect(card, "the ashgate-e2e-client rule card is missing").toBeVisible();
+  const menu = await openRuleMenu(card);
+  const item = menu.locator('[data-act="ap-companions"]');
+  await expect(item, "the rule menu has no «Связанные процессы / Найти трафик…» item").toBeVisible();
+  await item.click();
+  await expect(dlg()).toBeVisible();
+  await expect(dlg().locator(".ap-dlg-h h2")).toHaveText("Связанные процессы");
+}
+// addCompanion types a path into the open dialog and waits for the save.
+async function addCompanion(path: string) {
+  const field = dlg().locator("#ap-comp-manual");
+  await expect(field, "the companions dialog has no manual field").toBeVisible();
+  await field.fill(path);
+  await dlg().locator('button[data-act="ap-comp-manual"]').click();
+  await expect.poll(() => (clientRule()?.companions || []), {
+    timeout: 15_000,
+    message: "the companion was not saved to config.json",
+  }).toContain(path);
+  await expect(dlg().locator(".ap-comp-item", { hasText: "Ld9BoxHeadless" })).toBeVisible();
+}
+// companionGone waits until the save removing the companion has landed.
+async function companionGone(path: string) {
+  await expect.poll(() => (clientRule()?.companions || []), {
+    timeout: 15_000,
+    message: "the companion was not removed from config.json",
+  }).not.toContain(path);
+}
+
 // liveness clicks every visible button in scope and checks that each one
 // does something: a DOM change, a request, a dialog, a menu or a toast.
 async function liveness(scope: string, label: string) {
   const skip = [
     "#side-power", "#win-min", "#win-max", "#win-close", "[data-nav]",
-    '[data-act="open-folder"]', '[data-act="update-open"]', '[data-act="ap-browse"]',
+    '[data-act="open-folder"]', '[data-act="export-logs"]', '[data-act="update-open"]', '[data-act="ap-browse"]',
     '[data-act="paste-vless"]', '[data-act="proxy-del"]', '[data-act="ap-del"]',
+    // Companion controls change config or only exist inside the dialog:
+    // expanding a drawer must not let a shifted index hit «Отвязать».
+    '[data-act="ap-sub-remove"]', '[data-act="ap-sub-mask"]',
+    '[data-act="ap-comp-del"]', '[data-act="ap-radar-capture"]',
+    '[data-act="ap-hint-attach"]', '[data-act="ap-hint-dismiss"]',
   ].join(",");
   const buttons = page.locator(`${scope} button:visible`);
   const n = await buttons.count();
   for (let i = 0; i < n; i++) {
     const b = buttons.nth(i);
+    // A menu opened by the previous button must not cover the next one.
+    await dismissMenus();
     if (!(await b.isVisible()) || (await b.isDisabled()) || (await b.evaluate((el, s) => el.matches(s), skip))) continue;
     const name = ((await b.getAttribute("aria-label")) || (await b.innerText()) || (await b.getAttribute("data-act")) || "button").trim();
     let requests = 0;
@@ -137,13 +234,14 @@ async function liveness(scope: string, label: string) {
     page.off("request", onReq);
     page.off("request", onState);
     const mut = await page.evaluate(() => (window as any).__mut as number);
-    const opened = (await dlg().count()) > 0 || (await page.locator("#menu:visible").count()) > 0 || (await page.locator("#toast:visible").count()) > 0;
+    const opened = (await dlg().count()) > 0 || (await page.locator("#menu:visible").count()) > 0 ||
+      (await page.locator("#ap-portal:visible").count()) > 0 || (await page.locator("#toast:visible").count()) > 0;
     if (mut === 0 && requests - stateReqs.length === 0 && !opened) {
       findings.push({ kind: "button does nothing", text: name, where: label });
     }
     // Undo: close what opened, flip switches back.
     if (await dlg().count()) await closeDialog();
-    if (await page.locator("#menu:visible").count()) await page.keyboard.press("Escape");
+    await dismissMenus();
     if (await page.locator("#menu:visible").count()) await page.mouse.click(5, 300);
     if (await b.evaluate((el) => el.matches('.toggle, .ap-switch, [data-act="pause"], [data-act="errors-only"], [data-act="ap-select"]')).catch(() => false)) {
       await b.click().catch(() => {});
@@ -163,8 +261,9 @@ test.describe.serial("Ashgate window", () => {
 
   // A dialog left open by a failed step must not block every later test.
   test.afterEach(async () => {
-    if (page && (await dlg().count())) await closeDialog().catch(() => {});
-    if (page && (await page.locator("#menu:visible").count())) await page.keyboard.press("Escape").catch(() => {});
+    if (!page) return;
+    if (await dlg().count()) await closeDialog().catch(() => {});
+    await dismissMenus().catch(() => {});
   });
 
   test.afterAll(async () => {
@@ -317,11 +416,13 @@ test.describe.serial("Ashgate window", () => {
     await expect(dlg()).toBeVisible();
     await screens("dialog-ap-add");
     // The exe found for a typed name and a picked app stay in the path
-    // field: a redraw used to put the old field contents back. Ashgate's
-    // own WebView2 processes are always running.
+    // field: a redraw used to put the old field contents back. The test
+    // servers run for this whole step, and unlike a WebView2 helper they
+    // are never filtered out as a background process. The copied client is
+    // not running here, so it would not be listed.
     const pathField = dlg().locator("#ap-add-path");
-    await dlg().locator("#ap-add-q").fill("msedgewebview2");
-    await expect(pathField, "the path found for the name was dropped").toHaveValue(/msedgewebview2\.exe$/i);
+    await dlg().locator("#ap-add-q").fill("ashgate-e2e-servers");
+    await expect(pathField, "the path found for the name was dropped").toHaveValue(/ashgate-e2e-servers\.exe$/i);
     const chip = dlg().locator('[data-act="ap-pick"]').first();
     await expect(chip).toBeVisible();
     const chipPath = (await chip.getAttribute("data-path")) || "";
@@ -413,6 +514,220 @@ test.describe.serial("Ashgate window", () => {
     await screens("page-rules-filled");
   });
 
+  // A companion is a process whose traffic follows the rule although it is
+  // not the rule's own exe. The drawer and the dialog are the only ways to
+  // see and change it, and the config must keep it across a restart.
+  test("companions: attach, drawer, radar, remove", async () => {
+    await nav("rules");
+    const consoleBefore = app.problems.length;
+
+    // Open from the rule menu.
+    await openCompanions();
+    await screens("dialog-ap-companions");
+
+    // «Засечь новый трафик» starts and stops the measurement in place.
+    const radar = dlg().locator('button[data-act="ap-radar-capture"]');
+    await expect(radar).toContainText("Засечь новый трафик");
+    await radar.click();
+    await expect(radar).toContainText("Остановить замер");
+    await expect(radar).toHaveClass(/ap-capture-on/);
+    await radar.click();
+    await expect(radar).toContainText("Засечь новый трафик");
+
+    // Attach a path by hand; it appears in the attached list at once.
+    await addCompanion(COMPANION);
+    await closeDialog();
+
+    // The rule shows a collapsed pill; expanding lists the companion.
+    const unit = clientUnit();
+    const pill = unit.locator('[data-act="ap-sub-toggle"]');
+    await expect(pill, "the rule has no companion pill").toContainText("+1 процесс");
+    await expect(unit.locator(".ap-sublist"), "the drawer starts open").toHaveCount(0);
+    await pill.click();
+    const sub = unit.locator(".ap-sublist");
+    await expect(sub).toBeVisible();
+    const row = sub.locator(".ap-sub-row", { hasText: "Ld9BoxHeadless" });
+    await expect(row.locator(".ap-origin"), "the drawer row is not marked «привязан»").toHaveText("привязан");
+    await screens("rules-companion-open");
+
+    // Collapse it again.
+    await pill.click();
+    await expect(unit.locator(".ap-sublist")).toHaveCount(0);
+    await expect(pill).not.toHaveClass(/\bopen\b/);
+
+    // Remove it from the drawer with «×».
+    await pill.click();
+    await expect(unit.locator(".ap-sublist")).toBeVisible();
+    await unit.locator(".ap-sub-row", { hasText: "Ld9BoxHeadless" })
+      .locator('button[data-act="ap-sub-remove"]').click();
+    await companionGone(COMPANION);
+    await expect(unit.locator('[data-act="ap-sub-toggle"]'), "the pill stayed after the companion was removed").toHaveCount(0);
+    await expect(unit.locator(".ap-sublist")).toHaveCount(0);
+
+    // Attach and remove it from the dialog too.
+    await openCompanions();
+    await addCompanion(COMPANION);
+    await dlg().locator('.ap-comp-item [data-act="ap-comp-del"]').first().click();
+    await companionGone(COMPANION);
+    await expect(dlg().locator(".ap-none", { hasText: "Пока нет привязанных процессов" })).toBeVisible();
+    await closeDialog();
+
+    // Leave one attached for the restart check, collapsed.
+    await openCompanions();
+    await addCompanion(COMPANION);
+    await closeDialog();
+    const pill2 = clientUnit().locator('[data-act="ap-sub-toggle"]');
+    await expect(pill2).toContainText("+1 процесс");
+    if (await clientUnit().locator(".ap-sublist").count()) await pill2.click();
+    await expect(clientUnit().locator(".ap-sublist")).toHaveCount(0);
+
+    expect(app.problems.slice(consoleBefore), "console errors while driving the companions dialog").toEqual([]);
+  });
+
+  // There is no manual priority any more: a card's place is its real state
+  // (traffic, running and waiting, not running), and every menu is a portal
+  // popover on <body>, fixed and opaque above the cards.
+  test("apps: tiers, portal menu, no priority controls, process tree", async () => {
+    await nav("rules");
+    const consoleBefore = app.problems.length;
+    const PRIORITY = ['[data-act="ap-up"]', '[data-act="ap-down"]', '[data-act="ap-gup"]', '[data-act="ap-gdown"]'].join(",");
+
+    // The test servers run for the whole UI run; the copied client does not.
+    // One rule is «running and waiting», the other «not running», and the
+    // waiting one must sort above it with no timer and no priority setting.
+    await page.locator('[data-act="ap-add"]').first().click();
+    await expect(dlg()).toBeVisible();
+    await dlg().locator("#ap-add-q").fill("ashgate-e2e-servers");
+    await expect(dlg().locator("#ap-add-path"), "the path found for the name was dropped").toHaveValue(/ashgate-e2e-servers\.exe$/i);
+    const route = dlg().locator("#ap-add-route");
+    const value = await route.locator("option", { hasText: "Подписка e2e" }).first().getAttribute("value");
+    await route.selectOption(value || "");
+    await dlg().locator('button[type="submit"]').click();
+    await expect(dlg()).toHaveCount(0);
+    const servers = ruleUnit("ashgate-e2e-servers");
+    await expect(servers.locator(".ap-card").first()).toBeVisible();
+    await expectAbove("ashgate-e2e-servers", "ashgate-e2e-client", "a running app must sort above a stopped one");
+
+    // No manual priority anywhere: no move buttons, nothing draggable, no
+    // «сверху вниз» / «Перетащите карточку» text.
+    expect(await page.locator(PRIORITY).count(), "priority buttons are back on the Apps page").toBe(0);
+    expect(await page.locator('#page [draggable="true"]').count(), "cards are draggable again").toBe(0);
+    const pageText = (await page.locator("#page").innerText()).toLowerCase();
+    expect(pageText).not.toContain("сверху вниз");
+    expect(pageText).not.toContain("перетащите карточку");
+    await expect(page.locator("#page .ap-pop"), "a popover is rendered inside the page again").toHaveCount(0);
+
+    // The rule menu: fixed, opaque, in #ap-portal, and it wins the hit test
+    // over the card that sits underneath it. The taller window gives the
+    // menu room below its card; «every page renders» put it back anyway.
+    await page.setViewportSize({ width: 1100, height: 1000 });
+    const menu = await openRuleMenu(servers.locator(".ap-card").first());
+    await page.waitForTimeout(300); // the 120 ms opening animation
+    const look = await menu.evaluate((el) => {
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const m = /^rgba?\(([^)]+)\)$/.exec(cs.backgroundColor);
+      const parts = m ? m[1].split(/[ ,/]+/).filter(Boolean) : [];
+      const at = (x: number, y: number) => {
+        const h = document.elementFromPoint(x, y);
+        return h ? { portal: !!h.closest("#ap-portal"), card: !!h.closest(".ap-card"), tag: h.tagName } : null;
+      };
+      const cx = r.left + r.width / 2;
+      return {
+        inPortal: !!el.closest("#ap-portal"), inPage: !!el.closest("#page"),
+        position: cs.position, zIndex: Number(cs.zIndex), opacity: Number(cs.opacity),
+        alpha: parts.length >= 4 ? Number(parts[3]) : 1, bg: cs.backgroundColor,
+        center: at(cx, r.top + r.height / 2), bottom: at(cx, r.bottom - 3),
+      };
+    });
+    expect(look.inPortal, "the menu is not inside #ap-portal").toBe(true);
+    expect(look.inPage, "the menu is still inside #page").toBe(false);
+    expect(look.position, "the menu is not position:fixed").toBe("fixed");
+    expect(look.zIndex, "the menu is below the cards").toBeGreaterThanOrEqual(60);
+    expect(look.opacity, "the menu is translucent").toBe(1);
+    expect(look.alpha, `the menu background ${look.bg} is not opaque`).toBe(1);
+    expect(look.center?.portal, "a click in the middle of the menu hits something else").toBe(true);
+    expect(look.bottom?.portal, "the bottom edge of the menu does not hit the menu").toBe(true);
+
+    // The next card sits under the menu, and the menu must win the hit test
+    // there: the card behind it must not intercept the click.
+    const under = await page.evaluate(() => {
+      const pop = document.querySelector("#ap-portal .ap-pop.menu");
+      const pr = pop!.getBoundingClientRect();
+      let best: { h: number; x: number; y: number; name: string } | null = null;
+      for (const c of Array.from(document.querySelectorAll('[data-ap-list="active"] .ap-card'))) {
+        const r = c.getBoundingClientRect();
+        const top = Math.max(pr.top, r.top);
+        const bottom = Math.min(pr.bottom, r.bottom);
+        const h = bottom - top;
+        if (h < 8) continue;
+        if (best && h <= best.h) continue;
+        const x = Math.min(pr.right - 4, Math.max(pr.left, r.left) + 24);
+        best = { h, x, y: top + Math.min(20, h / 2), name: (c.textContent || "").replace(/\s+/g, " ").slice(0, 40) };
+      }
+      return best;
+    });
+    expect(under, "the open menu covers no card: the overlap cannot be checked").not.toBeNull();
+    const hit = await page.evaluate(({ x, y }) => {
+      const h = document.elementFromPoint(x, y);
+      return h ? { portal: !!h.closest("#ap-portal"), card: !!h.closest(".ap-card"), tag: h.tagName } : null;
+    }, { x: (under as any).x, y: (under as any).y });
+    expect(hit?.portal, `the card «${(under as any).name}» behind the menu wins the hit test (${JSON.stringify(hit)})`).toBe(true);
+    expect(hit?.card).toBe(false);
+
+    // No priority items inside the rule menu either.
+    expect(await menu.locator(PRIORITY).count()).toBe(0);
+    expect(await menu.locator('[draggable="true"]').count()).toBe(0);
+    expect((await menu.innerText()).toLowerCase()).not.toContain("сверху вниз");
+
+    // A telemetry tick must not rebuild the open menu (that replays its
+    // animation and swallows clicks).
+    await menu.evaluate((el) => { (el as any).__keep = "menu"; });
+    await page.waitForTimeout(1200); // at least two state polls
+    expect(await menu.evaluate((el) => (el as any).__keep), "the open menu was rebuilt by a telemetry tick").toBe("menu");
+    await page.keyboard.press("Escape");
+    await expect(page.locator("#ap-portal"), "Escape did not close the rule menu").toBeHidden();
+    await page.setViewportSize({ width: SIZES[0][0], height: SIZES[0][1] });
+
+    // The group menu is the same portal popover and has no priority items.
+    for (const c of await page.locator('.ap-card [data-act="ap-select"]').all()) await c.click();
+    const gnew = page.locator('[data-act="ap-group-new"]').first();
+    await expect(gnew, "no «group» button after selecting two rules").toBeVisible();
+    await gnew.click();
+    await expect(dlg()).toBeVisible();
+    await dlg().locator("#ap-gnew-name").fill("Группа портала");
+    await dlg().locator('button[type="submit"]').click();
+    await expect(dlg()).toHaveCount(0);
+    const gcard = page.locator(".ap-card.group", { hasText: "Группа портала" });
+    await expect(gcard).toBeVisible();
+    const gmenu = await openRuleMenu(gcard);
+    expect(await gmenu.locator(PRIORITY).count(), "priority buttons in the group menu").toBe(0);
+    expect(await gmenu.locator('[draggable="true"]').count()).toBe(0);
+    expect((await gmenu.innerText()).toLowerCase()).not.toContain("сверху вниз");
+    await gmenu.locator('[data-act="ap-gsplit"]').click();
+    await expect(page.locator(".ap-card.group", { hasText: "Группа портала" })).toHaveCount(0);
+
+    // The drawer is a compact process tree: guides, the saved companion
+    // marked «привязан», and its «×» to unbind it.
+    const unit = clientUnit();
+    const pill = unit.locator('[data-act="ap-sub-toggle"]');
+    await expect(pill, "the client rule has no companion pill").toContainText("+1 процесс");
+    await pill.click();
+    const sub = unit.locator(".ap-sublist");
+    await expect(sub).toBeVisible();
+    const row = sub.locator(".ap-sub-row", { hasText: "Ld9BoxHeadless" });
+    await expect(row.locator(".ap-origin"), "the drawer row is not marked «привязан»").toHaveText("привязан");
+    expect(await row.locator(".ap-tree-guides .ap-tc").count(), "the drawer row has no tree guides").toBeGreaterThan(0);
+    await expect(row.locator('button[data-act="ap-sub-remove"]'), "the drawer row has no «×»").toBeVisible();
+    // One live process gets no count chip.
+    await expect(row.locator(".ap-sub-cnt")).toHaveCount(0);
+    await screens("rules-portal-tree");
+    await pill.click();
+    await expect(unit.locator(".ap-sublist")).toHaveCount(0);
+
+    expect(app.problems.slice(consoleBefore), "console errors on the Apps page").toEqual([]);
+  });
+
   test("settings change and save", async () => {
     await nav("settings");
     const toggle = (k: string) => page.locator(`button.toggle[data-act="toggle"][data-key="${k}"]`);
@@ -466,6 +781,24 @@ test.describe.serial("Ashgate window", () => {
     await page.locator("#log-filter").fill("");
   });
 
+  // «Без правила» swaps the live feed for the programs bypassing the rules;
+  // its extra strip and chip buttons must not spill or log errors.
+  test("log: «Без правила» mode", async () => {
+    await nav("log");
+    const consoleBefore = app.problems.length;
+    const btn = page.locator("#log-unmatched-btn");
+    await expect(btn).toBeVisible();
+    await btn.click();
+    await expect(btn).toHaveClass(/\bon\b/);
+    await expect(page.locator('[data-act="clear"]')).toContainText("Очистить ленту");
+    await screens("page-log-unmatched");
+    await btn.click();
+    await expect(btn).not.toHaveClass(/\bon\b/);
+    await expect(page.locator('[data-act="clear"]')).toContainText("Очистить экран");
+    await screens("page-log");
+    expect(app.problems.slice(consoleBefore), "console errors in «Без правила»").toEqual([]);
+  });
+
   test("start and stop capture", async () => {
     await nav("rules");
     await page.locator("#side-power").click();
@@ -479,6 +812,31 @@ test.describe.serial("Ashgate window", () => {
       throw new Error("capture did not start: " + text.replace(/\s+/g, " "));
     }
     await screens("page-rules-running");
+    // With capture on, the running app waits for incoming traffic and its
+    // card says so; the stopped app says it is not running, and the waiting
+    // one sorts above it: the three-tier order, judged by real state.
+    await expect(ruleUnit("ashgate-e2e-servers").locator(".ap-tele"), "a running app without traffic must say it waits")
+      .toContainText("Ждёт входящий трафик", { timeout: 30_000 });
+    await expect(ruleUnit("ashgate-e2e-client").locator(".ap-tele"), "a stopped app must say it is not running")
+      .toContainText("Не запущено");
+    await expectAbove("ashgate-e2e-servers", "ashgate-e2e-client", "the waiting app must stay above the stopped one");
+
+    // A group with a waiting app in it waits too.
+    for (const c of await page.locator('.ap-card [data-act="ap-select"]').all()) await c.click();
+    const gnew = page.locator('[data-act="ap-group-new"]').first();
+    await expect(gnew, "no «group» button after selecting two rules").toBeVisible();
+    await gnew.click();
+    await expect(dlg()).toBeVisible();
+    await dlg().locator("#ap-gnew-name").fill("Ждущие e2e");
+    await dlg().locator('button[type="submit"]').click();
+    await expect(dlg()).toHaveCount(0);
+    const gcard = page.locator(".ap-card.group", { hasText: "Ждущие e2e" });
+    await expect(gcard.locator(".ap-tele"), "a group of a waiting app must say it waits").toContainText("Ждёт входящий трафик");
+    // Put the list back for the restart check.
+    const gmenu = await openRuleMenu(gcard);
+    await gmenu.locator('[data-act="ap-gsplit"]').click();
+    await expect(gcard, "the group was not split again").toHaveCount(0);
+
     await page.locator("#side-power").click();
     await expect(page.locator(".side-card.run")).toHaveCount(0, { timeout: 20_000 });
   });
@@ -518,6 +876,12 @@ test.describe.serial("Ashgate window", () => {
     }
     await nav("rules");
     await expect(page.locator(".ap-card", { hasText: "ashgate-e2e-client" })).toBeVisible();
+    // The companion attached in the previous test is still there, in the
+    // config and on the rule.
+    const saved = readConfig().rules.find((r: any) => /ashgate-e2e-client/i.test(String(r.process)));
+    expect(saved?.companions || [], "the companion did not survive the restart").toContain(COMPANION);
+    await expect(clientUnit().locator('[data-act="ap-sub-toggle"]'), "the companion pill did not survive the restart")
+      .toContainText("+1 процесс");
     await nav("settings");
     await expect(page.locator('button.toggle[data-key="verbose"]')).toHaveAttribute("aria-pressed", "true");
     await expect(page.locator('button.toggle[data-key="auto"]')).toHaveAttribute("aria-pressed", "true");

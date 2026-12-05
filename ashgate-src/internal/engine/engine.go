@@ -3,11 +3,15 @@
 package engine
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -18,8 +22,10 @@ import (
 	"ashgate/internal/config"
 	"ashgate/internal/dialer"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/process"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 )
 
@@ -52,6 +58,7 @@ type Result struct {
 	IfIdx    uint32
 	SubIfIdx uint32
 	UDP      *UDPDatagram
+	sendRST  bool
 }
 
 // UDPDatagram is a proxied UDP payload. The capture loop passes it to ForwardUDP.
@@ -66,6 +73,12 @@ type UDPDatagram struct {
 	ProxyName string
 	Process   string
 	PID       uint32
+	flow      *udpFlow
+}
+
+type tcpKey struct {
+	Src packet.Addr
+	Dst packet.Addr
 }
 
 type udpKey struct {
@@ -110,6 +123,19 @@ type Options struct {
 	SelfPID  uint32
 	Now      func() time.Time
 	SkipSelf bool
+	// Inspector enables the auto matcher (see auto.go). When nil the matcher
+	// is not created and the engine behaves as before.
+	Inspector AutoInspector
+	// Snapshot supplies the process list to the auto matcher; nil uses
+	// process.Snapshot. Tests replace it.
+	Snapshot func() []rules.Process
+	// AutoRefresh is how often the auto matcher re-reads the process list;
+	// zero uses defaultAutoRefresh. Tests shorten it.
+	AutoRefresh time.Duration
+	// OnKillSwitchTarget is called once per unique executable path when a
+	// process matches a proxy rule with KillSwitch enabled (in the packet
+	// path or via the auto matcher).
+	OnKillSwitchTarget func(path string)
 }
 
 // Engine is safe for one packet goroutine plus the accept and UDP goroutines.
@@ -124,28 +150,35 @@ type Engine struct {
 
 	snap atomic.Pointer[snapshot]
 	// servers holds the proxies' own IP:port; see RefreshBypass.
-	servers atomic.Pointer[map[packet.Addr]struct{}]
-	inj     atomic.Pointer[Injector]
+	servers     atomic.Pointer[map[packet.Addr]struct{}]
+	bypassMu    sync.Mutex
+	bypassHosts map[string][]net.IP
+	inj         atomic.Pointer[Injector]
 	// noRelay6 is set when the IPv6 relay could not listen; see
 	// DisableIPv6Relay. relay6Logged keeps its log to one line.
 	noRelay6     atomic.Bool
 	relay6Logged atomic.Bool
 
-	mu        sync.Mutex
-	byClient  map[packet.Addr]*tcpFlow
-	byAlloc   map[allocKey]*tcpFlow
-	directTCP ageSet[packet.Addr]
-	directUDP ageSet[udpKey]
+	mu       sync.Mutex
+	byClient map[tcpKey]*tcpFlow
+	byAlloc  map[allocKey]*tcpFlow
+	// directTCP and directUDP cache direct decisions with the unmatched
+	// program behind them (nil for an explicit direct rule), so their bytes
+	// keep counting; see direct.go.
+	directTCP ageMap[tcpKey, *directProcEntry]
+	directUDP ageMap[udpKey, *directProcEntry]
 	// directPorts indexes directUDP by source port; see udpport.go.
 	directPorts map[uint16]map[udpKey]struct{}
-	blockTCP    ageSet[packet.Addr]
-	blockUDP    ageSet[udpKey]
+	// direct lists the programs whose traffic went direct without a rule.
+	direct   directTracker
+	blockTCP ageSet[tcpKey]
+	blockUDP ageSet[udpKey]
 	// closedTCP holds the app side of proxied TCP flows that ended. Their
 	// last packets (FIN, ACK, keepalives, retransmits) often come after the
 	// relay closed and after the app exited, when the owner can no longer
 	// be found; passing them would send the app's own address to the
 	// server directly. Apply keeps it; a new SYN from the address clears it.
-	closedTCP ageSet[packet.Addr]
+	closedTCP ageSet[tcpKey]
 	// fragDrop remembers datagrams whose first fragment was dropped, so
 	// their later fragments (which carry no ports) are dropped too instead
 	// of reaching the destination directly.
@@ -154,6 +187,10 @@ type Engine struct {
 	// owner lookup: their later fragments wait for its decision.
 	fragHeld ageSet[fragKey]
 	udp      map[udpKey]*udpFlow
+	// draining holds detached UDP flows whose source port was closed; already
+	// queued datagrams finish forwarding while new packets on the port are
+	// re-decided. sweep and closeAll retire them.
+	draining []*udpFlow
 	// unknownUDP remembers UDP flows dropped for want of a program. Their
 	// next packets skip the hold (a stream of them would fill the capture
 	// loop's queue) but are still looked up, so once the owner is known
@@ -173,6 +210,7 @@ type Engine struct {
 	rotatedAt time.Time
 
 	dnsSem chan struct{}
+	wg     sync.WaitGroup
 	// relays is how TCP relays go per proxy; see RelayHealth.
 	relays relayBook
 
@@ -180,6 +218,62 @@ type Engine struct {
 	bytesUp   atomic.Int64
 	bytesDown atomic.Int64
 	dnsRR     atomic.Uint64
+
+	// auto attributes the processes rules cover indirectly (see auto.go). It
+	// is nil unless Options.Inspector was set.
+	auto *autoMatcher
+
+	// Structured logging. The limiters are nil while no process logger exists,
+	// so the packet path builds no keys and allocates nothing (see logDecision).
+	routingRL *logging.RateLimiter
+	dnsRL     *logging.RateLimiter
+	stopLog   func()
+	// logClosed keeps startLogging from restarting the summarizer after Close.
+	logClosed atomic.Bool
+	// logMu guards stopLog, which Apply and Close touch outside the packet
+	// path, and routingMeta. The limiter fields themselves are guarded by e.mu
+	// (see startLogging). Lock order is e.mu -> e.logMu: logDecision runs under
+	// e.mu, emitRoutingSummary on the limiter goroutine takes only e.logMu.
+	logMu sync.Mutex
+	// processSeen holds the process instances already announced; e.mu guards
+	// it (see logProcessDiscovered).
+	processSeen map[procKey]struct{}
+	// routingMeta carries the latest context (process, rule, proxy, destination)
+	// of each routing tuple, so the summary that replaces the suppressed
+	// decisions still says where the traffic went. logMu guards it; the map is
+	// bounded like the rate limiter (see noteRoutingMeta).
+	routingMeta map[string]routingSummaryMeta
+	// appliedCfg is the JSON form of the config whose Apply was logged, so a
+	// repeated Apply of the same routing configuration reports once. The window
+	// starts the engine and then applies the session config again; the log must
+	// not show the same apply twice. e.mu guards it.
+	appliedCfg []byte
+
+	// ksTargetCb is notified when a process matches a proxy rule with
+	// KillSwitch enabled; ksNotified deduplicates by lower-case path under e.mu.
+	ksTargetCb atomic.Pointer[func(string)]
+	ksNotified map[string]struct{}
+
+	// RU traffic protection stats, resolved domain IP caches, and
+	// rate limiting / one-time download-child notices.
+	ruStats            ruStatsTracker
+	excludedIPs        excludedIPCache
+	ruResolved         *rubypass.ResolvedIPCache
+	ruRL               *logging.RateLimiter
+	downloadNoticeSeen map[pidKey]struct{}
+}
+
+// routingSummaryMeta is the latest context of one (process, rule, action)
+// routing tuple. The key itself holds the same identity fields; the
+// destination is what the log reader needs and what a key cannot carry.
+type routingSummaryMeta struct {
+	process    string
+	processPID uint32
+	proto      string
+	ruleKey    string
+	action     string
+	proxy      string
+	dest       string
 }
 
 type fragKey struct {
@@ -221,6 +315,15 @@ type snapshot struct {
 	sysProxy *config.Proxy
 	// bypassNames resolve with the provider's DNS even in system DNS.
 	bypassNames nameSet
+	// ruBypassNames holds effective RU/direct bypass domains (without local
+	// suffixes) for DNS answer IP classification.
+	ruBypassNames excludeNameSet
+	// excludeNames override bypassNames so excluded domains resolve via tunnel.
+	excludeNames excludeNameSet
+	// excludePrefixes override RU IP bypass so excluded IPs/CIDRs stay on proxy.
+	excludePrefixes []netip.Prefix
+	// ruProtection enables RU IP/domain/DoH protection.
+	ruProtection bool
 	// strict is set when an enabled rule sends a program through a proxy.
 	// A packet whose program stays unknown may then be that program's, and
 	// is dropped instead of sent direct.
@@ -242,20 +345,28 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 		dial:       opt.Dialer,
 		resolver:   opt.Resolver,
 		now:        opt.Now,
-		byClient:   map[packet.Addr]*tcpFlow{},
+		byClient:   map[tcpKey]*tcpFlow{},
 		byAlloc:    map[allocKey]*tcpFlow{},
-		directTCP:  newAgeSet[packet.Addr](),
-		directUDP:  newAgeSet[udpKey](),
-		blockTCP:   newAgeSet[packet.Addr](),
+		directTCP:  newAgeMap[tcpKey, *directProcEntry](),
+		directUDP:  newAgeMap[udpKey, *directProcEntry](),
+		blockTCP:   newAgeSet[tcpKey](),
 		blockUDP:   newAgeSet[udpKey](),
-		closedTCP:  newAgeSet[packet.Addr](),
+		closedTCP:  newAgeSet[tcpKey](),
 		fragDrop:   newAgeSet[fragKey](),
 		fragHeld:   newAgeSet[fragKey](),
 		unknownUDP: newAgeSet[udpKey](),
 		udp:        map[udpKey]*udpFlow{},
 		dnsSem:     make(chan struct{}, httpDNSParallel),
 		stats:      map[string]*ruleStat{},
+		ruResolved: rubypass.NewResolvedIPCacheWithOptions(rubypass.ResolvedIPCacheOptions{
+			MaxEntries: rubypass.MaxResolvedIPs,
+			MinTTL:     0,
+			ZeroTTL:    rubypass.ResolvedIPMinTTL,
+			MaxTTL:     rubypass.ResolvedIPMaxTTL,
+		}),
+		ruRL:       logging.NewRateLimiter(logRateWindow, logRateKeys),
 	}
+	e.direct.init()
 	if e.alloc == nil {
 		e.alloc = OSAllocator{}
 	}
@@ -273,15 +384,163 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 	if opt.Injector != nil {
 		e.SetInjector(opt.Injector)
 	}
+	if opt.OnKillSwitchTarget != nil {
+		e.SetOnKillSwitchTarget(opt.OnKillSwitchTarget)
+	}
+	e.startLogging()
 	if err := e.Apply(cfg); err != nil {
+		e.Close()
 		return nil, err
 	}
+	if opt.Inspector != nil {
+		e.auto = newAutoMatcher(opt.Inspector, opt.Snapshot, opt.AutoRefresh, e.onAutoMatchAdded)
+		if snap := e.snap.Load(); snap != nil {
+			e.auto.configure(cfg.EffectiveRules(), snap.rules, snap.ruleKeys)
+		}
+	}
 	return e, nil
+}
+
+// Close stops the auto matcher and the structured-logging summarizer. It is
+// safe to call more than once and safe when neither was ever created.
+func (e *Engine) Close() {
+	if e == nil {
+		return
+	}
+	e.logClosed.Store(true)
+	e.logMu.Lock()
+	stop := e.stopLog
+	e.stopLog = nil
+	e.logMu.Unlock()
+	if stop != nil {
+		stop()
+	}
+	if e.auto != nil {
+		e.auto.stop()
+	}
+}
+
+// AutoMatches copies the processes the auto matcher currently attributes to
+// rules. It is empty when no inspector was configured.
+func (e *Engine) AutoMatches() []AutoMatch {
+	if e == nil || e.auto == nil {
+		return nil
+	}
+	t := e.auto.table()
+	if t == nil || len(t.byPID) == 0 {
+		return nil
+	}
+	out := make([]AutoMatch, 0, len(t.byPID))
+	for _, am := range t.byPID {
+		out = append(out, am)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].RuleIndex != out[j].RuleIndex {
+			return out[i].RuleIndex < out[j].RuleIndex
+		}
+		if out[i].Proc.PID != out[j].Proc.PID {
+			return out[i].Proc.PID < out[j].Proc.PID
+		}
+		return out[i].Proc.Started < out[j].Proc.Started
+	})
+	return out
+}
+
+// onAutoMatchAdded forgets what the caches said about a process that just
+// became routed, so its DIRECT row disappears and the next packet follows
+// the rule. The address caches are cleared whole: they are small, hold no
+// process key, and the packet path will refill them.
+func (e *Engine) onAutoMatchAdded(am AutoMatch) {
+	if e == nil {
+		return
+	}
+	var ksFn func(string)
+	var ksPath string
+	e.mu.Lock()
+	e.directTCP.clear()
+	e.directUDP.clear()
+	e.directPorts = nil
+	e.direct.pruneKey(autoProcKey(am.Proc))
+	if am.Action == "proxy" && am.KillSwitch && am.Proc.Path != "" {
+		ksFn, ksPath = e.noteKillTargetLocked(am.Proc.Path)
+	}
+	e.mu.Unlock()
+	if ksFn != nil {
+		ksFn(ksPath)
+	}
+}
+
+// autoCompatible reports that am still names the same rule in snap. The table
+// can lag one Apply behind, and an index that no longer points at the same
+// rule must not route traffic by its old action.
+func (e *Engine) autoCompatible(snap *snapshot, am AutoMatch) bool {
+	if snap == nil {
+		return false
+	}
+	if am.RuleIndex < 0 || am.RuleIndex >= len(snap.ruleKeys) {
+		return false
+	}
+	key := snap.ruleKeys[am.RuleIndex]
+	if key == "" || am.RuleKey == "" {
+		return true
+	}
+	return key == am.RuleKey
 }
 
 // SetInjector installs the reply path used by UDP.
 func (e *Engine) SetInjector(inj Injector) {
 	e.inj.Store(&inj)
+}
+
+// SetOnKillSwitchTarget installs a callback invoked once per unique executable
+// path when a process matches a proxy rule with KillSwitch enabled.
+func (e *Engine) SetOnKillSwitchTarget(fn func(path string)) {
+	if e == nil {
+		return
+	}
+	e.ksTargetCb.Store(&fn)
+}
+
+func (e *Engine) killSwitchTargetCallback() func(path string) {
+	p := e.ksTargetCb.Load()
+	if p == nil || *p == nil {
+		return nil
+	}
+	return *p
+}
+
+// noteKillTargetLocked records path if not yet notified for the current
+// configuration and returns (fn, path) to invoke after releasing e.mu.
+// Caller holds e.mu.
+func (e *Engine) noteKillTargetLocked(path string) (func(string), string) {
+	fn := e.killSwitchTargetCallback()
+	if fn == nil {
+		return nil, ""
+	}
+	path = strings.TrimSpace(path)
+	if path == "" {
+		return nil, ""
+	}
+	key := strings.ToLower(path)
+	if e.ksNotified == nil {
+		e.ksNotified = make(map[string]struct{}, 16)
+	} else if _, ok := e.ksNotified[key]; ok {
+		return nil, ""
+	} else if len(e.ksNotified) >= maxKSNotified {
+		clear(e.ksNotified)
+	}
+	e.ksNotified[key] = struct{}{}
+	return fn, path
+}
+
+// Wait blocks until background UDP reader and DNS-over-TCP goroutines exit.
+// Callers must stop submitting new ForwardUDP work and cancel the session
+// context before calling Wait.
+func (e *Engine) Wait() {
+	if e == nil {
+		return
+	}
+	e.wg.Wait()
 }
 
 func (e *Engine) injector() Injector {
@@ -292,7 +551,8 @@ func (e *Engine) injector() Injector {
 	return *p
 }
 
-// Apply installs a new rule set. Existing TCP flows keep their proxy.
+// Apply installs a new rule set. Existing TCP flows keep their proxy,
+// while failed or invalidated UDP flows are retired.
 func (e *Engine) Apply(cfg *config.Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -301,16 +561,68 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	if err != nil {
 		return err
 	}
-	e.snap.Store(snap)
 	e.verbose.Store(strings.EqualFold(cfg.Log.Level, "debug"))
+	// A JSON snapshot of the config detects a repeated Apply: the window starts
+	// a session (engine.New applies the config) and then applies the same
+	// config again. The fields that differ between runs (Proxy.Local, its
+	// auth) are json:"-", and encoding/json sorts map keys, so equal
+	// configurations marshal to equal bytes. Only the log is skipped; the
+	// config is still applied.
+	loggingOn := logging.Default() != nil
+	var sig []byte
+	var sigErr error
+	if loggingOn {
+		sig, sigErr = json.Marshal(cfg)
+	}
 	e.mu.Lock()
-	e.directTCP = newAgeSet[packet.Addr]()
-	e.directUDP = newAgeSet[udpKey]()
+	// Under e.mu: the packet path reads the limiter fields without a lock.
+	e.startLogging()
+	changed := loggingOn && (sigErr != nil || !bytes.Equal(e.appliedCfg, sig))
+	if loggingOn {
+		e.appliedCfg = sig
+	}
+	prevSnap := e.snap.Load()
+	e.snap.Store(snap)
+	if prevSnap == nil || !sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
+		e.excludedIPs.clear()
+	}
+	if prevSnap == nil || prevSnap.ruProtection != snap.ruProtection ||
+		!sameExcludeNames(prevSnap.ruBypassNames, snap.ruBypassNames) ||
+		!sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
+		e.ruResolved.Clear()
+	}
+	clear(e.ksNotified)
+	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
+	e.directUDP = newAgeMap[udpKey, *directProcEntry]()
 	e.directPorts = nil
-	e.blockTCP = newAgeSet[packet.Addr]()
+	e.blockTCP = newAgeSet[tcpKey]()
 	e.blockUDP = newAgeSet[udpKey]()
 	e.unknownUDP = newAgeSet[udpKey]()
+	// Prune under e.mu after publishing snap and clearing direct caches so no
+	// concurrent decide() on the old snapshot can re-insert a matched program.
+	// Lock order (e.mu -> direct.mu) matches decide() -> direct.record().
+	e.direct.pruneMatched(snap.rules)
+	var stale []*udpFlow
+	for k, f := range e.udp {
+		f.mu.Lock()
+		failed := f.sess == nil && !f.failedAt.IsZero()
+		f.mu.Unlock()
+		if failed || !e.udpFlowMatchesLocked(f, snap) {
+			delete(e.udp, k)
+			stale = append(stale, f)
+		}
+	}
 	e.mu.Unlock()
+	for _, f := range stale {
+		e.retireUDP(f)
+	}
+	// Outside e.mu: configure wakes the matcher, whose callback takes e.mu.
+	if e.auto != nil {
+		e.auto.configure(cfg.EffectiveRules(), snap.rules, snap.ruleKeys)
+	}
+	if changed {
+		e.logConfigApply(cfg)
+	}
 	return nil
 }
 
@@ -330,6 +642,11 @@ func (e *Engine) FlowCounts() (tcp, udp int) {
 		}
 	}
 	for _, f := range e.udp {
+		if f.live {
+			udp++
+		}
+	}
+	for _, f := range e.draining {
 		if f.live {
 			udp++
 		}
@@ -358,11 +675,18 @@ var lookupIP = func(ctx context.Context, _, host string) ([]net.IP, error) {
 // program: a VLESS server behind a CDN shares its IP with other sites, and
 // a routed program's connection to them follows its rule.
 func (e *Engine) RefreshBypass(ctx context.Context) {
+	e.bypassMu.Lock()
+	defer e.bypassMu.Unlock()
 	snap := e.snap.Load()
 	if snap == nil {
 		return
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m := map[packet.Addr]struct{}{}
+	nextHosts := make(map[string][]net.IP)
+	resolved := make(map[string][]net.IP)
 	for _, p := range snap.proxies {
 		host, portStr, err := net.SplitHostPort(p.Address)
 		if err != nil {
@@ -376,16 +700,27 @@ func (e *Engine) RefreshBypass(ctx context.Context) {
 			m[packet.FromIP(ip, uint16(port))] = struct{}{}
 			continue
 		}
-		ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
-		ips, err := lookupIP(ctx2, "ip", host)
-		cancel()
-		if err != nil {
-			continue
+		key := strings.ToLower(host)
+		ips, ok := resolved[key]
+		if !ok {
+			ctx2, cancel := context.WithTimeout(ctx, 5*time.Second)
+			got, err := lookupIP(ctx2, "ip", host)
+			cancel()
+			if err == nil && len(got) > 0 {
+				ips = append([]net.IP(nil), got...)
+			} else if prev := e.bypassHosts[key]; len(prev) > 0 {
+				ips = prev
+			}
+			resolved[key] = ips
+			if len(ips) > 0 {
+				nextHosts[key] = ips
+			}
 		}
 		for _, ip := range ips {
 			m[packet.FromIP(ip, uint16(port))] = struct{}{}
 		}
 	}
+	e.bypassHosts = nextHosts
 	e.servers.Store(&m)
 }
 
@@ -428,17 +763,21 @@ func compile(cfg *config.Config) (*snapshot, error) {
 		}
 	}
 	snap := &snapshot{
-		rules:          rules.Compile(cfg.EffectiveRules()),
-		proxies:        proxies,
-		dns:            cfg.DNS,
-		udpUnsupported: cfg.UDPUnsupported,
-		bypassPrivate:  cfg.BypassPrivate,
-		relay4:         r4,
-		relay6:         r6,
-		ruleKeys:       keys,
-		dnsServers:     cfg.DNS.ProxyDNSServers(),
-		bypassNames:    newNameSet(cfg.BypassDomains()),
-		strict:         strict,
+		rules:           rules.Compile(cfg.EffectiveRules()),
+		proxies:         proxies,
+		dns:             cfg.DNS,
+		udpUnsupported:  cfg.UDPUnsupported,
+		bypassPrivate:   cfg.BypassPrivate,
+		relay4:          r4,
+		relay6:          r6,
+		ruleKeys:        keys,
+		dnsServers:      cfg.DNS.ProxyDNSServers(),
+		bypassNames:     newNameSet(cfg.EffectiveBypassDomains()),
+		ruBypassNames:   newExcludeNameSet(cfg.EffectiveBypassDomains()),
+		excludeNames:    newExcludeNameSet(cfg.ExcludedBypassDomains()),
+		excludePrefixes: cfg.ExcludedBypassPrefixes(),
+		ruProtection:    cfg.RUProtectionEnabled(),
+		strict:          strict,
 	}
 	if p, ok := systemProxy(cfg, proxies); ok {
 		snap.sysProxy = &p
@@ -504,13 +843,26 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 		proc, found = e.lookup(&h, final)
 	}
 
+	var ksFn func(string)
+	var ksPath string
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	res, done := e.fastPath(pkt, &h)
 	if !done {
-		res = e.decide(pkt, &h, meta, proc, found, final || again)
+		res, ksFn, ksPath = e.decide(pkt, &h, meta, proc, found, final || again)
 	}
 	e.firstFragmentLocked(&h, res.Action)
+	e.mu.Unlock()
+	if ksFn != nil {
+		ksFn(ksPath)
+	}
+	if res.sendRST {
+		res.sendRST = false
+		if inj := e.injector(); inj != nil {
+			if rst, err := packet.BuildRST(h.Dst, h.Src, h.Ack); err == nil {
+				_ = inj.InjectInbound(rst, meta.IfIdx, meta.SubIfIdx)
+			}
+		}
+	}
 	return res
 }
 
@@ -590,23 +942,31 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 		if res, ok := e.tcpReturn(pkt, h, snap); ok {
 			return res, true
 		}
+		key := tcpKey{Src: h.Src, Dst: h.Dst}
 		if h.SYN && !h.ACK {
-			if flow := e.byClient[h.Src]; flow != nil && flow.orig.Equal(h.Dst) && flow.closedAt.IsZero() {
+			if flow := e.byClient[key]; flow != nil && flow.closedAt.IsZero() {
 				return e.rewriteForward(pkt, h, flow, snap), true
 			}
-			if flow := e.byClient[h.Src]; flow != nil {
+			if flow := e.byClient[key]; flow != nil {
 				e.dropFlowLocked(flow)
 			}
-			e.directTCP.del(h.Src)
-			e.blockTCP.del(h.Src)
-			e.closedTCP.del(h.Src)
-		} else if flow := e.byClient[h.Src]; flow != nil {
+			e.directTCP.del(key)
+			e.blockTCP.del(key)
+			e.closedTCP.del(key)
+		} else if flow := e.byClient[key]; flow != nil {
 			return e.rewriteForward(pkt, h, flow, snap), true
-		} else if e.closedTCP.has(h.Src) {
+		} else if e.closedTCP.has(key) {
 			return Result{Action: ActionDrop}, true
-		} else if e.directTCP.has(h.Src) {
+		} else if dp, ok := e.directTCP.get(key); ok {
+			if dp != nil && dp.evicted.Load() {
+				e.directTCP.del(key)
+				return Result{}, false
+			}
+			if dp != nil {
+				dp.addBytes(int64(len(pkt)), e.now().UnixMilli())
+			}
 			return Result{Action: ActionPass}, true
-		} else if e.blockTCP.has(h.Src) {
+		} else if e.blockTCP.has(key) {
 			return Result{Action: ActionDrop}, true
 		}
 	}
@@ -621,7 +981,7 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 			}
 			if flow.sys {
 				// One socket of the DNS client may ask for a bypass name next.
-				if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.bypassNames.bypass(name) {
+				if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.isBypassDomain(name) {
 					return Result{Action: ActionPass}, true
 				}
 			}
@@ -632,9 +992,20 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 			if flow.stat != nil {
 				flow.stat.up.Add(n)
 			}
+			if flow.owner != nil {
+				flow.owner.up.Add(n)
+				flow.owner.lastSeen.Store(e.now().UnixMilli())
+			}
 			return Result{Action: ActionUDP, UDP: datagram(pkt, h, flow)}, true
 		}
-		if e.directUDP.has(key) {
+		if dp, ok := e.directUDP.get(key); ok {
+			if dp != nil && dp.evicted.Load() {
+				e.directUDP.del(key)
+				return Result{}, false
+			}
+			if dp != nil {
+				dp.addBytes(int64(len(pkt)), e.now().UnixMilli())
+			}
 			return Result{Action: ActionPass}, true
 		}
 		if e.blockUDP.has(key) {
@@ -645,10 +1016,10 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 	return Result{}, false
 }
 
-func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, found, final bool) Result {
+func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, found, final bool) (Result, func(string), string) {
 	snap := e.snap.Load()
 	if h.Frag && h.PayloadOff == 0 {
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, nil, ""
 	}
 	// DNS is never exempt as a private or link-local destination: a
 	// proxied app asking the router (192.168.1.1:53, fe80::1:53) would leak
@@ -657,20 +1028,25 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	// program's query.
 	dns := h.Dst.Port == 53
 	if destinationBypass(h.Dst, snap.bypassPrivate && !dns, dns) {
-		e.rememberDirectExceptDNS(h)
-		return Result{Action: ActionPass}
+		if dns {
+			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "destination bypass")
+		}
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "destination bypass")
+		e.rememberDirectExceptDNS(h, nil)
+		return Result{Action: ActionPass}, nil, ""
 	}
 	if !found {
 		if !final && (h.Proto == packet.ProtoUDP || h.Proto == packet.ProtoTCP) {
-			return Result{Action: ActionUnknown}
+			return Result{Action: ActionUnknown}, nil, ""
 		}
 		if e.proxyServer(h.Dst) {
-			e.rememberDirectExceptDNS(h)
-			return Result{Action: ActionPass}
+			e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "proxy server address")
+			e.rememberDirectExceptDNS(h, nil)
+			return Result{Action: ActionPass}, nil, ""
 		}
 		if dns {
 			// Any program may have sent it, a routed one included.
-			return e.systemDNS(pkt, h, meta, rules.Process{}, snap)
+			return e.systemDNS(pkt, h, meta, rules.Process{}, snap), nil, ""
 		}
 		if h.Proto == packet.ProtoTCP && !(h.SYN && !h.ACK) {
 			// A mid-connection packet with no process behind it: the app
@@ -678,8 +1054,9 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			// last FIN/ACK). If that connection was proxied before a restart
 			// of capture, passing it would put the app's own address on the
 			// wire. A dead socket loses nothing by being dropped.
+			e.logDecision(h, proc, snap, rules.NoRule(""), "block", "dead socket")
 			e.rememberBlock(h)
-			return Result{Action: ActionDrop}
+			return Result{Action: ActionDrop}, nil, ""
 		}
 		if snap.strict {
 			// A new connection or UDP of a program still unknown after the
@@ -694,17 +1071,60 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 				e.unknownUDP.add(udpKey{Src: h.Src, Dst: h.Dst})
 			}
 			e.unknownDropLocked()
-			return Result{Action: ActionDrop}
+			e.logDecision(h, proc, snap, rules.NoRule(""), "block", "process unknown")
+			return Result{Action: ActionDrop}, nil, ""
 		}
-		e.rememberDirect(h)
-		return Result{Action: ActionPass}
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "process unknown")
+		e.rememberDirect(h, nil)
+		return Result{Action: ActionPass}, nil, ""
 	}
+	e.logProcessDiscovered(proc)
 	if e.selfPID != 0 && proc.PID == e.selfPID {
-		e.rememberDirectExceptDNS(h)
-		return Result{Action: ActionPass}
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "own traffic")
+		e.rememberDirectExceptDNS(h, nil)
+		return Result{Action: ActionPass}, nil, ""
 	}
 
 	dec := snap.rules.Match(proc)
+	if dec.SkippedDownloadChild {
+		e.logChildDownloadSkipped(proc, dec.Parent)
+		e.noteDownloadChildNoticeLocked(h, proc, dec.Parent)
+	}
+	if e.auto != nil {
+		if dec.Action != "" {
+			// The rule matched this process; hand its folder to the matcher
+			// at once, so a candidate in a sibling folder is attributed
+			// without waiting for the next snapshot.
+			e.auto.noteRuleProc(dec.RuleIndex, proc)
+		} else if !dec.SkippedDownloadChild && !rules.IsShellOrSystem(proc) && !rules.IsSystemDNS(proc.Name) && !rules.IsSystemPath(proc.Path) {
+			am, ok, decided, hasRules := e.auto.lookup(proc)
+			if ok && !snap.rules.IsExcluded(am.RuleIndex, proc) && e.autoCompatible(snap, am) {
+				dec = rules.Decision{
+					Action:     am.Action,
+					Proxy:      am.Proxy,
+					RuleIndex:  am.RuleIndex,
+					MatchKind:  rules.MatchAuto,
+					Parent:     am.RuleName,
+					KillSwitch: am.KillSwitch,
+					TCPOnly:    am.TCPOnly,
+				}
+			} else if hasRules && !decided {
+				// Ask the matcher to classify the process. Holding the first
+				// packet (ActionUnknown) gives the pass up to holdFor (50 ms)
+				// to finish, so the connection starts through the proxy rather
+				// than leaking out direct.
+				e.auto.enqueue(proc)
+				if !final && (h.Proto == packet.ProtoTCP || h.Proto == packet.ProtoUDP) {
+					return Result{Action: ActionUnknown}, nil, ""
+				}
+			}
+		}
+	}
+	var ksFn func(string)
+	var ksPath string
+	if dec.Action == "proxy" && dec.KillSwitch && proc.Path != "" {
+		ksFn, ksPath = e.noteKillTargetLocked(proc.Path)
+	}
 	parent := dec.Parent
 	var stat *ruleStat
 	if dec.RuleIndex >= 0 && dec.RuleIndex < len(snap.ruleKeys) {
@@ -718,17 +1138,19 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	// owner of the DNS client's long-lived socket (CI, leaks/Browser).
 	if action == "" && (rules.IsSystemDNS(proc.Name) || proc.PID == 4 || (proc.Name == "" && proc.Path == "")) {
 		if dns {
-			return e.systemDNS(pkt, h, meta, proc, snap)
+			return e.systemDNS(pkt, h, meta, proc, snap), ksFn, ksPath
 		}
 		if encryptedDNS(h) {
-			return e.systemEncryptedDNS(pkt, h, meta, proc, snap)
+			return e.systemEncryptedDNS(pkt, h, meta, proc, snap), ksFn, ksPath
 		}
 	}
 	switch action {
 	case "direct":
-		e.rememberDirectExceptDNS(h)
+		e.logDecision(h, proc, snap, dec, "direct", "rule direct")
+		e.rememberDirectExceptDNS(h, nil)
 		e.log(logbuf.Event{
 			Process: display(proc),
+			Path:    proc.Path,
 			PID:     proc.PID,
 			Proto:   protoName(h.Proto),
 			Dest:    h.Dst.String(),
@@ -736,56 +1158,146 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			Status:  "direct",
 			Parent:  parent,
 		})
-		return Result{Action: ActionPass}
+		return Result{Action: ActionPass}, ksFn, ksPath
 	case "block":
+		e.logDecision(h, proc, snap, dec, "block", "rule block")
 		e.rememberBlock(h)
 		e.dropFragment(h)
 		e.log(logbuf.Event{
 			Process: display(proc),
+			Path:    proc.Path,
 			PID:     proc.PID,
 			Proto:   protoName(h.Proto),
 			Dest:    h.Dst.String(),
 			Status:  "blocked",
 			Parent:  parent,
 		})
-		return Result{Action: ActionDrop}
+		return Result{Action: ActionDrop}, ksFn, ksPath
 	case "proxy":
 		p, ok := snap.proxies[proxyName]
 		if !ok {
+			e.logDecision(h, proc, snap, dec, "block", "unknown proxy")
 			e.rememberBlock(h)
-			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: protoName(h.Proto), Dest: h.Dst.String(), Via: proxyName, Status: "error", Error: "unknown proxy"})
-			return Result{Action: ActionDrop}
+			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: protoName(h.Proto), Dest: h.Dst.String(), Via: proxyName, Status: "error", Error: "unknown proxy"})
+			return Result{Action: ActionDrop}, ksFn, ksPath
 		}
-		if h.Proto == packet.ProtoTCP {
-			if !(h.SYN && !h.ACK) {
-				if dec.KillSwitch {
-					return e.resetExisting(h, meta, proc, p, parent)
-				}
-				e.rememberDirect(h)
-				return Result{Action: ActionPass}
+		if h.Proto == packet.ProtoTCP && !(h.SYN && !h.ACK) {
+			if dec.KillSwitch {
+				e.logDecision(h, proc, snap, dec, "block", "kill switch: connection reset")
+				return e.resetExisting(h, meta, proc, p, parent), ksFn, ksPath
 			}
-			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, false)
+			e.logDecision(h, proc, snap, dec, "direct", "connection started before capture")
+			e.rememberDirect(h, nil)
+			return Result{Action: ActionPass}, ksFn, ksPath
 		}
-		if dec.TCPOnly && h.Dst.Port != 53 {
+		ruViaProxy := false
+		var forcedDNS packet.Addr
+		var dnsRedirected bool
+		if dns && !e.proxyServer(h.Dst) {
+			dstAddr := dstNetIP(h.Dst)
+			if rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr) {
+				excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
+				if (snap.ruProtection && !excluded) || snap.dns.Mode == "proxy" {
+					if alt, ok := e.pickForeignDNS(snap); ok {
+						forcedDNS = alt
+						dnsRedirected = true
+					}
+				} else {
+					reason := "protection_disabled"
+					if excluded {
+						reason = "excluded"
+					}
+					e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), "", p.Name, reason)
+					ruViaProxy = true
+				}
+			}
+		} else if !dns && !e.proxyServer(h.Dst) {
+			dstAddr := dstNetIP(h.Dst)
+			ruByCIDR := rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr)
+			ruDomain := ""
+			ruByResolved := false
+			if !ruByCIDR {
+				if dom, ok := e.lookupRUResolvedIP(dstAddr); ok {
+					ruDomain = dom
+					ruByResolved = true
+				}
+			}
+			if ruByCIDR || ruByResolved {
+				excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
+				if snap.ruProtection && !excluded {
+					e.ruStats.noteProtected()
+					reason := "ru_ip"
+					decReason := "ru protection: ip bypass"
+					if ruByResolved {
+						reason = "ru_domain_ip"
+						decReason = "ru protection: resolved domain ip bypass"
+					}
+					e.logDecision(h, proc, snap, dec, "direct", decReason)
+					e.logRUBypassed(display(proc), h.Dst.String(), ruDomain, reason)
+					e.rememberDirectExceptDNS(h, nil)
+					e.log(logbuf.Event{
+						Process:    display(proc),
+						Path:       proc.Path,
+						PID:        proc.PID,
+						Proto:      protoName(h.Proto),
+						Dest:       h.Dst.String(),
+						Domain:     ruDomain,
+						Via:        "direct",
+						Status:     "direct",
+						Parent:     parent,
+						RUBypassed: true,
+					})
+					return Result{Action: ActionPass}, ksFn, ksPath
+				}
+				reason := "protection_disabled"
+				if excluded {
+					reason = "excluded"
+				}
+				e.recordRUViaProxy(proc, h.Dst, protoName(h.Proto), ruDomain, p.Name, reason)
+				ruViaProxy = true
+			}
+		}
+		if h.Proto != packet.ProtoTCP && dec.TCPOnly && h.Dst.Port != 53 {
 			// "Only TCP": drop UDP so QUIC and the like fall back to TCP,
 			// which goes through the proxy. DNS still goes via the proxy.
+			e.logDecision(h, proc, snap, dec, "block", "tcp only: udp dropped")
 			e.rememberBlock(h)
 			e.dropFragment(h)
-			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
-			return Result{Action: ActionDrop}
+			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
+			return Result{Action: ActionDrop}, ksFn, ksPath
 		}
-		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.KillSwitch, false)
+		if dnsRedirected {
+			e.ruStats.noteProtected()
+			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy: ru dns redirected")
+			e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "ru_dns_redirect")
+			e.logDNSRedirected(h, proc, forcedDNS, p.Name, "ru_dns_redirect")
+		} else {
+			e.logDecision(h, proc, snap, dec, "proxy", "rule proxy")
+			if dns {
+				e.logDNSRoute(logging.EventDNSQueryProxy, "DNS query sent through the tunnel", h, proc, p.Name, "proxied")
+			}
+		}
+		if h.Proto == packet.ProtoTCP {
+			return e.startTCP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, false, ruViaProxy, forcedDNS), ksFn, ksPath
+		}
+		return e.startUDP(pkt, h, meta, proc, p, snap, parent, stat, dec.MatchKind, dec.KillSwitch, false, ruViaProxy, forcedDNS), ksFn, ksPath
 	default:
 		if dns {
+			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "program without a rule")
 			e.debugDNS(h, proc, "программа без правила: DNS напрямую")
 		}
-		e.rememberDirectExceptDNS(h)
-		return Result{Action: ActionPass}
+		e.logDecision(h, proc, snap, dec, "direct", "no matching rule")
+		// A known program with no matching rule: remember it for the window,
+		// so it can be attached to an application as a companion.
+		dp := e.direct.record(proc, protoName(h.Proto), h.Dst.String(), len(pkt), e.now())
+		e.rememberDirectExceptDNS(h, dp)
+		return Result{Action: ActionPass}, ksFn, ksPath
 	}
 }
 
-// startTCP maps a new connection to the relay. sys marks system DNS.
-func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, sys bool) Result {
+// startTCP maps a new connection to the relay. sys marks system DNS; kind is
+// the rule match that routed the process (see rules.Decision.MatchKind).
+func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, kind string, sys, ruViaProxy bool, forcedDst packet.Addr) Result {
 	if h.Ver == 6 && e.noRelay6.Load() {
 		if !e.relay6Logged.Swap(true) {
 			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked",
@@ -803,32 +1315,51 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "error", Error: err.Error()})
 		return Result{Action: ActionDrop}
 	}
-	flow := &tcpFlow{
-		ver:      h.Ver,
-		app:      h.Src,
-		orig:     h.Dst,
-		alloc:    port,
-		release:  release,
-		proxy:    p,
-		proc:     proc,
-		ifIdx:    meta.IfIdx,
-		subIfIdx: meta.SubIfIdx,
-		created:  e.now(),
-		live:     true,
-		parent:   parent,
-		stat:     stat,
+	var sub *subProcStat
+	if !sys {
+		sub = stat.procFor(proc, kind)
 	}
-	if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
+	flow := &tcpFlow{
+		ver:        h.Ver,
+		app:        h.Src,
+		orig:       h.Dst,
+		alloc:      port,
+		release:    release,
+		proxy:      p,
+		proc:       proc,
+		sub:        sub,
+		ifIdx:      meta.IfIdx,
+		subIfIdx:   meta.SubIfIdx,
+		created:    e.now(),
+		live:       true,
+		parent:     parent,
+		stat:       stat,
+		ruViaProxy: ruViaProxy,
+	}
+	if !forcedDst.IsZero() {
+		flow.dial = forcedDst
+	} else if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
 		// DNS over TCP goes to the configured servers like UDP does, not
 		// to the resolver the program chose (the provider's).
 		if alt, ok := e.pickDNS(snap); ok {
 			flow.dial = alt
 		}
 	}
+	actualDst := flow.orig
+	if !flow.dial.IsZero() {
+		actualDst = flow.dial
+	}
+	if !ruViaProxy && !e.proxyServer(actualDst) && isRussianAddr(actualDst) {
+		e.recordRUViaProxy(proc, actualDst, protoName(h.Proto), "", p.Name, "ru_ip_via_proxy")
+		flow.ruViaProxy = true
+	}
 	if stat != nil {
 		stat.flows.Add(1)
 	}
-	e.byClient[h.Src] = flow
+	if sub != nil {
+		sub.flows.Add(1)
+	}
+	e.byClient[tcpKey{Src: h.Src, Dst: h.Dst}] = flow
 	e.byAlloc[allocKey{ver: h.Ver, port: port}] = flow
 	e.active.Add(1)
 	return e.rewriteForward(pkt, h, flow, snap)
@@ -838,31 +1369,34 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 // open before capture started. It cannot be moved to the proxy, so with the
 // kill switch it is dropped and the application gets a reset, which makes
 // it reconnect through the proxy instead of staying direct.
-func (e *Engine) resetExisting(h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, parent string) Result {
-	e.reset(h, meta)
-	e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked",
+func (e *Engine) resetExisting(h *packet.Header, _ Meta, proc rules.Process, p config.Proxy, parent string) Result {
+	res := e.reset(h)
+	e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked",
 		Error: "kill switch: соединение открыто до запуска перехвата, сброшено", Parent: parent})
-	return Result{Action: ActionDrop}
+	return res
 }
 
-// reset drops a connection that cannot be moved to the proxy and sends the
-// program a reset, so it reconnects (through the proxy) at once.
-func (e *Engine) reset(h *packet.Header, meta Meta) {
+// reset drops a connection that cannot be moved to the proxy and marks the
+// result so HandlePacket sends the program a reset outside e.mu.
+func (e *Engine) reset(h *packet.Header) Result {
 	e.rememberBlock(h)
-	if inj := e.injector(); inj != nil && !h.RST {
-		if rst, err := packet.BuildRST(h.Dst, h.Src, h.Ack); err == nil {
-			_ = inj.InjectInbound(rst, meta.IfIdx, meta.SubIfIdx)
-		}
-	}
+	return Result{Action: ActionDrop, sendRST: !h.RST}
 }
 
 const (
 	// unknownLogEvery bounds the log lines about packets of no known program.
 	unknownLogEvery = 10 * time.Second
+	// unknownDropWarnAt is how many such packets in one window make the line a
+	// warning. A stray one is ordinary noise (a closing socket, a protocol
+	// Ashgate cannot parse) and is logged at info.
+	unknownDropWarnAt = 5
 	// unknownKeep is how long unknownUDP remembers a flow without packets.
 	unknownKeep = 30 * time.Second
 	// maxFragHeld bounds fragHeld; a full set ages at once.
 	maxFragHeld = 4096
+	// maxKSNotified bounds ksNotified; a full set resets so newly matched
+	// processes keep notifying without unbounded memory growth.
+	maxKSNotified = 4096
 )
 
 // parseDropLocked logs a dropped packet whose headers do not parse, at
@@ -896,12 +1430,22 @@ func (e *Engine) unknownDropLocked() {
 		return
 	}
 	e.unknownLogAt = now
-	e.log(logbuf.Event{Status: "blocked", Error: fmt.Sprintf("программа не определена: пакеты отброшены (%d)", e.unknownDrops)})
+	n := e.unknownDrops
+	e.log(logbuf.Event{Status: "blocked", Error: fmt.Sprintf("программа не определена: пакеты отброшены (%d)", n)})
+	if logging.Default() != nil {
+		log := logging.Info
+		if n >= unknownDropWarnAt {
+			log = logging.Warn
+		}
+		log(context.Background(), "process", logging.EventProcessUnknownDrop,
+			"packets of an unknown process dropped", "dropped_count", n)
+	}
 	e.unknownDrops = 0
 }
 
-// startUDP opens a proxied UDP flow. sys marks system DNS (see dns.go).
-func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, killSwitch, sys bool) Result {
+// startUDP opens a proxied UDP flow. sys marks system DNS (see dns.go); kind
+// is the rule match that routed the process.
+func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, p config.Proxy, snap *snapshot, parent string, stat *ruleStat, kind string, killSwitch, sys, ruViaProxy bool, forcedDst packet.Addr) Result {
 	key := udpKey{Src: h.Src, Dst: h.Dst}
 	if h.Frag {
 		e.blockUDP.add(key)
@@ -911,7 +1455,7 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 	}
 	if p.Type != "socks5" && p.Type != "vless" && h.Dst.Port != 53 {
 		if snap.udpUnsupported == "direct" && !killSwitch {
-			e.addDirectUDP(key)
+			e.addDirectUDP(key, nil)
 			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: "direct", Status: "direct", Error: "http proxy has no udp; sent direct"})
 			return Result{Action: ActionPass}
 		}
@@ -919,29 +1463,46 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "http proxy cannot carry this udp flow"})
 		return Result{Action: ActionDrop}
 	}
+	var sub *subProcStat
+	if !sys {
+		sub = stat.procFor(proc, kind)
+	}
 	relay := h.Dst
-	if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
+	if !forcedDst.IsZero() {
+		relay = forcedDst
+	} else if h.Dst.Port == 53 && (snap.dns.Mode == "proxy" || sys) {
 		if alt, ok := e.pickDNS(snap); ok {
 			relay = alt
 		}
 	}
+	if !ruViaProxy && !e.proxyServer(relay) && isRussianAddr(relay) {
+		e.recordRUViaProxy(proc, relay, protoName(h.Proto), "", p.Name, "ru_ip_via_proxy")
+		ruViaProxy = true
+	}
 	flow := &udpFlow{
-		key:    key,
-		app:    h.Src,
-		orig:   h.Dst,
-		relay:  relay,
-		proxy:  p,
-		proc:   proc,
-		ifIdx:  meta.IfIdx,
-		sub:    meta.SubIfIdx,
-		live:   true,
-		parent: parent,
-		stat:   stat,
-		sys:    sys,
+		key:        key,
+		app:        h.Src,
+		orig:       h.Dst,
+		relay:      relay,
+		proxy:      p,
+		proc:       proc,
+		ifIdx:      meta.IfIdx,
+		sub:        meta.SubIfIdx,
+		live:       true,
+		parent:     parent,
+		stat:       stat,
+		owner:      sub,
+		sys:        sys,
+		ruViaProxy: ruViaProxy,
 	}
 	if stat != nil {
 		stat.flows.Add(1)
 		stat.up.Add(int64(h.PayloadLen))
+	}
+	if sub != nil {
+		sub.flows.Add(1)
+		sub.up.Add(int64(h.PayloadLen))
+		sub.lastSeen.Store(e.now().UnixMilli())
 	}
 	flow.touch(e.now())
 	n := int64(h.PayloadLen)
@@ -949,8 +1510,45 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 	e.bytesUp.Add(n)
 	e.udp[key] = flow
 	e.active.Add(1)
-	e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "open", Parent: parent})
+	e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "open", Parent: parent, RUViaProxy: ruViaProxy})
 	return Result{Action: ActionUDP, UDP: datagram(pkt, h, flow)}
+}
+
+func sameExcludeNames(a, b excludeNameSet) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) noteDownloadChildNoticeLocked(h *packet.Header, proc rules.Process, parent string) {
+	if e.downloadNoticeSeen == nil {
+		e.downloadNoticeSeen = map[pidKey]struct{}{}
+	}
+	k := pidKey{pid: proc.PID, started: proc.Started}
+	if _, ok := e.downloadNoticeSeen[k]; ok {
+		return
+	}
+	if len(e.downloadNoticeSeen) >= maxProcessSeen {
+		clear(e.downloadNoticeSeen)
+	}
+	e.downloadNoticeSeen[k] = struct{}{}
+	e.log(logbuf.Event{
+		Process: display(proc),
+		Path:    proc.Path,
+		PID:     proc.PID,
+		Proto:   protoName(h.Proto),
+		Dest:    h.Dst.String(),
+		Via:     "direct",
+		Status:  "direct",
+		Parent:  parent,
+		Error:   "процесс из Загрузок/Temp не унаследовал прокси браузера",
+	})
 }
 
 func (e *Engine) pickDNS(snap *snapshot) (packet.Addr, bool) {
@@ -973,6 +1571,7 @@ func datagram(pkt []byte, h *packet.Header, f *udpFlow) *UDPDatagram {
 		ProxyName: f.proxy.Name,
 		Process:   display(f.proc),
 		PID:       f.proc.PID,
+		flow:      f,
 	}
 }
 
@@ -1022,26 +1621,28 @@ func (e *Engine) rewriteForward(pkt []byte, h *packet.Header, flow *tcpFlow, sna
 	return Result{Action: ActionModified, IfIdx: flow.ifIdx, SubIfIdx: flow.subIfIdx}
 }
 
-func (e *Engine) rememberDirect(h *packet.Header) {
+// rememberDirect caches a direct decision. dp is the unmatched program behind
+// it, nil for a program with an explicit direct rule or no program at all.
+func (e *Engine) rememberDirect(h *packet.Header, dp *directProcEntry) {
 	if h.Proto == packet.ProtoTCP {
-		e.directTCP.add(h.Src)
+		e.directTCP.set(tcpKey{Src: h.Src, Dst: h.Dst}, dp)
 		return
 	}
-	e.addDirectUDP(udpKey{Src: h.Src, Dst: h.Dst})
+	e.addDirectUDP(udpKey{Src: h.Src, Dst: h.Dst}, dp)
 }
 
 // rememberDirectExceptDNS is rememberDirect for anything but UDP to port
 // 53. A DNS socket's port is soon another program's, and the cache is keyed
 // by address. TCP is safe: a new connection's SYN clears the entry.
-func (e *Engine) rememberDirectExceptDNS(h *packet.Header) {
+func (e *Engine) rememberDirectExceptDNS(h *packet.Header, dp *directProcEntry) {
 	if h.Proto != packet.ProtoUDP || h.Dst.Port != 53 {
-		e.rememberDirect(h)
+		e.rememberDirect(h, dp)
 	}
 }
 
 func (e *Engine) rememberBlock(h *packet.Header) {
 	if h.Proto == packet.ProtoTCP {
-		e.blockTCP.add(h.Src)
+		e.blockTCP.add(tcpKey{Src: h.Src, Dst: h.Dst})
 		return
 	}
 	e.blockUDP.add(udpKey{Src: h.Src, Dst: h.Dst})
@@ -1096,4 +1697,245 @@ func protoName(p uint8) string {
 	default:
 		return "IP"
 	}
+}
+
+// Structured logging. Every helper below starts with a nil check on the
+// package logger: while structured logging is off, the packet path must not
+// build keys or attributes, so it adds one atomic load and no allocation.
+//
+// The owning process is reported as "process_pid": the schema reserves "pid"
+// for Ashgate's own process (see internal/logging/handler.go).
+
+const (
+	// logRateWindow and logRateKeys bound the routing and DNS rate limiters.
+	logRateWindow = 30 * time.Second
+	logRateKeys   = 4096
+	// maxProcessSeen bounds the announced process instances. A full set is
+	// cleared; the processes that matter are announced again on their next
+	// packet.
+	maxProcessSeen = 4096
+)
+
+// procKey identifies one running process instance even after Windows reuses
+// its PID.
+type procKey struct {
+	pid     uint32
+	started int64
+	path    string
+}
+
+// startLogging creates the rate limiters and the summarizer goroutine. It runs
+// from New and, under e.mu, from Apply, so an engine created before
+// logging.Init picks the logger up on its next configuration change.
+func (e *Engine) startLogging() {
+	if logging.Default() == nil || e.logClosed.Load() {
+		return
+	}
+	// The caller runs before the engine is shared (New) or holds e.mu
+	// (Apply, and the packet helpers below), so the limiter fields and
+	// processSeen need no lock of their own.
+	if e.routingRL == nil {
+		e.routingRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	if e.dnsRL == nil {
+		e.dnsRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	if e.processSeen == nil {
+		e.processSeen = map[procKey]struct{}{}
+	}
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	if e.stopLog == nil {
+		e.stopLog = e.routingRL.Start(logRateWindow, e.emitRoutingSummary)
+	}
+}
+
+// emitRoutingSummary reports the routing decisions suppressed during the last
+// window. It runs on the limiter's goroutine, so it takes only e.logMu and
+// never e.mu.
+func (e *Engine) emitRoutingSummary(key string, count int64, firstSeen, lastSeen time.Time) {
+	if logging.Default() == nil {
+		return
+	}
+	meta, ok := e.takeRoutingMeta(key)
+	if !ok {
+		meta = metaFromDecisionKey(key)
+	}
+	logging.Info(context.Background(), "routing", logging.EventRoutingDecisionSummary,
+		"suppressed routing decisions",
+		"process", meta.process, "process_pid", meta.processPID,
+		"proto", meta.proto,
+		"rule", meta.ruleKey, "action", meta.action,
+		"proxy", meta.proxy, "dest", meta.dest,
+		"count", count,
+		"first_seen", firstSeen.UTC().Format(time.RFC3339Nano),
+		"last_seen", lastSeen.UTC().Format(time.RFC3339Nano))
+}
+
+// takeRoutingMeta returns and forgets the context of one routing tuple, so an
+// idle entry does not outlive its summary.
+func (e *Engine) takeRoutingMeta(key string) (routingSummaryMeta, bool) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	meta, ok := e.routingMeta[key]
+	if ok {
+		delete(e.routingMeta, key)
+	}
+	return meta, ok
+}
+
+// noteRoutingMeta records the context of the latest decision for key. The
+// caller holds e.mu; logMu is taken inside, the allowed order (see the Engine
+// fields). The map is bounded like the rate limiter.
+func (e *Engine) noteRoutingMeta(key string, meta routingSummaryMeta) {
+	e.logMu.Lock()
+	defer e.logMu.Unlock()
+	if e.routingMeta == nil {
+		e.routingMeta = make(map[string]routingSummaryMeta, 64)
+	} else if _, ok := e.routingMeta[key]; !ok && len(e.routingMeta) >= logRateKeys {
+		// The hot tuples are recorded again on their next packet.
+		clear(e.routingMeta)
+	}
+	e.routingMeta[key] = meta
+}
+
+// metaFromDecisionKey recovers what the decision key itself carries when the
+// stored context is gone (an eviction raced the summary). It returns an empty
+// meta for a key it does not recognize instead of panicking.
+func metaFromDecisionKey(key string) routingSummaryMeta {
+	parts := strings.Split(key, "|")
+	if len(parts) != 5 {
+		return routingSummaryMeta{}
+	}
+	pid, _ := strconv.ParseUint(parts[1], 10, 32)
+	return routingSummaryMeta{
+		process:    parts[0],
+		processPID: uint32(pid),
+		ruleKey:    parts[3],
+		action:     parts[4],
+	}
+}
+
+// logConfigApply reports the rule set that became active.
+func (e *Engine) logConfigApply(cfg *config.Config) {
+	if logging.Default() == nil {
+		return
+	}
+	logging.Info(context.Background(), "routing", logging.EventRoutingConfigApply,
+		"routing configuration applied",
+		"rules_count", len(cfg.Rules),
+		"proxies_count", len(cfg.Proxies),
+		"groups_count", len(cfg.Groups),
+		"bypass_private", cfg.BypassPrivate,
+		"dns_mode", cfg.DNS.Mode,
+		"system_resolver", cfg.DNS.SystemResolver,
+		"kill_switch", cfg.KillSwitch)
+}
+
+// logProcessDiscovered announces a process instance once. The caller holds
+// e.mu; the set is bounded like the resolver's caches.
+func (e *Engine) logProcessDiscovered(proc rules.Process) {
+	if logging.Default() == nil || proc.PID == 0 {
+		return
+	}
+	if e.processSeen == nil {
+		e.processSeen = map[procKey]struct{}{}
+	}
+	k := procKey{pid: proc.PID, started: proc.Started, path: proc.Path}
+	if _, ok := e.processSeen[k]; ok {
+		return
+	}
+	if len(e.processSeen) >= maxProcessSeen {
+		clear(e.processSeen)
+	}
+	e.processSeen[k] = struct{}{}
+	logging.Debug(context.Background(), "process", logging.EventProcessDiscover,
+		"process discovered",
+		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID)
+}
+
+// logDecision records the first routing decision for a (process, rule, action)
+// tuple and the rule match behind it. Later identical decisions are counted
+// and appear in the periodic summary instead. The caller holds e.mu.
+func (e *Engine) logDecision(h *packet.Header, proc rules.Process, snap *snapshot, dec rules.Decision, action, reason string) {
+	if logging.Default() == nil || snap == nil {
+		return
+	}
+	if e.routingRL == nil {
+		e.routingRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
+	}
+	ruleKey := ""
+	if dec.RuleIndex >= 0 && dec.RuleIndex < len(snap.ruleKeys) {
+		ruleKey = snap.ruleKeys[dec.RuleIndex]
+	}
+	kind := matchKindName(dec.MatchKind)
+	key := decisionKey(proc, ruleKey, action)
+	// Record the context before the limiter decides: a suppressed repeat must
+	// still update the destination the summary will report.
+	e.noteRoutingMeta(key, routingSummaryMeta{
+		process: display(proc), processPID: proc.PID,
+		proto:   protoName(h.Proto),
+		ruleKey: ruleKey, action: action,
+		proxy: dec.Proxy, dest: h.Dst.String(),
+	})
+	if !e.routingRL.Record(key) {
+		return
+	}
+	ctx := context.Background()
+	logging.Debug(ctx, "routing", logging.EventRoutingDecision, "routing decision",
+		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
+		"proto", protoName(h.Proto), "dest", h.Dst.String(),
+		"action", action, "proxy", dec.Proxy, "rule_key", ruleKey,
+		"match_kind", kind, "reason", reason, "parent", dec.Parent)
+	if kind == "none" {
+		return
+	}
+	event := logging.EventRoutingRuleMatch
+	switch kind {
+	case rules.MatchChild:
+		event = logging.EventRoutingRuleChildInherit
+	case rules.MatchCompanion:
+		event = logging.EventRoutingRuleCompanion
+	case rules.MatchAuto:
+		event = logging.EventRoutingRuleAutoMatch
+	}
+	logging.Debug(ctx, "routing", event, "routing rule matched",
+		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
+		"action", action, "proxy", dec.Proxy, "rule_key", ruleKey,
+		"match_kind", kind, "reason", reason, "parent", dec.Parent)
+}
+
+// matchKindName maps rules.MatchKind to the schema's match_kind values. A
+// folder match is explicit: the process lives in a folder a rule or companion
+// names.
+func matchKindName(kind string) string {
+	switch kind {
+	case rules.MatchExact, rules.MatchFolder:
+		return "explicit"
+	case rules.MatchChild:
+		return "child"
+	case rules.MatchCompanion:
+		return "companion"
+	case rules.MatchAuto:
+		return "auto"
+	default:
+		return "none"
+	}
+}
+
+// decisionKey identifies the (process, rule, action) tuple a decision belongs
+// to, so the limiter suppresses only exact repeats.
+func decisionKey(proc rules.Process, ruleKey, action string) string {
+	var b strings.Builder
+	b.Grow(len(proc.Path) + len(ruleKey) + 48)
+	b.WriteString(display(proc))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatUint(uint64(proc.PID), 10))
+	b.WriteByte('|')
+	b.WriteString(strconv.FormatInt(proc.Started, 10))
+	b.WriteByte('|')
+	b.WriteString(ruleKey)
+	b.WriteByte('|')
+	b.WriteString(action)
+	return b.String()
 }

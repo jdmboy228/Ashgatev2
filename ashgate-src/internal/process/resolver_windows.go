@@ -3,6 +3,7 @@
 package process
 
 import (
+	"errors"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -18,7 +19,7 @@ var (
 )
 
 func configure(r *Resolver) {
-	t := &handleTable{m: map[uint32]windows.Handle{}}
+	t := &handleTable{m: map[uint32]heldProc{}}
 	r.image = t.query
 	r.exited = t.exited
 	r.release = t.closeAll
@@ -42,13 +43,18 @@ func processPresent(pid uint32) bool {
 	return code == stillActive
 }
 
+type heldProc struct {
+	h       windows.Handle
+	started int64
+}
+
 // handleTable keeps one open handle per PID a resolver has cached. While a
 // handle is open Windows cannot hand that PID to a new process, and
 // WaitForSingleObject on it tells when the cached process has exited.
 // Each resolver owns its table and closes it when capture stops.
 type handleTable struct {
 	mu sync.Mutex
-	m  map[uint32]windows.Handle
+	m  map[uint32]heldProc
 }
 
 func (t *handleTable) query(pid uint32) rules.Process {
@@ -63,36 +69,64 @@ func (t *handleTable) query(pid uint32) rules.Process {
 	}
 	t.mu.Lock()
 	if old, ok := t.m[pid]; ok {
-		windows.CloseHandle(old)
+		windows.CloseHandle(old.h)
 	}
-	t.m[pid] = h
+	t.m[pid] = heldProc{h: h, started: p.Started}
 	t.mu.Unlock()
 	return p
 }
 
-// exited reports whether the process cached for pid is gone. Without a
-// held handle it cannot tell, so it reports true and the name is re-read.
-func (t *handleTable) exited(pid uint32) bool {
+// exited reports whether the process cached for pid is gone. For protected
+// processes where SYNCHRONIZE was denied (no held handle), it falls back to a
+// PROCESS_QUERY_LIMITED_INFORMATION liveness check so live sockets are not
+// wiped on prune.
+func (t *handleTable) exited(pid uint32, started int64) bool {
 	t.mu.Lock()
-	defer t.mu.Unlock()
-	h, ok := t.m[pid]
-	if !ok {
+	hp, ok := t.m[pid]
+	if ok {
+		if started != 0 && hp.started != started {
+			t.mu.Unlock()
+			return true
+		}
+		ev, err := windows.WaitForSingleObject(hp.h, 0)
+		if err == nil && ev == uint32(windows.WAIT_TIMEOUT) {
+			t.mu.Unlock()
+			return false
+		}
+		windows.CloseHandle(hp.h)
+		delete(t.m, pid)
+		t.mu.Unlock()
 		return true
 	}
-	ev, err := windows.WaitForSingleObject(h, 0)
-	if err == nil && ev == uint32(windows.WAIT_TIMEOUT) {
-		return false
+	t.mu.Unlock()
+
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		// ACCESS_DENIED means the PID is still alive (protected process).
+		return !errors.Is(err, windows.ERROR_ACCESS_DENIED)
 	}
-	windows.CloseHandle(h)
-	delete(t.m, pid)
-	return true
+	defer windows.CloseHandle(h)
+	const stillActive = 259
+	var code uint32
+	if err := windows.GetExitCodeProcess(h, &code); err == nil && code != stillActive {
+		return true
+	}
+	if started != 0 {
+		var create, exit, kernel, user windows.Filetime
+		if err := windows.GetProcessTimes(h, &create, &exit, &kernel, &user); err == nil {
+			if ct := create.Nanoseconds(); ct != 0 && ct != started {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (t *handleTable) closeAll() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	for pid, h := range t.m {
-		windows.CloseHandle(h)
+	for pid, hp := range t.m {
+		windows.CloseHandle(hp.h)
 		delete(t.m, pid)
 	}
 }
@@ -186,7 +220,7 @@ func readTable(proc *windows.LazyProc, af, class uintptr) ([]byte, error) {
 	for size <= 4<<20 {
 		buf := make([]byte, size)
 		sz := size
-		r, _, err := proc.Call(
+		r, _, _ := proc.Call(
 			uintptr(unsafe.Pointer(&buf[0])),
 			uintptr(unsafe.Pointer(&sz)),
 			0,
@@ -200,10 +234,7 @@ func readTable(proc *windows.LazyProc, af, class uintptr) ([]byte, error) {
 			}
 			return buf[:sz], nil
 		}
-		if r != 122 && err != windows.ERROR_INSUFFICIENT_BUFFER {
-			if err != nil {
-				return nil, err
-			}
+		if r != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
 			return nil, syscall.Errno(r)
 		}
 		if sz > size {

@@ -1,0 +1,8 @@
+# Generated reports and harness runtime state never belong in git.
+reports/
+state/
+.runtime/
+__pycache__/
+*.pyc
+.pytest_cache/
+.venv/

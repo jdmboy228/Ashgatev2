@@ -1,109 +1,160 @@
 # История изменений
 
-## Android 0.1.5
+## Desktop
 
-Аудит логов и стабильности: устранены штормы переподключений, портирована RU-защита с ПК, исправлен всплеск горутин/памяти и наведён порядок в логах.
+## 0.9.21
 
-- Переподключения и ошибки: `network_validated` срабатывает только при реальном переходе `false → true` (`Kind.VALIDATED`), а не на RSSI/bandwidth или первичном `SEEDED`; при потере физической сети (`LOST_ACTIVE`) pending-рестарт отменяется и автоповтор `BLOCKED` ставится на паузу до возврата сети (`BlockedRetryPolicy`). В `vless/explain.go` `network is unreachable` / `no route to host` / `no such host` классифицируются и по XHTTP-логу (с фильтрацией `proxy/freedom`/`app/dns`), добавлены стабильные `err_code` (`net:refused`, `net:unreachable`, `net:dns`, `net:timeout`, `net:tls`, `auth:failed`, `vless:reality`, `vless:xhttp_status`). В `HealthCheckPolicy` исправлены русские паттерны («отклонил», «нет подключения к сети»).
-- RU-защита, DNS, IPv6 и безопасность: подключён общий с ПК пакет `internal/rubypass` (пресет RU-доменов + RU IPv4/IPv6 CIDR), добавлен кэш `ResolvedIPCache` с правилом конфликта общих CDN (`routing.ru_ip_conflict`) и наблюдатель `routing.ru_via_proxy`. Яндекс DoH/DoT переведён с `TagProxy` на `TagBlock` (до правила порта 853). В сетях без глобального IPv6 (`PhysicalIpv6`) прямые RU IPv6-соединения немедленно отклоняются через `TagBlock` без 5× retry `proxy/freedom`. Портированы `sanitizeExtra`/`sanitizeXmux` в `vless/link.go`, фиксы `bootstrap.go` и снятие UTF-8 BOM в `subs.go`.
-- Память, горутины и батарея: в `vless.Run` подключён handshake gate (`gateAdd`/`gateRemove`), отключён `enableParallelQuery`, ограничены мобильные буферы (`bufferSize` 64/16 KiB, `DNSLevel connIdle=10s`), задан `debug.SetMemoryLimit(80 MiB)` и `debug.FreeOSMemory()` при остановке ядра. `perf.snapshot` переведён в адаптивный режим (`5m` active / `15m` idle, `DEBUG` в норме и `WARN` при аномалиях `goroutines ≥ 500` или `heap ≥ 128 MiB`).
-- Диагностика и журнал: поле агрегатора переименовано в `agg_key` (не затирается санитайзером), из ключей `vless.xray.log` вырезаются ID сессий и эфемерные порты, рутинный `XHTTP is dialing` исключён из `isDiagnosticInfo`; `localhost` DNS пишется как `dns.query.direct`, а штатные `record not found` / `empty response` понижены до `DEBUG`; замещённые сессии в `Mobile.Start()` пишут `tunnel.session.stop (reason=replaced)`; `tunnel.connect.start`/`failed` несут `transport` и `validated`; в `LogSummary` рутинные `INFO sys.memory.trim` не считаются аномалиями; поворот экрана (`app.config.change` только по `orientation`) понижен до `DEBUG`.
+- **Бесшовный перезапуск мостов VLESS без окна простоя (`internal/vless`, `internal/dialer`, `internal/engine`, `internal/logging`, `docs/logging.md`):** `Manager.Sync` перезапускает мосты без конфликта фиксированного порта по схеме make-before-break (новый мост запускается до остановки старого, а таблица псевдонимов `superseded` мгновенно переводит новые вызовы `DialTCPContext`/`DialUDPContext` на новый адрес без ошибки `«VLESS: локальный мост не запущен»`). Для мостов с конфликтующим фиксированным `Inbound.Port` адрес сервера предварительно резолвится до остановки, а конкурентные подключения ждут завершения переключения на канале `swapping`. Добавлено событие `INFO vless.bridge.restart` с причиной и списком изменившихся несекретных полей; ошибки `ErrBridgeNotRunning` и закрытия соединений при плановой смене моста (`BridgeClosed`) больше не засчитываются в `e.relays.dead` и не вызывают ложный failover.
+- **Кэш разрешённых RU-доменов с защитой общих CDN (`internal/engine`, `internal/logging`, `docs/logging.md`):** `noteDNSAnswer` заполняет ограниченный кэш `ruResolvedIPs` (до 2048 записей, TTL из DNS-ответа, но не более 15 минут) для RU-доменов, резолвящихся на IP вне RIPE RU CIDR (например, `wbbasket.net`). Если один и тот же IP в пределах TTL резолвился также для домена не из RU-списка (общий CDN), обход по кэшу для него не применяется и пишется событие `DEBUG routing.ru_ip_conflict`.
 
-## Android 0.1.4
+## 0.9.20
 
-Сеть, health-check и журнал: меньше ложных перезапусков и одна запись на факт.
+- **Защита UDP/TCP DNS:53 и усиление детектора утечек (`internal/engine`, `internal/logging`, `docs/logging.md`):** запросы DNS на порт 53 (UDP и TCP) от проксируемых приложений к российским резолверам (`rubypass.ContainsAddr` / `IsYandexDNSIP`) при включённой защите или `dns.mode=proxy` перенаправляются через туннель на зарубежный резолвер (`pickForeignDNS` с откатом к `1.1.1.1:53` / `8.8.8.8:53`) без утечки открытого DNS и без отправки запросов к RU IP через мост, с событием `INFO dns.redirected` (без доменных имён в журнале) и обновлением инвалидации UDP-потоков (`udpFlowMatchesLocked`). В `startTCP` и `startUDP` добавлена страхующая проверка фактического адреса назначения (`ru_ip_via_proxy`), а `routing.ru_via_proxy` и `routing.decision.summary` дополнены полями `proto` и `process_pid`.
+- **Стресс-тестирование (`tools/stress`):** улучшен набор инструментов для нагрузочного и E2E-тестирования защиты от утечек RU-трафика (включая UDP/DNS).
+- **API классификации РФ (`internal/gui`):** `GET /api/ru/classify` дополнен необязательными параметрами `?domain=` и `?ip=` (проверка российских доменов, диапазонов RU CIDR, исключений `ruBypassExclude` и адресов Яндекс DNS с сохранением совместимости по `?process=`).
+- **Локальный тестовый API (`internal/config`, `internal/gui`, `internal/logging`, `docs/logging.md`):** добавлена опция «Разрешить локальные тесты» (`allowLocalTests`, по умолчанию выключена), управляющая жизненным циклом `%LOCALAPPDATA%\Ashgate\test-api.json` со строгим ACL только для текущего пользователя и событиями `test_api.enabled` / `test_api.disabled` без записи токена в журнал.
 
-- A1. Физическая сеть. `TunnelService` следит только за физической сетью:
-  запрос с `NOT_VPN` на API 28+, фильтр `TRANSPORT_VPN` на 24–27; колбэк
-  собственного TUN отбрасывается как `net.vpn.ignored` и не выглядит сменой
-  сети. На API 31+ используется `registerBestMatchingNetworkCallback`, на
-  24–30 трекер сам выбирает лучшую сеть (validated → ETHERNET/WIFI/CELLULAR →
-  netId). Смена выбранной сети и смена локального IP перезапускают Xray с
-  причиной `network_change`; потеря выбранной сети сама перезапуска не даёт —
-  он происходит на заменившей её сети (тоже `network_change`), а потеря
-  пишется как `net.lost`. Если сеть не подтвердилась за таймаут, перезапуск
-  идёт с `network_change_unvalidated`. Settle/cooldown сдерживают пакет
-  событий одной смены. Регистрация, снятие и выбранная сеть пишутся `net.watch`.
-- A2. Health-check. При отсутствии физической сети, невалидированной сети или
-  сразу после смены проверка откладывается (DEFER), а не считается сбоем
-  сервера; в записи есть `late_ms`, `deferrals`, `deferral_age_ms`. Откладывания
-  ограничены (6 подряд или 60 с), после чего проверка идёт всё равно. Поздняя
-  проверка после Doze (`late_ms` > 60 с) на валидированной сети делает мягкий
-  перезапуск Xray (`doze_resume`) вместо BLOCKED. Один сбой — WARN и повтор (до
-  трёх повторов), затем мягкий перезапуск; мёртвый TUN пересоздаётся, мёртвое
-  ядро перезапускается. Автоповтор из BLOCKED разделён на `phase=scheduled`
-  (план, DEBUG) и `phase=executed` (попытка, INFO). Добавлена одноразовая
-  подсказка об оптимизации батареи.
-- B. Ошибки сохраняют причину. `ExplainedError` отдаёт понятный текст, но
-  `Unwrap` и `errors.Is/As` ведут к исходной ошибке; `err_chain` идёт от
-  внешней ошибки к причине (сначала объяснение, затем `dial tcp`/errno),
-  `err_code` — `errno:N`, `ctx:canceled`, `ctx:deadline` или `net:timeout`.
-  Нет сети (`ENETUNREACH`/`EHOSTUNREACH`) — отдельное сообщение «VLESS: нет
-  подключения к сети», не «сервер отклонил соединение».
-- C. Маскировка и DNS. Хосты маскируются и в свободном тексте Xray
-  (`MaskHostsInText`): IPv4, IPv6 в скобках и без, домены; `DOH//…`, `TCP//…`,
-  `udp://…` сводятся к хосту, IPv6-назначение больше не даёт `[[…]]`. Ошибка
-  DNS из DNS-пути несёт `status="error"`; Warning/Error Xray с префиксом
-  `app/dns` тоже идут как `dns.query.failed` (component `dns`, WARN), но без
-  поля `status`. Отменённые при остановке запросы не пишутся.
-- D. Один факт — одна запись. `tunnel.connect.start` — DEBUG с `reason` и
-  `attempt`, успешный `tunnel.connect.end` один (Kotlin), а отменённый
-  `tunnel.connect.end` из Go идёт без `reason`; `tunnel.connect.failed`
-  пишет только Go. `tunnel.session.stop` пишется до закрытия Xray и только при
-  живом экземпляре; `tunnel.disconnect` несёт `reason` и `was_up` (true только
-  для состояния `ON`). Причины старта и остановки — коды `TunnelLogRules` и
-  `NetworkChangeTracker` (`user_connect`, `network_change`,
-  `network_change_unvalidated`, `profile_switch`, `vpn_revoked`, …);
-  `profile_name`, похожее на адрес, маскируется. `sys.memory.trim` — INFO/WARN/
-  ERROR по `trim_level`, критическое давление — `sys.memory.low`; Doze и
-  энергосбережение пишутся только при изменении. Сводка failover считает сбой
-  один раз на `conn_id`, пропускает `phase=scheduled` и берёт `server` из
-  записей переподключения. DEBUG `vless.xray.log` и `routing.decision`
-  агрегируются за 30 с с полями `key`, `count`, `first_ts`, `last_ts`,
-  `window_ms`, `suppressed`; WARN и ERROR идут сразу. `perf.snapshot` раз в 60 с:
-  `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
-  `num_gc`.
-- `versionName` — 0.1.4; `versionCode` по-прежнему берётся из
-  `github.run_number`. UI и сценарии проверяются в CI и на устройстве.
+## 0.9.19
 
-## Android 0.1.3
+Защита IP зарубежного моста от утечки российского трафика: российские адреса и домены идут напрямую, их попадание в прокси видно в журнале и интерфейсе.
 
-Единая схема логирования Schema v1, общая с desktop-версией:
+- **Встроенная база российских адресов и доменов (`internal/rubypass`):** офлайн-подсистема сопоставления без внешних GeoIP-баз — сжатые диапазоны RU IPv4/IPv6 из RIPE NCC (`ru_v4.bin`, `ru_v6.bin`, генератор `gen/`), нередактируемый пресет российских доменов (зоны `.ru`, `.рф`, `.su` и CDN/сервисы на других зонах), а также списки российских издателей (`IsRussianPublisher`), российских приложений (`IsRussianApp`) и распознавание браузеров и WebView2 для наследования прокси.
+- **Настройки защиты (`internal/config`):** `ruProtection` включает обход туннеля для российских IP и доменов (отсутствие поля — включено), `ruProtectPublished` распространяет защиту на опубликованный порт SOCKS5/HTTP, `ruBypassExclude` задаёт исключения (домены, IP, CIDR), которые остаются на прокси; `EffectiveBypassDomains` объединяет встроенный пресет, пользовательские `DirectDomains` и исключения, а изменения этих полей попадают в `config.diff`.
+- **Маршрутизация российского трафика (`internal/engine`):** решение `engine.decide` отправляет российские IP и домены напрямую, а исключения, отвеченные DNS A/AAAA для доменов из `ruBypassExclude`, наоборот удерживает на прокси; системный зашифрованный DNS Яндекса (`IsYandexDNSIP`) при включённой защите блокируется, чтобы Windows переключился на DNS:53 через туннель; счётчики `RUStats` (защищено, ушло через прокси по процессам и прокси, последняя утечка) отдаются в состояние сессии и дополняются трафиком опубликованного порта.
+- **Наблюдаемость (`internal/logging`, `internal/logbuf`, `docs/logging.md`):** новые стабильные события `routing.ru_via_proxy` (WARN, вероятная утечка) и `routing.ru_bypassed` (DEBUG), `routing.rule.child_download_skip`; в журнал подключений добавлены поля `domain`, `ruViaProxy`, `ruBypassed`, а спецификация событий дополнена строками каталога.
+- **Мост VLESS и опубликованные слушатели (`internal/vless`, `internal/runtime`):** `Route.RUProtection`/`ProtectPublished` и списки `ExcludeDomains`/`ExcludeIPs` добавляют правило `direct` для российских диапазонов и принудительный прокси для исключений; `WireVLESSWithObserver` и `RUTrafficEvent` передают наблюдения в движок без двойного учёта уже записанных соединений (`ShouldForwardRUTraffic`), а `Session.RUStats` и `RecordExternalRUTraffic` сводят статистику.
+- **Стоп-лист российских издателей и защита от наследования прокси (`internal/engine`, `internal/rules`):** `autoMatcher` не предлагает проксировать программы российских издателей, а процесс, запущенный из «Загрузок» или `Temp`, больше не наследует прокси-правило браузера-родителя (`Decision.SkippedDownloadChild`, событие `routing.rule.child_download_skip`).
+- **Интерфейс (`internal/gui`, `internal/gui/ui`):** состояние содержит `ruStats` и `ruPreset` (число доменов и диапазонов), эндпоинт `GET /api/ru/classify` размечает процесс как российское приложение, WebView2 или браузер; в UI появились счётчики, предупреждения об утечках с ограничением частоты и фильтр «РФ через мост».
 
-- Android-логирование и Go-мост переведены на Schema v1: плоский JSONL с
-  полями `ts`, `ts_local`, `level`, `event`, `component`, `msg`, `run_id`,
-  `pid`, `op_id`, `conn_id`, `parent_id`, `thread`, `duration_ms`, `result`,
-  `err`, `err_type`, `err_code`, `err_chain`, `stack`. Вложенный `ctx` больше
-  не пишется; атрибуты события лежат в строке, а совпавшие с полем схемы
-  получают приставку `attr_`.
-- Стабильные машинные event-коды: общие из `internal/logging/events.go` и
-  Android-специфичные из `internal/logging/events_android_catalog.go` и
-  `LogEvents.kt`. Действия UI и фоновые операции размечены сквозным `op_id` с
-  `duration_ms` и `result`; ошибки получают `err_type`, `err_code` и
-  `err_chain`.
-- Маскировка секретов и адресов серверов общая с desktop-ядром: Go-мост
-  (`ashgate-src/mobile`, `internal/vless`) использует `internal/logging`
-  напрямую, `LogSanitizer.kt` повторяет те же маркеры (`[REDACTED]`,
-  `[REDACTED_PROXY_LINK]`, `[REDACTED_UUID]`, `[REDACTED_SUB_URL]`) и правила
-  `MaskServerAddr`.
-- Обновлённый экспорт ZIP (`summary.md`, `system.json`, `logs/*.jsonl`) с
-  операцией `diag.export` и общим `op_id`; экран «Логи» показывает поля Schema
-  v1 и фильтрует по компоненту.
-- Обратная совместимость чтения: строки 0.1.2 (`lvl`, `cat`, `sid`, `cid`,
-  `thr`, вложенные `ctx` и `err`) читаются экраном «Логи» и `summary.md`.
-- Уровень логирования по умолчанию в бете — `DEBUG`, в том числе в
-  release-сборке; сохранённый ранее `VERBOSE` читается как `DEBUG`.
+## 0.9.18
 
-## Android 0.1.2
+Быстрый Kill Switch на прямом Windows Filtering Platform (WFP), watchdog для сторожевого процесса и проверка службы BFE.
 
-Подробное структурированное логирование для диагностики проблем на Android:
+- **Прямой WFP вместо `netsh` (`internal/killswitch`):** `Firewall` переведён на `fwpuclnt.dll` (`FwpmEngineOpen0` + единая транзакция `FwpmTransactionBegin0`/`FwpmFilterAdd0`/`FwpmTransactionCommit0`) для всех путей блокировки (`killswitch-guard`, `blockFast`, `blockNow`, старт, `syncKill`, `cmdCleanup`). Для каждой программы ставятся 4 персистентных фильтра (`ALE_AUTH_CONNECT_V4/V6`, `ALE_AUTH_RECV_ACCEPT_V4/V6`, с исключением loopback) с флагами `FWPM_FILTER_FLAG_PERSISTENT | FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT` и максимальным весом (`^uint64(0)`) в собственном sublayer максимального веса (`0xFFFF`). Время срабатывания сократилось с ~2,8 с до десятков миллисекунд; блокировка переживает перезагрузку и не может быть перебита разрешающими правилами сторонних фаерволов/антивирусов.
+- **Точный замер `apply_ms` в `killswitch-guard` (`internal/killswitch`):** `apply_ms` в `killswitch.guard.triggered` теперь измеряет строго время применения WFP-блокировки (окно утечки), а выгрузка WinDivert логируется отдельно в `driver_stop_ms`.
+- **Перезапуск убитого сторожевого процесса (`internal/killswitch`, `internal/gui`, `internal/logging`):** `StartGuardWatch` отслеживает неожиданное завершение `killswitch-guard`; при убийстве сторожа во время активного перехвата главный процесс пишет `WARN` `killswitch.guard.died` и перезапускает его с экспоненциальной задержкой и ограничением числа перезапусков в окне.
+- **Мониторинг службы `BFE` (`internal/killswitch`, `internal/gui`):** `CheckFirewallStatus` проверяет службу `BFE` (Base Filtering Engine) с минимальными правами SCM (`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`). Предупреждение показывается только при остановленной `BFE`; выключенный Брандмауэр Windows (`MpsSvc` или профили) больше не считается проблемой и выводится как серая информационная заметка.
+- **Миграция со старых правил и аварийный `cleanup` (`internal/killswitch`, `internal/app`, `README.md`):** старые правила Брандмауэра Windows `"Ashgate kill switch"` (от версий ≤ 0.9.17) проверяются по реестру за `< 1` мс без запуска `netsh` и удаляются при первом же `Block()`, `Unblock()` или `cleanup`, исключая двойную блокировку после обновления. `ashgate.exe cleanup` удаляет все WFP-фильтры, sublayer, provider и legacy-правила даже при отсутствии `config.json` и `killswitch.json`.
+- **Тесты (`internal/killswitch`, `internal/gui`, `e2e`):** юнит-тесты переведены на инжектируемый интерфейс `Backend` (не трогают реальный WFP/брандмауэр), добавлены тесты ABI-разметки WFP-структур, watchdog-перезапуска и `Cleanup` без файлов; E2E `KillSwitchKillMainPID` проверяет ≥ 23 целей, падает при `apply_ms > 200` мс и подтверждает полное снятие WFP-фильтров после перезапуска.
 
-- Единый асинхронный логгер (`AppLog`) в формате JSON Lines (`.jsonl`) с ротацией во внутреннем хранилище (5 файлов по 5 МБ), сквозными `sessionId` и `connectionId`, уровнями `VERBOSE`..`ERROR` (по умолчанию `INFO` в release и `VERBOSE` в debug) и 7 категориями (`LIFECYCLE`, `UI`, `VPN`, `NET`, `ROUTING`, `ERROR`, `SYSTEM`).
-- Покрыты жизненный цикл приложения, всех Activity и `TunnelService` (включая фон/передний план и смену конфигурации), все UI-действия и диалоги, запуск/переподключения/health-check VPN, события `ConnectivityManager`, DoH/DNS и ошибки сокетов из Go-ядра, маршрутизация приложений (package + uid) и rate-limited решения Xray, глобальный `UncaughtExceptionHandler`, ANR-watchdog, нехватка памяти/OOM, Doze/оптимизация батареи и `ApplicationExitInfo`.
-- Обязательная маскировка секретов (`LogSanitizer` и `Profile.Mask`): UUID, ключи (`pbk`/`sid`/`spx`), пароли, токены, полные ссылки `vless://`/подписки и содержимое трафика никогда не попадают в лог; адреса серверов маскируются частично.
-- Экран «Логи» на главном экране: просмотр последних записей, фильтры по уровню и категории, переключение уровня логирования, очистка и экспорт ZIP-архива (с шапкой версии/устройства/ABI/`sessionId`) через системный Share-интент.
+## 0.9.17
 
-## Не выпущено
+Усиление Kill Switch в режиме fail-closed, мониторинг состояния Брандмауэра Windows и устранение слепых зон логирования.
+
+- **Fail-closed при остановке перехвата (`internal/gui`):** `syncKill()` возвращает ошибку; при сбое `fw.Block` сторожевой процесс `killswitch-guard` больше не останавливается, а интерактивный `stop()` (`POST /api/stop`) отказывается выключать WinDivert и показывает ошибку в интерфейсе, не допуская прямого выхода проксируемых приложений в сеть. При закрытии окна и `WM_ENDSESSION` (`c.closed`) перехват завершается без зависания, но guard при ошибке `fw.Block` остаётся активным для последней попытки блокировки.
+- **Закрыта гонка `blockNow` / тиковый `syncKill` (`internal/gui`, `internal/runtime`):** медленный скан процессов и установленных приложений вынесен из-под `ksMu`, поэтому при падении сессии `blockNow()` выставляет правила немедленно; непосредственно перед `fw.Unblock()` повторно проверяется активность той же сессии (`Running && !stopping && !closed && !Failed()`), исключая снятие блокировки после сбоя или остановки.
+- **Событийное обновление целей Kill Switch и раскрытие glob-масок (`internal/engine`, `internal/runtime`, `internal/gui`):** при первом совпадении процесса с `Action=proxy` и `KillSwitch=true` (включая `child_inherit`, `companion`, `auto_match` и версионные пути) движок уведомляет контроллер, и `killswitch-targets.json` обновляется с debounce 1,5 с без ожидания 15-секундного тика и без скана `InstalledApps`; `killTargets` и быстрая блокировка раскрывают на диске маски вида `…\Discord\app-*\Discord.exe` через `filepath.Glob` даже для незапущенных приложений и учитывают `AutoMatches()`.
+- **Мониторинг состояния Брандмауэра Windows (`internal/killswitch`, `internal/gui`, `internal/logging`):** локаль-независимая проверка службы `MpsSvc` (SCM) и профилей `Domain`/`Private`/`Public` (реестр с приоритетом GPO) при старте и на тиках `ksLoop`; при выключенном брандмауэре при активном kill switch пишется `WARN` `killswitch.firewall.disabled` (с ограничением частоты) и показывается заметное предупреждение в баннере UI.
+- **Безопасное обновление и очистка (`update.bat`, `internal/app`):** `update.bat` при принудительном завершении убивает только PID главного процесса `ashgate.exe`, оставляя `killswitch-guard` в живых и давая ему до 10 с на блокировку сети и остановку драйвера; `ashgate cleanup` больше не снимает правила kill switch, если окно не удалось корректно закрыть.
+- **Переживание перезагрузки и `WM_ENDSESSION` (`internal/killswitch`, `internal/gui`):** при завершении сеанса Windows (`shutdownWithin`) применяется быстрая блокировка `blockFast()` без скана `InstalledApps` (в том числе при занятом `startMu`), а `Firewall.Block` один раз после старта проверяет фактическое наличие правил `"Ashgate kill switch"` в брандмауэре и пересоздаёт их при рассинхронизации с `killswitch.json`.
+- **Устранение слепых зон логирования (`internal/killswitch`, `internal/diag`, `internal/gui`, `internal/logging`):** `killswitch-guard` лениво инициализирует логгер при аварийном срабатывании (не держа открытые файлы логов при живом родителе) и пишет `WARN` `killswitch.guard.triggered` (`parent_pid`, `targets_count`, `apply_ms`, `result`, `err`); в `diag/summary.go` таблица failover читает ключ `to_server`; в `failover.reconnect.attempt` вместо захардкоженного `"connection refused"` пишется фактическая причина неудачи проверки.
+
+## 0.9.16
+
+Приватность адресов в журнале, корректное завершение сеанса Windows и меньше шума в диагностике.
+
+- **Приватность URL подписки и идемпотентная маскировка (`internal/logging/sanitize.go`):** `MaskServerAddr` для строки вида `scheme://…` сохраняет схему и маскирует только authority, отбрасывает userinfo (логин и пароль), а непустые path, query и fragment сворачивает в `/…`, потому что путь подписки содержит токен; для URL, который `url.Parse` отвергает или у которого нет хоста, но есть путь или query, остаётся только `scheme://…`, и строка не пишется дословно. Повторная маскировка уже замаскированного IPv4, IPv6, домена или URL ничего не меняет, поэтому поля `server` в журнале маскируются ровно один раз.
+- **Корректный `rule_key` без правила (`internal/rules`, `internal/engine`):** добавлен `rules.NoRule` с `RuleIndex = -1` для трафика, который не покрыт ни одним правилом (системный DNS, собственный трафик Ashgate, multicast и пропущенные адреса). Такое решение больше не попадает в статистику первого правила, а `routing.decision` и `routing.decision.summary` пишут пустой `rule_key`, а не ключ чужого правила.
+- **Завершение сеанса Windows (`internal/app`, `internal/gui`):** по `WM_QUERYENDSESSION`/`WM_ENDSESSION` синхронно выполняется тот же путь остановки, что у пункта «Выход»: перехват снимается с сохранённым блокирующим Kill switch, пишется `ui.window.close` с `reason=session_end`, затем `app.stop` с `reason=session_end` и `uptime_ms`, после чего журнал сбрасывается на диск до возврата из обработчика. Ожидания ограничены общим бюджетом, чтобы Windows не убила процесс раньше записи. Файл-маркер `run-<mode>.marker` рядом с журналами хранит PID и время создания процесса, поэтому переиспользованный другим процессом PID больше не считается живым предыдущим запуском; маркер удаляется при штатном выходе, а если предыдущий запуск его оставил, `app.start` пишет `prev_run_unclean=true`; `ashgate run` теперь ловит `SIGTERM`.
+- **Меньше шума в диагностике (`internal/logging`, `internal/gui`, `internal/diag`, `internal/engine`):** порог горутин в `perf.anomaly` считается как `base + perConn × (active_tcp + active_udp)`, порог скачка горутин (`goroutine_jump`) увеличивается на `perConn ×` прирост соединений, поэтому новые соединения не дают ложного скачка, WARN по горутинам пишется не чаще раза в 10 минут на эпизод, а в `perf.snapshot` добавлено число дескрипторов `handles` (Windows); `failover.check` после `failover.suspect` пишется на `INFO` с `trigger=suspect`, а плановая проверка — на `DEBUG` с `trigger=ready`; `process.unknown.drop` с числом пакетов меньше пяти за 10-секундное окно стал `INFO` (пять и больше — по-прежнему `WARN`); `routing.config.apply` пишется только при фактическом изменении конфигурации; `diag.export.start/end` и `ui.button.click` экспорта пишутся по одному разу; `ui.toggle.change` передаёт поле `toggle` вместо `key`; `config.diff` не показывает ложного изменения `dns.systemResolver` между пустым значением и `tunnel`, которые означают один режим.
+- **Сводка экспорта (`internal/diag`):** в таблице failover появилась колонка `Suspects`, а `tunnel.disconnect` исключён из «Slowest operations», так как его `duration_ms` — время жизни соединения, а не длительность операции.
+- **Структурная проверка маски и безопасное завершение (`internal/logging`, `internal/gui`):** `MaskServerAddr` считает адрес уже замаскированным только если он совпадает с формой собственной маски (IPv4 `a.b.*.*`, IPv6 `a:b:*:*`, домен `x***`), поэтому crafted-host вроде `203.0.113.5*:443` или `http://203.0.113.5*/…` больше не проносит реальный IP в журнал, а маскируется заново; `syncKill` при `closed` контроллера больше не снимает блокировку Kill switch, даже если сессия ещё числится `Running`, то есть `start()`, проскочивший проверку `closed`, не откроет прямой доступ.
+
+## 0.9.15
+
+Исправление сводок `routing.decision.summary`, маскировка `dest` при экспорте ZIP, оптимизация буферов и профилирование кучи по запросу.
+
+- **Читаемые сводки `routing.decision.summary` (`internal/engine`):** убрано поле `key`, попадавшее под правило санитайзера `"[REDACTED]"`; вместо него сводка выводит отдельные структурированные поля `process`, `process_pid`, `rule`, `action`, `proxy` и последний `dest` (публичные адреса назначения в живых логах `routing.decision`, `routing.decision.summary` и `dns.*` остаются не маскированными для отладки, а `MaskServerAddr` применяется к адресам прокси/VLESS-серверов).
+- **Маскировка `dest` при экспорте в ZIP (`internal/diag`, `internal/app`):** `ashgate logs export` и UI-экспорт по умолчанию маскируют поле `dest` в `.jsonl` и `.jsonl.gz` внутри диагностического архива через `MaskServerAddr` (loopback и RFC1918 остаются читаемыми); в CLI добавлен флаг `-redact-dest=true|false`.
+- **Оптимизация памяти без потери скорости (`internal/vless`, `internal/runtime`, `internal/app`):** буфер Xray `policy.levels["0"].bufferSize` оставлен по умолчанию (512 КиБ на сторону: снижение до 128 КиБ дало −7…−9% скорости в CI, а 256 КиБ её не вернули, поэтому скорость важнее нескольких МиБ), очереди `udpQueue`/`udpSendQueue` снижены с 256 до 128, окна `pkts`/`recycle` в WinDivert оставлены 16/18 (уменьшение до 8/10 дополнительно тормозило загрузку), а экономия памяти сделана на сбросе разросшихся буферов (`cap > 512 КиБ`) в `consume` и `capture.flush()` вместо их закрепления в recycle-слотах; в `app.Main()` добавлен мягкий лимит `debug.SetMemoryLimit(512 MiB)` (не переопределяет пользовательский `GOMEMLIMIT`).
+- **Профиль кучи по запросу (`internal/gui`, `docs/logging.md`):** при `ASHGATE_PPROF=1` доступен защищённый токеном `X-Ashgate-Token` эндпоинт `GET /api/debug/pprof/heap` (с параметрами `?gc=1` и `?debug=0|1|2`, реализован поверх `runtime/pprof` без глобальной регистрации `net/http/pprof`).
+
+## 0.9.14
+
+Структурированная система диагностического логирования (JSON Lines, Schema v1), экспорт ZIP с `summary.md` и CLI-поиск.
+
+- **Ядро логирования (`internal/logging`, поверх `log/slog`):** единая схема Schema v1 (`ts` UTC + `ts_local` со смещением, `level`, `event`, `component`, `msg`, `run_id`, `op_id`, `conn_id`, `parent_id`, `pid`, `goroutine`, `source`, `duration_ms`, `result`, `err`, `err_type`, `err_code`, `err_chain`, `stack`), каталог из 93 стабильных `event`-кодов (`internal/logging/events.go`), асинхронная запись без блокировки потоков туннеля и без потери `ERROR` (со счётчиком пропусков `log.buffer.dropped`), ротация 10×10 МБ с gzip-сжатием, отдельный `errors.jsonl` (WARN+) и синхронные `crash-*.jsonl`. Хранилище: `%LOCALAPPDATA%\Ashgate\logs` для GUI/пользователя и `%ProgramData%\Ashgate\logs` для службы Windows (`LocalSystem`).
+- **Единая маскировка секретов (`internal/logging/sanitize.go`):** автоматическая очистка паролей, UUID, `pbk`/`sid`/`spx`/`pcs`, ссылок `vless://`/прокси, URL подписок, DPAPI `sealed`, заголовков и runtime-токенов (`X-Ashgate-Token`) во всех записях лога и конфигах (`SanitizeConfigJSON`), частичная маскировка адресов серверов, ноль содержимого трафика в логах. Покрыто юнит-тестами, включая проверку экспортированного ZIP на отсутствие любых утечек.
+- **Сквозное покрытие подсистем:** маршрутизация и процессы с rate-limiting/агрегацией без регрессии аллокаций в горячем пути (`process.discover`, `routing.decision` + `routing.decision.summary`, `MatchAuto`, дочерние процессы, компаньоны), туннели TCP/UDP с `conn_id`, мосты VLESS, failover и подписки 3x-ui, периодическая статистика трафика, DNS/DoH bootstrap, монитор смены адаптеров и маршрутов Windows (`internal/netmon`), сон и пробуждение (`WM_POWERBROADCAST`), WinDivert/WinAPI с числовым `err_code`, `recover()` во всех горутинах, watchdog зависаний и периодические снимки производительности (60 с + аномалии).
+- **UI-мост и настройки без перезапуска:** `logbridge.js` отправляет события интерфейса (`ui.*`) в Go-логгер (`POST /api/log/ui`) и прокидывает `X-Ashgate-Op-ID` во все запросы API; добавлены живое переключение уровня (`DEBUG`/`INFO`/`WARN`/`ERROR` и per-component, env `ASHGATE_LOG_LEVEL` / `ASHGATE_LOG_COMPONENTS`, `POST /api/log/level`) и кнопка «Экспорт логов» в Настройках и «Подключениях».
+- **Диагностический пакет, CLI-поиск и документация (`internal/diag`, `docs/logging.md`):** `ashgate logs export` и UI-экспорт собирают ZIP (`summary.md`, `system.json`, `config.redacted.json`, логи и crash-файлы); `ashgate logs query` фильтрует логи и восстанавливает полную цепочку событий по одному ID (`--chain <op_id|conn_id>`). Спецификация Schema v1 (общий стандарт для Desktop и Android) и пошаговый рецепт отладки описаны в `docs/logging.md`.
+
+## 0.9.13
+
+Улучшения вкладки «Приложения», компактное дерево процессов, портальные меню и новый значок Ashgate.
+
+- **Быстрая и плавная 3-уровневая сортировка правил:** инкрементальный кэш PID в `process.Snapshotter` ускорил обнаружение запуска/выхода программ (`aliveEvery` снижен с 3 с до 600 мс, поллинг вкладки — до 500 мс) без лишней нагрузки на CPU. Список правил обновляется через DOM-reconcile по стабильному ключу с плавной FLIP-анимацией и 2,5-секундным гистерезисом на кратковременные паузы трафика (при закрытии процесса карточка уходит вниз мгновенно). Внутри «Активных правил» действует строгий порядок: (1) активный трафик → (2) запущенные в фоне/трее со статусом «Ждёт входящий трафик» (для одиночных правил и групп) → (3) «Не запущено».
+- **Удаление приоритетности правил приложений:** убраны перетаскивание карточек/групп, пункты «Выше»/«Ниже» и упоминания ручного порядка; в `internal/rules` выбор правила стал полностью детерминированным по специфичности совпадения (точный путь > маска пути > имя exe > маска имени > компаньон > ближайший предок > самая глубокая папка установки) с каноническим тай-брейком.
+- **Портальные выпадающие меню:** меню правил (`...`), групп и выбора маршрута рендерятся в `#ap-portal` поверх всех карточек с `position: fixed`, непрозрачным фоном `var(--flyout)`, автопереворотом вверх и без мигания на тиках телеметрии.
+- **Компактное дерево дочерних процессов:** бэкенд передаёт реальную иерархию (`pid`, `ppid`, `parentPid`, `parentKey`, `count`), а интерфейс строит плотное дерево (24 px строки) с чёткими 1 px CSS-коннекторами ветвей, акцентом на процессах с активным трафиком и сворачиванием спящих служебных оболочек (`cmd.exe`, `conhost.exe`, `powershell.exe` и т.п.) в одну раскрываемую строку.
+- **Новый значок Ashgate («Ember Gate»):** оптически отцентрированный (32, 32) и чистый на всех размерах от 16×16 до 256×256, синхронно обновлённый в `logo.svg`, `favicon.png`, `logo.go`, `winres/icon.png`, мультиразмерном `winres/ashgate.ico` (9 размеров с PNG для 256×256) и Windows-ресурсах exe/установщика.
+
+## 0.9.12
+
+Универсальные правила приложений: версионные пути, процессы из папки установки и связанные компаньоны.
+
+- **Версионные папки (Squirrel/Electron).** Путь, выбранный в поиске, списке окон или через «Обзор…», автоматически обобщается в маску (`…\Discord\app-*\Discord.exe`), рядом есть ссылка «использовать точный путь». Версионным считается только сегмент `app-` с цифрой; остальной путь сохраняется как есть. Для уже сохранённых правил в строке появляется бейдж «версия», а в меню «Ещё» — «Обобщить путь для обновлений»: конфиг без нажатия не меняется.
+- **Процессы из папки установки.** Если у процесса нет предка с правилом, он наследует правило, чей exe лежит в том же каталоге установки (включая подкаталоги), или правило, у которого такой каталог указан у компаньона: так `Ld9BoxHeadless.exe`, запущенный службой `Ld9BoxSVC.exe`, идёт по правилу `dnplayer.exe`. Захардкоженный список семейств эмуляторов (LDPlayer, BlueStacks, Nox, MEmu) удалён; разбор значимых слов пути (`rules.PathTokens`) остался только для подбора подсказок, а не для маршрутизации. Общие каталоги (`Program Files`, `Windows\System32`, `AppData\Local`, «Загрузки», «Рабочий стол», «Документы») и системные процессы (`svchost.exe`, `services.exe`) правило по каталогу не получают. Управляет этим существующий тумблер «Проксировать дочерние процессы».
+- **Связанные процессы-компаньоны.** У правила появилось поле `companions` — имена, пути или маски (`"companions": ["Ld9BoxHeadless.exe"]`), которые идут тем же правилом, даже если у процесса нет предка в дереве и он лежит вне папки установки. Вид совпадения (`exact`, `companion`, `child`, `folder`) виден в решении и в журнале, а статистика правила делится по процессам (`RuleStat.Procs`). Кандидатов предлагает панель «Приложения» — по издателю, общим словам пути, командной строке, недавнему прямому трафику и времени запуска; системные процессы не предлагаются.
+- **Авто-группа и подсказки.** Под строкой `.exe` в «Приложениях» показывается свёрнутая группа подпроцессов — компаньоны, дети и процессы из папки установки — с их потоками и трафиком. Если включённое `proxy`-правило работает, но трафика нет дольше 10 секунд, рядом появляется подсказка о подходящем процессе без правила; иначе ставится пометка «тихое».
+- **Радар DIRECT-трафика и «Без правила».** `engine` запоминает до 256 программ, чей трафик ушёл напрямую без правила, считает их новые соединения, байты и адреса назначения и ведёт ограниченную ленту событий; программа забывается через 5 минут простоя и сразу после привязки к правилу. Радар показывает такой трафик, а фильтр «Без правила» в «Подключениях» выводит эти соединения и привязывает процесс к правилу в один клик.
+
+## 0.9.10
+
+- **QR-коды прокси-профилей:** добавлен офлайн-показ QR-кода для VLESS, SOCKS5, HTTP и подписок 3x-ui (с переключателем «Подписка / Активный сервер») для быстрого переноса профилей на Ashgate для Android. Генерация выполняется на Go-бэкенде (`POST /api/proxy/qr` под защитой токена и Origin, без раскрытия секретов в `/api/state` и логах) в виде SVG с коррекцией ошибок M (≤ 400 байт) / L (> 400 байт), синтезом актуальной ссылки при ручном редактировании полей VLESS и предупреждением для VLESS без XHTTP+Reality/TLS или `http://`-подписок.
+- **Исправления по итогам аудита:** в `go-webview2` исправлены передача `&token` → `token` в `AddAcceleratorKeyPressed`/`AddNavigationCompleted` и возврат `E_NOINTERFACE` в `QueryInterface`; в `engine/tcp.go` закрыт `upstream` при `RST`/ошибке записи от приложения; в `vless/inproc.go` добавлена проверка `passed(c.wdl)` в `interruptWriteLocked`; в `process/resolver` исправлены очистка IPv4-записей для dual-stack `[::]:port` и проверка жизни защищённых процессов без `SYNCHRONIZE`; `update.Check` переведён на выделенный `http.Client` с `bootstrap.Dial` и проверкой хоста `github.com`; `ashgate cleanup` удаляет службу через `service.RemoveLegacy()`; в UI `deleteProxy` удаляет по имени и откатывается через `refresh()`, а `appsSubmit` и `proxyDialog`→QR защищены от устаревших индексов и потери черновика.
+
+## 0.9.9
+
+- **VLESS XHTTP `extra`:** в белом списке `sanitizeExtra` разрешён ключ `mode` (с валидацией по допустимым режимам XHTTP: `auto`, `packet-up`, `stream-up`, `stream-one`, а также пустое значение/`null`), который 3x-ui включает в `?extra={...}`.
+
+## 0.9.8
+
+Исправление всех оставшихся Medium и Low замечаний аудита:
+
+- **Сетевое ядро и WinDivert:** таблицы TCP NAT переведены на ключ `(Src, Dst)`, добавлены IPv6 DoH AdGuard/Яндекс и DoQ (UDP/853), `ForgetUDPPort` переводит закрытые потоки в `draining`, `DialUDP` ограничен таймаутом 10 с, добавлена поддержка IPv4 LSO (`total == 0`) и проверка `udpLen`, исправлен `uint8`-overflow в `ipv6Proto` и `runtime.KeepAlive` во всех обёртках WinDivert, при остановке сначала вызывается `ShutdownRecv`, сняты блокировки на горячем пути (`prune`, `reset`, zero-alloc `endpointAt`, пул буферов `netBatch`), в `Resolver` добавлены IP-версия в `wildKey`, проверка времени старта PID при переиспользовании, `r.release()` при превышении `maxImages` и прямой разбор кода возврата `readTable`, в `rules` исправлены UTF-8 `?`, наследование системных процессов и голый `svchost`.
+- **Прокси, failover и подписки:** в `bootstrap` сериализована запись `dnscache.json`, IPv4 приоритетнее IPv6 и возвращается копия среза; в `httpproxy` проверяется `\r\n\r\n`; в `socks5` отклоняется `bnd.Port == 0`, отменяется `Assoc.Recv` и валидируется `EncodeUDP`; в `vless/inproc` синхронизирован таймер записи и учтён сброс рукопожатия в `gatedConn`; в `gui/subs` отключены висящие keep-alive транспорты, проброшен контекст `shutdown()`, `hasRoute` использует разрешённый IP/fallback и оптимизирован `ruleBytes`; исправлены `vless/explain`, `rulestats`, порт `:0` в `ParseLink` и UTF-8 BOM в подписках.
+- **Безопасность, Windows-слой и `go-webview2`:** `ownerReadACE()` больше не наследует чтение на `config.json` и `subscription.sealed` (оставляя доступ только к листингу папки и `ashgate.log*`); `atomicfile.Write` использует `os.CreateTemp`, `f.Sync()` и retry переименования; валидируется `Log.File` (и защищён от смены через `/api/config`) и `DNS.Servers` в режиме `original`; `autostart` декодирует CP866 и проверяет `Enabled()`; `killswitch` нормализует слеши и не теряет правила при ошибке `netsh`; `ksLoop` корректно завершается по `c.done`, `hostQuit` работает при открытом модальном диалоге `Browse`, системные пути резолвятся через Win32 API; в `go-webview2` исправлены проверки COM `HRESULT` (`int32(hr) < 0`) и убраны падения `log.Fatal`.
+- **Интерфейс WebView2 и инфраструктура:** инкрементальное обновление строк таблицы журнала без перестройки `<table>`, кэш иконок в памяти через `fetch` + `X-Ashgate-Token` (без `?t=` в URL), проверки границ в `apps.js`, исправления `commitProxy`, запрет смены типа существующего прокси на подписку, исправлен `inactiveCount`, inline-ошибки, a11y/`Escape`, чистка мёртвого CSS/JS и единый `plural()`; усилены `update.bat`, `package.ps1`, проверка версий в `windows-e2e.yml`, `e2e/harness/app.go`, `e2e/report/report.py` и `testkit/socks.go`.
+
+## 0.9.7
+
+Усиление безопасности и устранение утечек (повторный аудит):
+
+- **VLESS XHTTP `extra`:** добавлен строгий белый список параметров `sanitizeExtra` (с лимитом размера 4 КиБ и проверкой диапазонов, а также безопасным пропуском `"downloadSettings": null`/`"extra": null` из 3x-ui); запрещены `downloadSettings`, вложенный `extra`, `sessionIDTable`/`sessionIDLength` (исключены запись/чтение файлов от администратора, утечка NTLM, panic и CPU/OOM DoS).
+- **TCP `splice` и `ObserveFlow`:** `splice` сразу закрывает сторону приложения при ошибке апстрима и завершает зависшие в `CLOSE_WAIT` сокеты после чистого `EOF` по таймауту простоя `appCloseGrace` (30 с), устраняя утечку `LISTEN`-сокетов `OSAllocator`, горутин и буферов 64 КиБ; события `LayerFlow` выделены в `ObserveFlow`, чтобы задержанный `ESTABLISHED` не перекрывал переиспользованные порты и не воскрешал закрытые сокеты.
+- **Запуск перехвата и Kill Switch:** `controller.start()` теперь синхронизирует `c.bridgeSt` и применяет актуальный конфиг под `c.applyMu` *до* публикации `c.sess` и снятия правил Kill Switch; при ошибке применения сессия останавливается без снятия блокировки.
+- **Защита Windows-слоя от EoP, TOCTOU и OOM:**
+  - `RemoveWebViewData()` и создание каталога WebView2 переведены на `os.OpenRoot` от корня тома (`OBJ_DONT_REPARSE` на каждом сегменте без junction TOCTOU).
+  - `secureDir()` переведён на похендловую защиту (`FILE_FLAG_OPEN_REPARSE_POINT` + `SetSecurityInfo` с `SeTakeOwnershipPrivilege` и явным защищённым DACL для папки и файлов), а `config.Save()` — на `atomicfile.Write`.
+  - При запуске от администратора WebView2 Runtime резолвится строго из `HKLM` (все 4 канала, путь под `Program Files`) с отказом при подмене политик в `HKCU\Software\Policies\Microsoft\Edge\WebView2` и добавлен `runtime.KeepAlive` в `webviewloader`.
+  - `windowPIDs()` переведён на `InternalGetWindowText` с фиксированным буфером `[256]uint16` (устранены OOM и зависание по `WM_GETTEXTLENGTH`).
+  - `gui/server.go:iconPath` и `process.ExeIconPNG` принимают только локальные `.exe` пути (`process.IsLocalExePath`), а fallback-иконка запрашивается через `SHGFI_USEFILEATTRIBUTES` без обращения к файлам/UNC.
+
+## 0.9.6
+
+- **Исправление запуска WebView2:** каталог профиля WebView2 возвращён в `%LocalAppData%\Ashgate\WebView2` (получается через `FOLDERID_LocalAppData` вместо переменной среды `LOCALAPPDATA`, с проверкой отсутствия NTFS junction при запуске и в `RemoveWebViewData`), поскольку Microsoft Edge WebView2 деэлевирует дочерние процессы и не может писать в admin-only `%ProgramData%\Ashgate\WebView2`. При удалении (`ashgate cleanup`) также очищается оставшийся от `0.9.5` каталог `%ProgramData%\Ashgate\WebView2`.
+
+## 0.9.5
+
+Безопасность привилегированного процесса, надёжность failover, VLESS и Kill Switch:
+
+- **Безопасность WebView2 и DLL:** `WebView2Loader.dll` теперь загружается исключительно из встроенной копии в памяти (исключён DLL-hijacking через `PATH`/CWD), на старте вызывается `SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32)`, перед созданием WebView2 очищаются переменные среды `WEBVIEW2_*`, а профиль WebView2 при запуске от администратора перенесён в защищённый каталог `%ProgramData%\Ashgate\WebView2` с проверкой отсутствия NTFS junction в `RemoveWebViewData`.
+- **Защита ACL, IPC и локальных путей:** `secureDir`/`ProtectedDir` теперь создают каталог до назначения прав, используют `FOLDERID_ProgramData`, отклоняют NTFS junction (`FILE_ATTRIBUTE_REPARSE_POINT`), выставляют владельца `O:BA` + защищённый DACL и не кешируют неудачные попытки; событие `Global\AshgateQuit` отклоняет сквоттинг (`ERROR_ALREADY_EXISTS`) и дожидается выхода горутин `watchEvent` перед `CloseHandle`; `InstalledApps` принимает только локальные пути дисков (`[A-Z]:\...\.exe`) без UNC-запросов.
+- **Исправления Win32/COM:** добавлен `runtime.KeepAlive` для аргументов блокирующего `GetOpenFileNameW`, исправлен GUID `IID_ICoreWebView2Settings4` (`{cb56846c-4168-4d53-b04f-03b6d6796ff2}`) и добавлен `Release()` объекта настроек WebView2.
+- **Failover и подписки:** устранён deadlock failover при отказах сервера (`failover.Failed`) из-за повторного срабатывания `g.alive()` по старому `RelayHealth.LastGood`; добавлены поколения `gen`/`applyGen` в `subGroup` (игнорирование устаревших проверок/проб), фиксация состояния `subApply` только после успешного `config.Save` и сериализация `applySubs`/`replaceLocked` через `applyMu`.
+- **VLESS, движок и Kill Switch:** `vless.Manager.Sync` закрывает удалённые и изменённые мосты до запуска новых (исправлены конфликты фиксированных `SOCKSPort` при переименовании/обмене) и дедуплицирует имена, `Close()` отменяет контекст до захвата мьютекса, `waitPort` реагирует на отмену контекста; `process.Resolver` проверяет свежесть таблицы IP Helper и очищает её по `closeGrace`; `Session.Apply` сериализован и фиксирует порты релея, а `Engine.RefreshBypass` сохраняет прежние IP при временной ошибке DoH; Kill Switch не снимает правила при ошибке сохранения/сторожа и не очищает активную блокировку в `blockNow` при раннем сбое сессии.
+
+## 0.9.4
+
+Надёжность остановки, защита от утечек UDP/DNS и Kill Switch:
+
+- Безопасное закрытие дескриптора WinDivert и отмена фоновых горутин (`readUDP`, DNS-over-TCP, TCP-релеи) при остановке сессии без use-after-close.
+- Подписка `LayerFlow` на `DELETED` и очистка устаревших записей `r.exact` при закрытии и повторном открытии wildcard-сокетов: закрыта утечка UDP/DNS при переиспользовании портов и неограниченный рост таблицы.
+- Kill Switch удаляет «осиротевшие» правила файрвола даже при пустом `killswitch.json`, не теряет состояние при реальных ошибках `netsh` и корректно декодирует вывод `netsh` в OEM-кодировке (CP866).
+- `killswitch-guard` получает событие остановки через наследование дескриптора (`-handle`), что устраняет гонку при раннем аварийном выходе родительского процесса.
+- Сериализация `start()`, `stop()` и `shutdown()` в GUI-контроллере: выход из приложения во время запуска перехвата больше не оставляет активную сессию и не снимает Kill Switch.
+- `Engine.Apply` немедленно закрывает устаревшие и сбойные UDP/DNS-потоки при смене правил, прокси, DNS-серверов или failover.
 
 Переключение серверов подписки (XHTTP основной, RAW запасной) переделано.
 
@@ -708,3 +759,108 @@ hit-test родителя до них не доходил. Рамка снова
 
 Встроенный VLESS через Xray-core: ссылка `vless://`, локальный SOCKS5 для
 уже существующего перехвата, UDP где это возможно. Отдельный клиент не нужен.
+
+## Android
+
+## Android 0.1.5
+
+Аудит логов и стабильности: устранены штормы переподключений, портирована RU-защита с ПК, исправлен всплеск горутин/памяти и наведён порядок в логах.
+
+- Переподключения и ошибки: `network_validated` срабатывает только при реальном переходе `false → true` (`Kind.VALIDATED`), а не на RSSI/bandwidth или первичном `SEEDED`; при потере физической сети (`LOST_ACTIVE`) pending-рестарт отменяется и автоповтор `BLOCKED` ставится на паузу до возврата сети (`BlockedRetryPolicy`). В `vless/explain.go` `network is unreachable` / `no route to host` / `no such host` классифицируются и по XHTTP-логу (с фильтрацией `proxy/freedom`/`app/dns`), добавлены стабильные `err_code` (`net:refused`, `net:unreachable`, `net:dns`, `net:timeout`, `net:tls`, `auth:failed`, `vless:reality`, `vless:xhttp_status`). В `HealthCheckPolicy` исправлены русские паттерны («отклонил», «нет подключения к сети»).
+- RU-защита, DNS, IPv6 и безопасность: подключён общий с ПК пакет `internal/rubypass` (пресет RU-доменов + RU IPv4/IPv6 CIDR), добавлен кэш `ResolvedIPCache` с правилом конфликта общих CDN (`routing.ru_ip_conflict`) и наблюдатель `routing.ru_via_proxy`. Яндекс DoH/DoT переведён с `TagProxy` на `TagBlock` (до правила порта 853). В сетях без глобального IPv6 (`PhysicalIpv6`) прямые RU IPv6-соединения немедленно отклоняются через `TagBlock` без 5× retry `proxy/freedom`. Портированы `sanitizeExtra`/`sanitizeXmux` в `vless/link.go`, фиксы `bootstrap.go` и снятие UTF-8 BOM в `subs.go`.
+- Память, горутины и батарея: в `vless.Run` подключён handshake gate (`gateAdd`/`gateRemove`), отключён `enableParallelQuery`, ограничены мобильные буферы (`bufferSize` 64/16 KiB, `DNSLevel connIdle=10s`), задан `debug.SetMemoryLimit(80 MiB)` и `debug.FreeOSMemory()` при остановке ядра. `perf.snapshot` переведён в адаптивный режим (`5m` active / `15m` idle, `DEBUG` в норме и `WARN` при аномалиях `goroutines ≥ 500` или `heap ≥ 128 MiB`).
+- Диагностика и журнал: поле агрегатора переименовано в `agg_key` (не затирается санитайзером), из ключей `vless.xray.log` вырезаются ID сессий и эфемерные порты, рутинный `XHTTP is dialing` исключён из `isDiagnosticInfo`; `localhost` DNS пишется как `dns.query.direct`, а штатные `record not found` / `empty response` понижены до `DEBUG`; замещённые сессии в `Mobile.Start()` пишут `tunnel.session.stop (reason=replaced)`; `tunnel.connect.start`/`failed` несут `transport` и `validated`; в `LogSummary` рутинные `INFO sys.memory.trim` не считаются аномалиями; поворот экрана (`app.config.change` только по `orientation`) понижен до `DEBUG`.
+
+## Android 0.1.4
+
+Сеть, health-check и журнал: меньше ложных перезапусков и одна запись на факт.
+
+- A1. Физическая сеть. `TunnelService` следит только за физической сетью:
+  запрос с `NOT_VPN` на API 28+, фильтр `TRANSPORT_VPN` на 24–27; колбэк
+  собственного TUN отбрасывается как `net.vpn.ignored` и не выглядит сменой
+  сети. На API 31+ используется `registerBestMatchingNetworkCallback`, на
+  24–30 трекер сам выбирает лучшую сеть (validated → ETHERNET/WIFI/CELLULAR →
+  netId). Смена выбранной сети и смена локального IP перезапускают Xray с
+  причиной `network_change`; потеря выбранной сети сама перезапуска не даёт —
+  он происходит на заменившей её сети (тоже `network_change`), а потеря
+  пишется как `net.lost`. Если сеть не подтвердилась за таймаут, перезапуск
+  идёт с `network_change_unvalidated`. Settle/cooldown сдерживают пакет
+  событий одной смены. Регистрация, снятие и выбранная сеть пишутся `net.watch`.
+- A2. Health-check. При отсутствии физической сети, невалидированной сети или
+  сразу после смены проверка откладывается (DEFER), а не считается сбоем
+  сервера; в записи есть `late_ms`, `deferrals`, `deferral_age_ms`. Откладывания
+  ограничены (6 подряд или 60 с), после чего проверка идёт всё равно. Поздняя
+  проверка после Doze (`late_ms` > 60 с) на валидированной сети делает мягкий
+  перезапуск Xray (`doze_resume`) вместо BLOCKED. Один сбой — WARN и повтор (до
+  трёх повторов), затем мягкий перезапуск; мёртвый TUN пересоздаётся, мёртвое
+  ядро перезапускается. Автоповтор из BLOCKED разделён на `phase=scheduled`
+  (план, DEBUG) и `phase=executed` (попытка, INFO). Добавлена одноразовая
+  подсказка об оптимизации батареи.
+- B. Ошибки сохраняют причину. `ExplainedError` отдаёт понятный текст, но
+  `Unwrap` и `errors.Is/As` ведут к исходной ошибке; `err_chain` идёт от
+  внешней ошибки к причине (сначала объяснение, затем `dial tcp`/errno),
+  `err_code` — `errno:N`, `ctx:canceled`, `ctx:deadline` или `net:timeout`.
+  Нет сети (`ENETUNREACH`/`EHOSTUNREACH`) — отдельное сообщение «VLESS: нет
+  подключения к сети», не «сервер отклонил соединение».
+- C. Маскировка и DNS. Хосты маскируются и в свободном тексте Xray
+  (`MaskHostsInText`): IPv4, IPv6 в скобках и без, домены; `DOH//…`, `TCP//…`,
+  `udp://…` сводятся к хосту, IPv6-назначение больше не даёт `[[…]]`. Ошибка
+  DNS из DNS-пути несёт `status="error"`; Warning/Error Xray с префиксом
+  `app/dns` тоже идут как `dns.query.failed` (component `dns`, WARN), но без
+  поля `status`. Отменённые при остановке запросы не пишутся.
+- D. Один факт — одна запись. `tunnel.connect.start` — DEBUG с `reason` и
+  `attempt`, успешный `tunnel.connect.end` один (Kotlin), а отменённый
+  `tunnel.connect.end` из Go идёт без `reason`; `tunnel.connect.failed`
+  пишет только Go. `tunnel.session.stop` пишется до закрытия Xray и только при
+  живом экземпляре; `tunnel.disconnect` несёт `reason` и `was_up` (true только
+  для состояния `ON`). Причины старта и остановки — коды `TunnelLogRules` и
+  `NetworkChangeTracker` (`user_connect`, `network_change`,
+  `network_change_unvalidated`, `profile_switch`, `vpn_revoked`, …);
+  `profile_name`, похожее на адрес, маскируется. `sys.memory.trim` — INFO/WARN/
+  ERROR по `trim_level`, критическое давление — `sys.memory.low`; Doze и
+  энергосбережение пишутся только при изменении. Сводка failover считает сбой
+  один раз на `conn_id`, пропускает `phase=scheduled` и берёт `server` из
+  записей переподключения. DEBUG `vless.xray.log` и `routing.decision`
+  агрегируются за 30 с с полями `key`, `count`, `first_ts`, `last_ts`,
+  `window_ms`, `suppressed`; WARN и ERROR идут сразу. `perf.snapshot` раз в 60 с:
+  `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
+  `num_gc`.
+- `versionName` — 0.1.4; `versionCode` по-прежнему берётся из
+  `github.run_number`. UI и сценарии проверяются в CI и на устройстве.
+
+## Android 0.1.3
+
+Единая схема логирования Schema v1, общая с desktop-версией:
+
+- Android-логирование и Go-мост переведены на Schema v1: плоский JSONL с
+  полями `ts`, `ts_local`, `level`, `event`, `component`, `msg`, `run_id`,
+  `pid`, `op_id`, `conn_id`, `parent_id`, `thread`, `duration_ms`, `result`,
+  `err`, `err_type`, `err_code`, `err_chain`, `stack`. Вложенный `ctx` больше
+  не пишется; атрибуты события лежат в строке, а совпавшие с полем схемы
+  получают приставку `attr_`.
+- Стабильные машинные event-коды: общие из `internal/logging/events.go` и
+  Android-специфичные из `internal/logging/events_android_catalog.go` и
+  `LogEvents.kt`. Действия UI и фоновые операции размечены сквозным `op_id` с
+  `duration_ms` и `result`; ошибки получают `err_type`, `err_code` и
+  `err_chain`.
+- Маскировка секретов и адресов серверов общая с desktop-ядром: Go-мост
+  (`ashgate-src/mobile`, `internal/vless`) использует `internal/logging`
+  напрямую, `LogSanitizer.kt` повторяет те же маркеры (`[REDACTED]`,
+  `[REDACTED_PROXY_LINK]`, `[REDACTED_UUID]`, `[REDACTED_SUB_URL]`) и правила
+  `MaskServerAddr`.
+- Обновлённый экспорт ZIP (`summary.md`, `system.json`, `logs/*.jsonl`) с
+  операцией `diag.export` и общим `op_id`; экран «Логи» показывает поля Schema
+  v1 и фильтрует по компоненту.
+- Обратная совместимость чтения: строки 0.1.2 (`lvl`, `cat`, `sid`, `cid`,
+  `thr`, вложенные `ctx` и `err`) читаются экраном «Логи» и `summary.md`.
+- Уровень логирования по умолчанию в бете — `DEBUG`, в том числе в
+  release-сборке; сохранённый ранее `VERBOSE` читается как `DEBUG`.
+
+## Android 0.1.2
+
+Подробное структурированное логирование для диагностики проблем на Android:
+
+- Единый асинхронный логгер (`AppLog`) в формате JSON Lines (`.jsonl`) с ротацией во внутреннем хранилище (5 файлов по 5 МБ), сквозными `sessionId` и `connectionId`, уровнями `VERBOSE`..`ERROR` (по умолчанию `INFO` в release и `VERBOSE` в debug) и 7 категориями (`LIFECYCLE`, `UI`, `VPN`, `NET`, `ROUTING`, `ERROR`, `SYSTEM`).
+- Покрыты жизненный цикл приложения, всех Activity и `TunnelService` (включая фон/передний план и смену конфигурации), все UI-действия и диалоги, запуск/переподключения/health-check VPN, события `ConnectivityManager`, DoH/DNS и ошибки сокетов из Go-ядра, маршрутизация приложений (package + uid) и rate-limited решения Xray, глобальный `UncaughtExceptionHandler`, ANR-watchdog, нехватка памяти/OOM, Doze/оптимизация батареи и `ApplicationExitInfo`.
+- Обязательная маскировка секретов (`LogSanitizer` и `Profile.Mask`): UUID, ключи (`pbk`/`sid`/`spx`), пароли, токены, полные ссылки `vless://`/подписки и содержимое трафика никогда не попадают в лог; адреса серверов маскируются частично.
+- Экран «Логи» на главном экране: просмотр последних записей, фильтры по уровню и категории, переключение уровня логирования, очистка и экспорт ZIP-архива (с шапкой версии/устройства/ABI/`sessionId`) через системный Share-интент.

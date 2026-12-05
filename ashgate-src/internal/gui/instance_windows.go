@@ -3,10 +3,14 @@
 package gui
 
 import (
+	"context"
 	"errors"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
+	"ashgate/internal/logging"
 	"golang.org/x/sys/windows"
 )
 
@@ -55,29 +59,53 @@ func claimInstance() (release func(), already bool) {
 		}
 		return func() {}, true
 	}
-	ev := createEvent(eventSDDL, instanceEvent)
-	quit := createEvent(quitSDDL, instanceQuitEvent)
-	stop := make(chan struct{})
-	if ev != 0 {
-		go watchEvent(ev, stop, requestShow)
+	quitPending.Store(false)
+	inst := &singleInstance{
+		mutex: mutex,
+		ev:    createEvent(eventSDDL, instanceEvent),
+		quit:  createStrictEvent(quitSDDL, instanceQuitEvent),
+		stop:  make(chan struct{}),
 	}
-	if quit != 0 {
-		go watchEvent(quit, stop, requestQuit)
+	inst.watch(inst.ev, requestShow)
+	inst.watch(inst.quit, requestQuit)
+	return inst.release, false
+}
+
+type singleInstance struct {
+	mutex windows.Handle
+	ev    windows.Handle
+	quit  windows.Handle
+	stop  chan struct{}
+	wg    sync.WaitGroup
+	once  sync.Once
+}
+
+func (s *singleInstance) watch(ev windows.Handle, fire func()) {
+	if ev == 0 {
+		return
 	}
-	return func() {
-		select {
-		case <-stop:
-		default:
-			close(stop)
+	s.wg.Add(1)
+	go func() {
+		defer s.wg.Done()
+		defer logging.Recover(context.Background(), "gui.instance-watch")
+		watchEvent(ev, s.stop, fire)
+	}()
+}
+
+func (s *singleInstance) release() {
+	s.once.Do(func() {
+		close(s.stop)
+		s.wg.Wait()
+		if s.ev != 0 {
+			windows.CloseHandle(s.ev)
 		}
-		if ev != 0 {
-			windows.CloseHandle(ev)
+		if s.quit != 0 {
+			windows.CloseHandle(s.quit)
 		}
-		if quit != 0 {
-			windows.CloseHandle(quit)
+		if s.mutex != 0 {
+			windows.CloseHandle(s.mutex)
 		}
-		windows.CloseHandle(mutex)
-	}, false
+	})
 }
 
 func createNamed(open func(*uint16) (windows.Handle, error), name string) (windows.Handle, bool, error) {
@@ -101,6 +129,27 @@ func createEvent(sddl, name string) windows.Handle {
 		return windows.CreateEvent(sa, 0, 0, name)
 	}, name)
 	if err != nil && !errors.Is(err, windows.ERROR_ALREADY_EXISTS) {
+		if ev != 0 {
+			windows.CloseHandle(ev)
+		}
+		return 0
+	}
+	return ev
+}
+
+// createStrictEvent creates a named event and refuses to adopt an existing
+// one. A non-elevated process can pre-create events in Global\, which would
+// cause CreateEvent to ignore sa and return ERROR_ALREADY_EXISTS with the
+// squatted handle.
+func createStrictEvent(sddl, name string) windows.Handle {
+	sa := sdSA(sddl)
+	if sa == nil {
+		return 0
+	}
+	ev, exists, err := createNamed(func(n *uint16) (windows.Handle, error) {
+		return windows.CreateEvent(sa, 0, 0, n)
+	}, name)
+	if err != nil || exists {
 		if ev != 0 {
 			windows.CloseHandle(ev)
 		}
@@ -148,13 +197,39 @@ func watchEvent(ev windows.Handle, stop <-chan struct{}, fire func()) {
 	}
 }
 
-// requestQuit asks the window thread to exit as «Выход» does.
+// quitPending latches a Global\AshgateQuit signal that arrived before the
+// window existed (for example, while WebView2 was still starting). Because
+// the quit event is auto-reset, dropping it on hwnd == 0 would strand the
+// process until it is killed.
+var quitPending atomic.Bool
+
+// postQuitMessage posts wmQuitReq to hwnd; tests replace it.
+var postQuitMessage = func(hwnd uintptr) {
+	pPostMessage.Call(hwnd, wmQuitReq, 0, 0)
+}
+
+// requestQuit asks the window thread to exit as «Выход» does, or latches the
+// request until the window is created and subclassed.
 func requestQuit() {
-	h := appHost
-	if h == nil || h.hwnd == 0 {
+	quitPending.Store(true)
+	deliverPendingQuit()
+}
+
+// deliverPendingQuit posts a latched quit request once the window is ready to
+// handle wmQuitReq.
+func deliverPendingQuit() {
+	if !quitPending.Load() {
 		return
 	}
-	pPostMessage.Call(h.hwnd, wmQuitReq, 0, 0)
+	h := appHost.Load()
+	if h == nil {
+		return
+	}
+	if hwnd := h.hwnd.Load(); hwnd != 0 {
+		if quitPending.Swap(false) {
+			postQuitMessage(hwnd)
+		}
+	}
 }
 
 // Quit result codes for the ashgate quit command.
@@ -199,11 +274,13 @@ func Quit(timeout time.Duration) int {
 }
 
 func requestShow() {
-	h := appHost
-	if h == nil || h.hwnd == 0 {
+	h := appHost.Load()
+	if h == nil {
 		return
 	}
-	pPostMessage.Call(h.hwnd, wmShow, 0, 0)
+	if hwnd := h.hwnd.Load(); hwnd != 0 {
+		pPostMessage.Call(hwnd, wmShow, 0, 0)
+	}
 }
 
 // signalExisting lets the process that already owns the window restore itself.

@@ -4,6 +4,14 @@ The app is in `ashgate-src/` (Go module `ashgate`). The installer is `installer.
 `build-installer.ps1`. Windows end-to-end tests are in `ashgate-src/e2e/` and run in
 `.github/workflows/windows-e2e.yml`.
 
+## Versioning
+
+- Always bump the application version when preparing changes for `main`, keeping all three
+  version sources in sync (verified by CI `Versions agree`):
+  `ashgate-src/internal/version/version.go`, `version.json` (with updated `release_notes`),
+  and `ashgate-src/winres/winres.json` (manifest identity, `file_version`, `product_version`,
+  `FileVersion`, `ProductVersion`), plus `ashgate-src/CHANGELOG.md`.
+
 ## Server rules
 
 - This Linux server has a small disk (~10 GB). Never install browsers or GUI packages via snap or apt (no chromium snap, no cups, no gnome/gtk/mesa).
@@ -16,6 +24,22 @@ The app is in `ashgate-src/` (Go module `ashgate`). The installer is `installer.
 - For every failed GitHub Actions run, use the `ci-log-analyzer` subagent
   (`.claude/agents/ci-log-analyzer.md`) with the run id. Do not read raw Windows runner logs in
   the main session.
+
+## Logging
+
+- The standard is `docs/logging.md` (Schema v1: fields, event catalog, rotation, export,
+  CLI search, incident recipe).
+- Event codes are stable and live only in `ashgate-src/internal/logging/events.go` with their
+  `Catalog` entries. Add a code there and emit it through `logging.Info/Debug/Warn/Error`; never
+  hand-write an uncatalogued `event` string.
+- Schema v1 field names and meanings are frozen; new context fields are flat `snake_case`.
+  Never put secrets, UUIDs, VLESS links or subscription URLs into a message or attribute.
+  `SanitizeText`/`SanitizeValue` run at write time, but do not rely on them for a new secret shape.
+- Correlate with `logging.WithOpID`, `StartOp` and `StartSubOp`, and pass the returned context
+  into the work being logged. Every record carries `run_id`; use `conn_id` for one connection.
+- Logs go to `%LOCALAPPDATA%\Ashgate\logs` (user) or `%ProgramData%\Ashgate\logs` (service).
+  `ashgate.log` (`internal/logbuf`) stays for the «Подключения» tab and legacy E2E; all
+  diagnostics belong in the JSONL files.
 
 ## Failover (2026-11-10, PR #3, branch `failover-fast`)
 
@@ -34,17 +58,21 @@ The app is in `ashgate-src/` (Go module `ashgate`). The installer is `installer.
   loop set their hooks on their own controller (`controller.fo`, see `foRig` in
   `gui/subs_test.go`) after stopping its loop; package-level hooks raced under `-race`.
 
-## Android (2026-11-12, branch `android-mvp`)
+## Android
 
-- The app is `android/` (Kotlin, package `io.ashgate.android`); its Go core is
-  `ashgate-src/mobile` (bound with gomobile) and `ashgate-src/internal/mobilecfg` (profiles and
-  the Xray document). See `android/README.md`.
+- Android lives on `main` (merged from `android-mvp`). The app is `android/` (Kotlin, package
+  `io.ashgate.android`); its Go core is `ashgate-src/mobile` (bound with gomobile) and
+  `ashgate-src/internal/mobilecfg` (profiles and the Xray document). See `android/README.md`.
 - Xray's own TUN inbound reads the VpnService descriptor (`xray.tun.fd`); there is no local
   SOCKS or HTTP port. Ashgate is never in the allowed apps, so its sockets need no `protect()`.
 - Never install the Android SDK, NDK or Gradle here. The APK and all Android tests run only in
-  `.github/workflows/android.yml` (no Gradle wrapper in the repo; CI pins Gradle).
+  `.github/workflows/android.yml` (no Gradle wrapper in the repo; CI pins Gradle). That workflow
+  runs on `main` and also runs `go test -v -count=1 ./mobile/` (no `-race`).
 - Locally only `go test ./internal/mobilecfg/` runs, with the `-overlay` stubs below (the stub
-  for `xray.go` also needs `Run`). `mobile/router_test.go` imports Xray: CI only.
+  for `xray.go` also needs `Run`). `mobile/router_xray_test.go` imports Xray and
+  `mobile/memory_test.go` measures its own heap, so both are tagged `//go:build !race`; the
+  race-safe `mobile` tests run everywhere. Without `-race` the Android workflow therefore always
+  runs the Xray router and memory tests.
 
 ## E2E progress (2026-11-08)
 

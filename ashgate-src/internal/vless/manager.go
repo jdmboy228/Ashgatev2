@@ -1,13 +1,19 @@
 package vless
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strings"
 	"sync"
+	"time"
+
+	"ashgate/internal/logging"
 )
 
 // Status is one bridge as Ashgate and the window see it.
@@ -26,6 +32,8 @@ type Status struct {
 	PubPass string `json:"pass,omitempty"`
 	Err     string `json:"error,omitempty"`
 	Up      bool   `json:"up"`
+	// Server is the VLESS server's host:port the bridge dials.
+	Server string `json:"-"`
 }
 
 // Endpoint is one VLESS proxy the manager should keep running.
@@ -50,6 +58,7 @@ type Manager struct {
 
 type running struct {
 	fp     string
+	ep     Endpoint
 	bridge *Bridge
 }
 
@@ -60,11 +69,15 @@ func NewManager() *Manager {
 }
 
 // Sync starts missing bridges, restarts changed ones, and stops removed ones.
-// Unchanged proxies keep their port. A failure on one proxy does not stop
-// the others; the returned error lists the proxies that did not come up.
+// Unchanged proxies keep their port. Bridges without a fixed published-port
+// conflict are restarted make-before-break with zero outage window; bridges
+// whose fixed published port conflicts with a replacement pre-resolve first and
+// pause concurrent in-process dials during the swap so no connection sees
+// ErrBridgeNotRunning. A failure on one proxy does not stop the others; the
+// returned error lists the proxies that did not come up.
 func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status, error) {
 	if m == nil {
-		return nil, errors.New("VLESS: локальный мост не запущен")
+		return nil, ErrBridgeNotRunning
 	}
 	if ctx != nil && ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -72,38 +85,221 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.ctx == nil || m.ctx.Err() != nil {
-		return nil, errors.New("VLESS: локальный мост не запущен")
+		return nil, ErrBridgeNotRunning
 	}
 
-	next := make(map[string]*running, len(items))
-	status := make(map[string]Status, len(items))
-	var errs []error
+	// Deduplicate by Name (first occurrence wins) so no started bridge is leaked.
+	unique := make([]Endpoint, 0, len(items))
+	want := make(map[string]string, len(items))
 	for _, item := range items {
-		fp := fingerprint(item)
-		if cur, ok := m.by[item.Name]; ok {
-			if cur.fp == fp {
-				next[item.Name] = cur
-				status[item.Name] = statusOf(cur.bridge)
-				continue
-			}
-			// Changed: stop the old bridge first. It is replaced either way,
-			// and a fixed SOCKSPort it still held would make Listen fail.
-			cur.bridge.Close()
-			delete(m.by, item.Name)
-		}
-		br, err := ListenWith(m.ctx, item.Address, item.Params, item.Inbound, item.Routing)
-		if err != nil {
-			errs = append(errs, fmt.Errorf("прокси %s: %w", item.Name, err))
-			status[item.Name] = Status{Err: err.Error()}
+		if _, dup := want[item.Name]; dup {
 			continue
 		}
-		next[item.Name] = &running{fp: fp, bridge: br}
-		status[item.Name] = statusOf(br)
+		want[item.Name] = fingerprint(item)
+		unique = append(unique, item)
 	}
+
+	// Phase A: stop removed bridges first so renamed proxies release fixed ports.
 	for name, cur := range m.by {
-		if next[name] != cur {
+		if _, ok := want[name]; !ok {
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+				"proxy", name, "reason", "removed")
 			cur.bridge.Close()
+			delete(m.by, name)
 		}
+	}
+
+	// Determine which fixed published ports are requested by changed or new
+	// endpoints. Any changed bridge currently holding one of those ports must
+	// stop before the new listener binds (break-before-make); all other changed
+	// bridges use make-before-break with zero outage window.
+	wantedPorts := map[int]bool{}
+	for _, item := range unique {
+		if cur, ok := m.by[item.Name]; ok && cur.fp == want[item.Name] {
+			continue
+		}
+		for _, port := range publishedPorts(item.Inbound) {
+			wantedPorts[port] = true
+		}
+	}
+	breakBeforeMake := map[string]*running{}
+	for name, cur := range m.by {
+		if cur.fp == want[name] {
+			continue
+		}
+		for _, port := range publishedPorts(cur.ep.Inbound) {
+			if wantedPorts[port] {
+				breakBeforeMake[name] = cur
+				break
+			}
+		}
+	}
+
+	type prepResult struct {
+		cc        ClientConfig
+		generated bool
+		err       error
+		start     time.Time
+	}
+
+	// Phase B: pre-resolve break-before-make endpoints (DoH / validation) while
+	// the old bridges are still up and serving traffic.
+	prepped := make(map[string]prepResult, len(breakBeforeMake))
+	for _, item := range unique {
+		if breakBeforeMake[item.Name] == nil {
+			continue
+		}
+		rt := item.Routing
+		if rt.ProxyName == "" {
+			rt.ProxyName = item.Name
+		}
+		start := time.Now()
+		cc, gen, err := prepareListen(m.ctx, item.Address, item.Params, item.Inbound, rt)
+		if err != nil {
+			err = maskSecrets(err, item.Params)
+		}
+		prepped[item.Name] = prepResult{cc: cc, generated: gen, err: err, start: start}
+	}
+
+	next := make(map[string]*running, len(unique))
+	status := make(map[string]Status, len(unique))
+	var errs []error
+
+	// Phase C: stop break-before-make bridges together (releasing conflicting
+	// fixed ports, including port swaps between two proxies) while holding
+	// swap waiters open for in-process dials, then immediately bind replacements.
+	if len(breakBeforeMake) > 0 {
+		swapDone := make(map[string]func(), len(breakBeforeMake))
+		oldAddrs := make(map[string]string, len(breakBeforeMake))
+		oldEps := make(map[string]Endpoint, len(breakBeforeMake))
+		defer func() {
+			for _, done := range swapDone {
+				if done != nil {
+					done()
+				}
+			}
+		}()
+		for name, cur := range breakBeforeMake {
+			swapDone[name] = beginSwap(cur.bridge.Addr)
+			oldAddrs[name] = cur.bridge.Addr
+			oldEps[name] = cur.ep
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+				"proxy", name, "reason", "changed")
+			cur.bridge.Close()
+			delete(m.by, name)
+		}
+		for _, item := range unique {
+			pr, ok := prepped[item.Name]
+			if !ok {
+				continue
+			}
+			var br *Bridge
+			err := pr.err
+			if err == nil {
+				br, err = listenPrepared(m.ctx, pr.cc, pr.generated)
+				if err != nil {
+					err = maskSecrets(err, item.Params)
+				}
+			}
+			attrs := []any{
+				"proxy", item.Name,
+				"server", logging.MaskServerAddr(item.Address),
+				"network", item.Params.Network,
+				"security", item.Params.Security,
+				"duration_ms", time.Since(pr.start).Milliseconds(),
+			}
+			if err != nil {
+				if done := swapDone[item.Name]; done != nil {
+					done()
+					delete(swapDone, item.Name)
+				}
+				errs = append(errs, fmt.Errorf("прокси %s: %w", item.Name, err))
+				status[item.Name] = Status{Err: err.Error()}
+				logging.Error(ctx, "vless", logging.EventVLESSBridgeFailed, "VLESS bridge failed", err,
+					append(attrs, "result", logging.ClassifyResult(err))...)
+				continue
+			}
+			markSuperseded(oldAddrs[item.Name], br.Addr)
+			if done := swapDone[item.Name]; done != nil {
+				done()
+				delete(swapDone, item.Name)
+			}
+			changedFields := diffEndpoint(oldEps[item.Name], item)
+			reason := strings.Join(changedFields, ",")
+			if reason == "" {
+				reason = "changed"
+			}
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeStart, "VLESS bridge started",
+				append(attrs, "result", "ok")...)
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeRestart, "VLESS bridge restarting",
+				append(attrs, "result", "ok", "mode", "break_before_make", "reason", reason, "changed_fields", changedFields)...)
+			next[item.Name] = &running{fp: want[item.Name], ep: item, bridge: br}
+			status[item.Name] = statusOf(br)
+		}
+	}
+
+	// Phase D: keep unchanged bridges, make-before-break restart remaining
+	// changed bridges, and start newly added bridges.
+	for _, item := range unique {
+		if _, handled := status[item.Name]; handled {
+			continue
+		}
+		fp := want[item.Name]
+		cur, had := m.by[item.Name]
+		if had && cur.fp == fp {
+			next[item.Name] = cur
+			status[item.Name] = statusOf(cur.bridge)
+			continue
+		}
+		start := time.Now()
+		rt := item.Routing
+		if rt.ProxyName == "" {
+			rt.ProxyName = item.Name
+		}
+		br, err := ListenWith(m.ctx, item.Address, item.Params, item.Inbound, rt)
+		attrs := []any{
+			"proxy", item.Name,
+			"server", logging.MaskServerAddr(item.Address),
+			"network", item.Params.Network,
+			"security", item.Params.Security,
+			"duration_ms", time.Since(start).Milliseconds(),
+		}
+		if err != nil {
+			if had {
+				logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+					"proxy", item.Name, "reason", "changed")
+				cur.bridge.Close()
+				delete(m.by, item.Name)
+			}
+			errs = append(errs, fmt.Errorf("прокси %s: %w", item.Name, err))
+			status[item.Name] = Status{Err: err.Error()}
+			logging.Error(ctx, "vless", logging.EventVLESSBridgeFailed, "VLESS bridge failed", err,
+				append(attrs, "result", logging.ClassifyResult(err))...)
+			continue
+		}
+		if had {
+			markSuperseded(cur.bridge.Addr, br.Addr)
+			changedFields := diffEndpoint(cur.ep, item)
+			reason := strings.Join(changedFields, ",")
+			if reason == "" {
+				reason = "changed"
+			}
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeStart, "VLESS bridge started",
+				append(attrs, "result", "ok")...)
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeRestart, "VLESS bridge restarting",
+				append(attrs, "result", "ok", "mode", "make_before_break", "reason", reason, "changed_fields", changedFields)...)
+			next[item.Name] = &running{fp: fp, ep: item, bridge: br}
+			status[item.Name] = statusOf(br)
+			logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+				"proxy", item.Name, "reason", "replaced")
+			cur.bridge.Close()
+			delete(m.by, item.Name)
+			continue
+		}
+		logging.Info(ctx, "vless", logging.EventVLESSBridgeStart, "VLESS bridge started",
+			append(attrs, "result", "ok")...)
+		next[item.Name] = &running{fp: fp, ep: item, bridge: br}
+		status[item.Name] = statusOf(br)
 	}
 	m.by = next
 	if len(errs) > 0 {
@@ -117,13 +313,16 @@ func (m *Manager) Close() {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	// Cancel before locking m.mu so in-flight ListenWith/DoH/waitPort calls
+	// inside Sync abort immediately. m.cancel is immutable after NewManager.
 	if m.cancel != nil {
 		m.cancel()
-		m.cancel = nil
 	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for name, cur := range m.by {
+		logging.Info(context.Background(), "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
+			"proxy", name, "reason", "closed")
 		cur.bridge.Close()
 		delete(m.by, name)
 	}
@@ -133,7 +332,7 @@ func statusOf(b *Bridge) Status {
 	if b == nil || b.Addr == "" {
 		return Status{}
 	}
-	st := Status{SOCKS: b.Addr, User: b.User, Pass: b.Pass, Published: b.Published, HTTP: b.HTTP, Up: true}
+	st := Status{SOCKS: b.Addr, User: b.User, Pass: b.Pass, Published: b.Published, HTTP: b.HTTP, Up: true, Server: b.server}
 	if b.Generated {
 		st.PubUser, st.PubPass = b.PubUser, b.PubPass
 	}
@@ -149,4 +348,82 @@ func fingerprint(item Endpoint) string {
 	}{item.Address, item.Params, item.Inbound, item.Routing})
 	sum := sha256.Sum256(raw)
 	return hex.EncodeToString(sum[:])
+}
+
+func publishedPorts(in Inbound) []int {
+	if in.Port <= 0 {
+		return nil
+	}
+	if in.Port < 65535 {
+		return []int{in.Port, in.Port + 1}
+	}
+	return []int{in.Port}
+}
+
+// diffEndpoint lists the non-secret field names that changed between two
+// Endpoint definitions of the same proxy.
+func diffEndpoint(old, next Endpoint) []string {
+	var fields []string
+	if old.Address != next.Address {
+		fields = append(fields, "address")
+	}
+	op, np := old.Params, next.Params
+	if op.Network != np.Network {
+		fields = append(fields, "vless.network")
+	}
+	if op.Security != np.Security {
+		fields = append(fields, "vless.security")
+	}
+	if paramsRestDiffer(op, np) {
+		fields = append(fields, "vless.params")
+	}
+	if old.Inbound.Port != next.Inbound.Port {
+		fields = append(fields, "inbound.port")
+	}
+	if old.Inbound.User != next.Inbound.User || old.Inbound.Pass != next.Inbound.Pass {
+		fields = append(fields, "inbound.auth")
+	}
+	if !slices.Equal(old.Routing.Direct, next.Routing.Direct) {
+		fields = append(fields, "routing.direct")
+	}
+	if !slices.Equal(old.Routing.ExcludeDomains, next.Routing.ExcludeDomains) {
+		fields = append(fields, "routing.exclude_domains")
+	}
+	if !slices.Equal(old.Routing.ExcludeIPs, next.Routing.ExcludeIPs) {
+		fields = append(fields, "routing.exclude_ips")
+	}
+	if old.Routing.RUProtection != next.Routing.RUProtection {
+		fields = append(fields, "routing.ru_protection")
+	}
+	if old.Routing.ProtectPublished != next.Routing.ProtectPublished {
+		fields = append(fields, "routing.protect_published")
+	}
+	if !slices.Equal(old.Routing.DNS, next.Routing.DNS) {
+		fields = append(fields, "routing.dns")
+	}
+	if old.Routing.Raw != next.Routing.Raw {
+		fields = append(fields, "routing.raw")
+	}
+	return fields
+}
+
+func paramsRestDiffer(a, b Params) bool {
+	return a.UUID != b.UUID ||
+		a.Encryption != b.Encryption ||
+		a.Flow != b.Flow ||
+		a.SNI != b.SNI ||
+		a.Fingerprint != b.Fingerprint ||
+		a.PublicKey != b.PublicKey ||
+		a.ShortID != b.ShortID ||
+		a.SpiderX != b.SpiderX ||
+		a.Path != b.Path ||
+		a.Host != b.Host ||
+		a.ServiceName != b.ServiceName ||
+		a.Mode != b.Mode ||
+		a.Authority != b.Authority ||
+		a.ALPN != b.ALPN ||
+		a.HeaderType != b.HeaderType ||
+		a.AllowInsecure != b.AllowInsecure ||
+		a.PinnedSHA256 != b.PinnedSHA256 ||
+		!bytes.Equal(a.Extra, b.Extra)
 }

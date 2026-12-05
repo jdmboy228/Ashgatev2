@@ -7,10 +7,11 @@ package engine
 // socket's CLOSE event therefore drops the port's cached decisions; the
 // next packet from the port is decided again.
 
-// addDirectUDP caches a direct decision and indexes it by source port.
-// Callers hold e.mu.
-func (e *Engine) addDirectUDP(k udpKey) {
-	e.directUDP.add(k)
+// addDirectUDP caches a direct decision with the unmatched program behind it
+// (nil for an explicit direct rule) and indexes it by source port. Callers
+// hold e.mu.
+func (e *Engine) addDirectUDP(k udpKey, dp *directProcEntry) {
+	e.directUDP.set(k, dp)
 	if e.directPorts == nil {
 		e.directPorts = map[uint16]map[udpKey]struct{}{}
 	}
@@ -23,9 +24,9 @@ func (e *Engine) addDirectUDP(k udpKey) {
 }
 
 // ForgetUDPPort drops the cached decisions of UDP sources on port: direct,
-// blocked and "program unknown". A block or an unknown owner belonged to the
-// socket that closed, not to the next one on the port. Proxied flows in
-// e.udp stay; they retire on idle.
+// blocked, "program unknown", and detaches active proxied flows on that port
+// into e.draining so already-queued datagrams finish forwarding while a new
+// socket reusing the port is decided fresh.
 // The capture loop calls it when a UDP socket on that port closes. The port
 // alone is enough: a socket bound to 0.0.0.0 closes with that address, and
 // forgetting too much only means one more lookup.
@@ -49,13 +50,19 @@ func (e *Engine) ForgetUDPPort(port uint16) {
 			}
 		}
 	}
+	for k, f := range e.udp {
+		if k.Src.Port == port {
+			delete(e.udp, k)
+			e.draining = append(e.draining, f)
+		}
+	}
 }
 
 // reindexDirectUDP rebuilds the port index from the cache after it aged,
 // so the index does not keep keys the cache dropped. Callers hold e.mu.
 func (e *Engine) reindexDirectUDP() {
 	idx := map[uint16]map[udpKey]struct{}{}
-	for _, gen := range []map[udpKey]struct{}{e.directUDP.cur, e.directUDP.old} {
+	for _, gen := range []map[udpKey]*directProcEntry{e.directUDP.cur, e.directUDP.old} {
 		for k := range gen {
 			m := idx[k.Src.Port]
 			if m == nil {

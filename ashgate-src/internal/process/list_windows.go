@@ -6,6 +6,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 
 	"ashgate/internal/rules"
@@ -20,20 +21,23 @@ type App struct {
 	Path   string `json:"path"`
 	Window bool   `json:"window"`
 	Title  string `json:"title,omitempty"` // main window caption
+	// Mask is the path generalized for versioned (Squirrel) folders and is
+	// empty when it does not apply. See process.Installed.
+	Mask string `json:"mask,omitempty"`
 }
 
 var (
-	user32            = windows.NewLazySystemDLL("user32.dll")
-	procGetWindow     = user32.NewProc("GetWindow")
-	procGetWindowLen  = user32.NewProc("GetWindowTextLengthW")
-	procGetWindowLong = user32.NewProc("GetWindowLongPtrW")
-	procGetWindowText = user32.NewProc("GetWindowTextW")
+	user32              = windows.NewLazySystemDLL("user32.dll")
+	procGetWindow       = user32.NewProc("GetWindow")
+	procGetWindowLong   = user32.NewProc("GetWindowLongPtrW")
+	procInternalGetText = user32.NewProc("InternalGetWindowText")
 )
 
 const (
 	gwOwner         = 4
 	gwlExStyle      = ^uintptr(19) // -20
 	wsExToolWindow  = 0x00000080
+	maxWindowTitle  = 256
 	backgroundWords = "crashpad crashhandler crashreport update helper webview service svc broker elevation agent daemon tray watchdog launcherhelper"
 )
 
@@ -85,7 +89,9 @@ func List() ([]App, error) {
 			continue
 		}
 		byPath[low] = len(out)
-		out = append(out, App{PID: pid, Name: img.Name, Path: img.Path, Window: win, Title: title})
+		mask, _ := rules.VersionMask(img.Path)
+		out = append(out, App{PID: pid, Name: img.Name, Path: img.Path, Window: win, Title: title,
+			Mask: mask})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Window != out[j].Window {
@@ -125,19 +131,18 @@ func windowPIDs() map[uint32]string {
 			if owner, _, _ := procGetWindow.Call(uintptr(hwnd), gwOwner); owner != 0 {
 				return 1
 			}
-			n, _, _ := procGetWindowLen.Call(uintptr(hwnd))
-			if n == 0 {
+			if ex, _, _ := procGetWindowLong.Call(uintptr(hwnd), gwlExStyle); ex&wsExToolWindow != 0 {
 				return 1
 			}
-			if ex, _, _ := procGetWindowLong.Call(uintptr(hwnd), gwlExStyle); ex&wsExToolWindow != 0 {
+			var buf [maxWindowTitle]uint16
+			n, _, _ := procInternalGetText.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+			if int32(n) <= 0 {
 				return 1
 			}
 			var pid uint32
 			if _, err := windows.GetWindowThreadProcessId(hwnd, &pid); err == nil && pid != 0 {
 				if _, seen := enumOut[pid]; !seen {
-					buf := make([]uint16, n+1)
-					procGetWindowText.Call(uintptr(hwnd), uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
-					enumOut[pid] = windows.UTF16ToString(buf)
+					enumOut[pid] = windows.UTF16ToString(buf[:min(int(n), len(buf))])
 				}
 			}
 			return 1
@@ -175,6 +180,94 @@ func Snapshot() []rules.Process {
 			p.PPID = entry.ParentProcessID
 		}
 		out = append(out, p)
+	}
+	return WithParents(out)
+}
+
+// fullSnapshotEvery bounds how long a cached image may survive PID reuse.
+// A fresh PID normally has a different image name or parent and is read
+// immediately; this refresh covers the improbable same-name, same-parent
+// reuse, and retries processes whose image could not be opened.
+const fullSnapshotEvery = 15 * time.Second
+
+// cachedProc is one PID as an earlier Snapshotter pass read it. skip marks a
+// process whose image could not be opened, so a protected process is not
+// retried on every tick.
+type cachedProc struct {
+	exeName string
+	ppid    uint32
+	proc    rules.Process
+	skip    bool
+}
+
+// Snapshotter lists processes incrementally. Every call walks the process
+// table once (about a millisecond, no OpenProcess), and only PIDs that are new
+// or changed since the last call are opened. That keeps a poll every 600 ms
+// cheap, unlike Snapshot, which opens every process each time.
+type Snapshotter struct {
+	mu     sync.Mutex
+	cache  map[uint32]cachedProc
+	fullAt time.Time
+}
+
+// NewSnapshotter returns a Snapshotter with an empty cache.
+func NewSnapshotter() *Snapshotter {
+	return &Snapshotter{cache: map[uint32]cachedProc{}}
+}
+
+// Snapshot returns every process with its image path and parent chain, like
+// Snapshot, reusing what a previous call already read.
+func (s *Snapshotter) Snapshot() []rules.Process {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err = windows.Process32First(snap, &entry); err != nil {
+		return nil
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.cache == nil {
+		s.cache = map[uint32]cachedProc{}
+	}
+	needFull := time.Since(s.fullAt) >= fullSnapshotEvery
+	next := make(map[uint32]cachedProc, len(s.cache))
+	var out []rules.Process
+	for ; err == nil; err = windows.Process32Next(snap, &entry) {
+		pid := entry.ProcessID
+		if pid <= 4 {
+			continue
+		}
+		name := strings.ToLower(windows.UTF16ToString(entry.ExeFile[:]))
+		ppid := entry.ParentProcessID
+		if !needFull {
+			if c, ok := s.cache[pid]; ok && c.exeName == name && c.ppid == ppid {
+				next[pid] = c
+				if !c.skip {
+					out = append(out, c.proc)
+				}
+				continue
+			}
+		}
+		p := queryImage(pid)
+		if p.Path == "" {
+			next[pid] = cachedProc{exeName: name, ppid: ppid, skip: true}
+			continue
+		}
+		if p.PPID == 0 {
+			p.PPID = ppid
+		}
+		next[pid] = cachedProc{exeName: name, ppid: ppid, proc: p}
+		out = append(out, p)
+	}
+	// Replacing the map drops the PIDs that are gone; nothing lingers.
+	s.cache = next
+	if needFull {
+		s.fullAt = time.Now()
 	}
 	return WithParents(out)
 }

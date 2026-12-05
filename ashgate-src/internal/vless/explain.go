@@ -28,10 +28,12 @@ func pushLog(s string) {
 	}
 	logMu.Lock()
 	defer logMu.Unlock()
-	logLines = append(logLines, logLine{at: time.Now(), s: s})
-	if len(logLines) > 64 {
-		logLines = logLines[len(logLines)-64:]
+	if len(logLines) >= 64 {
+		copy(logLines, logLines[1:])
+		logLines[len(logLines)-1] = logLine{at: time.Now(), s: s}
+		return
 	}
+	logLines = append(logLines, logLine{at: time.Now(), s: s})
 }
 
 func clearLog() {

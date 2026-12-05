@@ -222,6 +222,30 @@ legacy-строки 0.1.2: `lvl` → `level`, `cat` → `component` (алиас�
 `err_type`, `stack`. Отсутствующие необязательные поля считаются пустыми, а не
 ошибкой формата.
 
+Для архивов, собранных до Android 0.1.3, и для чтения legacy-строк
+соответствие полей Schema v1 и Android — по таблице:
+
+| Ashgate Desktop (Schema v1) | Ashgate Android | Примечание |
+| --- | --- | --- |
+| `ts` | `ts` | RFC 3339 с миллисекундами, UTC, `Z`. |
+| `ts_local` | `ts_local` | Необязательно; если нет — использовать `ts`. |
+| `level` | `level` | Те же четыре имени в верхнем регистре. |
+| `event` | `event` | Тот же каталог кодов. Новые коды добавляются в общий список. |
+| `component` | `component` | Те же имена подсистем. |
+| `msg` | `msg` | Человеческое описание. |
+| `run_id` | `run_id` | 12 hex; новый при каждом запуске процесса. |
+| `op_id` | `op_id` | 12 hex; одна логическая операция. |
+| `conn_id` | `conn_id` | 12 hex; одно соединение или сессия. |
+| `parent_id` | `parent_id` | Необязательно; родительская операция. |
+| `pid` | `pid` | PID процесса Android-приложения. |
+| `goroutine` | `thread` | На Android — имя потока или корутины. |
+| `duration_ms` | `duration_ms` | Целое число миллисекунд. |
+| `result` | `result` | `ok`, `error`, `timeout`, `cancelled`. |
+| `err`, `err_type`, `err_code` | `err` (при необходимости `err_type`, `err_code`) | `err_code` сохраняет тот же смысл; `win32:*` на Android не используется. |
+| `err_chain` | `err_chain` | Массив строк, порядок от внешней ошибки к причине. |
+| `stack` | `stack` | Стек потока при панике или зависании. |
+| `source` | `source` | Необязательно; `файл:строка`. |
+
 Пример реальной строки Android 0.1.3 (одна строка, ключи в порядке записи;
 длинная строка прокручивается по горизонтали, переносов внутри JSON нет):
 
@@ -229,7 +253,7 @@ legacy-строки 0.1.2: `lvl` → `level`, `cat` → `component` (алиас�
 {"ts":"2026-11-29T09:14:02.118Z","ts_local":"2026-11-29T12:14:02.118+03:00","level":"INFO","event":"tunnel.state.change","component":"tunnel","msg":"туннель подключён","run_id":"7c2e9d41ab03","pid":14208,"op_id":"9f3c1a7e2b40","conn_id":"5b8e0c22d7a1","thread":"main","duration_ms":842,"result":"ok","server":"203.0.*.*:443","proxy":"aeza","network":"xhttp"}
 ```
 
-Правило для инструментов (поиск, экспорт, дашборды): читать `goroutine` и
+Правило для инструментов (CLI-поиск, экспорт, дашборды): читать `goroutine` и
 `thread` как одно поле, а отсутствующие необязательные поля считать пустыми, а
 не ошибкой формата.
 
@@ -238,9 +262,9 @@ legacy-строки 0.1.2: `lvl` → `level`, `cat` → `component` (алиас�
 Полный машинный список — переменная `Catalog` в
 `ashgate-src/internal/logging/events.go`. Android-специфичные коды добавляют
 `ashgate-src/internal/logging/events_android_catalog.go` и
-`events_android_net.go` (§2.7). Таблицы ниже —
-их человеческое описание; при расхождении прав код. Общие коды живут в
-`events.go`, поэтому любой код ищется по вызову одной командой:
+`events_android_net.go` (§2.7). Таблицы ниже — их человеческое описание; при
+расхождении прав код. Общие коды живут в `events.go`, поэтому любой код
+ищется по вызову одной командой:
 
 ```sh
 rg "EventTunnelConnectFailed" ashgate-src
@@ -255,8 +279,8 @@ rg "tunnel.connect.failed" ashgate-src
 
 | event | component | level | Описание | Ключевые поля |
 | --- | --- | --- | --- | --- |
-| `app.start` | `app` | INFO | Приложение запущено. | `version`, `commit`, `mode`, `os`, `arch`, `log_dir` |
-| `app.stop` | `app` | INFO | Приложение завершается. | `reason`, `uptime_ms` |
+| `app.start` | `app` | INFO | Приложение запущено. | `version`, `commit`, `modified`, `mode`, `args`, `prev_run_unclean` |
+| `app.stop` | `app` | INFO | Приложение завершается. | `reason` (`exit`, `signal` или `session_end`), `uptime_ms` |
 | `app.single_instance.handoff` | `app` | INFO | Второй экземпляр передал управление запущенному. | `existing_pid` |
 | `config.load.start` | `config` | INFO | Начата загрузка конфигурации. | `source` |
 | `config.load.end` | `config` | INFO | Загрузка конфигурации завершена. | `revision`, `rules`, `proxies`, `duration_ms`, `result` |
@@ -274,23 +298,36 @@ rg "tunnel.connect.failed" ashgate-src
 | `killswitch.sync` | `killswitch` | INFO | Правила kill switch синхронизированы. | `added`, `removed`, `rules_count` |
 | `killswitch.guard.start` | `killswitch` | INFO | Сторожевой процесс kill switch запущен. | `pid` |
 | `killswitch.guard.stop` | `killswitch` | INFO | Сторожевой процесс kill switch остановлен. | `pid` |
+| `killswitch.guard.triggered` | `killswitch` | WARN | Сторожевой процесс заблокировал трафик после аварийного завершения Ashgate. | `parent_pid`, `targets_count`, `apply_ms`, `result`, `err` |
+| `killswitch.firewall.disabled` | `killswitch` | WARN | Брандмауэр Windows выключен или недоступен при включённом kill switch. | `service_running`, `disabled_profiles`, `warning` |
 | `update.check.start` | `update` | INFO | Начата проверка обновлений. | `current_version` |
 | `update.check.end` | `update` | INFO | Проверка обновлений завершена. | `latest_version`, `available`, `result` |
 | `update.open` | `update` | INFO | Открыта страница обновления. | `version` |
+| `test_api.enabled` | `app` | INFO | Локальный тестовый API включён, создан `test-api.json`. | `path`, `url`, `pid` |
+| `test_api.disabled` | `app` | INFO | Локальный тестовый API выключен, `test-api.json` удалён. | `path`, `reason` |
+
+`prev_run_unclean` в `app.start` — `true`, если предыдущий запуск того же режима
+оставил после себя маркер `run-gui.marker` / `run-run.marker` (§3.5), то есть
+завершился нештатно. При штатном выходе и завершении сеанса Windows маркер
+удаляется и следующий запуск пишет `false`.
+
+`config.diff` не считает изменением разницу между пустым
+`dns.systemResolver` и `"tunnel"`: оба значения означают один режим, и запись о
+ложном изменении не пишется.
 
 ### 2.2. Интерфейс
 
 | event | component | level | Описание | Ключевые поля |
 | --- | --- | --- | --- | --- |
 | `ui.window.open` | `ui` | INFO | Окно открыто. | `page`, `width`, `height` |
-| `ui.window.close` | `ui` | INFO | Окно закрыто. | `reason` |
+| `ui.window.close` | `ui` | INFO | Окно закрыто. | `reason` (`exit` — обычное закрытие, `session_end` — завершение сеанса Windows) |
 | `ui.window.hide` | `ui` | INFO | Окно скрыто в трей. | `reason` |
 | `ui.window.show` | `ui` | INFO | Окно показано из трея. | `reason` |
 | `ui.tab.switch` | `ui` | DEBUG | Переключена вкладка. | `tab` |
 | `ui.dialog.open` | `ui` | INFO | Открыт диалог. | `dialog` |
 | `ui.dialog.close` | `ui` | INFO | Диалог закрыт. | `dialog`, `result` |
 | `ui.button.click` | `ui` | DEBUG | Нажата кнопка. | `button`, `page` |
-| `ui.toggle.change` | `ui` | INFO | Переключён тумблер. | `setting`, `value` |
+| `ui.toggle.change` | `ui` | INFO | Переключён тумблер. | `toggle`, `old`, `new` |
 | `ui.menu.click` | `ui` | DEBUG | Выбран пункт меню. | `item`, `page` |
 | `ui.setting.change` | `ui` | INFO | Изменена настройка. | `setting`, `value` |
 | `ui.rule.change` | `ui` | INFO | Изменено правило приложения. | `action`, `process`, `enabled` |
@@ -304,14 +341,29 @@ rg "tunnel.connect.failed" ashgate-src
 | event | component | level | Описание | Ключевые поля |
 | --- | --- | --- | --- | --- |
 | `process.discover` | `process` | DEBUG | Обнаружен процесс. | `process`, `pid`, `reason` |
-| `process.unknown.drop` | `process` | WARN | Пакет отброшен: процесс не определён. | `process`, `dst`, `count` |
+| `process.unknown.drop` | `process` | INFO/WARN | Пакеты отброшены: процесс не определён. Меньше пяти пакетов за 10-секундное окно — `INFO` (обычный шум), пять и больше — `WARN`. | `dropped_count` |
 | `routing.rule.match` | `routing` | DEBUG | Сработало правило маршрутизации. | `process`, `rule`, `action`, `proxy` |
 | `routing.rule.auto_match` | `routing` | DEBUG | Сработало автоматическое правило. | `process`, `rule`, `action`, `reason` |
 | `routing.rule.child_inherit` | `routing` | DEBUG | Дочерний процесс унаследовал правило. | `process`, `parent`, `rule` |
 | `routing.rule.companion` | `routing` | DEBUG | Компаньон направлен по правилу родителя. | `process`, `rule`, `reason` |
-| `routing.decision` | `routing` | DEBUG | Принято решение о маршруте пакета или потока. | `process`, `dst`, `action`, `proxy`, `rule` |
-| `routing.decision.summary` | `routing` | INFO | Подавленные решения по горячему ключу сведены в одну запись. | `key`, `suppressed`, `first_ts`, `last_ts` |
-| `routing.config.apply` | `routing` | INFO | Конфигурация маршрутизации применена. | `rules`, `proxies`, `groups`, `revision` |
+| `routing.decision` | `routing` | DEBUG | Принято решение о маршруте пакета или потока. | `process`, `dst`, `action`, `proxy`, `rule_key` |
+| `routing.decision.summary` | `routing` | INFO | Подавленные повторные решения по одной паре (процесс, правило, действие) сведены в одну запись. | `process`, `process_pid`, `proto`, `rule`, `action`, `proxy`, `dest`, `count`, `first_seen`, `last_seen` |
+| `routing.config.apply` | `routing` | INFO | Конфигурация маршрутизации применена; повторное применение той же конфигурации не логируется. | `rules`, `proxies`, `groups`, `revision` |
+| `routing.ru_via_proxy` | `routing` | WARN | Российский IP-адрес или домен направлен через прокси — вероятная утечка RU-трафика. | `process`, `process_pid`, `proto`, `dest`, `domain_if_known`, `proxy`, `reason` |
+| `routing.ru_bypassed` | `routing` | DEBUG | Российский IP-адрес или домен направлен напрямую защитой RU-трафика. | `process`, `dest`, `domain_if_known`, `reason` |
+| `routing.ru_ip_conflict` | `routing` | DEBUG | Один и тот же IP резолвился для RU-домена и зарубежного домена за время TTL (общий CDN); кэш RU-обхода для него отключён. | `ip`, `ru_domain`, `non_ru_domain` |
+| `routing.rule.child_download_skip` | `routing` | INFO | Процесс, запущенный из Downloads/Temp, не унаследовал правило прокси браузера. | `process`, `path`, `parent`, `rule` |
+
+`routing.decision.summary` заменяет подавленные повторы, но сохраняет их
+контекст: `process`, `process_pid`, `rule` и `action` — идентичность пары,
+`proxy` — выбранный прокси (пусто для `direct`/`block`), `dest` — **последний**
+адрес назначения, которое видело подавленное решение. Отдельного поля `key` нет.
+
+Трафик, который не покрыт ни одним правилом (системный DNS, собственный трафик
+Ashgate, multicast, пропущенные адреса), получает решение без правила:
+`RuleIndex = -1`. В `routing.decision` и `routing.decision.summary` у такого
+решения `rule_key`/`rule` пусты, и оно не относится к статистике первого
+правила.
 
 ### 2.4. Туннели, VLESS, failover и подписки
 
@@ -328,10 +380,11 @@ rg "tunnel.connect.failed" ashgate-src
 | `tunnel.traffic.stats` | `tunnel` | DEBUG | Статистика трафика туннеля. | `proxy`, `bytes_in`, `bytes_out`, `rate_bps` |
 | `vless.bridge.start` | `vless` | INFO | Локальный мост VLESS запущен. | `proxy`, `listen`, `network` |
 | `vless.bridge.stop` | `vless` | INFO | Локальный мост VLESS остановлен. | `proxy`, `uptime_ms` |
+| `vless.bridge.restart` | `vless` | INFO | Локальный мост VLESS перезапущен из-за изменения его параметров. | `proxy`, `reason`, `changed_fields`, `mode`, `duration_ms`, `result` |
 | `vless.bridge.failed` | `vless` | ERROR | Сбой локального моста VLESS. | `proxy`, `err`, `err_chain` |
 | `failover.suspect` | `failover` | WARN | Сервер заподозрен в неработоспособности. | `proxy`, `reason` |
-| `failover.check.start` | `failover` | DEBUG | Начата проверка через туннель. | `proxy`, `server`, `trigger` |
-| `failover.check.end` | `failover` | DEBUG | Проверка завершена. | `proxy`, `result`, `duration_ms` |
+| `failover.check.start` | `failover` | DEBUG/INFO | Начата проверка через туннель. | `proxy`, `server`, `trigger` |
+| `failover.check.end` | `failover` | DEBUG/INFO | Проверка завершена. | `proxy`, `result`, `duration_ms`, `trigger` |
 | `failover.reconnect.attempt` | `failover` | WARN | Попытка переподключения. | `proxy`, `server`, `attempt`, `delay_ms` |
 | `failover.server.switch` | `failover` | WARN | Переключение на другой сервер. | `proxy`, `from`, `to`, `reason` |
 | `failover.probe.start` | `failover` | DEBUG | Начата проверка запасного или основного сервера. | `proxy`, `server` |
@@ -343,6 +396,13 @@ rg "tunnel.connect.failed" ashgate-src
 
 `via` у `subs.fetch.start` — `tunnel` или `direct`. Адрес подписки (в нём токен)
 в поля не пишется, только имя прокси и хост после маскировки.
+
+`trigger` у `failover.check.start/end` называет причину проверки: `suspect` —
+проверка, вызванная подозрением по реальному трафику (после `failover.suspect`),
+пишется на `INFO`, потому что её исход разрешает `WARN`-запись о подозрении;
+`ready` — плановая проверка перед использованием туннеля, остаётся на `DEBUG`.
+Оснований-таймера у failover нет: проверку запускает только трафик или
+подготовка обновления (см. README «Подписка 3x-ui»).
 
 ### 2.5. Сеть, DNS и система
 
@@ -356,6 +416,7 @@ rg "tunnel.connect.failed" ashgate-src
 | `dns.query.direct` | `dns` | DEBUG | DNS-запрос ушёл напрямую. | `process`, `name`, `server`, `reason` |
 | `dns.query.failed` | `dns` | WARN | DNS-запрос не удался. | `process`, `name`, `server`, `err`, `err_code` |
 | `dns.system.route` | `dns` | DEBUG | DNS-запрос пошёл системным путём. | `process`, `name`, `reason` |
+| `dns.redirected` | `dns` | INFO | DNS-запрос к российскому резолверу перенаправлен на зарубежный резолвер через туннель. | `orig_dest`, `new_dest`, `proto`, `proxy`, `process`, `process_pid`, `reason` |
 | `sys.power.suspend` | `diag` | INFO | Система переходит в сон. | `reason` |
 | `sys.power.resume` | `diag` | INFO | Система проснулась. | `sleep_ms` |
 | `sys.privilege.denied` | `diag` | WARN | Отказано в привилегии. | `operation`, `err`, `err_code` |
@@ -374,17 +435,35 @@ answer:»). Отменённые при остановке DNS-запросы н
 | `runtime.crash.written` | `diag` | INFO | Записан отдельный crash-файл. | `file` |
 | `watchdog.op.slow` | `watchdog` | WARN | Операция идёт дольше порога. | `operation`, `elapsed_ms`, `threshold_ms`, `op_id` |
 | `watchdog.goroutine.stalled` | `watchdog` | ERROR | Горутина или heartbeat зависли. | `operation`/`heartbeat`, `elapsed_ms`, `goroutines`, `stack` |
-| `perf.snapshot` | `perf` | INFO | Периодический снимок ресурсов. | `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`, `num_gc`, `active_tcp`, `active_udp`, `udp_queue_drops`, `log_queue_len`, `log_dropped` |
-| `perf.anomaly` | `perf` | WARN | Аномалия расхода ресурсов. | `anomaly` + относящиеся к ней поля (`goroutines`, `goroutines_limit`, `heap_alloc_bytes`, `log_dropped_delta`, …) |
+| `perf.snapshot` | `perf` | INFO | Периодический снимок ресурсов. | `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`, `num_gc`, `active_tcp`, `active_udp`, `udp_queue_drops`, `log_queue_len`, `log_dropped`, `handles` (только Windows) |
+| `perf.anomaly` | `perf` | WARN | Аномалия расхода ресурсов. | `anomaly` + относящиеся к ней поля (`goroutines`, `goroutines_before`, `goroutines_limit`, `active_conns`, `conns_before`, `heap_alloc_bytes`, `log_dropped_delta`, …) |
 | `log.level.change` | `diag` | INFO | Уровень журнала изменён. | `old`, `new`, `target` |
 | `log.rotate` | `diag` | INFO | Файл журнала ротирован. | `file`, `size_bytes`, `archive` |
 | `log.buffer.dropped` | `diag` | WARN | Записи потеряны из-за переполнения очереди. | `dropped_count` |
-| `diag.export.start` | `diag` | INFO | Начат экспорт диагностики. | `out`, `include_service` |
-| `diag.export.end` | `diag` | INFO | Экспорт диагностики завершён. | `out`, `files`, `size_bytes`, `result` |
+| `diag.export.start` | `diag` | INFO | Начат экспорт диагностики; ровно одна запись на экспорт. | `out`, `include_service` |
+| `diag.export.end` | `diag` | INFO | Экспорт диагностики завершён; ровно одна запись на экспорт. | `out`, `files`, `size_bytes`, `result` |
 
 `log.level.change` пишется в обход фильтра уровня: поднятие уровня не может
 скрыть запись о том, что уровень поднят. `perf.snapshot` не пишется, если
 глобальный уровень выше `INFO`.
+
+Порог горутин в `perf.anomaly` зависит от нагрузки: `base + perConn ×
+(active_tcp + active_udp)`, где `base` — допустимое число горутин простаивающего
+процесса (по умолчанию 120), а `perConn` — запас на каждое открытое соединение
+(по умолчанию 10), потому что каждое соединение владеет небольшим фиксированным
+набором горутин. Когда порог превышен, `perf.anomaly` (`anomaly=goroutines`)
+содержит `goroutines_limit` и `active_conns`; один эпизод пишет `WARN` не чаще
+раза в 10 минут, а когда условие перестаёт выполняться, следующий эпизод
+предупреждает сразу. Порог скачка горутин (`anomaly=goroutine_jump`) тоже
+учитывает нагрузку: к `GoroutineJump` прибавляется `GoroutinePerConn ×`
+прирост `active_tcp + active_udp` между снимками, поэтому открытие N соединений
+само по себе не считается скачком; поля `active_conns` и `conns_before`
+показывают число соединений в текущем и предыдущем снимках. Допуск
+`perConn ×` живые соединения намеренно скрывает утечку примерно до `perConn`
+горутин на соединение, пока эти соединения живы; после их закрытия порог
+сжимается, и лишние горутины снова видны — это и проверяют e2e-тесты роста.
+Поле `handles` в `perf.snapshot` — число открытых дескрипторов процесса, его
+умеет отдавать только Windows.
 
 На Android `perf.snapshot` содержит только поля, доступные Go-ядру:
 `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
@@ -513,7 +592,55 @@ JSONL — единственный источник для диагностик�
 ZIP. Новый код не должен писать диагностику в `ashgate.log` и не должен
 парсить его вместо JSONL.
 
-### 3.5. Хранение и ротация на Android
+### 3.5. Завершение сеанса Windows и маркер запуска (Desktop)
+
+Windows может завершить сеанс (выход из системы, перезагрузка, выключение) и
+затем убить процесс через несколько секунд. Поэтому `WM_QUERYENDSESSION` и
+`WM_ENDSESSION` обрабатываются в цикле сообщений окна: `WM_QUERYENDSESSION`
+только спрашивает разрешение, а `WM_ENDSESSION` с `wParam != 0` (завершение не
+отменено) синхронно проходит **тот же путь остановки, что и пункт «Выход»**:
+
+1. окно помечается закрытым и скрывается, из трея удаляется значок;
+2. пишется `ui.window.close` с `reason=session_end`;
+3. контроллер останавливается (`shutdownWithin`) с общим бюджетом 2,5 с, и
+   перехват снимается так же, как при обычном выходе: блокирующий Kill switch
+   **остаётся включённым** и не снимается при завершении сеанса;
+4. пишется `app.stop` с `reason=session_end` и `uptime_ms`;
+5. журнал сбрасывается на диск (`logging.Flush`) с бюджетом 1,5 с;
+6. в цикл сообщений отправляется только сигнал завершения, чтобы обычная
+   очистка выполнилась ровно один раз.
+
+Основные ожидания шага 3 — остановка сессии (`stopLocked`) и ожидание
+фоновых потоков (watcher) — ограничены общим бюджетом 2,5 с. `app.stop`
+пишется после остановки и до `logging.Flush`, поэтому при медленной выгрузке
+драйвера процесс завершится раньше, чем Windows его убьёт, и последняя запись
+не потеряется. Применение правил Kill switch (`syncKill`, вызовы netsh) и
+закрытие мостов (`bridges.Close`) по дедлайну не прерываются и остаются
+best-effort. Если бюджет исчерпан на взятии `startMu` и `stopLocked` не
+вызывается, контроллер уже помечен закрытым, поэтому `syncKill` видит `closed`
+и держит блокировку, а не снимает её.
+
+Рядом с журналами (§3.1) лежит маркер запуска:
+
+| Файл | Кто пишет |
+| --- | --- |
+| `run-gui.marker` | окно GUI (`ashgate gui`); |
+| `run-run.marker` | консольный `ashgate run`. |
+
+В маркере хранятся PID текущего процесса и время его создания (100-нс
+интервалы, как `FILETIME`; запись атомарная: временный файл и переименование).
+При старте `app.start` получает `prev_run_unclean=true`, если маркер остался от
+предыдущего запуска: файл не читается, содержит мусор, PID мёртв или PID жив,
+но время создания процесса не совпадает с записанным — значит, PID
+переиспользован другим процессом. Живой процесс другого экземпляра с тем же
+временем создания (или с неизвестным временем) маркер не трогает и
+`prev_run_unclean` не поднимает. Старый формат `"<pid>"` без времени создания
+читается как неизвестное время. При штатном выходе и при `session_end` маркер
+удаляется, но только если в нём записан PID текущего процесса и, когда время в
+маркере известно, оно совпадает. Два режима используют разные файлы, поэтому
+консольный запуск не затирает маркер окна.
+
+### 3.6. Хранение и ротация на Android
 
 Каталог — `<filesDir>/logs/` в приватном хранилище приложения
 (`AppLog.logsDir`). Активный файл — `ashgate.jsonl`; архивы —
@@ -617,10 +744,17 @@ runtime-секрет (`RegisterRuntimeSecret`), тогда он не попад�
 сопровождается событиями `diag.export.start` и `diag.export.end` (успех, число
 файлов, размер; при ошибке — `result: "error"` и `err`).
 
+Экспорт пишется **ровно одним** `diag.export.start` и одним `diag.export.end`:
+HTTP-обработчик GUI открывает операцию для запроса, а `diag.Export`
+переиспользует её `op_id`, а не создаёт вторую операцию с тем же идентификатором.
+CLI-экспорт передаёт обычный контекст и получает свою пару start/end. Нажатие
+кнопки экспорта пишет один `ui.button.click` (`button=export-logs`), без
+дубликата из `exportLogs()`.
+
 ### 5.2. Экспорт из CLI
 
 ```text
-ashgate logs export [-out diag.zip] [-config path] [-dir logdir]
+ashgate logs export [-out diag.zip] [-config path] [-dir logdir] [-redact-dest=true|false]
 ```
 
 | Флаг | По умолчанию | Назначение |
@@ -628,19 +762,28 @@ ashgate logs export [-out diag.zip] [-config path] [-dir logdir]
 | `-out` | `diag-<YYYYMMDD-HHMMSS>.zip` в текущем каталоге | Куда писать архив. |
 | `-config` | стандартный путь конфигурации | Какой конфиг положить в `config.redacted.json`. |
 | `-dir` | каталог журнала текущего процесса | Откуда брать JSONL (например, логи службы). |
+| `-redact-dest` | `true` | Маскировать поле `dest` (адрес назначения) в журналах архива. `-redact-dest=false` оставляет адреса как есть — только для архива, который остаётся у вас. |
 
 Содержимое ZIP:
 
 | Путь в архиве | Что внутри |
 | --- | --- |
-| `summary.md` | Сводка для человека: период, версия и сборка, таблица ошибок по `event`, паники, переподключения failover, медленные операции, последние 20 ошибок. |
+| `summary.md` | Сводка для человека: период, версия и сборка, таблица ошибок по `event`, паники, таблица failover (колонки `Suspects`, `Switches`, `Reconnect attempts`, `Failures`, `Returns`), медленные операции, последние 20 ошибок. |
 | `system.json` | ОС и сборка, архитектура, версия Ashgate, commit, режим запуска, uptime, счётчики журнала. |
 | `config.redacted.json` | Конфигурация после `SanitizeConfigJSON`: секреты вырезаны, адреса замаскированы, правила и DNS сохранены. |
 | `logs/` | `ashgate.jsonl`, `errors.jsonl`, ротированные `.gz` и `crash-*.jsonl`. |
 | `logs/service/` | То же из `%ProgramData%\Ashgate\logs`, если каталог доступен. |
 
+В `summary.md` `failover.suspect` учитывается в колонке `Suspects` таблицы
+failover, а `tunnel.disconnect` в «Slowest operations» не попадает: его
+`duration_ms` — время жизни соединения, и долгое соединение не является
+медленной операцией. Пары, которые превратились бы в ложную картину, в сводку
+не выносятся.
+
 ZIP не содержит ключей, UUID, паролей, токенов, VLESS-ссылок, адресов подписок и
-содержимого трафика (§7).
+содержимого трафика (§7). Адреса назначения (`dest`) в журналах архива по
+умолчанию маскируются: живой журнал их не скрывает, но архив предназначен для
+пересылки (§7.5).
 
 ### 5.3. Поиск из CLI
 
@@ -691,7 +834,25 @@ ashgate logs query --dir "C:\ProgramData\Ashgate\logs" --level WARN --since 2h -
 ashgate logs query --event watchdog.* --since 12h
 ```
 
-### 5.4. Экспорт диагностики на Android
+### 5.4. Профиль кучи по запросу: pprof (Desktop)
+
+Если рост памяти виден по `perf.anomaly` с полями `heap_alloc_bytes` и
+`goroutines`, снять сырой профиль кучи можно без сборки с отладкой. Запустите
+приложение (или службу) с переменной окружения `ASHGATE_PPROF=1` — по
+умолчанию эндпоинт выключен. Тогда локальный API отвечает на
+
+```text
+GET /api/debug/pprof/heap      (обязателен заголовок X-Ashgate-Token)
+```
+
+Параметры: `?gc=1` запускает сборку мусора перед снимком (показывает живой
+объём, а не мусор), `?debug=0|1|2` выбирает формат — бинарный профиль для
+`go tool pprof` (`0`, по умолчанию), текстовую сводку (`1`) или подробный
+дамп (`2`). Токен — тот же эфемерный `X-Ashgate-Token`, что и у остального
+локального API; в журнал он не попадает. Эндпоинт не заменяет поиск по JSONL:
+он нужен, когда по логам уже понятно, что растёт, и нужен стек аллокаций.
+
+### 5.5. Экспорт диагностики на Android
 
 Кнопка «Экспорт» на экране «Логи» формирует ZIP
 `ashgate-logs-<run_id>-<YYYYMMDD-HHMMSS>.zip` в `cacheDir/log_export/`
@@ -777,7 +938,8 @@ rg "tunnel.connect.failed" ashgate-src
 - UUID VLESS, `pbk`, `sid`, `spx`, `pcs` и прочие секреты REALITY/TLS;
 - полные ссылки `vless://`, `vmess://`, `trojan://`, `ss://`, `hysteria2://`,
   `tuic://`;
-- адреса подписок (в них токен), включая путь `/sub/…`;
+- адреса подписок: хост маскируется как authority, userinfo отбрасывается, а
+  путь, query и fragment (в них токен) скрываются (§7.3);
 - `X-Ashgate-Token`, заголовки `Authorization` и `Cookie`, bearer-токены;
 - зашифрованные DPAPI-блоки `sealed` и любые `dpapi:…`;
 - содержимое трафика, тела запросов и ответов.
@@ -808,11 +970,28 @@ rg "tunnel.connect.failed" ashgate-src
 | `myhost:443` | `m***:443` |
 | `127.0.0.1:34010` | без изменений (loopback) |
 | `10.1.2.3:1080` | без изменений (частная сеть) |
+| `https://sub.example.com:8443/api/sub/token123` | `https://s***.example.com:8443/…` |
+| `vless://user:pass@203.0.113.10:443?pbk=key#node` | `vless://203.0.*.*:443/…` |
+| `203.0.*.*:443` | без изменений (уже замаскировано) |
 
 У IPv4 сохраняются первые два октета, у IPv6 — первые две группы, у имени хоста
 — первая буква первого сегмента; домен и порт остаются, чтобы по журналу можно
 было понять провайдера и порт. Loopback, RFC1918/ULA и `localhost` не
 маскируются: это отладочные адреса.
+
+Для строки вида `scheme://…` маскируется только authority, а не вся строка.
+Userinfo (логин и пароль) отбрасывается целиком; непустые path, query и
+fragment сворачиваются в `/…`, потому что путь подписки содержит токен. Если
+`url.Parse` не может разобрать URL или у него нет хоста, но есть path/query/
+fragment, остаётся только `scheme://…`, и ни один фрагмент не пишется дословно.
+
+Маскировка **идемпотентна**: повторная маскировка уже замаскированного IPv4,
+IPv6, домена или URL ничего не меняет (`203.0.*.*` не превращается в
+`203.0.*.*.*`), поэтому поле `server` и производные адреса маскируются ровно
+один раз, где бы функция ни вызывалась повторно.
+Адрес, содержащий `*`, но не совпадающий с формой маски (IPv4 `a.b.*.*`,
+IPv6 `a:b:*:*`, домен `x***`), маскируется заново и сворачивается в `*`
+(с портом — `*:<port>`).
 
 ### 7.4. Где применяется
 
@@ -824,7 +1003,9 @@ rg "tunnel.connect.failed" ashgate-src
   чувствительные ключи (`password`, `token`, `uuid`, `sealed`, `private_key`,
   `link`, `sub_url`, `username`, …) целиком заменяются на `[REDACTED]`;
   адресные ключи проходят через `MaskServerAddr`; остальные строки — через
-  `SanitizeText`. Вложенные map и slice обходятся рекурсивно.
+  `SanitizeText`. Вложенные map и slice обходятся рекурсивно. Поля `server`
+  маскируются ровно один раз: повторный вызов для уже замаскированного
+  значения возвращает его без изменений (§7.3).
 - `SanitizeConfigJSON` — к дампам конфигурации, включая `config.redacted.json` в
   ZIP: сохраняются правила, DNS, сеть, security, revision и неизвестные ключи,
   вырезаются секреты прокси и подписки.
@@ -835,7 +1016,26 @@ rg "tunnel.connect.failed" ashgate-src
 IP-адреса (только секреты). Не склеивайте адрес сервера с текстом — передавайте
 его отдельным полем `server`.
 
-### 7.5. Android и Go-мост
+### 7.5. Адреса назначения (`dest`) (Desktop)
+
+`dest` — куда шёл трафик клиента (сайт, DNS-сервер, удалённый хост). Это не
+секрет: без него нельзя разобрать, почему приложение попало в `direct` или
+`block`.
+
+- **Живой журнал** (`routing.decision`, `routing.decision.summary`, `dns.*`)
+  пишет `dest` без маскировки: оператору нужен точный адрес, чтобы понять,
+  какой сайт куда ушёл.
+- **Адреса прокси и VLESS-серверов** — другое дело: они всегда проходят через
+  `MaskServerAddr` (§7.3), где бы ни появлялись (`server`, `proxy_addr`,
+  `address`, …).
+- **Экспорт в ZIP** маскирует `dest` по умолчанию (`ashgate logs export`,
+  `-redact-dest=true`), потому что архив пересылают. Loopback и частные адреса
+  остаются читаемыми — они нужны для разбора локальной маршрутизации. Для
+  архива, который не покидает вашу машину, есть `-redact-dest=false`.
+
+GUI-экспорт («Экспорт логов») всегда собирается с маскировкой `dest`.
+
+### 7.6. Android и Go-мост
 
 Android применяет ту же маскировку, что и desktop-ядро.
 `android/app/src/main/java/io/ashgate/android/LogSanitizer.kt` — порт

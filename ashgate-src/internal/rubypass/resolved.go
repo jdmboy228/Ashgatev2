@@ -34,25 +34,98 @@ func (ent resolvedIPEntry) latestExpiry() time.Time {
 	return ent.ruExpires
 }
 
+// ResolvedIPCacheOptions configures a ResolvedIPCache.
+type ResolvedIPCacheOptions struct {
+	MaxEntries int
+	MinTTL     time.Duration
+	ZeroTTL    time.Duration
+	MaxTTL     time.Duration
+	Now        func() time.Time
+}
+
 // ResolvedIPCache tracks IP addresses resolved from DNS A/AAAA answers with
-// bounded size (MaxResolvedIPs) and per-record TTL clamped to [30s, 15m].
+// bounded size and per-record TTL clamping.
 // If the same IP resolves for both an RU/bypass domain and a non-RU domain
 // within active TTLs (shared CDN edge IP), lookup refuses to bypass it direct.
 //
-// A zero-value ResolvedIPCache is ready to use.
+// A zero-value ResolvedIPCache is ready to use with the default Android bounds
+// (MaxResolvedIPs, [ResolvedIPMinTTL, ResolvedIPMaxTTL]).
 type ResolvedIPCache struct {
 	// Now overrides time.Now in tests when non-nil.
 	Now func() time.Time
+
+	configured bool
+	maxEntries int
+	minTTL     time.Duration
+	zeroTTL    time.Duration
+	maxTTL     time.Duration
 
 	mu      sync.Mutex
 	entries map[netip.Addr]resolvedIPEntry
 }
 
-// NewResolvedIPCache returns an initialized ResolvedIPCache.
+// NewResolvedIPCache returns an initialized ResolvedIPCache with the default
+// Android options (MaxResolvedIPs, TTL clamped to [30s, 15m]).
 func NewResolvedIPCache() *ResolvedIPCache {
-	return &ResolvedIPCache{
-		entries: make(map[netip.Addr]resolvedIPEntry, 64),
+	return NewResolvedIPCacheWithOptions(ResolvedIPCacheOptions{
+		MaxEntries: MaxResolvedIPs,
+		MinTTL:     ResolvedIPMinTTL,
+		ZeroTTL:    ResolvedIPMinTTL,
+		MaxTTL:     ResolvedIPMaxTTL,
+	})
+}
+
+// NewResolvedIPCacheWithOptions returns an initialized ResolvedIPCache with
+// custom capacity and TTL bounds. Zero MaxEntries, ZeroTTL, or MaxTTL fall back
+// to defaults (MaxResolvedIPs, ResolvedIPMinTTL, ResolvedIPMaxTTL); MinTTL is
+// preserved as provided (0 disables the positive-TTL floor).
+func NewResolvedIPCacheWithOptions(opts ResolvedIPCacheOptions) *ResolvedIPCache {
+	maxEntries := opts.MaxEntries
+	if maxEntries <= 0 {
+		maxEntries = MaxResolvedIPs
 	}
+	zeroTTL := opts.ZeroTTL
+	if zeroTTL <= 0 {
+		zeroTTL = ResolvedIPMinTTL
+	}
+	maxTTL := opts.MaxTTL
+	if maxTTL <= 0 {
+		maxTTL = ResolvedIPMaxTTL
+	}
+	minTTL := opts.MinTTL
+	if minTTL < 0 {
+		minTTL = 0
+	}
+	return &ResolvedIPCache{
+		Now:        opts.Now,
+		configured: true,
+		maxEntries: maxEntries,
+		minTTL:     minTTL,
+		zeroTTL:    zeroTTL,
+		maxTTL:     maxTTL,
+		entries:    make(map[netip.Addr]resolvedIPEntry, 64),
+	}
+}
+
+func (c *ResolvedIPCache) limits() (maxEntries int, minTTL, zeroTTL, maxTTL time.Duration) {
+	if c != nil && c.configured {
+		return c.maxEntries, c.minTTL, c.zeroTTL, c.maxTTL
+	}
+	return MaxResolvedIPs, ResolvedIPMinTTL, ResolvedIPMinTTL, ResolvedIPMaxTTL
+}
+
+func (c *ResolvedIPCache) clampTTL(ttl time.Duration) time.Duration {
+	_, minTTL, zeroTTL, maxTTL := c.limits()
+	if ttl <= 0 {
+		return zeroTTL
+	}
+	if minTTL > 0 && ttl < minTTL {
+		return minTTL
+	}
+	if ttl > maxTTL {
+		return maxTTL
+	}
+	return ttl
 }
 
 func (c *ResolvedIPCache) now() time.Time {
@@ -86,7 +159,8 @@ func (c *ResolvedIPCache) NoteAt(addr netip.Addr, domain string, isRU bool, ttl 
 		return false, ""
 	}
 	addr = addr.Unmap()
-	exp := now.Add(ClampResolvedTTL(ttl))
+	maxEntries, _, _, _ := c.limits()
+	exp := now.Add(c.clampTTL(ttl))
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -103,13 +177,13 @@ func (c *ResolvedIPCache) NoteAt(addr netip.Addr, domain string, isRU bool, ttl 
 			ent.nonRUDomain = ""
 			ent.nonRUExpires = time.Time{}
 		}
-	} else if len(c.entries) >= MaxResolvedIPs {
+	} else if len(c.entries) >= maxEntries {
 		for k, v := range c.entries {
 			if now.After(v.latestExpiry()) {
 				delete(c.entries, k)
 			}
 		}
-		if len(c.entries) >= MaxResolvedIPs {
+		if len(c.entries) >= maxEntries {
 			var oldestKey netip.Addr
 			var oldestTime time.Time
 			first := true

@@ -2,10 +2,14 @@ package gui
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,14 +18,68 @@ import (
 	"time"
 
 	"ashgate/internal/config"
+	"ashgate/internal/engine"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/probe"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
 	rt "ashgate/internal/runtime"
 	"ashgate/internal/vless"
 )
+
+func TestWaitLimit(t *testing.T) {
+	c := &controller{}
+	const fallback = 8 * time.Second
+	if got := c.waitLimit(fallback); got != fallback {
+		t.Fatalf("no deadline: waitLimit = %v, want %v", got, fallback)
+	}
+
+	c.mu.Lock()
+	c.shutdownDeadline = time.Now().Add(-time.Second)
+	c.mu.Unlock()
+	if got := c.waitLimit(fallback); got != 0 {
+		t.Fatalf("past deadline: waitLimit = %v, want 0", got)
+	}
+
+	c.mu.Lock()
+	c.shutdownDeadline = time.Now().Add(time.Second)
+	c.mu.Unlock()
+	if got := c.waitLimit(fallback); got < 900*time.Millisecond || got > 1100*time.Millisecond {
+		t.Fatalf("1s deadline: waitLimit = %v, want about 1s", got)
+	}
+
+	c.mu.Lock()
+	c.shutdownDeadline = time.Now().Add(20 * time.Second)
+	c.mu.Unlock()
+	if got := c.waitLimit(fallback); got != fallback {
+		t.Fatalf("distant deadline: waitLimit = %v, want %v", got, fallback)
+	}
+}
+
+// TestShutdownWithinBoundedByStartMu pins the session-end fix: a shutdown on
+// the UI thread must not hang behind startMu. With startMu held, shutdownWithin
+// returns near its budget, still marks the controller closed, and leaves the
+// in-flight holder untouched.
+func TestShutdownWithinBoundedByStartMu(t *testing.T) {
+	c := &controller{}
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+
+	start := time.Now()
+	c.shutdownWithin(60 * time.Millisecond)
+	elapsed := time.Since(start)
+	if elapsed < 40*time.Millisecond || elapsed > 500*time.Millisecond {
+		t.Fatalf("shutdownWithin took %v, want about 60ms", elapsed)
+	}
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	if !closed {
+		t.Fatal("controller was not marked closed")
+	}
+}
 
 func TestControllerSavesBlockRule(t *testing.T) {
 	dir := t.TempDir()
@@ -71,8 +129,12 @@ func TestUIShellServed(t *testing.T) {
 		{"/", `id="app"`},
 		{"/app.js", "Вставить ссылку"},
 		{"/app.js", "Локальный SOCKS5-порт"},
+		{"/app.js", "Экспорт логов"},
+		{"/app.js", `data-act="log-level"`},
 		{"/apps.js", "Блокировать"}, // the block route in the Apps tab
 		{"/", `src="apps.js"`},
+		{"/", `src="logbridge.js"`},
+		{"/logbridge.js", "window.ashgateLog"},
 		{"/apps.js", "Создать группу приложений"},
 		{"/app.css", "#FF7A45"},
 		{"/", `src="icons.js"`},
@@ -361,11 +423,8 @@ func min(a, b int) int {
 
 func TestKillSwitchBlocksWhileStopped(t *testing.T) {
 	dir := t.TempDir()
-	var lines []string
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(l string) error {
-		lines = append(lines, l)
-		return nil
-	})
+	b := &fakeKSBackend{}
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
 	cfg := config.Default()
 	cfg.KillSwitch = true
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
@@ -378,7 +437,7 @@ func TestKillSwitchBlocksWhileStopped(t *testing.T) {
 		bridgeSt: map[string]vless.Status{}, hooks: hooks{firewall: fw}}
 	c.syncKill()
 	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
-		t.Fatalf("blocked %v (netsh %v)", got, lines)
+		t.Fatalf("blocked %v", got)
 	}
 	if v := c.ksSnapshot(true); len(v.Missing) != 1 || v.Missing[0] != "nowhere" {
 		t.Fatalf("missing %+v", v)
@@ -475,7 +534,7 @@ func TestUIOnlySaveSkipsEngine(t *testing.T) {
 // controller lock while lifting the kill-switch block, which takes it too.
 func TestStartDoesNotDeadlock(t *testing.T) {
 	dir := t.TempDir()
-	fw := killswitch.NewWithRunner(filepath.Join(dir, "killswitch.json"), func(string) error { return nil })
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
 	c := newController(filepath.Join(dir, "config.json"), config.Default(), nil, hooks{
 		firewall: fw,
 		guard:    func(string) (func(), error) { return func() {}, nil },
@@ -620,5 +679,1412 @@ func TestCyrillicProxyNameRoundTrip(t *testing.T) {
 	}
 	if got.Proxies[0].Name != "Швеция 1" || got.Rules[0].Proxy != "Швеция 1" {
 		t.Fatalf("%+v %+v", got.Proxies, got.Rules)
+	}
+}
+
+func TestStopWaitsForInFlightStart(t *testing.T) {
+	dir := t.TempDir()
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+	}
+	defer c.shutdown()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		close(entered)
+		<-release
+		return sess, nil
+	}
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- c.start() }()
+	<-entered
+
+	stopErr := make(chan error, 1)
+	go func() { stopErr <- c.stop() }()
+
+	// stop() must block behind startMu until start() finishes.
+	select {
+	case err := <-stopErr:
+		t.Fatalf("stop returned early (%v) while start was in flight", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(release)
+	if err := <-startErr; err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if err := <-stopErr; err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if sess.Running() {
+		t.Fatal("session still running after stop")
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("kill switch blocked = %v, want app blocked after stop", got)
+	}
+}
+
+func TestShutdownDuringInFlightStartNeverUnblocksKillSwitch(t *testing.T) {
+	dir := t.TempDir()
+	var mu sync.Mutex
+	var unblocksAfterEnter int
+	var trackUnblocks bool
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{
+		onClear: func() {
+			mu.Lock()
+			if trackUnblocks {
+				unblocksAfterEnter++
+			}
+			mu.Unlock()
+		},
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+	}
+	c.syncKill()
+	if got := fw.Blocked(); len(got) != 1 {
+		t.Fatalf("initial block = %v", got)
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	var starts int
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		starts++
+		close(entered)
+		<-release
+		return sess, nil
+	}
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- c.start() }()
+	<-entered
+
+	mu.Lock()
+	trackUnblocks = true
+	mu.Unlock()
+
+	shutDone := make(chan struct{})
+	go func() {
+		c.shutdown()
+		close(shutDone)
+	}()
+	time.Sleep(30 * time.Millisecond)
+	close(release)
+
+	if err := <-startErr; err == nil {
+		t.Fatal("start succeeded after shutdown")
+	}
+	<-shutDone
+	if sess.Running() {
+		t.Fatal("in-flight session was left running after shutdown")
+	}
+	mu.Lock()
+	gotUnblocks := unblocksAfterEnter
+	mu.Unlock()
+	if gotUnblocks != 0 {
+		t.Fatalf("kill switch was unblocked %d times during shutdown", gotUnblocks)
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("kill switch blocked = %v after shutdown", got)
+	}
+	if err := c.start(); err == nil || starts != 1 {
+		t.Fatalf("late start after shutdown: err=%v starts=%d", err, starts)
+	}
+}
+
+func TestConcurrentStopsKeepStoppingUntilDone(t *testing.T) {
+	dir := t.TempDir()
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+	}
+	defer c.shutdown()
+
+	stopCalled := make(chan struct{})
+	allowDone := make(chan struct{})
+	sessDone := make(chan struct{})
+	var once sync.Once
+	sess := rt.NewFakeSession(func() {
+		once.Do(func() {
+			close(stopCalled)
+			go func() {
+				<-allowDone
+				close(sessDone)
+			}()
+		})
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+
+	err1 := make(chan error, 1)
+	err2 := make(chan error, 1)
+	go func() { err1 <- c.stop() }()
+	go func() { err2 <- c.stop() }()
+
+	<-stopCalled
+	c.mu.Lock()
+	stoppingMid := c.stopping
+	c.mu.Unlock()
+	if !stoppingMid {
+		t.Fatal("c.stopping cleared while stop was still waiting for session")
+	}
+
+	// Neither stop() may return before sess.Done() closes.
+	select {
+	case err := <-err1:
+		t.Fatalf("first stop returned early: %v", err)
+	case err := <-err2:
+		t.Fatalf("second stop returned early: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	close(allowDone)
+	if err := <-err1; err != nil {
+		t.Fatalf("stop 1: %v", err)
+	}
+	if err := <-err2; err != nil {
+		t.Fatalf("stop 2: %v", err)
+	}
+	c.mu.Lock()
+	stoppingAfter := c.stopping
+	c.mu.Unlock()
+	if stoppingAfter {
+		t.Fatal("c.stopping remained true after stop completed")
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("kill switch blocked = %v after stop", got)
+	}
+}
+
+func TestStartReconcilesBridgeStatusAfterInitialFailure(t *testing.T) {
+	dir := t.TempDir()
+	// Bind an ephemeral loopback port to force the initial VLESS bridge start to fail.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	busyPort := ln.Addr().(*net.TCPAddr).Port
+	const link = "vless://b7e2c1a0-4f3a-4c2b-9a11-111111111111@203.0.113.10:443?encryption=none&security=reality&type=xhttp&path=%2Fxhttp&mode=auto&sni=www.microsoft.com&fp=chrome&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=ab12#v1"
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{{
+		Name:      "v1",
+		Type:      "vless",
+		Address:   "203.0.113.10:443",
+		SOCKSPort: busyPort,
+		Link:      link,
+	}}
+	c := newController(filepath.Join(dir, "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+
+	c.mu.Lock()
+	initialSt := c.bridgeSt["v1"]
+	c.mu.Unlock()
+	if initialSt.Up || initialSt.Err == "" {
+		ln.Close()
+		t.Fatalf("expected initial bridge failure on busy port %d, got %+v", busyPort, initialSt)
+	}
+
+	// Free the port so the bridge can bind when start() reconciles bridges.
+	ln.Close()
+
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	c.mu.Lock()
+	afterSt := c.bridgeSt["v1"]
+	c.mu.Unlock()
+	if !afterSt.Up || afterSt.Err != "" || afterSt.SOCKS == "" {
+		t.Fatalf("bridgeSt not reconciled by start(): %+v", afterSt)
+	}
+}
+
+func TestStartAppliesConcurrentConfigSaveBeforeSyncKill(t *testing.T) {
+	dir := t.TempDir()
+	var orderMu sync.Mutex
+	var events []string
+	var appliedRule string
+
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{
+		onClear: func() {
+			orderMu.Lock()
+			events = append(events, "unblock")
+			orderMu.Unlock()
+		},
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\old.exe`, Action: "proxy", Proxy: "p"}}
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+	}
+	defer c.shutdown()
+	c.syncKill()
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		close(entered)
+		<-release
+		return sess, nil
+	}
+	c.applySession = func(_ *rt.Session, applied *config.Config) error {
+		orderMu.Lock()
+		events = append(events, "apply")
+		if len(applied.Rules) > 0 {
+			appliedRule = applied.Rules[0].Process
+		}
+		orderMu.Unlock()
+		return nil
+	}
+
+	startErr := make(chan error, 1)
+	go func() { startErr <- c.start() }()
+	<-entered
+
+	// Save a newer config while startSession is still running (before c.sess is set).
+	next := config.Default()
+	next.KillSwitch = true
+	next.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	next.Rules = []config.Rule{{Process: `C:\Apps\new.exe`, Action: "proxy", Proxy: "p"}}
+	if err := c.replace(next); err != nil {
+		t.Fatalf("concurrent replace: %v", err)
+	}
+
+	close(release)
+	if err := <-startErr; err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	orderMu.Lock()
+	gotRule := appliedRule
+	gotEvents := append([]string(nil), events...)
+	orderMu.Unlock()
+	if gotRule != `C:\Apps\new.exe` {
+		t.Fatalf("applied rule = %q, want %q", gotRule, `C:\Apps\new.exe`)
+	}
+	applyIdx, unblockIdx := -1, -1
+	for i, ev := range gotEvents {
+		if ev == "apply" && applyIdx == -1 {
+			applyIdx = i
+		}
+		if ev == "unblock" && unblockIdx == -1 {
+			unblockIdx = i
+		}
+	}
+	if applyIdx == -1 || unblockIdx == -1 || applyIdx > unblockIdx {
+		t.Fatalf("expected apply before kill-switch unblock, got events %v", gotEvents)
+	}
+}
+
+func TestStartAbortsWithoutUnblockingOnApplyError(t *testing.T) {
+	dir := t.TempDir()
+	var unblocks int
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), &fakeKSBackend{
+		onClear: func() {
+			unblocks++
+		},
+	})
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
+
+	c := &controller{
+		path:     filepath.Join(dir, "config.json"),
+		cfg:      cfg,
+		checks:   map[string]probe.Report{},
+		bridgeSt: map[string]vless.Status{},
+		bridges:  vless.NewManager(),
+		done:     make(chan struct{}),
+		loopDone: make(chan struct{}),
+		hooks: hooks{
+			firewall: fw,
+			guard:    func(string) (func(), error) { return func() {}, nil },
+		},
+	}
+	defer c.shutdown()
+	c.syncKill()
+	unblocks = 0
+
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	c.applySession = func(*rt.Session, *config.Config) error {
+		// Simulate a concurrent ksLoop() tick while sess.Apply is in flight:
+		// c.sess must not be published yet, so syncKill must keep the block up.
+		c.syncKill()
+		return errors.New("apply failed")
+	}
+
+	if err := c.start(); err == nil || !strings.Contains(err.Error(), "apply failed") {
+		t.Fatalf("start err = %v, want apply failed", err)
+	}
+	c.mu.Lock()
+	published := c.sess
+	c.mu.Unlock()
+	if published != nil {
+		t.Fatal("failed session was published on controller")
+	}
+	if sess.Running() {
+		t.Fatal("session still running after apply error")
+	}
+	if unblocks != 0 {
+		t.Fatalf("kill switch unblocked %d times on apply error", unblocks)
+	}
+	if got := fw.Blocked(); len(got) != 1 || got[0] != `C:\Apps\app.exe` {
+		t.Fatalf("kill switch blocked = %v after apply error", got)
+	}
+}
+
+func TestIconAPIRejectsUNCAndNonExeWithoutStat(t *testing.T) {
+	oldPNG, oldRun, oldInst, oldLook, oldStat := iconPNG, listRunning, listInstalled, lookPath, statFile
+	defer func() {
+		iconPNG, listRunning, listInstalled, lookPath, statFile = oldPNG, oldRun, oldInst, oldLook, oldStat
+	}()
+
+	var statCalls []string
+	var pngCalls []string
+	statFile = func(p string) (os.FileInfo, error) {
+		statCalls = append(statCalls, p)
+		return nil, os.ErrNotExist
+	}
+	iconPNG = func(p string) ([]byte, error) {
+		pngCalls = append(pngCalls, p)
+		if p == "" {
+			return nil, errors.New("empty")
+		}
+		return []byte("png"), nil
+	}
+	listRunning = func() ([]process.App, error) {
+		return []process.App{{Name: "evil.exe", Path: `\\127.0.0.1\share\evil.exe`}}, nil
+	}
+	listInstalled = func() []process.Installed { return nil }
+	lookPath = func(string) (string, error) { return "", errors.New("not found") }
+	icons = &iconCache{m: map[string]iconEntry{}}
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	for _, bad := range []string{
+		`\\127.0.0.1\share\a.exe`,
+		`//127.0.0.1/share/a.exe`,
+		`\\?\UNC\127.0.0.1\share\a.exe`,
+		`C:\Windows\notepad.txt`,
+		`evil.exe`,
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/icon?path="+bad+"&t="+c.token, nil)
+		req.Host = "127.0.0.1:5000"
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("path %q: got status %d, want 404", bad, rr.Code)
+		}
+	}
+	if len(statCalls) != 0 {
+		t.Fatalf("statFile was called for rejected paths: %v", statCalls)
+	}
+	for _, p := range pngCalls {
+		if p != "" {
+			t.Fatalf("iconPNG called with non-empty rejected path %q", p)
+		}
+	}
+}
+
+func TestRuleMasks(t *testing.T) {
+	cfg := &config.Config{Rules: []config.Rule{
+		{Process: `C:\Users\u\AppData\Local\Discord\app-1.0.9187\Discord.exe`},
+		{Process: `C:\Program Files\App\App.exe`},
+		{Process: `*\Slack\app-*\slack.exe`},
+		{Process: "curl"},
+	}}
+	got := ruleMasks(cfg)
+	want := map[string]string{
+		`c:\users\u\appdata\local\discord\app-1.0.9187\discord.exe`: `C:\Users\u\AppData\Local\Discord\app-*\Discord.exe`,
+	}
+	if len(got) != len(want) {
+		t.Fatalf("ruleMasks = %v", got)
+	}
+	for k, v := range want {
+		if got[k] != v {
+			t.Fatalf("%q = %q, want %q", k, got[k], v)
+		}
+	}
+	if ruleMasks(nil) != nil {
+		t.Fatal("nil config must give no masks")
+	}
+}
+
+func TestBrowseAnswersMask(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "app-1.0.9187", "Discord.exe")
+	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exe, []byte("MZ"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := newController(filepath.Join(dir, "config.json"), config.Default(), nil, hooks{
+		browse: func() (string, error) { return exe, nil },
+	})
+	body := strings.NewReader(`{}`)
+	r := httptest.NewRequest(http.MethodPost, "/api/browse", body)
+	w := httptest.NewRecorder()
+	c.api(w, r)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	var out map[string]string
+	if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+		t.Fatal(err)
+	}
+	if out["path"] != exe {
+		t.Fatalf("path = %q", out["path"])
+	}
+	if want := filepath.Join(dir, "app-*", "Discord.exe"); out["mask"] != want {
+		t.Fatalf("mask = %q, want %q", out["mask"], want)
+	}
+}
+
+func TestCompanionCandidatesAPI(t *testing.T) {
+	on := true
+	const ruleProcess = `C:\Apps\MyApp\myapp.exe`
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{{Enabled: &on, Process: ruleProcess, Action: "direct"}}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	c.mu.Lock()
+	c.aliveAt = time.Now() // no background process scan in the test
+	c.liveProcs = []rules.Process{{Name: "helper.exe", Path: `C:\Other\myapp-tool\helper.exe`, PID: 42}}
+	c.mu.Unlock()
+	h := c.Handler()
+	key := ruleKey(ruleProcess)
+
+	req := httptest.NewRequest(http.MethodGet, "/api/companions/candidates?rule="+url.QueryEscape(key), nil)
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rr.Code, rr.Body)
+	}
+	var got struct {
+		Rule       string               `json:"rule"`
+		Candidates []companionCandidate `json:"candidates"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Rule != key {
+		t.Fatalf("rule = %q, want %q", got.Rule, key)
+	}
+	found := false
+	for _, cand := range got.Candidates {
+		if cand.Name == "helper.exe" && cand.Running {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("helper.exe missing from %+v", got.Candidates)
+	}
+
+	missing := httptest.NewRequest(http.MethodGet, "/api/companions/candidates?rule=nope", nil)
+	missing.Host = "127.0.0.1:5000"
+	missing.Header.Set(tokenHeader, c.token)
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, missing)
+	if rr.Code != http.StatusNotFound {
+		t.Fatalf("unknown rule: %d", rr.Code)
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "/api/companions/candidates?rule="+url.QueryEscape(key), strings.NewReader("{}"))
+	postReq.Host = "127.0.0.1:5000"
+	postReq.Header.Set(tokenHeader, c.token)
+	postReq.Header.Set("Content-Type", "application/json")
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, postReq)
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST candidates: %d, want 405", rr.Code)
+	}
+}
+
+func TestDirectAPI(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	req := httptest.NewRequest(http.MethodGet, "/api/direct", nil)
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rr.Code, rr.Body)
+	}
+	var got struct {
+		Procs      []json.RawMessage `json:"procs"`
+		Events     []json.RawMessage `json:"events"`
+		Generation uint64            `json:"generation"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Generation != 0 || len(got.Procs) != 0 || len(got.Events) != 0 {
+		t.Fatalf("empty session answered %s", rr.Body)
+	}
+}
+
+func TestDirectClearAPI(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	code, body := apiPost(t, c, "/api/direct/clear", "{}")
+	if code != http.StatusOK || !strings.Contains(body, `"ok":true`) {
+		t.Fatalf("%d %s", code, body)
+	}
+}
+
+func TestStateShowsRuleMembersAndDirectCount(t *testing.T) {
+	const exe = `C:\LDPlayer\ldmutiplayer\dnmultiplayerex.exe`
+	cfg := config.Default()
+	cfg.Rules = []config.Rule{{Process: exe, Action: "direct", Companions: []string{`C:\LDPlayer\ldmutiplayer\Ld9BoxSVC.exe`}}}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	c.mu.Lock()
+	c.aliveAt = time.Now() // no background process scan in the test
+	c.mu.Unlock()
+	st := c.snapshot()
+	list := st.RuleMembers[ruleKey(exe)]
+	if len(list) != 1 || list[0].Name != "Ld9BoxSVC.exe" || list[0].Kind != "companion" {
+		t.Fatalf("ruleMembers = %+v", st.RuleMembers)
+	}
+	raw, err := json.Marshal(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"ruleMembers"`) {
+		t.Fatalf("state has no ruleMembers: %s", raw)
+	}
+	// The badge is omitted while no program sends direct traffic.
+	if strings.Contains(string(raw), `"directCount"`) {
+		t.Fatalf("zero directCount should be omitted: %s", raw)
+	}
+}
+
+// Changing a rule's companions must reach the engine: saving only window
+// settings still skips Apply, but companions are not a window setting.
+func TestEngineViewSeesCompanions(t *testing.T) {
+	a := config.Default()
+	a.Rules = []config.Rule{{Process: "app.exe", Companions: []string{"helper.exe"}}}
+	b := config.Default()
+	b.Rules = []config.Rule{{Process: "app.exe"}}
+	if engineView(a) == engineView(b) {
+		t.Fatal("companion change counted as a window-only change")
+	}
+}
+
+// initTestLogging installs a process logger in a temp directory for the
+// duration of one test. The level controller is shared, so the cleanup puts
+// it back to the defaults.
+func initTestLogging(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := logging.Init(logging.Options{Dir: dir, FlushInterval: 5 * time.Millisecond}); err != nil {
+		t.Fatalf("logging.Init: %v", err)
+	}
+	// CI or a developer shell may export a level; these tests assert on INFO.
+	logging.Levels().SetLevel(slog.LevelInfo)
+	logging.Levels().SetComponents(nil)
+	t.Cleanup(func() {
+		logging.Levels().SetLevel(slog.LevelInfo)
+		logging.Levels().SetComponents(nil)
+		logging.Flush(5 * time.Second)
+		_ = logging.Close()
+	})
+	return dir
+}
+
+// readLogRecords flushes the logger and decodes ashgate.jsonl.
+func readLogRecords(t *testing.T, dir string) []map[string]any {
+	t.Helper()
+	logging.Flush(5 * time.Second)
+	data, err := os.ReadFile(filepath.Join(dir, "ashgate.jsonl"))
+	if err != nil {
+		t.Fatalf("read ashgate.jsonl: %v", err)
+	}
+	var out []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("log line: %v: %q", err, line)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func findRecord(recs []map[string]any, event string) map[string]any {
+	for _, rec := range recs {
+		if rec["event"] == event {
+			return rec
+		}
+	}
+	return nil
+}
+
+// postWithOp is apiPost with the frontend operation header.
+func postWithOp(t *testing.T, c *controller, path, body, opID string) (int, string) {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	req.Header.Set("Content-Type", "application/json")
+	if opID != "" {
+		req.Header.Set(opIDHeader, opID)
+	}
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	return rr.Code, rr.Body.String()
+}
+
+// A UI batch lands as structured ui.* records, keeps the page's op_id and
+// never writes the credentials the page sent.
+func TestUILogEndpointWritesSanitizedEvents(t *testing.T) {
+	dir := initTestLogging(t)
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	const body = `{"events":[{"event":"ui.button.click","level":"info","msg":"click password=hunter2",` +
+		`"op_id":"abc123def456","target":"save","meta":{"password":"hunter2","uuid":"11111111-1111-1111-1111-111111111111"}}]}`
+	code, resp := apiPost(t, c, "/api/log/ui", body)
+	if code != http.StatusOK || !strings.Contains(resp, `"ok":true`) {
+		t.Fatalf("ui log: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "ui.button.click")
+	if rec == nil {
+		t.Fatal("no ui.button.click record")
+	}
+	if got := rec["op_id"]; got != "abc123def456" {
+		t.Fatalf("op_id %v", got)
+	}
+	raw, _ := json.Marshal(rec)
+	for _, secret := range []string{"hunter2", "11111111-1111-1111-1111-111111111111"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("secret %q reached the log: %s", secret, raw)
+		}
+	}
+}
+
+// A malformed batch is still a 200: a page bug must not break the window.
+func TestUILogEndpointAcceptsGarbage(t *testing.T) {
+	initTestLogging(t)
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	code, resp := apiPost(t, c, "/api/log/ui", `{"events":`)
+	if code != http.StatusOK || !strings.Contains(resp, `"ok":true`) {
+		t.Fatalf("garbage batch: %d %s", code, resp)
+	}
+}
+
+// The X-Ashgate-Op-ID header joins the page's action with the Go operation.
+func TestOpIDHeaderCorrelatesConfigSave(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	next := cloneCfg(config.Default())
+	next.Rules = []config.Rule{{Process: "app.exe", Action: "direct"}}
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "deadbeefcafe")
+	if code != http.StatusOK {
+		t.Fatalf("config save: %d %s", code, resp)
+	}
+	recs := readLogRecords(t, dir)
+	if rec := findRecord(recs, "config.save.end"); rec == nil {
+		t.Fatal("no config.save.end record")
+	} else if rec["op_id"] != "deadbeefcafe" {
+		t.Fatalf("config.save.end op_id %v", rec["op_id"])
+	}
+	if rec := findRecord(recs, "config.diff"); rec == nil || rec["op_id"] != "deadbeefcafe" {
+		t.Fatalf("config.diff %v", rec)
+	}
+}
+
+// The level endpoint changes the live controller and persists the level.
+func TestLogLevelEndpointAppliesLiveAndPersists(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	code, resp := apiPost(t, c, "/api/log/level", `{"level":"debug","components":{"routing":"warn"}}`)
+	if code != http.StatusOK {
+		t.Fatalf("log level: %d %s", code, resp)
+	}
+	if got := logging.Levels().Global(); got != slog.LevelDebug {
+		t.Fatalf("global level %v", got)
+	}
+	if got := logging.Levels().ComponentLevel("routing"); got != slog.LevelWarn {
+		t.Fatalf("routing level %v", got)
+	}
+	saved, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Log.Level != "debug" || saved.Log.Components["routing"] != "warn" {
+		t.Fatalf("persisted log %+v", saved.Log)
+	}
+	// With DEBUG live, an event that defaults to DEBUG is written.
+	if code, resp := apiPost(t, c, "/api/log/ui", `{"events":[{"event":"ui.tab.switch","msg":"tabs","op_id":"feedface1234"}]}`); code != http.StatusOK {
+		t.Fatalf("ui log: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "ui.tab.switch")
+	if rec == nil || rec["op_id"] != "feedface1234" {
+		t.Fatalf("debug-level ui event %v", rec)
+	}
+	// An invalid level is refused and leaves the live level alone.
+	if code, _ := apiPost(t, c, "/api/log/level", `{"level":"verbose"}`); code == http.StatusOK {
+		t.Fatal("invalid level accepted")
+	}
+	if got := logging.Levels().Global(); got != slog.LevelDebug {
+		t.Fatalf("invalid level changed it to %v", got)
+	}
+}
+
+// Export reaches ExportLogsFunc and a cancelled save dialog is not an error.
+func TestLogsExportEndpoint(t *testing.T) {
+	initTestLogging(t)
+	old := ExportLogsFunc
+	defer func() { ExportLogsFunc = old }()
+	path := filepath.Join(t.TempDir(), "config.json")
+
+	var gotConfig, gotDest string
+	ExportLogsFunc = func(_ context.Context, configPath, destPath string) (string, error) {
+		gotConfig, gotDest = configPath, destPath
+		if err := os.WriteFile(destPath, []byte("PK"), 0o600); err != nil {
+			return "", err
+		}
+		return destPath, nil
+	}
+	c := newController(path, config.Default(), nil, hooks{})
+	dest := filepath.Join(t.TempDir(), "diag.zip")
+	body, _ := json.Marshal(map[string]any{"path": dest, "reveal": false})
+	code, resp := apiPost(t, c, "/api/logs/export", string(body))
+	if code != http.StatusOK || !strings.Contains(resp, "diag.zip") {
+		t.Fatalf("export: %d %s", code, resp)
+	}
+	if gotConfig != path || gotDest != dest {
+		t.Fatalf("ExportLogsFunc got config=%q dest=%q", gotConfig, gotDest)
+	}
+	if _, err := os.Stat(dest); err != nil {
+		t.Fatalf("archive: %v", err)
+	}
+
+	called := false
+	ExportLogsFunc = func(context.Context, string, string) (string, error) {
+		called = true
+		return "", nil
+	}
+	c2 := newController(path, config.Default(), nil, hooks{saveZip: func(string) (string, error) { return "", nil }})
+	code, resp = apiPost(t, c2, "/api/logs/export", `{"prompt":true}`)
+	if code != http.StatusOK || !strings.Contains(resp, `"cancelled":true`) {
+		t.Fatalf("cancel: %d %s", code, resp)
+	}
+	if called {
+		t.Fatal("ExportLogsFunc ran after the save dialog was cancelled")
+	}
+}
+
+// The HTTP export path opens diag.export once and ends it with the archive
+// path; diag.Export adds its own operation only when the context has none.
+func TestExportLogsSingleOp(t *testing.T) {
+	dir := initTestLogging(t)
+	old := ExportLogsFunc
+	defer func() { ExportLogsFunc = old }()
+	ExportLogsFunc = func(ctx context.Context, _, destPath string) (string, error) {
+		if logging.OpIDFrom(ctx) == "" {
+			t.Error("ExportLogsFunc got a context without the GUI operation id")
+		}
+		if err := os.WriteFile(destPath, []byte("PK"), 0o600); err != nil {
+			return "", err
+		}
+		return destPath, nil
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	dest := filepath.Join(t.TempDir(), "diag.zip")
+	body, _ := json.Marshal(map[string]any{"path": dest, "reveal": false})
+	if code, resp := apiPost(t, c, "/api/logs/export", string(body)); code != http.StatusOK {
+		t.Fatalf("export: %d %s", code, resp)
+	}
+	starts, ends := 0, 0
+	for _, rec := range readLogRecords(t, dir) {
+		switch rec["event"] {
+		case "diag.export.start":
+			starts++
+		case "diag.export.end":
+			ends++
+			if rec["path"] != dest {
+				t.Fatalf("diag.export.end path %v, want %q", rec["path"], dest)
+			}
+		}
+	}
+	if starts != 1 || ends != 1 {
+		t.Fatalf("export wrote %d starts and %d ends, want 1 and 1", starts, ends)
+	}
+}
+
+// The export click is emitted by the capture listener only, and the toggle
+// meta key must not be "key", which the sanitizer masks as a secret.
+func TestUIExportAndToggleStatic(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	body := rr.Body.String()
+	if strings.Contains(body, `uiLog("ui.button.click", "export logs"`) {
+		t.Fatal("exportLogs logs a second ui.button.click outside the capture listener")
+	}
+	if got := strings.Count(body, `id === "export-logs"`); got != 1 {
+		t.Fatalf("app.js has %d export click handlers, want 1", got)
+	}
+	if got := strings.Count(body, "exportLogs();"); got != 1 {
+		t.Fatalf("app.js invokes exportLogs %d times, want 1", got)
+	}
+	// The capture listener already opened the click's operation; exportLogs
+	// must not open a second one of its own.
+	if i := strings.Index(body, "async function exportLogs() {"); i >= 0 {
+		end := strings.Index(body[i:], "\n}")
+		if end < 0 {
+			end = len(body) - i
+		}
+		if strings.Contains(body[i:i+end], "uiBeginOp(") {
+			t.Fatal("exportLogs opens its own operation; the capture listener already does")
+		}
+	} else {
+		t.Fatal("app.js has no exportLogs function")
+	}
+	if strings.Contains(body, "meta: { key: key }") {
+		t.Fatal(`ui.toggle.change still uses the masked meta key "key"`)
+	}
+	if !strings.Contains(body, "meta: { toggle: key }") {
+		t.Fatal("ui.toggle.change does not carry meta.toggle")
+	}
+}
+
+// A stored default resolver is "" (omitempty) while the UI sends "tunnel";
+// saving the unchanged mode must not log a diff, but a real switch must.
+func TestConfigDiffIgnoresDefaultSystemResolver(t *testing.T) {
+	oldCfg := config.Default()
+	oldCfg.DNS.SystemResolver = ""
+
+	next := cloneCfg(oldCfg)
+	next.DNS.SystemResolver = "tunnel"
+	if changes := configDiffChanges(oldCfg, next); len(changes) != 0 {
+		t.Fatalf("default resolver produced a diff: %v", changes)
+	}
+
+	direct := cloneCfg(oldCfg)
+	direct.DNS.SystemResolver = "direct"
+	joined := strings.Join(configDiffChanges(oldCfg, direct), "\n")
+	if !strings.Contains(joined, "dns.systemResolver") {
+		t.Fatalf("tunnel → direct produced no resolver diff: %q", joined)
+	}
+}
+
+// config.diff names the changes without carrying any credential.
+func TestConfigDiffRedactsSecrets(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	const (
+		oldPass = "old-secret-pass"
+		newPass = "new-secret-pass"
+		oldUUID = "11111111-1111-1111-1111-111111111111"
+		newUUID = "22222222-2222-2222-2222-222222222222"
+	)
+	oldCfg := config.Default()
+	oldCfg.Proxies = []config.Proxy{
+		{Name: "socks", Type: "socks5", Address: "203.0.113.10:1080", Username: "alice", Password: oldPass},
+		{Name: "node", Type: "vless", Address: "203.0.113.20:443", VLESS: &vless.Params{UUID: oldUUID, Network: "tcp", Security: "none"}},
+	}
+	c := newController(path, oldCfg, nil, hooks{})
+	next := cloneCfg(oldCfg)
+	next.Proxies[0].Password = newPass
+	next.Proxies[0].Address = "198.51.100.9:1080"
+	next.Proxies[1].VLESS.UUID = newUUID
+	next.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "socks"}}
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "diffop123456")
+	if code != http.StatusOK {
+		t.Fatalf("config save: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "config.diff")
+	if rec == nil {
+		t.Fatal("no config.diff record")
+	}
+	raw, _ := json.Marshal(rec)
+	for _, secret := range []string{oldPass, newPass, oldUUID, newUUID, "alice"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("secret %q reached config.diff: %s", secret, raw)
+		}
+	}
+	changes, _ := json.Marshal(rec["changes"])
+	text := string(changes)
+	for _, want := range []string{"учётные данные", "ключи VLESS", "app.exe", "198.51.*.*"} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("config.diff changes missing %q: %s", want, text)
+		}
+	}
+}
+
+func TestStateIncludesRUStatsAndRUPreset(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	defer c.shutdown()
+
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", rr.Code, rr.Body.String())
+	}
+	var got struct {
+		RUStats  engine.RUStats `json:"ruStats"`
+		RUPreset struct {
+			Domains  int `json:"domains"`
+			V4Ranges int `json:"v4Ranges"`
+			V6Ranges int `json:"v6Ranges"`
+		} `json:"ruPreset"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.RUPreset.Domains < 90 {
+		t.Fatalf("ruPreset.domains = %d, want >= 90", got.RUPreset.Domains)
+	}
+	if got.RUPreset.V4Ranges <= 1000 {
+		t.Fatalf("ruPreset.v4Ranges = %d, want > 1000", got.RUPreset.V4Ranges)
+	}
+	if got.RUPreset.V6Ranges <= 200 {
+		t.Fatalf("ruPreset.v6Ranges = %d, want > 200", got.RUPreset.V6Ranges)
+	}
+	if got.RUStats.ProtectedCount != 0 || got.RUStats.ViaProxyTotal != 0 {
+		t.Fatalf("initial ruStats = %+v, want zeroes", got.RUStats)
+	}
+}
+
+func TestRUClassifyAPI(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	for _, tc := range []struct {
+		proc       string
+		russianApp bool
+		webView2   bool
+		browser    bool
+	}{
+		{"yandex.exe", true, false, true},
+		{"sberbank.exe", true, false, false},
+		{"msedgewebview2.exe", true, true, false},
+		{"chrome.exe", false, false, true},
+		{"firefox.exe", false, false, true},
+		{"discord.exe", false, false, false},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "/api/ru/classify?process="+url.QueryEscape(tc.proc), nil)
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", tc.proc, rr.Code, rr.Body.String())
+		}
+		var got ruClassifyView
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: unmarshal: %v", tc.proc, err)
+		}
+		if got.RussianApp != tc.russianApp || got.WebView2 != tc.webView2 || got.Browser != tc.browser {
+			t.Fatalf("%s: got %+v, want russianApp=%v webView2=%v browser=%v",
+				tc.proc, got, tc.russianApp, tc.webView2, tc.browser)
+		}
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "/api/ru/classify?process=chrome.exe", strings.NewReader("{}"))
+	postReq.Host = "127.0.0.1:5000"
+	postReq.Header.Set(tokenHeader, c.token)
+	postReq.Header.Set("Content-Type", "application/json")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, postReq)
+	if rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /api/ru/classify: got %d, want 405", rr.Code)
+	}
+}
+
+func TestRUClassifyAPIDomainAndIP(t *testing.T) {
+	cfg := config.Default()
+	cfg.RUBypassExclude = []string{"excluded.ru", "77.88.55.66"}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	call := func(query string) ruClassifyView {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/ru/classify?"+query, nil)
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s: status %d: %s", query, rr.Code, rr.Body.String())
+		}
+		var got ruClassifyView
+		if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+			t.Fatalf("%s: unmarshal: %v", query, err)
+		}
+		return got
+	}
+
+	// Process-only call omits domain/ip fields for backward compatibility.
+	procOnly := call("process=chrome.exe")
+	if procOnly.RussianDomain != nil || procOnly.RussianIP != nil || procOnly.ValidIP != nil {
+		t.Fatalf("process-only call unexpectedly populated domain/ip fields: %+v", procOnly)
+	}
+
+	// Domain cases: RU TLDs, non-.ru RU CDNs, IDN, exclusions, foreign lookalikes.
+	for _, tc := range []struct {
+		domain   string
+		ru       bool
+		direct   bool
+		excluded bool
+	}{
+		{"yandex.ru", true, true, false},
+		{"госуслуги.рф", true, true, false},
+		{"yastatic.net", true, true, false},
+		{"userapi.com", true, true, false},
+		{"mycdn.me", true, true, false},
+		{"excluded.ru", true, false, true},
+		{"mail.com", false, false, false},
+		{"tele2.com", false, false, false},
+		{"rbc.com", false, false, false},
+		{"mts.com", false, false, false},
+		{"beeline.com", false, false, false},
+		{"example.com", false, false, false},
+	} {
+		got := call("domain=" + url.QueryEscape(tc.domain))
+		if got.RussianDomain == nil || got.DirectDomain == nil || got.DomainExcluded == nil {
+			t.Fatalf("domain=%s: missing domain fields in %+v", tc.domain, got)
+		}
+		if *got.RussianDomain != tc.ru || *got.DirectDomain != tc.direct || *got.DomainExcluded != tc.excluded {
+			t.Fatalf("domain=%s: got ru=%v direct=%v excluded=%v, want ru=%v direct=%v excluded=%v",
+				tc.domain, *got.RussianDomain, *got.DirectDomain, *got.DomainExcluded,
+				tc.ru, tc.direct, tc.excluded)
+		}
+	}
+
+	// IP cases: RU IPs, Yandex DNS, excluded RU IP, foreign IP, invalid IP.
+	for _, tc := range []struct {
+		ip       string
+		valid    bool
+		ru       bool
+		excluded bool
+		yandex   bool
+	}{
+		{"77.88.8.8", true, true, false, true},
+		{"77.88.8.1", true, true, false, true},
+		{"2a02:6b8::feed:0ff", true, true, false, true},
+		{"77.88.55.66", true, true, true, false},
+		{"1.1.1.1", true, false, false, false},
+		{"8.8.8.8", true, false, false, false},
+		{"not-an-ip", false, false, false, false},
+	} {
+		got := call("ip=" + url.QueryEscape(tc.ip))
+		if got.ValidIP == nil || got.RussianIP == nil || got.IPExcluded == nil || got.YandexDNS == nil {
+			t.Fatalf("ip=%s: missing ip fields in %+v", tc.ip, got)
+		}
+		if *got.ValidIP != tc.valid || *got.RussianIP != tc.ru || *got.IPExcluded != tc.excluded || *got.YandexDNS != tc.yandex {
+			t.Fatalf("ip=%s: got valid=%v ru=%v excl=%v yandex=%v, want valid=%v ru=%v excl=%v yandex=%v",
+				tc.ip, *got.ValidIP, *got.RussianIP, *got.IPExcluded, *got.YandexDNS,
+				tc.valid, tc.ru, tc.excluded, tc.yandex)
+		}
+	}
+
+	// Combined process + domain + ip query.
+	comb := call("process=yandex.exe&domain=yastatic.net&ip=77.88.8.8")
+	if !comb.RussianApp || !comb.Browser || comb.RussianDomain == nil || !*comb.RussianDomain ||
+		comb.RussianIP == nil || !*comb.RussianIP || comb.YandexDNS == nil || !*comb.YandexDNS {
+		t.Fatalf("combined query unexpected response: %+v", comb)
+	}
+}
+
+func TestConfigRUProtectionRoundTripAndValidation(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	defer c.shutdown()
+
+	off := false
+	next := config.Default()
+	next.RUProtection = &off
+	next.RUProtectPublished = &off
+	next.RUBypassExclude = []string{"example.ru", "77.88.8.8"}
+
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "rucfg123456")
+	if code != http.StatusOK {
+		t.Fatalf("save /api/config: %d %s", code, resp)
+	}
+
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RUProtectionEnabled() {
+		t.Fatal("RUProtectionEnabled() = true, want false")
+	}
+	if loaded.RUProtectPublishedEnabled() {
+		t.Fatal("RUProtectPublishedEnabled() = true, want false")
+	}
+	if len(loaded.RUBypassExclude) != 2 || loaded.RUBypassExclude[0] != "example.ru" || loaded.RUBypassExclude[1] != "77.88.8.8" {
+		t.Fatalf("RUBypassExclude = %v", loaded.RUBypassExclude)
+	}
+
+	rec := findRecord(readLogRecords(t, dir), "config.diff")
+	if rec == nil {
+		t.Fatal("no config.diff record")
+	}
+	changesRaw, _ := json.Marshal(rec["changes"])
+	changesText := string(changesRaw)
+	for _, want := range []string{"ruProtection: true → false", "ruProtectPublished: true → false", "ruBypassExclude: 0 → 2"} {
+		if !strings.Contains(changesText, want) {
+			t.Fatalf("config.diff missing %q: %s", want, changesText)
+		}
+	}
+
+	bad := config.Default()
+	bad.RUBypassExclude = []string{"not a valid entry!"}
+	badPayload, _ := json.Marshal(map[string]any{"config": bad})
+	code, resp = apiPost(t, c, "/api/config", string(badPayload))
+	if code == http.StatusOK || !strings.Contains(resp, "Исключения защиты РФ:") || !strings.Contains(resp, "не домен, IP или CIDR") {
+		t.Fatalf("invalid ruBypassExclude response: %d %s", code, resp)
+	}
+}
+
+func TestHandleRUTrafficFallbackWhenStopped(t *testing.T) {
+	dir := initTestLogging(t)
+	logs, err := logbuf.New(16, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), logs, hooks{})
+	defer c.shutdown()
+
+	c.handleRUTraffic(vless.RUTrafficEvent{
+		Proxy:    "v1",
+		Inbound:  "published",
+		Dest:     "77.88.55.88:443",
+		Domain:   "ya.ru",
+		ViaProxy: true,
+		Reason:   "published_unprotected",
+	})
+	c.handleRUTraffic(vless.RUTrafficEvent{
+		Proxy:    "v1",
+		Inbound:  "published-http",
+		Dest:     "77.88.55.88:443",
+		Domain:   "ya.ru",
+		ViaProxy: false,
+		Reason:   "ru_domain",
+	})
+
+	st := c.snapshot()
+	if st.RUStats.ViaProxyTotal != 1 || st.RUStats.ProtectedCount != 1 {
+		t.Fatalf("RUStats = %+v, want ViaProxyTotal=1 ProtectedCount=1", st.RUStats)
+	}
+	if st.RUStats.ViaProxyByProc["published"] != 1 || st.RUStats.ViaProxyByProxy["v1"] != 1 {
+		t.Fatalf("RUStats maps = proc:%v proxy:%v", st.RUStats.ViaProxyByProc, st.RUStats.ViaProxyByProxy)
+	}
+	if st.RUStats.LastLeak == nil || st.RUStats.LastLeak.Domain != "ya.ru" || st.RUStats.LastLeak.Reason != "published_unprotected" {
+		t.Fatalf("LastLeak = %+v", st.RUStats.LastLeak)
+	}
+
+	recent := logs.Recent(10)
+	if len(recent) != 1 || !recent[0].RUViaProxy || recent[0].Process != "published" || recent[0].Domain != "ya.ru" || recent[0].Via != "v1" {
+		t.Fatalf("logbuf events = %+v", recent)
+	}
+	if len(st.Events) != 1 || !st.Events[0].RUViaProxy || st.Events[0].Domain != "ya.ru" {
+		t.Fatalf("stateView events = %+v", st.Events)
+	}
+	if ev := eventToView(logbuf.Event{Domain: "yastatic.net", RUBypassed: true}); !ev.RUBypassed || ev.Domain != "yastatic.net" {
+		t.Fatalf("eventToView RUBypassed = %+v", ev)
+	}
+
+	rec := findRecord(readLogRecords(t, dir), logging.EventRoutingRUViaProxy)
+	if rec == nil || rec["level"] != "WARN" || rec["proxy"] != "v1" || rec["reason"] != "published_unprotected" {
+		t.Fatalf("structured log record = %+v", rec)
+	}
+}
+
+func TestConfigRuleEditsDoNotRestartVLESSBridges(t *testing.T) {
+	dir := initTestLogging(t)
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{
+			Name: "vless-a",
+			Type: "vless",
+			Link: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none&type=tcp#a",
+		},
+		{
+			Name: "vless-b",
+			Type: "vless",
+			Link: "vless://22222222-2222-2222-2222-222222222222@127.0.0.1:444?encryption=none&type=tcp#b",
+		},
+	}
+	cfg.Rules = []config.Rule{
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	logs, err := logbuf.New(64, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, logs, hooks{})
+	defer c.shutdown()
+
+	if err := c.syncBridges(c.runtimeCfg()); err != nil {
+		t.Fatalf("initial syncBridges: %v", err)
+	}
+	c.mu.Lock()
+	sockA0 := c.bridgeSt["vless-a"].SOCKS
+	sockB0 := c.bridgeSt["vless-b"].SOCKS
+	c.mu.Unlock()
+	if sockA0 == "" || sockB0 == "" {
+		t.Fatalf("initial bridges not up: a=%q b=%q", sockA0, sockB0)
+	}
+
+	// Add a rule pointing to vless-b, reorder rules, and toggle allowLocalTests.
+	next := cloneCfg(cfg)
+	next.AllowLocalTests = true
+	next.Rules = []config.Rule{
+		{Process: "stress_client.exe", Action: "proxy", Proxy: "vless-b"},
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	payload, _ := json.Marshal(map[string]any{"config": next})
+	code, resp := apiPost(t, c, "/api/config", string(payload))
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config (add rule): %d %s", code, resp)
+	}
+
+	// Edit/remove rule again.
+	next2 := cloneCfg(next)
+	next2.Rules = []config.Rule{
+		{Process: "alpha.exe", Action: "proxy", Proxy: "vless-a"},
+	}
+	payload2, _ := json.Marshal(map[string]any{"config": next2})
+	code, resp = apiPost(t, c, "/api/config", string(payload2))
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config (remove rule): %d %s", code, resp)
+	}
+
+	c.mu.Lock()
+	sockA1 := c.bridgeSt["vless-a"].SOCKS
+	sockB1 := c.bridgeSt["vless-b"].SOCKS
+	c.mu.Unlock()
+	if sockA1 != sockA0 || sockB1 != sockB0 {
+		t.Fatalf("rule edits restarted VLESS bridges: a %q->%q, b %q->%q", sockA0, sockA1, sockB0, sockB1)
+	}
+	for _, rec := range readLogRecords(t, dir) {
+		if rec["event"] == logging.EventVLESSBridgeStop || rec["event"] == logging.EventVLESSBridgeRestart {
+			t.Fatalf("unexpected bridge stop/restart on rule edits: %+v", rec)
+		}
 	}
 }

@@ -2,6 +2,8 @@ package config
 
 import (
 	"bytes"
+	"encoding/json"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -105,6 +107,16 @@ func TestValidateErrors(t *testing.T) {
 		{"system dns mode", Config{DNS: DNS{SystemResolver: "on"}}, "systemResolver"},
 		{"bootstrap name", Config{DNS: DNS{Bootstrap: []string{"https://dns.google/dns-query"}}}, "IP address"},
 		{"bootstrap plain http", Config{DNS: DNS{Bootstrap: []string{"http://1.1.1.1/dns-query"}}}, "https"},
+		{"empty companion", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", Companions: []string{"  "}}}}, "companions"},
+		{"quoted empty companion", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", Companions: []string{`""`}}}}, "companions"},
+		{"svchost companion", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", Companions: []string{`C:\Windows\System32\svchost.exe`}}}}, "svchost"},
+		{"companion mask", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", Companions: []string{"*"}}}}, "matches every program"},
+		{"companion exe mask", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", Companions: []string{"*.exe"}}}}, "matches every program"},
+		{"empty exclude companion", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", ExcludeCompanions: []string{"  "}}}}, "exclude_companions"},
+		{"quoted empty exclude companion", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", ExcludeCompanions: []string{`""`}}}}, "exclude_companions"},
+		{"svchost exclude companion", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", ExcludeCompanions: []string{`C:\Windows\System32\svchost.exe`}}}}, "svchost"},
+		{"exclude companion mask", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", ExcludeCompanions: []string{"*"}}}}, "matches every program"},
+		{"exclude companion exe mask", Config{Rules: []Rule{{Process: "a.exe", Action: "direct", ExcludeCompanions: []string{"*.exe"}}}}, "matches every program"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -132,6 +144,16 @@ func TestLoadOrInit(t *testing.T) {
 	}
 	if again.DNS.Mode != "proxy" {
 		t.Fatal(again.DNS.Mode)
+	}
+
+	// If the parent path cannot be created as a directory, LoadOrInit fails
+	// before trying to read or secure it.
+	blocker := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadOrInit(filepath.Join(blocker, "config.json")); err == nil {
+		t.Fatal("LoadOrInit succeeded when parent path is a file")
 	}
 }
 
@@ -373,15 +395,27 @@ func TestGroupValidation(t *testing.T) {
 }
 
 func TestMaskMatchingEverythingRejected(t *testing.T) {
-	for _, p := range []string{"*", "*.exe", `*\*.exe`, "?*"} {
+	for _, p := range []string{"*", "*.exe", `*\*.exe`, "?*", `C:\*`, `D:\*.exe`, `?:\*`, `c:/*.exe`} {
 		c := Default()
 		c.Rules = []Rule{{Process: p, Action: "direct"}}
 		if err := c.Validate(); err == nil {
-			t.Fatalf("%q accepted", p)
+			t.Fatalf("process %q accepted", p)
+		}
+		c2 := Default()
+		c2.Rules = []Rule{{Process: "app.exe", Action: "direct", Companions: []string{p}}}
+		if err := c2.Validate(); err == nil {
+			t.Fatalf("companion %q accepted", p)
+		}
+	}
+	for _, bad := range []string{"svchost", "svchost.exe", `C:\Windows\System32\svchost.exe`, "  ", `""`} {
+		c := Default()
+		c.Rules = []Rule{{Process: "app.exe", Action: "direct", Companions: []string{bad}}}
+		if err := c.Validate(); err == nil {
+			t.Fatalf("companion %q accepted", bad)
 		}
 	}
 	c := Default()
-	c.Rules = []Rule{{Process: `*\Discord\*.exe`, Action: "direct"}}
+	c.Rules = []Rule{{Process: `*\Discord\*.exe`, Action: "direct", Companions: []string{`C:\Apps\Helper\helper-*.exe`}}}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
 	}
@@ -549,10 +583,344 @@ func TestDirectDomainsUpgradeOnce(t *testing.T) {
 	}
 }
 
+// A missing ruProtection flag means on, both for the tunnel and for the
+// published SOCKS5/HTTP port, including on a nil config.
+func TestRUProtectionDefaults(t *testing.T) {
+	c := Default()
+	if !c.RUProtectionEnabled() {
+		t.Fatal("RUProtectionEnabled() = false by default, want true")
+	}
+	if !c.RUProtectPublishedEnabled() {
+		t.Fatal("RUProtectPublishedEnabled() = false by default, want true")
+	}
+	var nilCfg *Config
+	if !nilCfg.RUProtectionEnabled() || !nilCfg.RUProtectPublishedEnabled() {
+		t.Fatal("nil config must treat RU protection as on")
+	}
+
+	// README-style file that omits the keys.
+	path := filepath.Join(t.TempDir(), "c.json")
+	if err := os.WriteFile(path, []byte(`{"version": 1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !loaded.RUProtectionEnabled() || !loaded.RUProtectPublishedEnabled() {
+		t.Fatal("omitted flags must load as on")
+	}
+}
+
+func TestRUProtectionExplicitFalseRoundTrip(t *testing.T) {
+	off := false
+	c := Default()
+	c.RUProtection = &off
+	c.RUProtectPublished = &off
+	if c.RUProtectionEnabled() {
+		t.Fatal("RUProtectionEnabled() = true for explicit false")
+	}
+	if c.RUProtectPublishedEnabled() {
+		t.Fatal("RUProtectPublishedEnabled() = true for explicit false")
+	}
+
+	data, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte(`"ruProtection":false`)) {
+		t.Fatalf("explicit false not marshaled: %s", data)
+	}
+	var decoded Config
+	if err := json.Unmarshal(data, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded.RUProtection == nil || *decoded.RUProtection {
+		t.Fatalf("ruProtection did not round-trip through JSON: %#v", decoded.RUProtection)
+	}
+	if decoded.RUProtectPublished == nil || *decoded.RUProtectPublished {
+		t.Fatalf("ruProtectPublished did not round-trip through JSON: %#v", decoded.RUProtectPublished)
+	}
+
+	path := filepath.Join(t.TempDir(), "c.json")
+	if err := Save(path, c); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.RUProtectionEnabled() || loaded.RUProtectPublishedEnabled() {
+		t.Fatal("explicit false did not survive Save/Load")
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(raw, []byte(`"ruProtection": false`)) {
+		t.Fatalf("saved file lost explicit false: %s", raw)
+	}
+}
+
+func TestEffectiveBypassDomains(t *testing.T) {
+	has := func(list []string, want string) bool {
+		for _, d := range list {
+			if d == want {
+				return true
+			}
+		}
+		return false
+	}
+
+	c := Default()
+	c.DirectDomains = []string{}
+	if !c.RUProtectionEnabled() {
+		t.Fatal("RU protection off by default")
+	}
+	eff := c.EffectiveBypassDomains()
+	for _, want := range []string{"ru", "xn--p1ai", "su", "yandex.com", "vk.com", "ozon.com"} {
+		if !has(eff, want) {
+			t.Errorf("EffectiveBypassDomains() missing built-in %q", want)
+		}
+	}
+	if n := countValue(eff, "ru"); n != 1 {
+		t.Errorf("EffectiveBypassDomains() has %d copies of ru, want 1", n)
+	}
+
+	off := false
+	c.RUProtection = &off
+	if got := c.EffectiveBypassDomains(); len(got) != 0 {
+		t.Fatalf("with RU protection off and no DirectDomains, got %v", got)
+	}
+
+	// An exact-match exclusion hides that domain while a broader zone stays.
+	c = Default()
+	c.RUProtection = nil
+	c.DirectDomains = []string{"example.ru", "su"}
+	c.RUBypassExclude = []string{"example.ru"}
+	eff = c.EffectiveBypassDomains()
+	if has(eff, "example.ru") {
+		t.Error("excluded example.ru is still in EffectiveBypassDomains()")
+	}
+	if !has(eff, "ru") || !has(eff, "su") {
+		t.Errorf("broader zones lost when example.ru excluded: %v", eff)
+	}
+	if got := c.ExcludedBypassDomains(); len(got) != 1 || got[0] != "example.ru" {
+		t.Errorf("ExcludedBypassDomains() = %v, want [example.ru]", got)
+	}
+}
+
+func countValue(list []string, want string) int {
+	n := 0
+	for _, v := range list {
+		if v == want {
+			n++
+		}
+	}
+	return n
+}
+
+func TestRUBypassExcludeValidation(t *testing.T) {
+	good := []string{
+		"example.ru",
+		"госуслуги.рф",
+		"77.88.8.8",
+		"2a02:6b8::1",
+		"77.88.8.0/24",
+	}
+	c := Default()
+	c.RUBypassExclude = good
+	if err := c.Validate(); err != nil {
+		t.Fatalf("valid exclusions rejected: %v", err)
+	}
+
+	for _, bad := range []string{"not a domain", "ftp://example.ru", "", "example.ru:443"} {
+		c := Default()
+		c.RUBypassExclude = []string{bad}
+		err := c.Validate()
+		if err == nil || !strings.Contains(err.Error(), "ruBypassExclude") {
+			t.Errorf("ruBypassExclude %q: err = %v, want ruBypassExclude error", bad, err)
+		}
+	}
+}
+
+func TestRUBypassExcludeHelpers(t *testing.T) {
+	c := Default()
+	c.RUBypassExclude = []string{"example.ru", "77.88.8.0/24", "2a02:6b8::1"}
+	if got := c.ExcludedBypassDomains(); len(got) != 1 || got[0] != "example.ru" {
+		t.Fatalf("ExcludedBypassDomains() = %v", got)
+	}
+	prefixes := c.ExcludedBypassPrefixes()
+	want := []netip.Prefix{
+		netip.MustParsePrefix("77.88.8.0/24"),
+		netip.MustParsePrefix("2a02:6b8::1/128"),
+	}
+	if len(prefixes) != len(want) {
+		t.Fatalf("ExcludedBypassPrefixes() = %v, want %v", prefixes, want)
+	}
+	for i := range want {
+		if prefixes[i] != want[i] {
+			t.Fatalf("ExcludedBypassPrefixes()[%d] = %v, want %v", i, prefixes[i], want[i])
+		}
+	}
+}
+
 func TestBootstrapURLs(t *testing.T) {
 	c := Default()
 	c.DNS.Bootstrap = []string{"https://1.1.1.1/dns-query", "http://127.0.0.1:8053/dns-query", "https://[2606:4700:4700::1111]/dns-query"}
 	if err := c.Validate(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestRuleCompanionsJSON(t *testing.T) {
+	// An empty list leaves the key out entirely.
+	data, err := json.Marshal(Rule{Process: "a.exe", Action: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("companions")) {
+		t.Fatalf("empty companions written: %s", data)
+	}
+
+	raw := []byte(`{"process": "dnplayer.exe", "action": "direct", "companions": ["Ld9BoxHeadless.exe", "C:\\VM\\Service\\svc.exe"]}`)
+	var r Rule
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.Companions) != 2 || r.Companions[0] != "Ld9BoxHeadless.exe" || r.Companions[1] != `C:\VM\Service\svc.exe` {
+		t.Fatalf("companions: %#v", r.Companions)
+	}
+	data, err = json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var again Rule
+	if err := json.Unmarshal(data, &again); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(again.Companions, ",") != strings.Join(r.Companions, ",") {
+		t.Fatalf("round trip: %#v", again.Companions)
+	}
+}
+
+func TestRuleCompanionsDeepCopy(t *testing.T) {
+	cfg := &Config{Rules: []Rule{{
+		Process: "a.exe", Action: "direct",
+		Companions: []string{"b.exe", "c.exe"},
+	}}}
+	cp := deepCopy(cfg)
+	cfg.Rules[0].Companions[0] = "changed"
+	if cp.Rules[0].Companions[0] != "b.exe" {
+		t.Fatalf("deepCopy shares the companions slice: %#v", cp.Rules[0].Companions)
+	}
+	// EffectiveRules must not hand the engine a slice that config edits mutate.
+	eff := cfg.EffectiveRules()
+	cfg.Rules[0].Companions[1] = "changed too"
+	if eff[0].Companions[1] != "c.exe" {
+		t.Fatalf("EffectiveRules shares the companions slice: %#v", eff[0].Companions)
+	}
+	if len(eff[0].Companions) != 2 {
+		t.Fatalf("EffectiveRules lost companions: %#v", eff[0].Companions)
+	}
+}
+
+func TestRuleCompanionsSaveLoadRoundTrip(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	cfg := Default()
+	cfg.Rules = []Rule{{
+		Process:    `C:\LDPlayer\dnplayer.exe`,
+		Action:     "direct",
+		Companions: []string{`C:\Program Files\ldplayer9box\Ld9BoxHeadless.exe`, "helper.exe"},
+	}}
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	got, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Rules) != 1 || strings.Join(got.Rules[0].Companions, ",") != strings.Join(cfg.Rules[0].Companions, ",") {
+		t.Fatalf("loaded companions = %#v, want %#v", got.Rules, cfg.Rules[0].Companions)
+	}
+}
+
+func TestRuleExcludeCompanionsJSON(t *testing.T) {
+	// An empty list leaves the key out entirely.
+	data, err := json.Marshal(Rule{Process: "a.exe", Action: "direct"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bytes.Contains(data, []byte("exclude_companions")) {
+		t.Fatalf("empty exclude companions written: %s", data)
+	}
+
+	raw := []byte(`{"process": "dnplayer.exe", "action": "direct", "exclude_companions": ["chrome.exe", "C:\\VM\\Service\\svc.exe"]}`)
+	var r Rule
+	if err := json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	if len(r.ExcludeCompanions) != 2 || r.ExcludeCompanions[0] != "chrome.exe" || r.ExcludeCompanions[1] != `C:\VM\Service\svc.exe` {
+		t.Fatalf("exclude companions: %#v", r.ExcludeCompanions)
+	}
+	data, err = json.Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var again Rule
+	if err := json.Unmarshal(data, &again); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Join(again.ExcludeCompanions, ",") != strings.Join(r.ExcludeCompanions, ",") {
+		t.Fatalf("round trip: %#v", again.ExcludeCompanions)
+	}
+}
+
+func TestRuleExcludeCompanionsDeepCopy(t *testing.T) {
+	cfg := &Config{Rules: []Rule{{
+		Process: "a.exe", Action: "direct",
+		ExcludeCompanions: []string{"b.exe", "c.exe"},
+	}}}
+	cp := deepCopy(cfg)
+	cfg.Rules[0].ExcludeCompanions[0] = "changed"
+	if cp.Rules[0].ExcludeCompanions[0] != "b.exe" {
+		t.Fatalf("deepCopy shares the exclude companions slice: %#v", cp.Rules[0].ExcludeCompanions)
+	}
+	// EffectiveRules must not hand the engine a slice that config edits mutate.
+	eff := cfg.EffectiveRules()
+	cfg.Rules[0].ExcludeCompanions[1] = "changed too"
+	if eff[0].ExcludeCompanions[1] != "c.exe" {
+		t.Fatalf("EffectiveRules shares the exclude companions slice: %#v", eff[0].ExcludeCompanions)
+	}
+	if len(eff[0].ExcludeCompanions) != 2 {
+		t.Fatalf("EffectiveRules lost exclude companions: %#v", eff[0].ExcludeCompanions)
+	}
+}
+
+// EffectiveRules keeps one entry per configured rule, in the configured
+// order: rules.Decision.RuleIndex indexes this slice. Matching is by
+// specificity now, so duplicate rules are kept as written.
+func TestEffectiveRulesKeepOrderAndDuplicates(t *testing.T) {
+	off := false
+	cfg := &Config{
+		KillSwitch: true,
+		Rules: []Rule{
+			{Process: "b.exe", Action: "proxy", Proxy: "v"},
+			{Process: "a.exe", Action: "direct"},
+			{Process: "b.exe", Action: "proxy", Proxy: "v", Enabled: &off},
+			{Process: "b.exe", Action: "proxy", Proxy: "v"},
+		},
+	}
+	eff := cfg.EffectiveRules()
+	if len(eff) != len(cfg.Rules) {
+		t.Fatalf("EffectiveRules returned %d rules, want %d", len(eff), len(cfg.Rules))
+	}
+	for i, want := range []string{"b.exe", "a.exe", "b.exe", "b.exe"} {
+		if eff[i].Process != want {
+			t.Fatalf("EffectiveRules[%d].Process = %q, want %q", i, eff[i].Process, want)
+		}
+	}
+	if !eff[0].IsEnabled() || eff[2].IsEnabled() || !eff[3].IsEnabled() {
+		t.Fatalf("EffectiveRules changed the switches: %+v", eff)
 	}
 }

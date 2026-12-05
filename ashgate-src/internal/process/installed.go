@@ -5,12 +5,18 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"ashgate/internal/rules"
 )
 
 // Installed is an application found on disk, for the rule dialog's search.
+// Mask is the path generalized for versioned (Squirrel) folders; it is empty
+// when it does not apply, so the dialog can offer it without asking the
+// engine again.
 type Installed struct {
 	Name string `json:"name"`
 	Path string `json:"path"`
+	Mask string `json:"mask,omitempty"`
 }
 
 const installedTTL = 2 * time.Minute
@@ -52,6 +58,7 @@ func mergeInstalled(in []Installed) []Installed {
 		if it.Name == "" {
 			it.Name = strings.TrimSuffix(baseOf(it.Path), ".exe")
 		}
+		it.Mask, _ = rules.VersionMask(it.Path)
 		out = append(out, it)
 	}
 	sort.SliceStable(out, func(i, j int) bool { return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name) })
@@ -75,7 +82,7 @@ func cleanTarget(s string) string {
 
 func usableTarget(path string) bool {
 	low := strings.ToLower(path)
-	if !strings.HasSuffix(low, ".exe") || !(strings.Contains(low, `:\`) || strings.HasPrefix(low, `\\`)) {
+	if !strings.HasSuffix(low, ".exe") || len(low) < 3 || low[0] < 'a' || low[0] > 'z' || low[1] != ':' || low[2] != '\\' {
 		return false
 	}
 	name := baseOf(low)

@@ -10,7 +10,13 @@ name: Windows E2E
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "android/**"
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - "android/**"
+      - "docs/**"
   workflow_dispatch:
   schedule:
     - cron: "0 2 * * *"
@@ -64,11 +70,20 @@ jobs:
       - name: Versions agree
         run: |
           $v = (Select-String ashgate-src/internal/version/version.go -Pattern 'const Version = "([^"]+)"').Matches[0].Groups[1].Value
-          $m = (Get-Content -Raw ashgate-src/winres/winres.json | ConvertFrom-Json).RT_MANIFEST.'#1'.'0409'.identity.version
+          $w = Get-Content -Raw ashgate-src/winres/winres.json | ConvertFrom-Json
+          $m = $w.RT_MANIFEST.'#1'.'0409'.identity.version
+          $ff = $w.RT_VERSION.'#1'.'0000'.fixed.file_version
+          $fp = $w.RT_VERSION.'#1'.'0000'.fixed.product_version
+          $if = $w.RT_VERSION.'#1'.'0000'.info.'0409'.FileVersion
+          $ip = $w.RT_VERSION.'#1'.'0000'.info.'0409'.ProductVersion
           $j = (Get-Content -Raw version.json | ConvertFrom-Json).version
           Write-Host "version.go $v · winres.json $m · version.json $j"
           if ($j -ne $v) { throw "version.json $j differs from version.go $v" }
-          if ($m -notlike "$v*") { throw "winres.json manifest identity $m differs from version.go $v" }
+          if ($m -ne "$v.0") { throw "winres.json manifest identity $m differs from $v.0" }
+          if ($ff -ne "$v.0") { throw "winres.json fixed.file_version $ff differs from $v.0" }
+          if ($fp -ne "$v.0") { throw "winres.json fixed.product_version $fp differs from $v.0" }
+          if ($if -ne $v) { throw "winres.json info.FileVersion $if differs from $v" }
+          if ($ip -ne $v) { throw "winres.json info.ProductVersion $ip differs from $v" }
       - name: Build e2e binaries
         working-directory: ashgate-src
         run: |
@@ -313,7 +328,7 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Install Setup.exe
         run: |
-          New-Item -ItemType Directory -Force $env:E2E_OUT, C:\ashgate-e2e\apps | Out-Null
+          New-Item -ItemType Directory -Force $env:E2E_OUT, C:\ashgate-e2e\apps, C:\ashgate-e2e\control | Out-Null
           $p = Start-Process -FilePath $env:E2E_SETUP -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$env:E2E_OUT\setup.log" -Wait -PassThru
           if ($p.ExitCode) { throw "Setup.exe exit code $($p.ExitCode)" }
           Copy-Item "$env:E2E_BIN\ashgate-e2e-client.exe" C:\ashgate-e2e\apps\ashgate-e2e-client.exe

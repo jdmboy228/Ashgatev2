@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"context"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -8,6 +9,7 @@ import (
 
 	"ashgate/internal/engine"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 )
 
@@ -26,8 +28,11 @@ type udpQueue struct {
 	logs    *logbuf.Buffer
 	every   time.Duration
 	dropped atomic.Int64
-	armed   atomic.Bool
-	wg      sync.WaitGroup
+	// total counts every drop for the whole life of the session; dropped is
+	// reset by each report.
+	total atomic.Int64
+	armed atomic.Bool
+	wg    sync.WaitGroup
 }
 
 // newUDPQueue starts one worker per shard. Each calls forward for its
@@ -41,6 +46,7 @@ func newUDPQueue(shards, depth int, logs *logbuf.Buffer, forward func(engine.UDP
 		q.wg.Add(1)
 		go func() {
 			defer q.wg.Done()
+			defer logging.Recover(context.Background(), "runtime.udp_worker")
 			for d := range ch {
 				q.forward(d)
 			}
@@ -73,12 +79,22 @@ func (q *udpQueue) close() {
 // timer; the report then logs every drop counted until it runs.
 func (q *udpQueue) drop() {
 	q.dropped.Add(1)
+	q.total.Add(1)
 	if q.armed.CompareAndSwap(false, true) {
 		time.AfterFunc(q.every, q.report)
 	}
 }
 
+// drops is the cumulative number of dropped datagrams.
+func (q *udpQueue) drops() int64 {
+	if q == nil {
+		return 0
+	}
+	return q.total.Load()
+}
+
 func (q *udpQueue) report() {
+	defer logging.Recover(context.Background(), "runtime.udp_report")
 	// Disarm first: a drop counted after the swap arms the next report.
 	q.armed.Store(false)
 	n := q.dropped.Swap(0)

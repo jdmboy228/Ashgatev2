@@ -1,9 +1,26 @@
 const DEMO = new URLSearchParams(location.search).get("demo") === "1";
 // The window host injects this before the page loads; every API call must carry it.
 const TOKEN = window.__ashgateToken || "";
+// uiLog/uiBeginOp wrap logbridge.js so a missing bridge (an older cached page)
+// never breaks an interaction.
+function uiLog(event, msg, extra, opId) {
+  try { if (window.ashgateLog) window.ashgateLog.emit(event, msg, extra, opId); } catch (e) { /* ignore */ }
+}
+function uiBeginOp() {
+  try { return window.ashgateLog ? window.ashgateLog.beginOp() : ""; } catch (e) { return ""; }
+}
+function uiCurrentOp() {
+  try { return window.ashgateLog ? window.ashgateLog.currentOpId() : ""; } catch (e) { return ""; }
+}
 function apiFetch(path, opts) {
   opts = opts || {};
   opts.headers = Object.assign({ "X-Ashgate-Token": TOKEN }, opts.headers || {});
+  const method = String(opts.method || "GET").toUpperCase();
+  // A user action's op_id rides every request it causes; a mutating call
+  // outside a tracked action still gets one so the Go side is correlatable.
+  let op = uiCurrentOp();
+  if (!op && method !== "GET" && method !== "HEAD") op = uiBeginOp();
+  if (op) opts.headers["X-Ashgate-Op-ID"] = op;
   return fetch(path, opts);
 }
 // setHTML replaces el's markup only when it changed. Rebuilding unchanged
@@ -17,7 +34,6 @@ function setHTML(el, html) {
 }
 // Fluent icons live in icons.js (FLUENT). These few are drawn here.
 const ICONS = {
-  grip: '<circle cx="9" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="6" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="12" r="1.3" fill="currentColor" stroke="none"/><circle cx="9" cy="18" r="1.3" fill="currentColor" stroke="none"/><circle cx="15" cy="18" r="1.3" fill="currentColor" stroke="none"/>',
   checkbox: '<rect x="4" y="4" width="16" height="16" rx="4" fill="currentColor" stroke="none"/><path d="m8 12 3 3 5-6" stroke="var(--acc-tx)"/>',
   square: '<rect x="4" y="4" width="16" height="16" rx="4"/>',
 };
@@ -32,6 +48,7 @@ const STATUS = {
   open: ["открыто", "ok"],
   closed: ["закрыто", "neu"],
   direct: ["напрямую", "info"],
+  unmatched: ["без правила", "info"],
   blocked: ["блокировано", "warn"],
   error: ["ошибка", "err"],
 };
@@ -43,10 +60,17 @@ let paused = false;
 let frozen = null;
 let logFilter = "";
 let logProto = "all";
+// logUnmatched shows the feed of programs whose traffic bypassed the rules;
+// directState caches that feed so its own generation check works.
+let logUnmatched = false;
+let directState = { procs: [], events: [], gen: 0 };
 let sel = { proxy: 0, rule: -1, log: "" };
 let built = "";
 let lastBridge = "";
 let errorsOnly = false;
+// ruLeakOnly narrows the Connections feed to flows the RU protection sent
+// through a proxy, the ones that can expose the bridge's IP.
+let ruLeakOnly = false;
 let openErr = "";
 // probing counts the checks in flight per proxy name.
 let probing = {};
@@ -54,16 +78,31 @@ let probeAllBusy = false;
 // powerBusy is set while a Start or Stop request runs.
 let powerBusy = false;
 let settingsTimer = null;
+// uiModalKind is the dialog kind last reported to the log, so open and close
+// are logged once each no matter how often the dialog redraws.
+let uiModalKind = "";
+// uiDebounceTimers holds one timer per debounced UI log source.
+const uiDebounceTimers = {};
+function uiDebounced(key, fn, ms) {
+  clearTimeout(uiDebounceTimers[key]);
+  uiDebounceTimers[key] = setTimeout(fn, ms);
+}
 
 function icon(name, size) {
   size = size || 16;
   const f = (size >= 18 && FLUENT[name + "20"]) || FLUENT[name] || FLUENT[name + "20"];
   if (f) return `<svg width="${size}" height="${size}" viewBox="0 0 ${f[0]} ${f[0]}" fill="currentColor" aria-hidden="true"><path d="${f[1]}"/></svg>`;
-  const fill = name === "grip" ? "currentColor" : "none";
-  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="${fill}" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ""}</svg>`;
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">${ICONS[name] || ""}</svg>`;
 }
 function esc(s) {
   return String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+}
+function plural(n, one, few, many) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return one;
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return few;
+  return many;
 }
 function bytes(n) {
   n = Math.abs(Number(n) || 0);
@@ -73,8 +112,11 @@ function bytes(n) {
   const text = i === 0 ? String(Math.round(n)) : n.toFixed(1).replace(".", ",");
   return text + " " + units[i];
 }
-function viaText(v) {
-  if (!v || v === "direct" || v === "block" || v === "relay") return "—";
+function viaText(e) {
+  const v = typeof e === "string" ? e : (e && e.via);
+  const st = e && typeof e === "object" ? e.status : "";
+  if (v === "direct" || st === "direct" || st === "unmatched") return "напрямую";
+  if (!v || v === "block" || v === "relay") return "—";
   return v;
 }
 function badge(label, kind, dot, title) {
@@ -84,6 +126,225 @@ function badge(label, kind, dot, title) {
 function statusBadge(st) {
   const m = STATUS[st] || [st || "—", "neu"];
   return badge(m[0], m[1], true);
+}
+
+// ---- Защита РФ: counters, banners, the rule-dialog warning ----
+function ruStats() { return (state && state.ruStats) || {}; }
+function ruViaProxyCount() { return Number(ruStats().ruViaProxy) || 0; }
+function ruProtectionOn() { return !cfg() || cfg().ruProtection !== false; }
+function ruProtectPublishedOn() { return !cfg() || cfg().ruProtectPublished !== false; }
+// ruHostOf strips the port from a destination: 127.0.0.1:443 → 127.0.0.1,
+// [::1]:443 → ::1. Used for «Добавить в исключения».
+function ruHostOf(dest) {
+  const s = String(dest || "").trim();
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return end > 1 ? s.slice(1, end) : s;
+  }
+  return s.replace(/:\d+$/, "");
+}
+// ruExcludeValue is the newest leak as an exclusion: its domain, else its
+// destination host without the port.
+function ruExcludeValue(leak) {
+  if (!leak) return "";
+  return String(leak.domain || "").trim() || ruHostOf(leak.dest);
+}
+function ruExcluded(value) {
+  const v = String(value || "").trim().toLowerCase();
+  return v !== "" && (cfg().ruBypassExclude || []).some((x) => String(x).trim().toLowerCase() === v);
+}
+// cleanLines keeps domains, IPs and CIDRs as typed: trimmed, one per line,
+// no duplicates and no empty lines. Unlike cleanDomains it keeps '/' and ':'
+// (CIDRs and IPv6).
+function cleanLines(text) {
+  const out = [];
+  for (const raw of String(text || "").split(/\r?\n/)) {
+    const v = raw.trim();
+    if (v && !out.includes(v)) out.push(v);
+  }
+  return out;
+}
+// RU fast lists mirror rubypass (the server's answer refines them). They
+// only smooth the first paint of the rule dialog.
+const RU_EXACT_APPS = new Set(["avp.exe", "avpui.exe", "dwservice.exe", "msedgewebview2.exe"]);
+const RU_APP_PREFIXES = ["yandex", "vk", "sber", "tbank", "tinkoff", "cryptopro", "cpverify", "cades", "gosuslugi", "kaspersky", "drweb", "2gis", "ozon", "wildberries", "mailru", "mygames"];
+const RU_BROWSERS = new Set(["chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "opera_gx.exe", "vivaldi.exe", "chromium.exe", "waterfox.exe", "librewolf.exe", "zen.exe", "yandex.exe"]);
+const ruClassifyCache = new Map();
+const ruClassifyInflight = new Set();
+// ruClassifyVerified holds the keys the server has answered; a redraw never
+// asks again, and typing does not turn into a request per keystroke.
+const ruClassifyVerified = new Set();
+function ruNormPath(process) {
+  return String(process || "").trim().replace(/^"+|"+$/g, "").replace(/\//g, "\\").toLowerCase();
+}
+function ruFastClassify(process) {
+  const norm = ruNormPath(process);
+  const i = norm.lastIndexOf("\\");
+  const base = i >= 0 ? norm.slice(i + 1) : norm;
+  const out = { russianApp: false, webView2: false, browser: false };
+  if (base === "msedgewebview2.exe") { out.russianApp = true; out.webView2 = true; }
+  if (RU_EXACT_APPS.has(base)) out.russianApp = true;
+  if (base.endsWith(".exe") && RU_APP_PREFIXES.some((p) => base.startsWith(p))) out.russianApp = true;
+  if (base === "browser.exe" && norm.includes("\\yandex\\")) { out.russianApp = true; out.browser = true; }
+  if (base === "max.exe" && (norm.includes("\\vk\\") || norm.includes("\\max\\"))) out.russianApp = true;
+  if (RU_BROWSERS.has(base)) out.browser = true;
+  return out;
+}
+// ruClassify answers at once from the local lists. With ask it also queries
+// the server (the same rubypass code the engine uses), cached by the
+// lowercased path; the server's answer repaints the open dialog in place.
+function ruClassify(process, ask) {
+  const raw = String(process || "").trim();
+  const key = raw.toLowerCase();
+  if (key === "") return { russianApp: false, webView2: false, browser: false };
+  const hit = ruClassifyCache.get(key);
+  const res = hit || ruFastClassify(raw);
+  if (!hit) ruClassifyCache.set(key, res);
+  if (ask && !DEMO && !ruClassifyVerified.has(key) && !ruClassifyInflight.has(key)) {
+    ruClassifyInflight.add(key);
+    getJSON("/api/ru/classify?process=" + encodeURIComponent(raw)).then((ans) => {
+      ans = ans || {};
+      ruClassifyCache.set(key, {
+        russianApp: !!ans.russianApp || res.russianApp,
+        webView2: !!ans.webView2 || res.webView2,
+        browser: !!ans.browser || res.browser,
+      });
+      ruClassifyVerified.add(key);
+    }).catch(() => { ruClassifyVerified.add(key); /* keep the local answer */ })
+      .finally(() => { ruClassifyInflight.delete(key); ruFillDialogWarning(); });
+  }
+  return res;
+}
+// ruDialogTarget is what the open rule dialog would proxy: the typed path
+// (or name) and the rule's action.
+function ruDialogTarget() {
+  if (!modal) return null;
+  if (modal.kind === "ap-add") {
+    // Mirror appsSubmit: a bare name becomes name.exe.
+    let process = String(modal.path || "").trim().replace(/^"+|"+$/g, "");
+    if (!process) {
+      process = String(modal.q || "").trim();
+      if (process && !/\.[A-Za-z0-9]+$/.test(process)) process = process.replace(/\s+/g, "") + ".exe";
+    }
+    return { process, action: modal.action, proxy: modal.proxy };
+  }
+  if (modal.kind === "ap-edit") {
+    const r = (cfg().rules || [])[modal.index] || {};
+    return { process: String(modal.value !== undefined ? modal.value : r.process || "").trim(), action: r.action, proxy: r.proxy };
+  }
+  return null;
+}
+function ruWarnInner(t, ask) {
+  if (!t || t.action !== "proxy" || !t.process) return "";
+  const c = ruClassify(t.process, ask);
+  const name = esc(appLabel(t.process));
+  const proxy = esc(t.proxy || "");
+  if (c.russianApp || c.webView2) {
+    const wv = c.webView2
+      ? `<p class="ru-wv">msedgewebview2.exe — это WebView2, его часто встраивают российские десктоп-приложения (Яндекс, VK, Госуслуги).</p>`
+      : "";
+    return `<div class="ru-dlg-warn danger">${icon("alert", 16)}<div class="txt"><strong>Это российское приложение — проксирование раскроет IP вашего сервера</strong><p>Трафик «${name}»${proxy ? " через " + proxy : ""} уйдёт с IP моста. Российский сервис увидит этот IP и сможет связать его с вами.</p>${wv}</div></div>`;
+  }
+  if (c.browser) {
+    return `<div class="ru-dlg-warn info">${icon("info", 16)}<div class="txt"><p>В браузере рекомендуется отключить встроенный DoH / ECH, чтобы российские сайты не обходили доменную защиту (российские IP при этом всё равно идут напрямую).</p></div></div>`;
+  }
+  return "";
+}
+// ruMountDialogWarning adds the warning host to a rule dialog's body; the
+// warning itself is filled by ruFillDialogWarning, also after the server
+// answers or while a route is changed.
+function ruMountDialogWarning(root) {
+  if (!modal) return;
+  const t = ruDialogTarget();
+  if (!t || (modal.kind !== "ap-add" && modal.kind !== "ap-edit")) return;
+  const body = root.querySelector(".dialog .body");
+  if (!body) return;
+  let el = body.querySelector("#ru-dlg-warn");
+  if (!el) {
+    el = document.createElement("div");
+    el.id = "ru-dlg-warn";
+    body.appendChild(el);
+  }
+  // Paint the local answer now; the debounced call asks the server once the
+  // path (or picked app) settles, so typing is not a request per keystroke.
+  ruFillDialogWarning(root);
+  ruDialogTyped();
+}
+function ruFillDialogWarning(root, ask) {
+  const t = ruDialogTarget();
+  const el = (root || document.getElementById("modal") || document).querySelector("#ru-dlg-warn");
+  if (!el) return;
+  const html = t && (modal.kind === "ap-add" || modal.kind === "ap-edit") ? ruWarnInner(t, ask) : "";
+  if (el.innerHTML !== html) el.innerHTML = html;
+  el.hidden = !html;
+}
+// ruDialogTyped repaints the warning after a keystroke or a route change
+// without rebuilding the dialog, so focus and caret stay put. Only the
+// settled value is sent to the server.
+function ruDialogTyped() {
+  uiDebounced("ru-dlg-warn", () => ruFillDialogWarning(null, true), 250);
+}
+// ruPresetText is the read-only built-in database sentence of Settings.
+function ruPresetText() {
+  const rp = (state && state.ruPreset) || {};
+  const domains = Number(rp.domains) || 0;
+  const ranges = (Number(rp.v4Ranges) || 0) + (Number(rp.v6Ranges) || 0);
+  return `Встроенная база: ${domains} ${plural(domains, "домен", "домена", "доменов")} и ${ranges} ${plural(ranges, "RU-подсеть", "RU-подсети", "RU-подсетей")} — её нельзя случайно стереть.`;
+}
+// ruShieldPill is the protected-traffic counter of the Apps tab.
+function ruShieldPill(n) {
+  return `<div class="ru-shield-pill" title="Соединения к российским адресам, которые защита РФ отправила напрямую, мимо моста">${icon("shield", 14)}<span>Защищено (РФ напрямую): ${n}</span></div>`;
+}
+function ruLeakBanner(st) {
+  const n = Number(st.ruViaProxy) || 0;
+  const last = st.lastLeak || null;
+  const acts = [];
+  if (cfg().ruProtection === false) {
+    acts.push(`<button class="btn pri sm" type="button" data-act="ru-enable">${icon("shield", 14)}Включить защиту РФ</button>`);
+  }
+  const ex = ruExcludeValue(last);
+  if (ex && !ruExcluded(ex)) {
+    acts.push(`<button class="btn sm" type="button" data-act="ru-exclude-last">${icon("plus", 14)}Добавить в исключения</button>`);
+  }
+  acts.push(`<button class="btn sm" type="button" data-act="ru-open-log">${icon("activity", 14)}Открыть в журнале</button>`);
+  let detail = "";
+  if (last) {
+    const where = last.domain || last.dest || "";
+    detail = `<p class="ru-last">Последнее: ${esc(appLabel(last.process || ""))} → ${esc(where)}${last.proxy ? " через " + esc(last.proxy) : ""}</p>`;
+  }
+  return `<div class="ks-banner warn ru-leak">${icon("alert", 18)}<div class="txt"><strong>РФ через мост: ${n}</strong><p>Российский трафик ушёл через прокси. Это раскрывает IP вашего сервера российским сервисам.</p>${detail}<div class="ru-acts">${acts.join("")}</div></div></div>`;
+}
+function ruDoHBanner() {
+  return `<div class="ks-banner warn ru-doh">${icon("globe", 18)}<div class="txt"><p>Системный Яндекс DNS (DoH) заблокирован через мост для защиты IP сервера. Рекомендуем отключить Яндекс DoH в настройках DNS Windows или выбрать 1.1.1.1.</p></div></div>`;
+}
+// paintRUBanners draws the Apps tab's RU notices. Called every poll; setHTML
+// leaves the markup (and any click mid-rebuild) alone when nothing changed.
+function paintRUBanners() {
+  const host = document.getElementById("ru-banners");
+  if (!host || !state) return;
+  const st = ruStats();
+  const parts = [];
+  if (ruViaProxyCount() > 0) parts.push(ruLeakBanner(st));
+  if (st.yandexDoHBlocked) parts.push(ruDoHBanner());
+  if (ruProtectionOn() && (Number(st.protectedCount) || 0) > 0) parts.push(ruShieldPill(Number(st.protectedCount)));
+  setHTML(host, parts.join(""));
+}
+// ensureRUBanners keeps the Apps tab's banner host just under its header. The
+// page markup is rebuilt on a tab switch, so the host is recreated as needed;
+// its content is repainted every poll.
+function ensureRUBanners() {
+  if (page !== "rules") return;
+  const host = document.getElementById("page");
+  if (!host) return;
+  let el = document.getElementById("ru-banners");
+  if (!el) {
+    const head = host.querySelector(".head");
+    if (!head) return;
+    el = document.createElement("div");
+    el.id = "ru-banners";
+    head.insertAdjacentElement("afterend", el);
+  }
+  paintRUBanners();
 }
 
 function demoState() {
@@ -119,6 +380,9 @@ function demoState() {
       dns: { mode: "proxy", servers: ["1.1.1.1:53", "8.8.8.8:53"], systemResolver: "tunnel", systemResolverProxy: "" },
       bypassPrivate: true,
       killSwitch: true,
+      ruProtection: true,
+      ruProtectPublished: true,
+      ruBypassExclude: ["77.88.8.8"],
       udpUnsupported: "block",
       log: { level: "info" },
       ui: { theme: "dark" },
@@ -134,18 +398,21 @@ function demoState() {
         },
       ],
       rules: [
-        { enabled: on, process: "*\\Discord\\app-*\\Discord.exe", action: "proxy", proxy: "aeza", group: "Связь и звонки" },
+        { enabled: on, process: "*\\Discord\\app-*\\Discord.exe", action: "proxy", proxy: "aeza", group: "Связь и звонки", companions: ["C:\\Users\\user\\AppData\\Local\\Discord\\app-1.0.9187\\Discord Helper.exe"] },
         { enabled: on, process: "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe", action: "proxy", proxy: "aeza", group: "Связь и звонки", children: false },
         { enabled: on, process: "Cursor.exe", action: "proxy", proxy: "aeza" },
         { enabled: on, process: "Spotify.exe", action: "proxy", proxy: "backup", killSwitch: true },
         { enabled: on, process: "curl.exe", action: "proxy", proxy: "local", tcpOnly: true },
+        { enabled: on, process: "obs64.exe", action: "proxy", proxy: "aeza" },
         { enabled: on, process: "telemetry.exe", action: "block" },
         { enabled: off, process: "chrome.exe", action: "proxy", proxy: "work-http" },
         { enabled: off, process: "steam.exe", action: "direct" },
       ],
       groups: [{ name: "Связь и звонки", enabled: on, action: "proxy", proxy: "aeza", collapsed: false }],
     },
-    alive: { "curl.exe": true, "spotify.exe": true, "cursor.exe": false, "telemetry.exe": false, "*\\discord\\app-*\\discord.exe": true, "c:\\users\\user\\appdata\\roaming\\telegram desktop\\telegram.exe": true },
+    // Three tiers in the demo: traffic now (Discord, Telegram), running and
+    // waiting (Cursor, curl), not running (obs64), plus an error and a block.
+    alive: { "curl.exe": true, "spotify.exe": true, "cursor.exe": true, "obs64.exe": false, "telemetry.exe": false, "*\\discord\\app-*\\discord.exe": true, "c:\\users\\user\\appdata\\roaming\\telegram desktop\\telegram.exe": true },
     ruleStats: {
       "*\\discord\\app-*\\discord.exe": { flows: 18, up: 9200000, down: 842000000, upRate: 122880, downRate: 2516582 },
       "c:\\users\\user\\appdata\\roaming\\telegram desktop\\telegram.exe": { flows: 6, up: 31000000, down: 1150000000, upRate: 12288, downRate: 184320 },
@@ -153,11 +420,33 @@ function demoState() {
       "spotify.exe": { flows: 0, up: 120000, down: 14200000, upRate: 0, downRate: 0, error: "SOCKS5: нет ответа от proxy.example.com:1080 (таймаут)" },
       "curl.exe": { flows: 0, up: 800, down: 4100, upRate: 0, downRate: 0 },
     },
+    // The Discord tree has a nested child (cmd.exe) with its own console,
+    // plus two dormant shells that fold into one summary line.
+    ruleMembers: {
+      "*\\discord\\app-*\\discord.exe": [
+        { name: "Discord.exe", path: "C:\\Users\\user\\AppData\\Local\\Discord\\app-1.0.9187\\Discord.exe", pid: 8120, ppid: 0, parentPid: 0, parentKey: "", kind: "child", alive: true, flows: 12, up: 820000, down: 39000000, count: 1 },
+        { name: "Discord Helper.exe", path: "C:\\Users\\user\\AppData\\Local\\Discord\\app-1.0.9187\\Discord Helper.exe", pattern: "C:\\Users\\user\\AppData\\Local\\Discord\\app-1.0.9187\\Discord Helper.exe", pid: 8200, ppid: 8120, parentPid: 8120, parentKey: "C:\\Users\\user\\AppData\\Local\\Discord\\app-1.0.9187\\Discord.exe", kind: "companion", alive: true, flows: 4, up: 90000, down: 4000000, count: 1, mask: "C:\\Users\\user\\AppData\\Local\\Discord\\app-*\\Discord Helper.exe" },
+        { name: "Discord Overlay.exe", pid: 8220, ppid: 8120, parentPid: 8120, parentKey: "C:\\Users\\user\\AppData\\Local\\Discord\\app-1.0.9187\\Discord.exe", kind: "child", alive: true, flows: 2, up: 15000, down: 430000, count: 1 },
+        { name: "cmd.exe", path: "C:\\Windows\\System32\\cmd.exe", pid: 9100, ppid: 8220, parentPid: 8220, parentKey: "discord overlay.exe", kind: "child", alive: true, flows: 0, up: 0, down: 0, count: 1 },
+        { name: "conhost.exe", path: "C:\\Windows\\System32\\conhost.exe", pid: 9102, ppid: 9100, parentPid: 9100, parentKey: "C:\\Windows\\System32\\cmd.exe", kind: "child", alive: true, flows: 0, up: 0, down: 0, count: 1 },
+        { name: "powershell.exe", path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", pid: 9104, ppid: 8220, parentPid: 8220, parentKey: "discord overlay.exe", kind: "child", alive: true, flows: 0, up: 0, down: 0, count: 2 },
+      ],
+      "c:\\users\\user\\appdata\\roaming\\telegram desktop\\telegram.exe": [
+        { name: "Telegram.exe", path: "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe", pid: 7788, ppid: 0, parentPid: 0, parentKey: "", kind: "child", alive: true, flows: 6, up: 31000000, down: 1150000000, count: 1 },
+        { name: "Updater.exe", pid: 7790, ppid: 7788, parentPid: 7788, parentKey: "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe", kind: "child", alive: true, flows: 1, up: 1200, down: 3400, count: 2 },
+      ],
+    },
+    ruleHints: {
+      "spotify.exe": { topCandidate: { name: "SpotifyHelper.exe", path: "C:\\Users\\user\\AppData\\Roaming\\Spotify\\SpotifyHelper.exe", conns: 3, bytes: 24576, score: 60, reasons: ["Активный трафик напрямую"], running: true } },
+    },
+    directCount: 3,
     events: [
       { time: "12:04:31", process: "curl.exe", pid: 9012, proto: "TCP", dest: "api.ipify.org:443", via: "local", status: "open", bytesUp: 800, bytesDown: 4100 },
       { time: "12:04:30", process: "chrome.exe", pid: 4120, proto: "TCP", dest: "www.example.com:443", via: "work-http", status: "open", bytesUp: 12000, bytesDown: 284000 },
       { time: "12:04:29", process: "chrome.exe", pid: 4120, proto: "UDP", dest: "142.250.74.46:443", via: "work-http", status: "blocked", bytesUp: 1300, bytesDown: 0 },
       { time: "12:04:28", process: "telegram.exe", pid: 7788, proto: "TCP", dest: "149.154.167.51:443", via: "local", status: "open", bytesUp: 3200, bytesDown: 61000 },
+      { time: "12:04:28", process: "Yandex.exe", pid: 6644, proto: "TCP", dest: "77.88.55.77:443", domain: "yandex.ru", via: "aeza", status: "open", bytesUp: 2400, bytesDown: 88000, ruViaProxy: true },
+      { time: "12:04:26", process: "vk.exe", pid: 7120, proto: "TCP", dest: "87.250.250.242:443", domain: "vk.com", via: "direct", status: "direct", bytesUp: 1800, bytesDown: 54000, ruBypassed: true },
       { time: "12:04:27", process: "telegram.exe", pid: 7788, proto: "UDP", dest: "1.1.1.1:53", via: "local", status: "closed", bytesUp: 64, bytesDown: 112 },
       { time: "12:04:25", process: "steam.exe", pid: 6120, proto: "TCP", dest: "store.example.net:443", via: "direct", status: "direct", bytesUp: 2400, bytesDown: 96000 },
       { time: "12:04:22", process: "firefox.exe", pid: 5532, proto: "TCP", dest: "example.org:443", via: "backup", status: "error", bytesUp: 0, bytesDown: 0, error: "SOCKS5: соединение отклонено прокси backup" },
@@ -165,6 +454,15 @@ function demoState() {
     ],
     generation: 8,
     killSwitch: { on: true, blocked: [], missing: [] },
+    ruPreset: { domains: 12480, v4Ranges: 3410, v6Ranges: 920 },
+    ruStats: {
+      protectedCount: 128,
+      ruViaProxy: 3,
+      ruViaProxyByProcess: { "yandex.exe": 2, "vk.exe": 1 },
+      ruViaProxyByProxy: { aeza: 3 },
+      lastLeak: { process: "yandex.exe", dest: "77.88.55.77:443", domain: "yandex.ru", proxy: "aeza", reason: "browser DoH", time: "2026-12-01T12:04:28Z" },
+      yandexDoHBlocked: true,
+    },
   };
 }
 
@@ -212,13 +510,20 @@ function proxiesHTML() {
 }
 function logHTML() {
   const onlyOn = errorsOnly ? " on" : "";
+  const dc = (state && state.directCount) || 0;
+  const cn = logUnmatched ? " on" : "";
+  const rn = ruViaProxyCount();
+  const rl = ruLeakOnly ? " on" : "";
   return `<div class="head"><div><h1>Подключения</h1><p class="sub">Живой журнал перехваченных соединений. Также пишется в ashgate.log.</p></div>
-  <div class="head-actions"><button class="btn secondary" id="pause-btn" data-act="pause" type="button">${icon("pause")}Пауза</button><button class="btn ghost secondary" data-act="clear" type="button">${icon("trash")}Очистить экран</button>${headMore()}</div></div>
+  <div class="head-actions"><button class="btn secondary" data-act="export-logs" type="button">${icon("doc")}Экспорт логов</button><button class="btn secondary" id="pause-btn" data-act="pause" type="button">${icon("pause")}Пауза</button><button class="btn ghost secondary" data-act="clear" type="button">${icon("trash")}${logUnmatched ? "Очистить ленту" : "Очистить экран"}</button>${headMore()}</div></div>
   <div class="tools"><label class="field search" style="width:268px">${icon("search")}<input id="log-filter" placeholder="Процесс, адрес или прокси" value="${esc(logFilter)}"></label>
   <div class="seg" id="log-seg">${["Все", "TCP", "UDP"].map((n, i) => `<button type="button" data-act="proto" data-value="${["all", "TCP", "UDP"][i]}" class="${logProto === ["all", "TCP", "UDP"][i] ? "on" : ""}">${n}</button>`).join("")}</div>
   <span class="onlyerr">Только ошибки <button class="toggle${onlyOn}" type="button" data-act="errors-only" aria-pressed="${errorsOnly ? "true" : "false"}" aria-label="Только ошибки"><i></i></button></span>
+  <button class="btn secondary log-unmatched log-ru-filter${rl}" id="ru-leak-btn" data-act="ru-leak-only" type="button" aria-pressed="${ruLeakOnly ? "true" : "false"}" title="Соединения к российским адресам, ушедшие через прокси">${icon("alert", 14)}<span>РФ через мост</span><span class="cnt" id="ru-leak-count"${rn ? "" : " hidden"}>${rn}</span></button>
+  <button class="btn secondary log-unmatched${cn}" id="log-unmatched-btn" data-act="log-unmatched" type="button" title="Показать программы, чей трафик идёт в сеть без правила">${icon("ban", 14)}<span>Без правила</span><span class="cnt" id="log-unmatched-count"${dc ? "" : " hidden"}>${dc}</span></button>
   <div class="live" id="live"><i></i><span></span></div></div>
   <div class="pause-banner" id="pause-banner" hidden></div>
+  <div id="log-direct-strip"></div>
   <div id="log-table"></div>`;
 }
 function settingsHTML() {
@@ -242,12 +547,20 @@ function settingsHTML() {
     row("swap", "UDP, который прокси не умеет", "Для HTTP-прокси: QUIC и игры. «Блокировать» не даёт обойти прокси", segCtrl("udp", ["Блокировать", "Напрямую"], ["block", "direct"], udp)),
     row("link", "Не проксировать частные сети", "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7 — напрямую", toggle("bypass", !!c.bypassPrivate, "Не проксировать частные сети")),
   ])}
+  ${group("Защита РФ", [
+    row("shield", "Российские сервисы всегда напрямую", "Защищает IP зарубежного моста от утечки в российские сервисы: их домены и адреса идут напрямую, минуя прокси. " + ruPresetText(), toggle("ru-prot", ruProtectionOn(), "Российские сервисы всегда напрямую"), false, "ru-prot-row"),
+    row("globe", "Применять защиту РФ к локальному порту SOCKS5", "Трафик, который приходит на локальный SOCKS5/HTTP-порт VLESS, тоже проверяется: российские адреса уходят напрямую. Работает вместе с защитой РФ", toggle("ru-prot-pub", ruProtectPublishedOn(), "Применять защиту РФ к локальному порту SOCKS5", !ruProtectionOn())),
+    row("link", "Исключения защиты РФ (через мост)", "По одному домену, IP или CIDR в строке, например example.ru или 77.88.8.8. Эти адреса всё равно идут через прокси", `<div class="field" style="width:240px"><textarea class="mono" id="ru-exclude" aria-label="Исключения защиты РФ" rows="4" spellcheck="false">${esc((c.ruBypassExclude || []).join("\n"))}</textarea></div>`),
+  ])}
   ${group("Исключения", [
-    row("link", "Напрямую, без VLESS", "По одному домену в строке, поддомены тоже. Эти сайты открываются напрямую, даже если правило приложения ведёт через VLESS, и их имена разрешает DNS провайдера", `<div class="field" style="width:240px"><textarea class="mono" id="direct-domains" aria-label="Домены напрямую" rows="6" spellcheck="false">${esc((c.directDomains || []).join("\n"))}</textarea></div>`),
+    row("link", "Свои домены напрямую (дополняют базу РФ)", "По одному домену в строке, поддомены тоже. Дополняют встроенную базу защиты РФ: эти сайты открываются напрямую, даже если правило приложения ведёт через VLESS, и их имена разрешает DNS провайдера", `<div class="field" style="width:240px"><textarea class="mono" id="direct-domains" aria-label="Домены напрямую" rows="6" spellcheck="false">${esc((c.directDomains || []).join("\n"))}</textarea></div>`),
   ])}
   ${group("Запуск и журнал", [
     row("rocket", "Запускать с Windows", "При входе в систему открывается окно и включается перехват", toggle("auto", !!state.autostart, "Запускать с Windows")),
     row("doc", "Подробный журнал", "Уровень debug вместо info в ashgate.log", toggle("verbose", c.log && c.log.level === "debug", "Подробный журнал")),
+    row("sliders", "Уровень диагностики", "Применяется сразу, без перезапуска. DEBUG пишет больше всего", logLevelSelect()),
+    row("folder", "Экспорт логов", "Соберёт журналы и настройки в ZIP-файл для поддержки", `<button class="btn sm" type="button" data-act="export-logs">Экспорт логов</button>`),
+    row("sliders", "Разрешить локальные тесты", "Записывает %LOCALAPPDATA%\\Ashgate\\test-api.json с адресом и токеном для локальных автотестов (доступ только текущему пользователю; удаляется при выключении и выходе)", toggle("local-tests", !!c.allowLocalTests, "Разрешить локальные тесты")),
   ])}
   ${group("О программе", [aboutRow(), updateRow()])}`;
 }
@@ -296,6 +609,20 @@ async function checkUpdate() {
   paintUpdate();
 }
 
+// exportLogs asks the server for a diagnostic ZIP. The server offers a save
+// dialog when it has one; otherwise it writes under the log folder.
+async function exportLogs() {
+  if (DEMO) { showToast("Демонстрация: экспорт выключен"); return; }
+  showToast("Собираю архив журналов…");
+  try {
+    const res = await post("/api/logs/export", { prompt: true });
+    if (res && res.cancelled) { showToast("Экспорт отменён"); return; }
+    showToast(res && res.path ? "Сохранено: " + res.path : "Архив сохранён");
+  } catch (err) {
+    showToast(err.message || "Не удалось сохранить архив");
+  }
+}
+
 function buildText(b) {
   let t = b.version || "";
   if (b.commit) t += " · " + b.commit;
@@ -314,8 +641,8 @@ const SET_COLORS = { globe: "blue", server: "teal", sliders: "violet", shield: "
 function row(ic, title, desc, ctl, warn, id) {
   return `<div class="set"${id ? ` id="${id}"` : ""}><span class="sico c-${SET_COLORS[ic] || "blue"}">${icon(ic, 20)}</span><div class="txt"><div class="t">${esc(title)}</div><div class="d${warn ? " warn" : ""}">${esc(desc)}</div></div><div class="ctl">${ctl}</div></div>`;
 }
-function toggle(key, on, label) {
-  return `<button class="toggle${on ? " on" : ""}" type="button" data-act="toggle" data-key="${key}" aria-pressed="${on ? "true" : "false"}" aria-label="${esc(label)}"><i></i></button>`;
+function toggle(key, on, label, disabled) {
+  return `<button class="toggle${on ? " on" : ""}" type="button" id="${key}" data-act="toggle" data-key="${key}" aria-pressed="${on ? "true" : "false"}" aria-label="${esc(label)}"${disabled ? " disabled" : ""}><i></i></button>`;
 }
 function segCtrl(key, labels, values, active) {
   return `<div class="seg">${labels.map((l, i) => `<button type="button" data-act="seg" data-key="${key}" data-value="${values[i]}" class="${i === active ? "on" : ""}">${l}</button>`).join("")}</div>`;
@@ -326,6 +653,49 @@ function select(id, names, value, disabled, auto, label) {
   let opts = names.map((n) => `<option value="${esc(n)}" ${n === value ? "selected" : ""}>${esc(n)}</option>`).join("");
   if (auto) opts = `<option value="" ${value ? "" : "selected"}>${esc(auto)}</option>` + opts;
   return `<select id="${id}"${label ? ` aria-label="${esc(label)}"` : ""} ${disabled ? "disabled" : ""}>${opts || `<option value="">нет прокси</option>`}</select>`;
+}
+// currentLogLevel is the live level reported by the server, falling back to
+// the saved config before the first state answer arrives.
+function currentLogLevel() {
+  const live = state && state.logLevel;
+  const saved = cfg() && cfg().log && cfg().log.level;
+  return String(live || saved || "info").toLowerCase();
+}
+function logLevelSelect() {
+  const cur = currentLogLevel();
+  const opts = ["debug", "info", "warn", "error"].map((v) =>
+    `<option value="${v}" ${v === cur ? "selected" : ""}>${v.toUpperCase()}</option>`).join("");
+  return `<select id="log-level" data-act="log-level" aria-label="Уровень диагностики">${opts}</select>`;
+}
+// setLogLevel applies a new level at once through the API (no restart) and
+// keeps the «Подробный журнал» toggle in step with it.
+async function setLogLevel(level) {
+  const next = String(level || "").toLowerCase();
+  if (!["debug", "info", "warn", "error"].includes(next)) return;
+  const prev = currentLogLevel();
+  uiBeginOp();
+  uiLog("ui.setting.change", "log level " + prev + " → " + next, { target: "log.level", old: prev, new: next, meta: { setting: "log.level" } });
+  if (DEMO) return;
+  try {
+    const res = await post("/api/log/level", { level: next });
+    const live = String((res && res.level) || next).toLowerCase();
+    if (state) state.logLevel = live.toUpperCase();
+    if (cfg().log) cfg().log.level = live;
+    syncVerboseToggle(live);
+    showToast("Уровень журнала: " + live.toUpperCase());
+  } catch (err) {
+    showToast(err.message || "Не удалось изменить уровень журнала");
+    if (page === "settings") fillPage();
+  }
+}
+// syncVerboseToggle mirrors the log level onto the existing checkbox without
+// a full redraw (which fillSettings defers while the select has focus).
+function syncVerboseToggle(level) {
+  const t = document.querySelector('button.toggle[data-key="verbose"]');
+  if (!t) return;
+  const on = level === "debug";
+  t.classList.toggle("on", on);
+  t.setAttribute("aria-pressed", on ? "true" : "false");
 }
 
 function fillPage() {
@@ -372,7 +742,7 @@ function focusKey(el) {
 function ksNotice() {
   const ks = (state && state.killSwitch) || {};
   if (!ks.on) return "";
-  const need = (!state.running && (ks.blocked || []).length) || (ks.missing || []).length || ks.error;
+  const need = (!state.running && (ks.blocked || []).length) || (ks.missing || []).length || ks.error || ks.firewallWarning || ks.firewallNote;
   return need ? killBanner(ks) : "";
 }
 // killBanner tells what the kill switch is doing right now.
@@ -380,31 +750,29 @@ function killBanner(ks) {
   if (!ks || !ks.on) return "";
   const blocked = ks.blocked || [];
   const missing = ks.missing || [];
+  const fwWarn = ks.firewallWarning || "";
+  const fwNote = ks.firewallNote || "";
   let title;
   let text;
   let cls = "ks-banner";
   if (state.running) {
     title = "Kill switch активен";
-    text = "Приложения с прокси не выйдут в сеть напрямую. Если перехват остановится или Ashgate закроется, Брандмауэр Windows отключит их от сети.";
+    text = "Приложения с прокси не выйдут в сеть напрямую. Если перехват остановится или Ashgate закроется, сетевой фильтр Windows (WFP) отключит их от сети.";
   } else if (blocked.length) {
     cls += " warn";
-    title = `Kill switch: ${blocked.length} ${progWord(blocked.length)} без сети`;
-    text = "Перехват выключен, поэтому Брандмауэр Windows блокирует: " + blocked.map((p) => appLabel(p)).join(", ") + ". Нажмите «Старт», чтобы они снова работали через прокси.";
+    title = `Kill switch: ${blocked.length} ${plural(blocked.length, "программа", "программы", "программ")} без сети`;
+    text = "Перехват выключен, поэтому сетевой фильтр Windows (WFP) блокирует: " + blocked.map((p) => appLabel(p)).join(", ") + ". Нажмите «Старт», чтобы они снова работали через прокси.";
   } else {
     title = "Kill switch включён";
     text = "Блокировать пока нечего: нет включённых правил «прокси» с найденным exe.";
   }
+  if ((fwWarn || ks.error) && !cls.includes(" warn")) cls += " warn";
+  const fw = fwWarn ? `<p class="fw">${icon("shield", 14)}${esc(fwWarn)}</p>` : "";
+  const note = fwNote ? `<p class="miss">${esc(fwNote)}</p>` : "";
   const miss = missing.length ? `<p class="miss">Не найден exe: ${esc(missing.join(", "))}. Пока перехват выключен, эти программы не блокируются — запустите их или укажите полный путь в правиле.</p>` : "";
-  const err = ks.error ? `<p class="miss">Брандмауэр: ${esc(ks.error)}</p>` : "";
+  const err = ks.error ? `<p class="miss">Сетевой фильтр (WFP): ${esc(ks.error)}</p>` : "";
   const btn = !state.running ? `<button class="btn pri sm" type="button" data-act="ks-start"${powerBusy ? " disabled" : ""}>${icon("power", 14)}Старт</button>` : "";
-  return `<div class="${cls}">${icon("shield", 18)}<div class="txt"><strong>${esc(title)}</strong><p>${esc(text)}</p>${miss}${err}</div>${btn}</div>`;
-}
-function progWord(n) {
-  const m10 = n % 10;
-  const m100 = n % 100;
-  if (m10 === 1 && m100 !== 11) return "программа";
-  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "программы";
-  return "программ";
+  return `<div class="${cls}">${icon("shield", 18)}<div class="txt"><strong>${esc(title)}</strong><p>${esc(text)}</p>${fw}${note}${miss}${err}</div>${btn}</div>`;
 }
 function fillProxies() {
   const host = document.getElementById("proxy-table");
@@ -416,14 +784,14 @@ function fillProxies() {
     setHTML(host, `<div class="empty-card"><h3>Прокси ещё нет</h3><p>Добавьте SOCKS5, HTTP, ссылку vless:// или подписку 3x-ui.</p><button class="btn pri" type="button" data-act="proxy-add">${icon("plus")}Добавить прокси</button></div>`);
     return;
   }
-  // One card per proxy. The selected card shows edit and delete; the
+  // One card per proxy. The selected card shows QR, edit and delete; the
   // actions column keeps its width so the other columns stay aligned.
   const rows = list.map((p, i) => {
     const view = probeView(p);
     const why = view.detail ? `<div class="why">${esc(view.detail)}</div>` : "";
     const selected = sel.proxy === i;
     const acts = selected
-      ? `<button class="iconbtn" data-act="proxy-edit" data-i="${i}" type="button" aria-label="Изменить" title="Изменить">${icon("edit")}</button><button class="iconbtn danger" data-act="proxy-del" data-i="${i}" type="button" aria-label="Удалить" title="Удалить">${icon("trash")}</button>`
+      ? `<button class="iconbtn row-act" data-act="proxy-qr" data-i="${i}" type="button" aria-label="QR-код" title="QR-код">${icon("qr")}</button><button class="iconbtn row-act" data-act="proxy-edit" data-i="${i}" type="button" aria-label="Изменить" title="Изменить">${icon("edit")}</button><button class="iconbtn danger row-act" data-act="proxy-del" data-i="${i}" type="button" aria-label="Удалить" title="Удалить">${icon("trash")}</button>`
       : "";
     return `<div class="prow${selected ? " sel" : ""}" data-act="sel-proxy" data-i="${i}">
       <span class="ptype k-${esc(p.type || "socks5")}" title="${esc(p.subscription ? "Подписка" : proxyTypeLabel(p.type))}">${icon(p.subscription ? "link" : typeIconName(p.type), 16)}</span>
@@ -444,12 +812,39 @@ function baseName(process) {
 function appLabel(process) {
   return baseName(process).replace(/\.exe$/i, "");
 }
+const iconCache = new Map();
+const iconInflight = new Map();
 const iconMisses = new Set();
 // Forget misses now and then: a program may be installed meanwhile.
 setInterval(() => iconMisses.clear(), 5 * 60 * 1000);
-function iconMiss(img) {
-  iconMisses.add(img.dataset.key || "");
-  img.remove();
+function mountAppIcon(span, key, url) {
+  const img = document.createElement("img");
+  img.alt = "";
+  img.draggable = false;
+  img.dataset.key = key;
+  img.onload = () => span.classList.add("hasimg");
+  img.onerror = () => { iconMisses.add(key); img.remove(); };
+  img.src = url;
+  span.insertBefore(img, span.firstChild);
+  span.removeAttribute("data-icon-key");
+}
+function loadAppIcon(key, path) {
+  if (iconCache.has(key) || iconInflight.has(key) || iconMisses.has(key)) return;
+  const p = fetch("/api/icon?path=" + encodeURIComponent(path), { headers: { "X-Ashgate-Token": TOKEN } })
+    .then((res) => {
+      if (!res.ok) throw new Error("icon");
+      return res.blob();
+    })
+    .then((blob) => {
+      const url = URL.createObjectURL(blob);
+      iconCache.set(key, url);
+      document.querySelectorAll(".appicon[data-icon-key]").forEach((span) => {
+        if (span.dataset.iconKey === key && !span.querySelector("img")) mountAppIcon(span, key, url);
+      });
+    })
+    .catch(() => { iconMisses.add(key); })
+    .finally(() => { iconInflight.delete(key); });
+  iconInflight.set(key, p);
 }
 // appHue gives every app its own tile colour, the same on every redraw.
 function appHue(name) {
@@ -463,35 +858,82 @@ function appIconHTML(process, style) {
   const st = ` style="--hue:${appHue(appLabel(process))};${style || ""}"`;
   // Names and masks are resolved to an exe by the server; 404 keeps the letter.
   if (DEMO || !path.trim()) return `<span class="appicon"${st}>${letter}</span>`;
+  const key = path.toLowerCase();
   // Names without an icon are remembered, so a redraw does not ask again.
-  if (iconMisses.has(path.toLowerCase())) return `<span class="appicon"${st}>${letter}</span>`;
-  const src = "/api/icon?path=" + encodeURIComponent(path) + "&t=" + encodeURIComponent(TOKEN);
-  // draggable=false: a dragged icon would carry its URL, token included.
-  return `<span class="appicon"${st}><img alt="" draggable="false" src="${esc(src)}" data-key="${esc(path.toLowerCase())}" onload="this.parentNode.classList.add('hasimg')" onerror="iconMiss(this)">${letter}</span>`;
+  if (iconMisses.has(key)) return `<span class="appicon"${st}>${letter}</span>`;
+  const cached = iconCache.get(key);
+  if (cached) {
+    return `<span class="appicon hasimg"${st}><img alt="" draggable="false" src="${esc(cached)}" data-key="${esc(key)}">${letter}</span>`;
+  }
+  loadAppIcon(key, path);
+  return `<span class="appicon"${st} data-icon-key="${esc(key)}">${letter}</span>`;
 }
 
 function eventKey(e) {
   return [e.time, e.pid, e.proto, e.dest, e.status, e.error || ""].join("|");
 }
+function logSource() {
+  return logUnmatched ? (directState.events || []) : (state.events || []);
+}
 function missedCount() {
   if (!paused || !frozen) return 0;
   const seen = new Set(frozen.map(eventKey));
-  return (state.events || []).filter((e) => !seen.has(eventKey(e))).length;
+  return logSource().filter((e) => !seen.has(eventKey(e))).length;
 }
 function logEvents() {
-  const src = paused && frozen ? frozen : (state.events || []);
+  const src = paused && frozen ? frozen : logSource();
   const q = logFilter.trim().toLowerCase();
   return src.filter((e) => {
     if (errorsOnly && e.status !== "error") return false;
+    if (ruLeakOnly && !e.ruViaProxy) return false;
     if (logProto !== "all" && e.proto !== logProto) return false;
     if (!q) return true;
-    const blob = ((e.process || "") + " " + (e.dest || "") + " " + (e.via || "") + " " + (e.parent || "")).toLowerCase();
+    const blob = ((e.process || "") + " " + (e.path || "") + " " + (e.dest || "") + " " + (e.domain || "") + " " + (e.via || "") + " " + (e.parent || "")).toLowerCase();
     return blob.includes(q);
   });
+}
+// directStripHTML is the row of programs bypassing the rules, above the
+// unmatched feed. Each chip offers to bind it to a rule at once.
+function directStripHTML() {
+  const now = Date.now();
+  const procs = (directState.procs || [])
+    .filter((p) => !p.system && ((p.bytes || 0) > 0 || (p.conns || 0) > 0) && (!p.lastSeen || now - p.lastSeen <= 120000))
+    .sort((a, b) => (b.bytes || 0) - (a.bytes || 0))
+    .slice(0, 8);
+  if (!procs.length) return "";
+  const chips = procs.map((p) => {
+    const name = p.name || appLabel(p.path || "");
+    return `<div class="log-direct-chip" title="${esc(p.path || name)}">${appIconHTML(p.path || p.name, "width:18px;height:18px;border-radius:5px;font-size:9px")}<span class="nm">${esc(appLabel(name))}</span><span class="tr">${esc(bytes(p.bytes || 0))} · ${p.conns || 0} соед.</span><button class="log-attach-btn" type="button" data-act="log-attach" data-path="${esc(p.path || "")}" data-name="${esc(p.name || "")}" title="Добавить в правило">${icon("plus", 12)}<span>В правило</span></button></div>`;
+  }).join("");
+  return `<div class="log-direct-strip"><span class="cap">Активные процессы без правила</span>${chips}</div>`;
+}
+function paintDirectBadge() {
+  const cnt = document.getElementById("log-unmatched-count");
+  if (!cnt) return;
+  const n = (state && state.directCount) || 0;
+  cnt.textContent = n ? String(n) : "";
+  cnt.hidden = !n;
+}
+function paintRULeakBadge() {
+  const cnt = document.getElementById("ru-leak-count");
+  if (!cnt) return;
+  const n = ruViaProxyCount();
+  const text = n ? String(n) : "";
+  if (cnt.textContent !== text) cnt.textContent = text;
+  cnt.hidden = !n;
+  const btn = document.getElementById("ru-leak-btn");
+  if (btn) {
+    btn.classList.toggle("on", ruLeakOnly);
+    btn.setAttribute("aria-pressed", ruLeakOnly ? "true" : "false");
+  }
 }
 function fillLog() {
   const host = document.getElementById("log-table");
   if (!host) return;
+  paintDirectBadge();
+  paintRULeakBadge();
+  const strip = document.getElementById("log-direct-strip");
+  if (strip) setHTML(strip, logUnmatched ? directStripHTML() : "");
   const live = document.getElementById("live");
   const pause = document.getElementById("pause-btn");
   if (live) {
@@ -509,34 +951,118 @@ function fillLog() {
   }
   const rows = logEvents();
   if (!rows.length) {
-    setHTML(host, `<div class="table"><div class="empty">${(state.events || []).length ? "Ничего не найдено." : "Пока нет перехваченных соединений. Они появятся после «Старт»."}</div></div>`);
+    let empty;
+    if (logUnmatched) {
+      empty = (directState.events || []).length
+        ? "Ничего не найдено."
+        : "Пока нет трафика без правила. Включите перехват и откройте программу без правила.";
+    } else if (ruLeakOnly) {
+      empty = (state.events || []).length
+        ? "Российский трафик через мост не замечен."
+        : "Пока нет перехваченных соединений. Они появятся после «Старт».";
+    } else empty = (state.events || []).length ? "Ничего не найдено." : "Пока нет перехваченных соединений. Они появятся после «Старт».";
+    setHTML(host, `<div class="table"><div class="empty">${empty}</div></div>`);
     return;
   }
   const head = ["Время", "Процесс", "Протокол", "Назначение", "Через", "Статус", "Трафик"];
-  const body = rows.map((e) => {
+  let tbody = host.querySelector("table.table > tbody");
+  if (!tbody) {
+    host.innerHTML = `<table class="table"><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody></tbody></table>`;
+    host._html = null;
+    tbody = host.querySelector("tbody");
+  }
+  const existingMain = new Map();
+  const existingErr = new Map();
+  for (const tr of tbody.children) {
+    if (tr.classList.contains("errline")) {
+      const ek = tr.dataset.errFor || "";
+      if (ek && !existingErr.has(ek)) existingErr.set(ek, tr);
+      else tr.remove();
+    } else {
+      const k = tr.dataset.key || "";
+      if (!existingMain.has(k)) existingMain.set(k, []);
+      existingMain.get(k).push(tr);
+    }
+  }
+  const tmp = document.createElement("tbody");
+  const keep = new Set();
+  const desired = [];
+  for (const e of rows) {
     const key = eventKey(e);
     const open = e.status === "error" && openErr === key;
-    // Rows are selected by event, not by position: new events push rows down.
-    const main = `<tr class="${sel.log === key ? "sel" : ""}" data-act="sel-log" data-key="${esc(key)}">
+    const cls = sel.log === key ? "sel" : "";
+    const via = viaText(e);
+    const stHtml = statusBadge(e.status);
+    const canAttach = logUnmatched || e.via === "direct" || e.status === "direct" || e.status === "unmatched";
+    const attach = canAttach && (e.path || e.process)
+      ? `<button class="log-attach-btn" type="button" data-act="log-attach" data-path="${esc(e.path || "")}" data-name="${esc(e.process || "")}" title="Добавить процесс в правило">${icon("plus", 12)}<span>В правило</span></button>`
+      : "";
+    const ruBadge = e.ruViaProxy
+      ? badge("РФ через мост", "warn", true, "Российский адрес ушёл через прокси: IP сервера мог попасть в российский сервис")
+      : e.ruBypassed
+        ? badge("РФ напрямую", "ok", false, "Российский адрес отправлен напрямую, мимо моста")
+        : "";
+    const stCell = `<div class="log-st">${stHtml}${ruBadge}${attach}</div>`;
+    const hasDomain = e.domain && String(e.domain).toLowerCase() !== String(e.dest || "").toLowerCase();
+    const destHtml = hasDomain
+      ? `<div class="stack"><span class="main mono">${esc(e.dest)}</span><span class="sub mono">${esc(e.domain)}</span></div>`
+      : esc(e.dest);
+    const bytesHtml = `<div>↑ ${esc(bytes(e.bytesUp))}</div><div>↓ ${esc(bytes(e.bytesDown))}</div>`;
+    const pool = existingMain.get(key);
+    let tr = pool && pool.length ? pool.shift() : null;
+    if (tr) {
+      if (tr.className !== cls) tr.className = cls;
+      const tds = tr.children;
+      if (tds[4] && tds[4].textContent !== via) tds[4].textContent = via;
+      if (tds[5] && tds[5]._html !== stCell) { tds[5].innerHTML = stCell; tds[5]._html = stCell; }
+      if (tds[6] && tds[6]._html !== bytesHtml) { tds[6].innerHTML = bytesHtml; tds[6]._html = bytesHtml; }
+    } else {
+      tmp.innerHTML = `<tr class="${cls}" data-act="sel-log" data-key="${esc(key)}">
     <td class="mono">${esc(e.time)}</td>
     <td><div class="stack"><span class="main">${esc(appLabel(e.process))}</span><span class="sub mono">PID ${e.pid || 0}${e.parent ? " · от " + esc(appLabel(e.parent)) : ""}</span></div></td>
     <td><span class="tag ${e.proto === "UDP" ? "udp" : "tcp"}">${esc(e.proto || "")}</span></td>
-    <td class="mono" style="color:var(--tx)">${esc(e.dest)}</td>
-    <td>${esc(viaText(e.via))}</td>
-    <td>${statusBadge(e.status)}</td>
-    <td class="bytes mono"><div>↑ ${esc(bytes(e.bytesUp))}</div><div>↓ ${esc(bytes(e.bytesDown))}</div></td>
+    <td class="mono" style="color:var(--tx)">${destHtml}</td>
+    <td>${esc(via)}</td>
+    <td>${stCell}</td>
+    <td class="bytes mono">${bytesHtml}</td>
   </tr>`;
-    if (!open) return main;
-    const err = e.error || "ошибка";
-    return main + `<tr class="errline"><td colspan="7"><div class="errpanel"><span class="msg">${esc(err)}</span><button class="btn sm" type="button" data-act="copy-text" data-text="${esc(err)}">Копировать</button><button class="btn sm" type="button" data-act="goto-rule" data-proc="${esc(e.process || "")}">К правилу</button></div></td></tr>`;
-  }).join("");
-  setHTML(host, `<table class="table"><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${body}</tbody></table>`);
+      tr = tmp.firstElementChild;
+      tr.children[5]._html = stCell;
+      tr.children[6]._html = bytesHtml;
+    }
+    keep.add(tr);
+    desired.push(tr);
+    if (open) {
+      const err = e.error || "ошибка";
+      let errTr = existingErr.get(key);
+      if (errTr) {
+        existingErr.delete(key);
+      } else {
+        tmp.innerHTML = `<tr class="errline" data-err-for="${esc(key)}"><td colspan="7"><div class="errpanel"><span class="msg">${esc(err)}</span><button class="btn sm" type="button" data-act="copy-text" data-text="${esc(err)}">Копировать</button><button class="btn sm" type="button" data-act="goto-rule" data-proc="${esc(e.process || "")}">К правилу</button></div></td></tr>`;
+        errTr = tmp.firstElementChild;
+      }
+      keep.add(errTr);
+      desired.push(errTr);
+    }
+  }
+  for (const tr of Array.from(tbody.children)) {
+    if (!keep.has(tr)) tr.remove();
+  }
+  let cursor = tbody.firstElementChild;
+  for (const node of desired) {
+    if (cursor === node) cursor = cursor.nextElementSibling;
+    else tbody.insertBefore(node, cursor);
+  }
 }
 
 function render() {
   if (!state) return;
+  // The portal lives outside #page: leaving the Apps tab must close it.
+  if (page !== "rules" && apOpen) apClosePopover();
   if (page === "tray") {
-    document.getElementById("app").hidden = true;
+    const appEl = document.getElementById("app");
+    appEl.hidden = true;
+    appEl.inert = false;
     const tray = document.getElementById("tray");
     tray.hidden = false;
     if (tray.dataset.built !== "1") { tray.innerHTML = trayHTML(); tray.dataset.built = "1"; }
@@ -562,13 +1088,21 @@ function render() {
   // drawn when it opens or closes, never by a poll: that used to drop what
   // was typed. Only its live SOCKS status is updated in place.
   fillPage();
+  ensureRUBanners();
   if (document.getElementById("modal").drawnFor !== modal) renderModal();
   else paintSocksPreview();
-  if (state.error) showToast(state.error);
 }
 
 function renderModal() {
   const root = document.getElementById("modal");
+  const appEl = document.getElementById("app");
+  if (appEl) appEl.inert = !!modal;
+  const kind = modal ? String(modal.kind || "") : "";
+  if (kind !== uiModalKind) {
+    if (uiModalKind) uiLog("ui.dialog.close", "dialog " + uiModalKind, { target: uiModalKind, meta: { dialog: uiModalKind } });
+    if (kind) uiLog("ui.dialog.open", "dialog " + kind, { target: kind, meta: { dialog: kind } });
+    uiModalKind = kind;
+  }
   if (!modal) { root.innerHTML = ""; root.drawnFor = null; return; }
   // Typed text is in the model already (see the input handlers), so a
   // redraw never reads the fields back and values set by code win. A redraw
@@ -582,8 +1116,16 @@ function renderModal() {
   const oldBody = again ? root.querySelector(".dialog .body") : null;
   const scroll = oldBody ? oldBody.scrollTop : 0;
   if (modal.kind === "proxy") root.innerHTML = proxyDialog();
+  else if (modal.kind === "qr") root.innerHTML = qrDialog();
   else if (AP_MODALS[modal.kind]) root.innerHTML = AP_MODALS[modal.kind]();
   else if (modal.kind === "confirm" || modal.kind === "alert") root.innerHTML = confirmDialog();
+  // Adds the RU warning to a rule dialog; harmless for other dialogs.
+  ruMountDialogWarning(root);
+  const dlgEl = root.querySelector("#dlg");
+  if (dlgEl) {
+    dlgEl.setAttribute("role", "dialog");
+    dlgEl.setAttribute("aria-modal", "true");
+  }
   root.drawnFor = modal;
   if (!again) {
     const first = root.querySelector("[autofocus]");
@@ -610,6 +1152,200 @@ function confirmDialog() {
     <div class="body"><p class="confirm-text selectable">${esc(modal.text || "")}</p></div>
     <div class="footer">${buttons}</div></form></div>`;
 }
+function qrDialog() {
+  const m = modal;
+  const modeLabels = { subscription: "Подписка", active: "Активный сервер" };
+  const seg = m.modes && m.modes.length > 1
+    ? `<div class="seg qr-seg">${m.modes.map((v) => `<button type="button" data-act="qr-mode" data-value="${esc(v)}" class="${m.mode === v ? "on" : ""}">${esc(modeLabels[v] || v)}</button>`).join("")}</div>`
+    : "";
+  const safeImg = /^data:image\//i.test(m.image || "") ? m.image : "";
+  let stage = "";
+  if (m.loading) {
+    stage = `<div class="qr-card qr-loading"><div class="qr-placeholder"><span>Загрузка…</span></div></div>`;
+  } else if (m.error) {
+    stage = `<div class="qr-err">${icon("alert", 16)}<span>${esc(m.error)}</span></div>`;
+  } else if (safeImg) {
+    stage = `<div class="qr-card"><img class="qr-img" src="${esc(safeImg)}" alt="QR-код профиля" draggable="false"></div>`;
+  }
+  const warn = !m.loading && !m.error && m.warning
+    ? `<div class="qr-warn">${icon("alert", 16)}<span>${esc(m.warning)}</span></div>`
+    : "";
+  const note = !m.error
+    ? `<div class="qr-note">${icon("shield", 14)}<span>QR-код содержит ключи или пароль профиля</span></div>`
+    : "";
+  return `<div class="scrim"><form class="dialog narrow qr-dlg" id="dlg">
+    <h2>${esc(m.name || "")}</h2>
+    <div class="dsub">${esc(m.subtitle || "")}</div>
+    <div class="body">
+      ${seg}
+      <div class="qr-stage">${stage}</div>
+      ${warn}
+      ${note}
+    </div>
+    <div class="footer"><button class="btn pri" type="submit" autofocus>Закрыть</button></div>
+  </form></div>`;
+}
+function qrBaseSubtitle(name) {
+  const p = (cfg().proxies || []).find((x) => x.name === name);
+  if (!p) return "";
+  return p.subscription ? "Подписка" : proxyTypeLabel(p.type);
+}
+function openProxyQR(name, returnModal) {
+  if (!name) return;
+  const base = qrBaseSubtitle(name);
+  const m = {
+    kind: "qr",
+    proxyName: name,
+    name,
+    subtitle: base ? base + " · Загрузка…" : "Загрузка…",
+    image: "",
+    warning: "",
+    mode: "",
+    modes: [],
+    loading: true,
+    error: "",
+    reqId: 0,
+    returnModal: returnModal || null,
+  };
+  modal = m;
+  loadProxyQR(m, "");
+}
+function loadProxyQR(m, mode) {
+  const id = ++m.reqId;
+  m.loading = true;
+  m.error = "";
+  if (mode) m.mode = mode;
+  if (DEMO) {
+    const res = demoProxyQR(m.proxyName, mode);
+    if (modal !== m || m.reqId !== id) return;
+    m.loading = false;
+    if (res.error) {
+      m.subtitle = qrBaseSubtitle(m.proxyName);
+      m.error = res.error;
+      m.image = "";
+      m.warning = "";
+    } else {
+      m.name = res.name || m.proxyName;
+      m.subtitle = res.subtitle || "";
+      m.image = res.image || "";
+      m.warning = res.warning || "";
+      m.mode = res.mode || "";
+      m.modes = Array.isArray(res.modes) ? res.modes : [];
+    }
+    renderModal();
+    return;
+  }
+  renderModal();
+  const body = mode ? { name: m.proxyName, mode } : { name: m.proxyName };
+  post("/api/proxy/qr", body).then((res) => {
+    if (modal !== m || m.reqId !== id) return;
+    m.loading = false;
+    m.error = "";
+    m.name = (res && res.name) || m.proxyName;
+    m.subtitle = (res && res.subtitle) || "";
+    m.image = (res && res.image) || "";
+    m.warning = (res && res.warning) || "";
+    m.mode = (res && res.mode) || "";
+    m.modes = res && Array.isArray(res.modes) ? res.modes : [];
+    renderModal();
+  }).catch((err) => {
+    if (modal !== m || m.reqId !== id) return;
+    m.loading = false;
+    m.subtitle = qrBaseSubtitle(m.proxyName);
+    m.image = "";
+    m.warning = "";
+    m.error = (err && err.message) || "Не удалось создать QR-код";
+    renderModal();
+  });
+}
+function demoQRHost(addr) {
+  const s = String(addr || "").trim();
+  if (s.startsWith("[")) {
+    const end = s.indexOf("]");
+    return end > 1 ? s.slice(1, end) : s;
+  }
+  return s.replace(/:\d+$/, "");
+}
+// demoQRImage builds a deterministic QR-like SVG placeholder for DEMO mode.
+function demoQRImage(seed) {
+  const n = 21;
+  const pad = 2;
+  const cells = Array.from({ length: n }, () => new Uint8Array(n));
+  const finder = (ox, oy) => {
+    for (let y = 0; y < 7; y++) {
+      for (let x = 0; x < 7; x++) {
+        const edge = x === 0 || x === 6 || y === 0 || y === 6;
+        const inner = x >= 2 && x <= 4 && y >= 2 && y <= 4;
+        cells[oy + y][ox + x] = edge || inner ? 1 : 0;
+      }
+    }
+  };
+  finder(0, 0);
+  finder(n - 7, 0);
+  finder(0, n - 7);
+  for (let i = 8; i < n - 8; i++) {
+    cells[6][i] = i % 2 === 0 ? 1 : 0;
+    cells[i][6] = i % 2 === 0 ? 1 : 0;
+  }
+  let h = 2166136261;
+  for (const ch of String(seed || "ashgate")) {
+    h ^= ch.charCodeAt(0);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      const inFinder = (x < 8 && y < 8) || (x >= n - 8 && y < 8) || (x < 8 && y >= n - 8);
+      if (inFinder || x === 6 || y === 6) continue;
+      h = (Math.imul(h, 1664525) + 1013904223) >>> 0;
+      cells[y][x] = (h >>> 31) & 1;
+    }
+  }
+  let d = "";
+  for (let y = 0; y < n; y++) {
+    for (let x = 0; x < n; x++) {
+      if (cells[y][x]) d += `M${x + pad} ${y + pad}h1v1h-1z`;
+    }
+  }
+  const size = n + pad * 2;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${size} ${size}" shape-rendering="crispEdges"><rect width="${size}" height="${size}" fill="#fff"/><path fill="#000" d="${d}"/></svg>`;
+  return "data:image/svg+xml;base64," + btoa(svg);
+}
+function demoProxyQR(name, mode) {
+  const p = (cfg().proxies || []).find((x) => x.name === name);
+  if (!p) return { error: "прокси не найден" };
+  const host = demoQRHost(p.address);
+  if (p.subscription) {
+    const activeMode = mode || "subscription";
+    const subInfo = (state && state.subs && state.subs[p.name]) || {};
+    const hasActive = !!subInfo.active;
+    const modes = hasActive ? ["subscription", "active"] : ["subscription"];
+    const subHost = p.subscription.host || host || "example.com";
+    return {
+      name: p.name,
+      subtitle: activeMode === "active" ? "VLESS · " + subHost : "Подписка · " + subHost,
+      image: demoQRImage(p.name + ":" + activeMode),
+      warning: "",
+      mode: activeMode,
+      modes,
+    };
+  }
+  if (p.type === "vless") {
+    const v = p.vless || {};
+    const ok = v.network === "xhttp" && (v.security === "reality" || v.security === "tls");
+    return {
+      name: p.name,
+      subtitle: "VLESS · " + host,
+      image: demoQRImage(p.name),
+      warning: ok ? "" : "Ashgate для Android поддерживает только VLESS XHTTP с Reality или TLS. Этот QR подойдёт для других клиентов.",
+    };
+  }
+  return {
+    name: p.name,
+    subtitle: proxyTypeLabel(p.type) + " · " + (p.address || host),
+    image: demoQRImage(p.name),
+    warning: "",
+  };
+}
 
 function proxyTypeLabel(t) {
   if (t === "http") return "HTTP";
@@ -621,13 +1357,20 @@ function proxyDialog() {
   const type = p.subscription ? "sub" : p.type || "socks5";
   // A saved subscription stays one (its button does nothing); the type of
   // other proxies can change.
-  const types = p.subscription ? [["sub", "Подписка"]] : [["socks5", "SOCKS5"], ["http", "HTTP"], ["vless", "VLESS"], ["sub", "Подписка"]];
+  const types = p.subscription
+    ? [["sub", "Подписка"]]
+    : modal.index < 0
+      ? [["socks5", "SOCKS5"], ["http", "HTTP"], ["vless", "VLESS"], ["sub", "Подписка"]]
+      : [["socks5", "SOCKS5"], ["http", "HTTP"], ["vless", "VLESS"]];
   const vless = type === "vless";
   const sub = type === "sub";
+  const qrBtn = modal.index >= 0
+    ? `<button class="btn sm" type="button" data-act="proxy-dlg-qr">${icon("qr", 14)}QR-код</button>`
+    : "";
   // autocomplete="off": WebView2 must not keep typed links, UUIDs, keys,
   // logins or subscription URLs in its form history on disk.
   return `<div class="scrim"><form class="dialog${vless ? "" : " narrow"}" id="dlg" autocomplete="off">
-    <h2>Прокси</h2><div class="dsub">${modal.index < 0 ? "Новый прокси" : "Изменение · " + esc(p.name || "")}</div>
+    <div class="dlg-head"><div><h2>Прокси</h2><div class="dsub">${modal.index < 0 ? "Новый прокси" : "Изменение · " + esc(p.name || "")}</div></div>${qrBtn}</div>
     <div class="body">
       <label class="lbl">Имя</label><div class="field${modal.nameError ? " bad" : ""}"><input id="p-name" value="${esc(p.name || "")}" placeholder="Задаётся само, если оставить пустым" autofocus></div>
       ${modal.nameError ? `<div class="field-err">${esc(modal.nameError)}</div>` : ""}
@@ -645,21 +1388,15 @@ function proxyDialog() {
 function subFields(p) {
   if (p.subscription) {
     const s = p.subscription;
+    const count = s.count || 0;
     return `<div style="height:14px"></div><label class="lbl">Подписка</label>
-      <div class="help">${esc(s.host || "")} · ${esc(serverWord(s.count || 0))} · ${esc(subUpdated(s))}</div>
+      <div class="help">${esc(s.host || "")} · ${esc(`${count} ${plural(count, "сервер", "сервера", "серверов")}`)} · ${esc(subUpdated(s))}</div>
       <div class="help">Адрес хранится зашифрованным. Чтобы сменить его, удалите подписку и добавьте заново.</div>`;
   }
   return `<div style="height:14px"></div><label class="lbl">Ссылка подписки</label>
       <div class="field${modal.subError ? " bad" : ""}"><input class="mono" id="p-suburl" value="${esc(p.subUrl || "")}" placeholder="https://…/sub/…"></div>
       ${modal.subError ? `<div class="field-err">${esc(modal.subError)}</div>` : ""}
       <div class="help">Подписка 3x-ui. Все серверы из неё — одна группа: XHTTP основной, RAW запасной, переключение само. Обновляется раз в сутки; адрес хранится зашифрованным.</div>`;
-}
-function serverWord(n) {
-  const m10 = n % 10;
-  const m100 = n % 100;
-  if (m10 === 1 && m100 !== 11) return n + " сервер";
-  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return n + " сервера";
-  return n + " серверов";
 }
 function subUpdated(s) {
   // Go writes a zero time as 0001-01-01: never updated.
@@ -798,23 +1535,18 @@ function typeIconName(t) {
   if (t === "vless") return "vless";
   return "socks";
 }
-function ruleWord(n) {
-  const m10 = n % 10;
-  const m100 = n % 100;
-  if (m10 === 1 && m100 !== 11) return "правило";
-  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return "правила";
-  return "правил";
-}
 function proxySub(p) {
   const n = (cfg().rules || []).filter((r) => r.proxy === p.name).length;
   const parts = [];
-  if (p.subscription) parts.push(serverWord(p.subscription.count || 0));
-  else if (p.type === "vless" && p.vless) {
+  if (p.subscription) {
+    const count = p.subscription.count || 0;
+    parts.push(`${count} ${plural(count, "сервер", "сервера", "серверов")}`);
+  } else if (p.type === "vless" && p.vless) {
     if (p.vless.network) parts.push(String(p.vless.network).toUpperCase());
     if (p.vless.security) parts.push(String(p.vless.security).toUpperCase());
   } else if (p.username) parts.push(p.username);
   else parts.push("без логина");
-  parts.push(n ? n + " " + ruleWord(n) : "не используется");
+  parts.push(n ? `${n} ${plural(n, "правило", "правила", "правил")}` : "не используется");
   if (p.type === "http") parts.push("без UDP");
   else if (p.type !== "vless") parts.push("UDP есть");
   return parts.join(" · ");
@@ -955,6 +1687,25 @@ async function refresh() {
   noteError(err);
   noteBridge();
 }
+// pollDirect keeps the unmatched feed current while «Без правила» is open.
+// The server skips the event list when the log generation is unchanged.
+let directSeq = 0;
+let directShownSeq = 0;
+async function pollDirect() {
+  if (DEMO) return;
+  const seq = ++directSeq;
+  try {
+    const res = await getJSON("/api/direct?gen=" + (directState.gen || 0));
+    if (!res || seq < directShownSeq || !logUnmatched) return;
+    directShownSeq = seq;
+    directState.procs = Array.isArray(res.procs) ? res.procs : [];
+    if (!res.eventsSame) {
+      directState.events = Array.isArray(res.events) ? res.events : [];
+      directState.gen = Number(res.generation) || 0;
+    }
+    if (page === "log" && logUnmatched) fillLog();
+  } catch (e) { /* the next poll tries again */ }
+}
 function setOffline(on) {
   const el = document.getElementById("offline");
   if (el && el.hidden === on) el.hidden = !on;
@@ -1043,7 +1794,9 @@ function closeMenu() { document.getElementById("menu").hidden = true; }
 // keyboard (a click without a mouse position used to put it at 0,0).
 function openMenu(anchor, items, keyboard) {
   const m = document.getElementById("menu");
-  m.innerHTML = items.map((it) => `<button type="button" class="${it.danger ? "danger" : ""}" data-menu="${it.id}">${esc(it.label)}</button>`).join("");
+  m.innerHTML = items.map((it) => it.sep
+    ? `<div class="menu-sep"></div>`
+    : `<button type="button" class="${it.danger ? "danger" : ""}" data-menu="${it.id}">${esc(it.label)}</button>`).join("");
   m.hidden = false;
   const r = anchor.getBoundingClientRect();
   const w = m.offsetWidth;
@@ -1057,12 +1810,46 @@ function openMenu(anchor, items, keyboard) {
     const b = e.target.closest("[data-menu]");
     if (!b) return;
     closeMenu();
-    items.find((it) => it.id === b.dataset.menu).run();
+    const it = items.find((x) => x.id === b.dataset.menu);
+    if (it && it.run) it.run();
   };
   if (keyboard) {
     const first = m.querySelector("button");
     if (first) first.focus();
   }
+}
+// openAttachMenu offers the rules a log row's process can join; the first
+// twelve rules, running ones first, plus a new-rule shortcut.
+function openAttachMenu(anchor, procPath, procName) {
+  const target = procPath || procName;
+  if (!target) return;
+  const alive = (state && state.alive) || null;
+  const rules = (cfg().rules || []).map((r, idx) => ({ r, idx }));
+  const isLive = (r) => !alive || alive[apKey(r.process)] !== false;
+  rules.sort((a, b) => (isLive(a.r) === isLive(b.r) ? 0 : isLive(a.r) ? -1 : 1));
+  const items = rules.slice(0, 12).map(({ r, idx }) => ({
+    id: "r" + idx,
+    label: `${apLabel(r.process)}${r.group ? " · " + r.group : ""}`,
+    run: () => { apAttachCompanion(idx, target); },
+  }));
+  items.push({ sep: true });
+  items.push({ id: "new", label: "Создать новое правило…", run: () => openAttachNew(target, procName) });
+  openMenu(anchor, items, false);
+}
+// openAttachNew opens the usual add-rule dialog with the process filled in.
+function openAttachNew(target, procName) {
+  page = "rules";
+  built = "";
+  apClosePopover();
+  modal = null;
+  render();
+  apOpenAdd();
+  const m = modal;
+  if (!m || m.kind !== "ap-add") return;
+  m.q = apLabel(procName || target);
+  m.path = apVersionMask(target) || target;
+  m.auto = false;
+  renderModal();
 }
 
 function openProxy(index) {
@@ -1294,7 +2081,7 @@ async function commitProxy() {
       return;
     }
     if (modal !== m) return; // cancelled while the link was parsed
-    if (p.socksPort < 0 || p.socksPort > 65535) { showToast("Локальный SOCKS5-порт: число от 1 до 65535 или пусто"); return; }
+    if (p.socksPort < 0 || p.socksPort > 65535) { m.portError = "Локальный SOCKS5-порт: число от 1 до 65535 или пусто"; renderModal(); return; }
     delete p.username;
     delete p.password;
     if (!p.socksPort) delete p.socksPort;
@@ -1323,24 +2110,33 @@ async function commitProxy() {
   if (!p.name) p.name = uniqueProxyName(defaultProxyName(p), m.index);
   if (!validProxyName(p.name)) { m.nameError = NAME_RULE; renderModal(); return; }
   if (uniqueProxyName(p.name, m.index) !== p.name) { m.nameError = "Прокси с таким именем уже есть."; renderModal(); return; }
-  // Work on the live config, but keep a copy: a rejected save must not
-  // leave the new proxy in the list (a retry would add it twice).
-  const before = JSON.parse(JSON.stringify(cfg()));
+  const prevSel = sel.proxy;
   const list = cfg().proxies;
   const oldName = m.index >= 0 ? list[m.index].name : "";
   if (m.index < 0) list.push(proxyPayload(p));
   else list[m.index] = proxyPayload(p);
   if (oldName && oldName !== p.name) renameProxyRefs(oldName, p.name);
+  // Only the name and type: the draft still holds the password, link and
+  // VLESS keys, and none of them may reach a log record.
+  uiLog("ui.proxy.change", m.index < 0 ? "proxy added" : "proxy changed", {
+    target: p.name,
+    meta: { kind: p.type, added: m.index < 0 },
+  });
+  sel.proxy = m.index < 0 ? list.length - 1 : m.index;
   modal = null;
   built = "";
   render();
   // A save that applied with a warning (a busy port) is still saved: the
   // dialog stays closed and saveConfig shows the warning.
-  saveConfig().then(() => { sel.proxy = m.index < 0 ? list.length - 1 : m.index; }).catch((e) => {
+  saveConfig().then(() => {
+    const fresh = cfg().proxies || [];
+    const idx = fresh.findIndex((x) => x.name === p.name);
+    sel.proxy = idx >= 0 ? idx : (m.index < 0 ? fresh.length - 1 : Math.min(m.index, fresh.length - 1));
+    if (page === "proxies") fillProxies();
+  }).catch((e) => {
     const msg = e.message || "";
-    if (state) state.config = before;
-    built = "";
-    render();
+    sel.proxy = prevSel;
+    refresh();
     if (modal) { showToast(msg); return; }
     modal = m;
     if (/^Имя прокси/i.test(msg)) m.nameError = msg;
@@ -1369,6 +2165,8 @@ async function commitSub(m) {
     if (modal === m) modal = null;
     built = "";
     await refresh();
+    // The subscription URL is never part of the event.
+    uiLog("ui.proxy.change", "subscription added", { target: p.name, meta: { kind: "sub", added: true } });
     sel.proxy = (cfg().proxies || []).findIndex((x) => x.name === p.name);
     showToast(res && res.warning ? "Подписка добавлена. " + res.warning : "Подписка добавлена");
   } catch (e) {
@@ -1442,7 +2240,21 @@ function readSettings() {
     dd.value = s.directDomains.join("\n");
   }
   s.killSwitch = on("kill");
-  s.logLevel = on("verbose") ? "debug" : "info";
+  // RU protection. The published-port toggle keeps its saved value while it
+  // is disabled (protection off); the server ignores it in that case too.
+  s.ruProtection = on("ru-prot");
+  const pub = document.querySelector('[data-key="ru-prot-pub"]');
+  s.ruProtectPublished = pub ? pub.classList.contains("on") : ruProtectPublishedOn();
+  const rex = document.getElementById("ru-exclude");
+  if (rex) {
+    s.ruBypassExclude = cleanLines(rex.value);
+    rex.value = s.ruBypassExclude.join("\n");
+  }
+  // The select is the source of truth; the verbose toggle only writes it.
+  const lvlSel = document.getElementById("log-level");
+  s.logLevel = lvlSel ? lvlSel.value : (on("verbose") ? "debug" : "info");
+  const lt = document.querySelector('[data-key="local-tests"]');
+  s.allowLocalTests = lt ? lt.classList.contains("on") : !!(cfg() && cfg().allowLocalTests);
   s.auto = on("auto");
   return s;
 }
@@ -1456,16 +2268,32 @@ function applySettings(c, s) {
   c.bypassPrivate = s.bypassPrivate;
   if (s.directDomains) c.directDomains = s.directDomains;
   c.killSwitch = s.killSwitch;
+  c.allowLocalTests = !!s.allowLocalTests;
+  c.ruProtection = s.ruProtection;
+  c.ruProtectPublished = s.ruProtectPublished;
+  if (s.ruBypassExclude && s.ruBypassExclude.length) c.ruBypassExclude = s.ruBypassExclude;
+  else delete c.ruBypassExclude;
   c.log = c.log || {};
   c.log.level = s.logLevel;
 }
 
 function onClick(e) {
+  // The companions dialog closes by the scrim, like a Windows flyout.
+  if (modal && modal.kind === "ap-companions" && e.target.classList && e.target.classList.contains("scrim")) {
+    apStopCompTimer();
+    modal = null;
+    renderModal();
+    return;
+  }
   const nav = e.target.closest("[data-nav]");
   if (nav) {
     // Settings edits are saved whatever page comes next.
     if (settingsPending) flushSettings();
-    page = nav.dataset.nav; built = ""; modal = null; closeMenu(); render(); return;
+    const from = page;
+    const to = nav.dataset.nav;
+    apClosePopover();
+    if (from !== to) uiLog("ui.tab.switch", "tab " + from + " → " + to, { level: "debug", target: to, meta: { from: from, to: to } });
+    page = to; built = ""; modal = null; closeMenu(); render(); return;
   }
   const act = e.target.closest("[data-act]");
   if (!act) return;
@@ -1473,7 +2301,7 @@ function onClick(e) {
   const i = Number(act.dataset.i);
   if (id === "copy-text") { copyText(act.dataset.text || "", act.dataset.shown); return; }
   if (id.startsWith("ap-")) { appsClick(id, act); return; }
-  if (id === "goto") { page = act.dataset.page; built = ""; render(); return; }
+  if (id === "goto") { apClosePopover(); closeMenu(); page = act.dataset.page; built = ""; render(); return; }
   if (id === "sel-proxy") { sel.proxy = i; fillProxies(); return; }
   if (id === "sel-log") {
     const key = act.dataset.key || "";
@@ -1485,6 +2313,8 @@ function onClick(e) {
   }
   if (id === "goto-rule") {
     const proc = (act.dataset.proc || "").toLowerCase();
+    apClosePopover();
+    closeMenu();
     page = "rules";
     built = "";
     apQuery = appLabel(proc);
@@ -1494,12 +2324,68 @@ function onClick(e) {
   if (id === "paste-vless") { pasteVLESS(); return; }
   if (id === "ks-start") { if (!state.running) startStop(); return; }
   if (id === "errors-only") {
+    const before = errorsOnly;
     errorsOnly = !errorsOnly;
+    uiLog("ui.filter.change", "errors only " + errorsOnly, { target: "errorsOnly", old: before, new: errorsOnly, meta: { filter: "errorsOnly" } });
+    built = "";
+    render();
+    return;
+  }
+  if (id === "ru-leak-only") {
+    const before = ruLeakOnly;
+    ruLeakOnly = !ruLeakOnly;
+    uiLog("ui.filter.change", "ru via proxy " + ruLeakOnly, { target: "ruViaProxy", old: before, new: ruLeakOnly, meta: { filter: "ruViaProxy" } });
+    // The RU-leak feed is the normal log; leave the unmatched view so the
+    // filter has rows to show.
+    if (ruLeakOnly && logUnmatched) {
+      logUnmatched = false;
+      directShownSeq = ++directSeq;
+    }
+    paused = false;
+    frozen = null;
+    built = "";
+    render();
+    return;
+  }
+  if (id === "ru-enable") {
+    cfg().ruProtection = true;
+    uiLog("ui.setting.change", "setting ruProtection", { target: "ruProtection", old: false, new: true, meta: { setting: "ruProtection" } });
+    if (DEMO) { render(); return; }
+    saveConfig().catch((err) => showToast(err.message));
+    return;
+  }
+  if (id === "ru-exclude-last") {
+    const value = ruExcludeValue(ruStats().lastLeak);
+    if (!value) return;
+    if (!ruExcluded(value)) {
+      const list = (cfg().ruBypassExclude || []).slice();
+      list.push(value);
+      cfg().ruBypassExclude = list;
+      uiLog("ui.setting.change", "setting ruBypassExclude", { target: "ruBypassExclude", new: value, meta: { setting: "ruBypassExclude" } });
+      if (DEMO) { render(); return; }
+      saveConfig().catch((err) => showToast(err.message));
+    }
+    return;
+  }
+  if (id === "ru-open-log") {
+    apClosePopover();
+    closeMenu();
+    page = "log";
+    // Show the leaks plainly: other filters could hide every row.
+    ruLeakOnly = true;
+    errorsOnly = false;
+    logProto = "all";
+    logFilter = "";
+    logUnmatched = false;
+    paused = false;
+    frozen = null;
+    sel.log = "";
     built = "";
     render();
     return;
   }
   if (id === "update-check") { checkUpdate(); return; }
+  if (id === "export-logs") { exportLogs(); return; }
   if (id === "update-open") {
     if (DEMO) return;
     post("/api/update/open").catch((err) => showToast(err.message));
@@ -1512,16 +2398,35 @@ function onClick(e) {
   }
   if (id === "proxy-add") return openProxy(-1);
   if (id === "sub-refresh") return refreshSub(act.dataset.name || "");
+  if (id === "proxy-qr") {
+    const p = (cfg().proxies || [])[i];
+    if (p) openProxyQR(p.name);
+    return;
+  }
+  if (id === "proxy-dlg-qr") {
+    if (modal && modal.kind === "proxy" && modal.index >= 0) {
+      readProxyDraft();
+      const p = (cfg().proxies || [])[modal.index];
+      if (p) openProxyQR(p.name, modal);
+    }
+    return;
+  }
+  if (id === "qr-mode") {
+    const mode = act.dataset.value || "";
+    if (modal && modal.kind === "qr" && mode && mode !== modal.mode) loadProxyQR(modal, mode);
+    return;
+  }
   if (id === "proxy-edit") return openProxy(i);
   if (id === "proxy-del") return deleteProxy(i);
   if (id === "menu-proxy") {
     const name = cfg().proxies[i].name;
     const items = [
       { id: "edit", label: "Изменить", run: () => openProxy(i) },
+      { id: "qr", label: "QR-код", run: () => openProxyQR(name) },
       { id: "probe", label: "Проверить", run: () => probeNamed(name) },
       { id: "del", label: "Удалить", danger: true, run: () => deleteProxy(i) },
     ];
-    if (cfg().proxies[i].subscription) items.splice(1, 0, { id: "sub-refresh", label: "Обновить подписку", run: () => refreshSub(name) });
+    if (cfg().proxies[i].subscription) items.splice(2, 0, { id: "sub-refresh", label: "Обновить подписку", run: () => refreshSub(name) });
     openMenu(act, items, e.detail === 0);
     return;
   }
@@ -1550,11 +2455,39 @@ function onClick(e) {
   }
   if (id === "pause") {
     paused = !paused;
-    frozen = paused ? (state.events || []).slice() : null;
+    frozen = paused ? logSource().slice() : null;
     fillLog();
     return;
   }
+  if (id === "log-unmatched") {
+    const before = logUnmatched;
+    logUnmatched = !logUnmatched;
+    // The two feeds are alternatives; the RU filter only applies to the main log.
+    if (logUnmatched) ruLeakOnly = false;
+    uiLog("ui.filter.change", "unmatched " + logUnmatched, { target: "unmatched", old: before, new: logUnmatched, meta: { filter: "unmatched" } });
+    paused = false;
+    frozen = null;
+    directShownSeq = ++directSeq;
+    if (logUnmatched) directState = { procs: [], events: [], gen: 0 };
+    built = "";
+    render();
+    if (logUnmatched) pollDirect();
+    return;
+  }
+  if (id === "log-attach") {
+    openAttachMenu(act, act.dataset.path || "", act.dataset.name || "");
+    return;
+  }
   if (id === "clear") {
+    if (logUnmatched) {
+      askConfirm("Очистить ленту?", "Строки трафика без правила исчезнут с экрана.", "Очистить", true, () => {
+        frozen = [];
+        directShownSeq = ++directSeq;
+        if (!DEMO) post("/api/direct/clear").then(() => { directShownSeq = ++directSeq; directState.events = []; directState.gen = 0; fillLog(); }).catch((err) => showToast(err.message));
+        else { directState.events = []; fillLog(); }
+      });
+      return;
+    }
     askConfirm("Очистить экран?", "Строки исчезнут с экрана. Файл ashgate.log останется.", "Очистить", true, () => {
       frozen = [];
       if (!DEMO) post("/api/log/clear").then(refresh).catch((err) => showToast(err.message));
@@ -1563,31 +2496,54 @@ function onClick(e) {
     return;
   }
   if (id === "proto") {
+    const before = logProto;
     logProto = act.dataset.value;
+    uiLog("ui.filter.change", "proto " + logProto, { target: "proto", old: before, new: logProto, meta: { filter: "proto" } });
     document.querySelectorAll("#log-seg button").forEach((b) => b.classList.toggle("on", b === act));
     fillLog();
     return;
   }
   if (id === "toggle") {
+    const prevOn = act.classList.contains("on");
     act.classList.toggle("on");
-    act.setAttribute("aria-pressed", act.classList.contains("on") ? "true" : "false");
-    if (act.dataset.key === "dns") {
+    const nowOn = act.classList.contains("on");
+    act.setAttribute("aria-pressed", nowOn ? "true" : "false");
+    const key = act.dataset.key || "";
+    uiLog("ui.toggle.change", "toggle " + key, { target: key, old: prevOn, new: nowOn, meta: { toggle: key } });
+    if (key === "verbose") {
+      uiLog("ui.setting.change", "log level " + (nowOn ? "debug" : "info"), { target: "verbose", old: prevOn ? "debug" : "info", new: nowOn ? "debug" : "info", meta: { setting: "log.level" } });
+      const lvlSel = document.getElementById("log-level");
+      if (lvlSel) lvlSel.value = nowOn ? "debug" : "info";
+    }
+    else if (page === "settings") uiLog("ui.setting.change", "setting " + key, { target: key, old: prevOn, new: nowOn, meta: { setting: key } });
+    if (key === "dns") {
       const input = document.getElementById("dns-servers");
-      if (input) input.disabled = !act.classList.contains("on");
+      if (input) input.disabled = !nowOn;
     }
-    if (act.dataset.key === "sys") {
+    if (key === "sys") {
       const s = document.getElementById("sys-proxy");
-      if (s) s.disabled = !act.classList.contains("on");
+      if (s) s.disabled = !nowOn;
     }
-    if (page === "settings") queueSettings(act.dataset.key === "auto");
+    if (key === "ru-prot") {
+      // The published-port switch only applies with protection on.
+      const pub = document.querySelector('[data-key="ru-prot-pub"]');
+      if (pub) pub.disabled = !nowOn;
+    }
+    if (page === "settings") queueSettings(key === "auto");
     return;
   }
   if (id === "seg") {
+    const key = act.dataset.key || "";
+    const before = document.querySelector(`[data-key="${key}"].on`);
+    const oldVal = before ? before.dataset.value : "";
     act.parentElement.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === act));
-    if (page === "settings") queueSettings();
+    if (page === "settings") {
+      uiLog("ui.setting.change", "setting " + key, { target: key, old: oldVal, new: act.dataset.value, meta: { setting: key } });
+      queueSettings();
+    }
     return;
   }
-  if (id === "cancel") { modal = null; renderModal(); return; }
+  if (id === "cancel") { apStopCompTimer(); modal = null; renderModal(); return; }
   if (id === "eye") { modal.showPass = !modal.showPass; readProxyDraft(); renderModal(); return; }
   if (id === "ptype") {
     // A saved subscription stays one: its only type button does nothing.
@@ -1641,7 +2597,7 @@ function onClick(e) {
       });
     };
     if (m.draft.type === "vless") {
-      ensureVLESS(m).then(run).catch((err) => { if (modal === m) showToast(err.message); });
+      ensureVLESS(m).then(run).catch((err) => { if (modal === m) { m.parseError = linkFail(err.message); renderModal(); } });
     } else run();
     return;
   }
@@ -1687,11 +2643,14 @@ function flushSettings() {
     .finally(() => { settingsSaving--; if (page === "settings") fillPage(); });
 }
 async function pasteVLESS(silent) {
+  const startPage = page;
+  const startModal = modal;
   let text = "";
   try { text = await navigator.clipboard.readText(); } catch (e) {
     if (!silent) showToast("Не удалось прочитать буфер обмена");
     return;
   }
+  if (modal !== startModal || (silent && page !== startPage)) return;
   text = (text || "").trim();
   if (!text.toLowerCase().startsWith("vless://")) {
     if (!silent) showToast("В буфере нет ссылки vless://");
@@ -1757,15 +2716,20 @@ function realityFail(draft, rep) {
   return "Проверка REALITY не прошла" + (rep.detail ? ". " + rep.detail : "");
 }
 function deleteProxy(i) {
-  const name = cfg().proxies[i].name;
+  const p = (cfg().proxies || [])[i];
+  if (!p) return;
+  const name = p.name;
   if (proxyInUse(name)) {
     showAlert("Прокси используется", "«" + name + "» указан в приложении, группе или системном резолвере. Сначала смените их, потом удаляйте прокси.");
     return;
   }
   askConfirm("Удалить прокси?", "«" + name + "» исчезнет из списка. Это нельзя отменить.", "Удалить", true, () => {
-    cfg().proxies.splice(i, 1);
-    if (sel.proxy >= cfg().proxies.length) sel.proxy = cfg().proxies.length - 1;
-    saveConfig().catch((err) => showToast(err.message));
+    const list = cfg().proxies || [];
+    const idx = list.findIndex((x) => x.name === name);
+    if (idx < 0) return;
+    list.splice(idx, 1);
+    if (sel.proxy >= list.length) sel.proxy = list.length - 1;
+    saveConfig().catch((err) => { showToast(err.message); refresh(); });
   });
 }
 function onSubmit(e) {
@@ -1779,8 +2743,8 @@ function onSubmit(e) {
     modal = null;
     renderModal();
     if (run) run();
-  } else if (modal && modal.kind === "alert") {
-    modal = null;
+  } else if (modal && (modal.kind === "alert" || modal.kind === "qr")) {
+    modal = (modal.kind === "qr" && modal.returnModal) ? modal.returnModal : null;
     renderModal();
   }
 }
@@ -1813,6 +2777,19 @@ function bootChrome() {
   document.getElementById("win-min").onclick = () => win("Min");
   document.getElementById("win-max").onclick = () => win("Max");
   document.getElementById("win-close").onclick = () => win("Close");
+  // Capture phase: a fresh op_id is current before any handler issues the
+  // request the click causes, so the Go operation and the page event match.
+  document.addEventListener("click", (e) => {
+    const el = e.target.closest("[data-act], [data-menu], [data-nav], #side-power");
+    if (!el) return;
+    uiBeginOp();
+    const action = el.dataset.act || el.dataset.menu || (el.dataset.nav ? "nav-" + el.dataset.nav : el.id || "button");
+    const label = ((el.getAttribute("aria-label") || el.textContent || "").replace(/\s+/g, " ").trim()).slice(0, 80);
+    uiLog("ui.button.click", "button " + action, { level: "debug", target: action, meta: { id: action, label: label } });
+    if (el.dataset.menu || el.closest("#ap-portal") || el.closest("#menu")) {
+      uiLog("ui.menu.click", "menu " + action, { level: "debug", target: action, meta: { id: action } });
+    }
+  }, true);
   document.body.addEventListener("click", (e) => {
     if (e.target.closest("#side-power")) {
       startStop();
@@ -1820,21 +2797,47 @@ function bootChrome() {
     }
     onClick(e);
   });
-  document.body.addEventListener("submit", onSubmit);
+  document.addEventListener("submit", (e) => {
+    if (!e.target.closest("#dlg")) return;
+    uiBeginOp();
+    const kind = modal ? modal.kind : "";
+    uiLog("ui.button.click", "submit " + kind, { level: "debug", target: "submit", meta: { id: "submit", dialog: kind } });
+    onSubmit(e);
+  }, true);
   document.body.addEventListener("input", (e) => {
-    if (appsInput(e)) return;
+    if (appsInput(e)) {
+      if (e.target.closest("#modal")) { ruFillDialogWarning(); ruDialogTyped(); }
+      return;
+    }
     if (e.target.closest("#modal")) proxyInput(e.target);
-    if (e.target.id === "log-filter") { logFilter = e.target.value; fillLog(); }
+    if (e.target.id === "log-filter") {
+      logFilter = e.target.value;
+      fillLog();
+      // Typing must not log every keystroke; report the settled filter.
+      uiDebounced("log-filter", () => uiLog("ui.filter.change", "log filter", { target: "log", meta: { filter: "log", q: logFilter.slice(0, 200) } }), 300);
+    }
   });
   // Text and select settings save when the user finishes editing, not on
   // every keystroke: a half-typed DNS address used to pop an error.
   document.body.addEventListener("change", (e) => {
-    if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target); return; }
-    if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains")) queueSettings();
+    if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target); ruFillDialogWarning(); ruDialogTyped(); return; }
+    if (e.target.id === "log-level") { setLogLevel(e.target.value); return; }
+    if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains" || e.target.id === "ru-exclude")) {
+      const setting = e.target.id;
+      const saved = setting === "dns-servers"
+        ? ((cfg().dns && cfg().dns.servers) || []).join(", ")
+        : setting === "direct-domains"
+          ? (cfg().directDomains || []).join("\n")
+          : setting === "ru-exclude"
+            ? (cfg().ruBypassExclude || []).join("\n")
+            : (cfg().dns && cfg().dns.systemResolverProxy) || "";
+      uiLog("ui.setting.change", "setting " + setting, { target: setting, old: saved, new: e.target.value.slice(0, 500), meta: { setting: setting } });
+      queueSettings();
+    }
   });
   // A file or link dropped on the window would open in it, as a page from
-  // elsewhere. Rule cards take their own drags (apBindDrag).
-  const external = (e) => !apDrag && e.dataTransfer && Array.from(e.dataTransfer.types || []).some((t) => t === "Files" || t === "text/uri-list" || t === "text/html");
+  // elsewhere.
+  const external = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).some((t) => t === "Files" || t === "text/uri-list" || t === "text/html");
   document.addEventListener("dragover", (e) => {
     if (!external(e)) return;
     e.preventDefault();
@@ -1850,14 +2853,14 @@ function bootChrome() {
   });
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      modal = null;
-      closeMenu();
-      renderModal();
-      if (apOpen) { apOpen = ""; if (page === "rules") fillApps(); }
+      const menu = document.getElementById("menu");
+      if (menu && !menu.hidden) { closeMenu(); return; }
+      if (apOpen) { apClosePopover(); return; }
+      if (modal) { apStopCompTimer(); modal = (modal.kind === "qr" && modal.returnModal) ? modal.returnModal : null; renderModal(); }
     }
   });
   document.addEventListener("click", (e) => {
-    if (!e.target.closest("#menu") && !e.target.closest("[data-act='menu-proxy']") && !e.target.closest("[data-act='menu-rule']") && !e.target.closest("[data-act='head-more']")) closeMenu();
+    if (!e.target.closest("#menu") && !e.target.closest("[data-act='menu-proxy']") && !e.target.closest("[data-act='log-attach']") && !e.target.closest("[data-act='head-more']")) closeMenu();
   });
 }
 
@@ -1878,7 +2881,7 @@ function applyRoute() {
       state.active = 0;
     }
   } else if (h === "start-error") page = "rules";
-  else if (h === "proxy-dialog" || h === "vless-dialog") { page = "proxies"; }
+  else if (h === "proxy-dialog" || h === "vless-dialog" || h === "qr-dialog") { page = "proxies"; }
   else if (h === "rule-dialog") { page = "rules"; }
   else if (["proxies", "rules", "log", "settings"].includes(h)) page = h;
   built = "";
@@ -1892,12 +2895,20 @@ async function main() {
     render();
     if (location.hash === "#proxy-dialog") openProxy(0);
     if (location.hash === "#vless-dialog") openProxy(cfg().proxies.findIndex((p) => p.type === "vless"));
+    if (location.hash === "#qr-dialog") {
+      const p = cfg().proxies.find((x) => x.type === "vless") || cfg().proxies[0];
+      if (p) openProxyQR(p.name);
+    }
     if (location.hash === "#rule-dialog") apOpenAdd();
     if (location.hash === "#start-error") showStartError("доступ запрещён; запустите Ashgate от имени администратора (код 5)");
     window.addEventListener("hashchange", () => {
       modal = null; applyRoute(); render();
       if (location.hash === "#proxy-dialog") openProxy(0);
       if (location.hash === "#vless-dialog") openProxy(cfg().proxies.findIndex((p) => p.type === "vless"));
+      if (location.hash === "#qr-dialog") {
+        const p = cfg().proxies.find((x) => x.type === "vless") || cfg().proxies[0];
+        if (p) openProxyQR(p.name);
+      }
       if (location.hash === "#rule-dialog") apOpenAdd();
     });
     return;
@@ -1913,10 +2924,11 @@ async function main() {
 }
 // poll waits for each answer before asking again, so slow replies cannot
 // pile up; it goes on while a dialog is open. The live log needs 250 ms,
-// the other pages show figures that change once a second. In the tray or
-// minimized (the host reports it: WebView2 does not set document.hidden)
-// it stops: the tray icon gets its state from Go, and the host wakes the
-// page when it is shown again.
+// the Apps tab 500 ms (traffic tiers move cards), the other pages show
+// figures that change once a second. In the tray or minimized (the host
+// reports it: WebView2 does not set document.hidden) it stops: the tray
+// icon gets its state from Go, and the host wakes the page when it is
+// shown again.
 let polling = false;
 // wakeAsked: the window came back while a poll was in flight. That poll may
 // have read "hidden" before the wake, so it must not stop on it.
@@ -1925,10 +2937,12 @@ async function poll() {
   polling = true;
   wakeAsked = false;
   await refresh();
+  if (page === "log" && logUnmatched) await pollDirect();
   if (!wakeAsked && (document.hidden || (state && state.hidden && failedPolls === 0))) { polling = false; return; }
   let wait = 1000;
   if (failedPolls) wait = 2000;
   else if (page === "log" && !paused) wait = 250;
+  else if (page === "rules") wait = 500;
   setTimeout(poll, wait);
 }
 function wakePoll() {

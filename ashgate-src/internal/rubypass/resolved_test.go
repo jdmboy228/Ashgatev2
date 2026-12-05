@@ -165,3 +165,106 @@ func TestResolvedHelpers(t *testing.T) {
 		}
 	}
 }
+
+func TestResolvedIPCacheOptions(t *testing.T) {
+	t.Run("desktop MinTTL=0 preserves short positive TTL", func(t *testing.T) {
+		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		var mu sync.Mutex
+		c := NewResolvedIPCacheWithOptions(ResolvedIPCacheOptions{
+			MaxEntries: MaxResolvedIPs,
+			MinTTL:     0,
+			ZeroTTL:    ResolvedIPMinTTL,
+			MaxTTL:     ResolvedIPMaxTTL,
+			Now: func() time.Time {
+				mu.Lock()
+				defer mu.Unlock()
+				return now
+			},
+		})
+		advance := func(d time.Duration) {
+			mu.Lock()
+			now = now.Add(d)
+			mu.Unlock()
+		}
+
+		shortIP := netip.MustParseAddr("185.53.177.30")
+		zeroIP := netip.MustParseAddr("185.53.177.31")
+		longIP := netip.MustParseAddr("185.53.177.32")
+
+		c.Note(shortIP, "wbbasket.net", true, 10*time.Second)
+		c.Note(zeroIP, "wbbasket.net", true, 0)
+		c.Note(longIP, "wbbasket.net", true, 20*time.Minute)
+
+		advance(5 * time.Second)
+		if !c.IsDirectRU(shortIP) || !c.IsDirectRU(zeroIP) || !c.IsDirectRU(longIP) {
+			t.Fatal("entries expired before 10s")
+		}
+
+		// 10s positive TTL must NOT be stretched to 30s when MinTTL==0.
+		advance(6 * time.Second) // +11s total
+		if c.IsDirectRU(shortIP) {
+			t.Fatal("10s entry survived past 10s under MinTTL=0")
+		}
+		if !c.IsDirectRU(zeroIP) {
+			t.Fatal("0s entry did not use ZeroTTL=30s")
+		}
+
+		advance(20 * time.Second) // +31s total
+		if c.IsDirectRU(zeroIP) {
+			t.Fatal("ZeroTTL=30s entry did not expire after 31s")
+		}
+		if !c.IsDirectRU(longIP) {
+			t.Fatal("MaxTTL=15m entry expired at 31s")
+		}
+
+		advance(15 * time.Minute) // +15m31s total
+		if c.IsDirectRU(longIP) {
+			t.Fatal("20m TTL was not clamped to MaxTTL=15m")
+		}
+	})
+
+	t.Run("Android MinTTL=30s clamps short positive TTL up to 30s", func(t *testing.T) {
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		c := NewResolvedIPCache()
+		ip := netip.MustParseAddr("185.53.177.33")
+		c.NoteAt(ip, "wbbasket.net", true, 10*time.Second, base)
+		if _, ok := c.LookupAt(ip, base.Add(25*time.Second)); !ok {
+			t.Fatal("Android MinTTL=30s did not clamp 10s up to 30s")
+		}
+		if _, ok := c.LookupAt(ip, base.Add(31*time.Second)); ok {
+			t.Fatal("Android MinTTL=30s did not expire after 31s")
+		}
+	})
+
+	t.Run("custom MaxEntries and shared-CDN conflict", func(t *testing.T) {
+		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+		c := NewResolvedIPCacheWithOptions(ResolvedIPCacheOptions{
+			MaxEntries: 3,
+			MinTTL:     0,
+			ZeroTTL:    ResolvedIPMinTTL,
+			MaxTTL:     ResolvedIPMaxTTL,
+		})
+		for i := 0; i < 5; i++ {
+			ip := netip.AddrFrom4([4]byte{198, 51, 100, byte(i + 1)})
+			c.NoteAt(ip, fmt.Sprintf("dom-%d.ru", i), true, time.Minute, base.Add(time.Duration(i)*time.Second))
+		}
+		if got := c.Len(); got != 3 {
+			t.Fatalf("Len() = %d, want 3", got)
+		}
+		if _, ok := c.LookupAt(netip.MustParseAddr("198.51.100.1"), base.Add(10*time.Second)); ok {
+			t.Fatal("oldest entry was not evicted under MaxEntries=3")
+		}
+		if _, ok := c.LookupAt(netip.MustParseAddr("198.51.100.5"), base.Add(10*time.Second)); !ok {
+			t.Fatal("newest entry missing under MaxEntries=3")
+		}
+
+		// Shared CDN conflict still blocks bypass under custom options.
+		cdn := netip.MustParseAddr("198.51.100.5")
+		if conflict, other := c.NoteAt(cdn, "cdn.example.com", false, 10*time.Second, base.Add(10*time.Second)); !conflict || other != "dom-4.ru" {
+			t.Fatalf("conflict = (%v, %q), want (true, dom-4.ru)", conflict, other)
+		}
+		if _, ok := c.LookupAt(cdn, base.Add(11*time.Second)); ok {
+			t.Fatal("conflicted CDN IP was still bypassed")
+		}
+	})
+}

@@ -14,6 +14,13 @@ const (
 	maxPending = 2048
 	// recvBatch is the most packets one WinDivertRecvEx returns.
 	recvBatch = 64
+	// maxRecycleBufCap bounds the buffer a recycled netBatch keeps. A batch
+	// is at most 64 * MTUMax (about 4 MiB), but routinely a few dozen KiB;
+	// a rare LSO burst can return a multi-megabyte read. Keeping that in
+	// every one of the recycled slots would pin those bytes for the
+	// session's lifetime, so a bigger buffer is dropped and the reader
+	// allocates a fresh one.
+	maxRecycleBufCap = 512 << 10
 )
 
 // classifier is the engine as the capture loop uses it.
@@ -31,6 +38,7 @@ type reinjector interface {
 
 // netBatch is the packets of one WinDivertRecvEx and their addresses.
 type netBatch struct {
+	buf   []byte
 	pkts  [][]byte
 	addrs []windivert.Address
 }
@@ -59,8 +67,9 @@ func newCapture(eng classifier, out reinjector, udp *udpQueue) *capture {
 }
 
 // consume decides the packets from in until it closes or ctx ends. Held
-// packets are retried every holdTick.
-func consume(ctx context.Context, c *capture, in <-chan netBatch) {
+// packets are retried every holdTick. When recycle is non-nil, processed
+// batches are returned to recvNet for buffer reuse.
+func consume(ctx context.Context, c *capture, in <-chan netBatch, recycle chan<- netBatch) {
 	tick := time.NewTicker(holdTick)
 	defer tick.Stop()
 	for {
@@ -74,6 +83,20 @@ func consume(ctx context.Context, c *capture, in <-chan netBatch) {
 				return
 			}
 			c.handle(b)
+			if recycle != nil {
+				clear(b.pkts)
+				b.pkts = b.pkts[:0]
+				b.addrs = b.addrs[:0]
+				// Do not let one oversized read pin its buffer in a recycled
+				// slot for the whole session; recvNet allocates a new one.
+				if cap(b.buf) > maxRecycleBufCap {
+					b.buf = nil
+				}
+				select {
+				case recycle <- b:
+				default:
+				}
+			}
 		case <-tick.C:
 			c.release(false)
 		}
@@ -192,9 +215,18 @@ func (c *capture) flush() {
 		if err == nil {
 			break
 		}
+		if windivert.IsNoData(err) || windivert.IsInvalidHandle(err) {
+			break
+		}
 		c.batch.Skip(sent)
 	}
 	c.batch.Reset()
+	// A send batch is normally one MTU-bound chunk, but a burst can grow it.
+	// Hand an oversized buffer back to the GC instead of pinning it for the
+	// session.
+	if cap(c.batch.Buf) > maxRecycleBufCap {
+		c.batch.Buf = nil
+	}
 }
 
 func metaOf(a *windivert.Address) engine.Meta {

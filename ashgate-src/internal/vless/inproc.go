@@ -10,6 +10,8 @@ import (
 	"sync/atomic"
 	"time"
 
+	"ashgate/internal/logging"
+
 	"github.com/xtls/xray-core/common"
 	"github.com/xtls/xray-core/common/buf"
 	xctx "github.com/xtls/xray-core/common/ctx"
@@ -24,15 +26,38 @@ import (
 	"github.com/xtls/xray-core/transport/pipe"
 )
 
+// ErrBridgeNotRunning reports that no local VLESS bridge is registered for the
+// requested private address.
+var ErrBridgeNotRunning = errors.New("VLESS: локальный мост не запущен")
+
+const (
+	// supersededTTL keeps an old private bridge address aliased to its
+	// replacement so flows that captured the old Proxy.Local before Engine.Apply
+	// still dial seamlessly through the new bridge.
+	supersededTTL = 30 * time.Second
+	maxSuperseded = 256
+	// swapWaitTimeout caps how long a dial waits for a fixed-port bridge
+	// restart to publish its replacement before failing.
+	swapWaitTimeout = 3 * time.Second
+)
+
+type supersededEntry struct {
+	nextAddr string
+	expires  time.Time
+}
+
 // Running bridges by their private SOCKS5 address, for DialTCP and DialUDP.
 var (
-	bridgesMu sync.Mutex
-	bridges   = map[string]*Bridge{}
+	bridgesMu  sync.Mutex
+	bridges    = map[string]*Bridge{}
+	superseded = map[string]supersededEntry{}
+	swapping   = map[string]chan struct{}{}
 )
 
 func register(b *Bridge) {
 	bridgesMu.Lock()
 	bridges[b.Addr] = b
+	delete(superseded, b.Addr)
 	bridgesMu.Unlock()
 	gateAdd(b.server)
 }
@@ -46,20 +71,136 @@ func unregister(b *Bridge) {
 	gateRemove(b.server)
 }
 
-// dispatcherAt is the Xray dispatcher of the bridge whose private SOCKS5
-// inbound is addr.
-func dispatcherAt(addr string) (*Bridge, routing.Dispatcher, error) {
+// beginSwap marks oldAddr as being restarted (break-before-make for fixed
+// published ports). Concurrent dials to oldAddr wait until the returned done
+// function is called (after markSuperseded registers the replacement).
+func beginSwap(oldAddr string) func() {
+	if oldAddr == "" {
+		return func() {}
+	}
+	ch := make(chan struct{})
 	bridgesMu.Lock()
-	b := bridges[addr]
+	swapping[oldAddr] = ch
 	bridgesMu.Unlock()
-	if b == nil || b.inst == nil {
-		return nil, nil, errors.New("VLESS: локальный мост не запущен")
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			bridgesMu.Lock()
+			if swapping[oldAddr] == ch {
+				delete(swapping, oldAddr)
+			}
+			bridgesMu.Unlock()
+			close(ch)
+		})
 	}
-	d, ok := b.inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
-	if !ok {
-		return nil, nil, errors.New("VLESS: локальный мост не запущен")
+}
+
+// markSuperseded aliases oldAddr to newAddr for supersededTTL so in-flight
+// flows holding the previous Proxy.Local route straight to the new bridge.
+func markSuperseded(oldAddr, newAddr string) {
+	if oldAddr == "" || newAddr == "" || oldAddr == newAddr {
+		return
 	}
-	return b, d, nil
+	now := time.Now()
+	exp := now.Add(supersededTTL)
+	bridgesMu.Lock()
+	if _, exists := superseded[oldAddr]; !exists && len(superseded) >= maxSuperseded {
+		for k, v := range superseded {
+			if now.After(v.expires) {
+				delete(superseded, k)
+			}
+		}
+		if len(superseded) >= maxSuperseded {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, v := range superseded {
+				if first || v.expires.Before(oldestExp) {
+					oldestKey, oldestExp, first = k, v.expires, false
+				}
+			}
+			if !first {
+				delete(superseded, oldestKey)
+			}
+		}
+	}
+	superseded[oldAddr] = supersededEntry{nextAddr: newAddr, expires: exp}
+	// Path compression: repoint any active aliases that targeted oldAddr.
+	for k, v := range superseded {
+		if k != oldAddr && v.nextAddr == oldAddr {
+			v.nextAddr = newAddr
+			superseded[k] = v
+		}
+	}
+	bridgesMu.Unlock()
+}
+
+func resolveBridgeLocked(addr string, now time.Time) (*Bridge, chan struct{}) {
+	cur := addr
+	for hops := 0; hops < 8; hops++ {
+		ent, ok := superseded[cur]
+		if !ok {
+			break
+		}
+		if now.After(ent.expires) {
+			delete(superseded, cur)
+			break
+		}
+		cur = ent.nextAddr
+	}
+	if b := bridges[cur]; b != nil && b.inst != nil {
+		return b, nil
+	}
+	if ch := swapping[cur]; ch != nil {
+		return nil, ch
+	}
+	if cur != addr {
+		if ch := swapping[addr]; ch != nil {
+			return nil, ch
+		}
+	}
+	return nil, nil
+}
+
+// dispatcherAt is the Xray dispatcher of the bridge whose private SOCKS5
+// inbound is addr, following active replacement aliases and waiting briefly
+// if a fixed-port bridge is mid-swap.
+func dispatcherAt(ctx context.Context, addr string) (*Bridge, routing.Dispatcher, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
+	for {
+		bridgesMu.Lock()
+		b, waitCh := resolveBridgeLocked(addr, time.Now())
+		bridgesMu.Unlock()
+		if b != nil {
+			d, ok := b.inst.GetFeature(routing.DispatcherType()).(routing.Dispatcher)
+			if ok {
+				return b, d, nil
+			}
+			return nil, nil, ErrBridgeNotRunning
+		}
+		if waitCh == nil {
+			return nil, nil, ErrBridgeNotRunning
+		}
+		if timer == nil {
+			timer = time.NewTimer(swapWaitTimeout)
+		}
+		select {
+		case <-waitCh:
+			continue
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-timer.C:
+			return nil, nil, ErrBridgeNotRunning
+		}
+	}
 }
 
 // inboundContext is what Xray's SOCKS inbound gives a connection: the
@@ -73,7 +214,7 @@ func (b *Bridge) inboundContext(ctx context.Context, sniff ...string) context.Co
 	ctx = xctx.ContextWithID(ctx, session.NewID())
 	// CanSpliceCopy 3: there is no socket on this side to splice into.
 	ctx = session.ContextWithInbound(ctx, &session.Inbound{Tag: tagAshgate, Name: "socks", CanSpliceCopy: 3})
-	if len(b.routing.Direct) > 0 {
+	if len(b.routing.Direct) > 0 || b.routing.RUProtection || b.routing.OnRUTraffic != nil {
 		ctx = session.ContextWithContent(ctx, &session.Content{SniffingRequest: session.SniffingRequest{
 			Enabled: true, OverrideDestinationForProtocol: sniff, RouteOnly: true,
 		}})
@@ -90,21 +231,27 @@ func (b *Bridge) inboundContext(ctx context.Context, sniff ...string) context.Co
 // Like the inbound, it succeeds before Xray reaches the server: a server
 // that cannot be reached shows as a read error with nothing read.
 func DialTCP(addr, host string, port uint16) (net.Conn, error) {
-	b, d, err := dispatcherAt(addr)
+	return DialTCPContext(context.Background(), addr, host, port)
+}
+
+// DialTCPContext is DialTCP with a caller context used while waiting for an
+// in-flight fixed-port bridge swap.
+func DialTCPContext(ctx context.Context, addr, host string, port uint16) (net.Conn, error) {
+	b, d, err := dispatcherAt(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
 	if host == "" || port == 0 {
 		return nil, errors.New("VLESS: неверный адрес назначения")
 	}
-	// The connection's context lives until Close: Xray runs the whole
-	// session in the dispatch context.
-	ctx, cancel := context.WithCancel(context.Background())
-	c := &tcpConn{cancel: cancel, ob: &session.Outbound{}}
-	ctx = b.inboundContext(ctx, "http", "tls", "quic")
-	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{c.ob})
-	ctx = session.TrackedConnectionError(ctx, c)
-	link, err := d.Dispatch(ctx, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
+	// The connection's context lives until Close or until the bridge itself
+	// closes (for example on failover), so replaced-server relays end at once.
+	connCtx, cancel := context.WithCancel(b.parentCtx())
+	c := &tcpConn{cancel: cancel, ob: &session.Outbound{}, bridge: b}
+	connCtx = b.inboundContext(connCtx, "http", "tls", "quic")
+	connCtx = session.ContextWithOutbounds(connCtx, []*session.Outbound{c.ob})
+	connCtx = session.TrackedConnectionError(connCtx, c)
+	link, err := d.Dispatch(connCtx, xnet.TCPDestination(xnet.ParseAddress(host), xnet.Port(port)))
 	if err != nil {
 		cancel()
 		return nil, err
@@ -118,6 +265,16 @@ func DialTCP(addr, host string, port uint16) (net.Conn, error) {
 	}
 	c.r, c.w = r, link.Writer
 	c.remote = &net.TCPAddr{IP: net.ParseIP(host), Port: int(port)}
+	// Interrupt the pipes directly when the bridge closes: transports like
+	// XHTTP may stay blocked on a blackholed socket even after ctx cancels.
+	c.mu.Lock()
+	if !c.closed {
+		c.stopAfter = context.AfterFunc(b.parentCtx(), func() {
+			defer logging.Recover(context.Background(), "vless.conn_stop")
+			_ = c.Close()
+		})
+	}
+	c.mu.Unlock()
 	return c, nil
 }
 
@@ -170,6 +327,7 @@ type tcpConn struct {
 	r      *pipe.Reader
 	w      buf.Writer
 	ob     *session.Outbound
+	bridge *Bridge
 	cancel context.CancelFunc
 	remote net.Addr
 
@@ -177,12 +335,17 @@ type tcpConn struct {
 	left   buf.MultiBuffer
 	routed bool
 	direct atomic.Bool
+	domain atomic.Pointer[string]
 
-	mu       sync.Mutex
-	closed   bool
-	reading  bool
+	mu        sync.Mutex
+	closed    bool
+	stopAfter func() bool
+	reading   bool
 	rdl, wdl time.Time
 	rtimer   *time.Timer
+	writing  bool
+	wlate    bool
+	wtimer   *time.Timer
 	failed   error
 	once     sync.Once
 }
@@ -223,6 +386,13 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 		}
 		if err != nil {
 			buf.ReleaseMulti(mb)
+			if !closed && !c.routed {
+				c.routed = true
+				c.direct.Store(c.ob.Tag == tagDirect)
+				if dom := outboundDomain(c.ob); dom != "" {
+					c.domain.Store(&dom)
+				}
+			}
 			switch {
 			case closed:
 				return 0, net.ErrClosed
@@ -236,6 +406,9 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 			// the pipe, whose lock orders it before this read.
 			c.routed = true
 			c.direct.Store(c.ob.Tag == tagDirect)
+			if dom := outboundDomain(c.ob); dom != "" {
+				c.domain.Store(&dom)
+			}
 		}
 		c.left = mb
 	}
@@ -249,38 +422,67 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 // known once something was read.
 func (c *tcpConn) Direct() bool { return c.direct.Load() }
 
+// BridgeClosed reports that the local VLESS bridge carrying this connection
+// was explicitly closed by Ashgate (for example during a planned bridge swap
+// or shutdown), so an unanswered close must not be blamed on the remote server.
+func (c *tcpConn) BridgeClosed() bool { return c.bridge.isClosed() }
+
+// Domain reports the sniffed or requested domain for the connection, if known
+// once something was read.
+func (c *tcpConn) Domain() string {
+	if p := c.domain.Load(); p != nil {
+		return *p
+	}
+	return ""
+}
+
+func outboundDomain(ob *session.Outbound) string {
+	if ob == nil {
+		return ""
+	}
+	if ob.RouteTarget.IsValid() && ob.RouteTarget.Address != nil && ob.RouteTarget.Address.Family().IsDomain() {
+		return ob.RouteTarget.Address.Domain()
+	}
+	if ob.Target.IsValid() && ob.Target.Address != nil && ob.Target.Address.Family().IsDomain() {
+		return ob.Target.Address.Domain()
+	}
+	if ob.OriginalTarget.IsValid() && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address.Family().IsDomain() {
+		return ob.OriginalTarget.Address.Domain()
+	}
+	return ""
+}
+
 func (c *tcpConn) Write(p []byte) (int, error) {
 	c.mu.Lock()
-	closed, wdl := c.closed, c.wdl
-	c.mu.Unlock()
-	if closed {
+	if c.closed {
+		c.mu.Unlock()
 		return 0, net.ErrClosed
 	}
 	if len(p) == 0 {
+		c.mu.Unlock()
 		return 0, nil
 	}
-	if passed(wdl) {
+	if passed(c.wdl) {
+		c.mu.Unlock()
 		return 0, timeout("write")
 	}
-	var late atomic.Bool
-	if !wdl.IsZero() {
-		// The pipe blocks a write only while Xray has a full buffer
-		// queued. Nobody can tell how much of p went, so a deadline then
-		// breaks the upload.
-		t := time.AfterFunc(time.Until(wdl), func() {
-			late.Store(true)
-			common.Interrupt(c.w)
-		})
-		defer t.Stop()
-	}
-	if err := c.w.WriteMultiBuffer(buf.MergeBytes(nil, p)); err != nil {
-		c.mu.Lock()
-		closed := c.closed
-		c.mu.Unlock()
+	// The pipe blocks a write only while Xray has a full buffer queued.
+	// Nobody can tell how much of p went, so a deadline then breaks the
+	// upload. The write timer acts only while writing is set, under mu, so
+	// it cannot interrupt a Write that has finished.
+	c.writing, c.wlate = true, false
+	c.mu.Unlock()
+	err := c.w.WriteMultiBuffer(buf.MergeBytes(nil, p))
+	c.mu.Lock()
+	c.writing = false
+	closed, late := c.closed, c.wlate
+	c.wlate = false
+	c.mu.Unlock()
+	if err != nil {
 		switch {
 		case closed:
 			return 0, net.ErrClosed
-		case late.Load():
+		case late:
 			return 0, timeout("write")
 		}
 		return 0, err
@@ -299,14 +501,22 @@ func (c *tcpConn) Close() error {
 	c.once.Do(func() {
 		c.mu.Lock()
 		c.closed = true
+		stopAfter := c.stopAfter
+		c.stopAfter = nil
 		if c.rtimer != nil {
 			c.rtimer.Stop()
+		}
+		if c.wtimer != nil {
+			c.wtimer.Stop()
 		}
 		if len(c.left) > 0 {
 			buf.ReleaseMulti(c.left)
 			c.left = nil
 		}
 		c.mu.Unlock()
+		if stopAfter != nil {
+			stopAfter()
+		}
 		c.cancel()
 		common.Interrupt(c.r)
 		common.Interrupt(c.w)
@@ -341,6 +551,7 @@ func (c *tcpConn) SetReadDeadline(t time.Time) error {
 		c.wakeLocked()
 	default:
 		c.rtimer = time.AfterFunc(time.Until(t), func() {
+			defer logging.Recover(context.Background(), "vless.read_deadline")
 			c.mu.Lock()
 			c.wakeLocked()
 			c.mu.Unlock()
@@ -356,7 +567,32 @@ func (c *tcpConn) SetWriteDeadline(t time.Time) error {
 		return net.ErrClosed
 	}
 	c.wdl = t
+	if c.wtimer != nil {
+		c.wtimer.Stop()
+		c.wtimer = nil
+	}
+	switch {
+	case t.IsZero():
+	case passed(t):
+		c.interruptWriteLocked()
+	default:
+		c.wtimer = time.AfterFunc(time.Until(t), func() {
+			defer logging.Recover(context.Background(), "vless.write_deadline")
+			c.mu.Lock()
+			c.interruptWriteLocked()
+			c.mu.Unlock()
+		})
+	}
 	return nil
+}
+
+// interruptWriteLocked breaks a Write blocked in the pipe; with none in
+// progress it does nothing.
+func (c *tcpConn) interruptWriteLocked() {
+	if c.writing && !c.closed && passed(c.wdl) {
+		c.wlate = true
+		common.Interrupt(c.w)
+	}
 }
 
 // wakeLocked makes a Read blocked in the pipe return errWake. Only this
@@ -378,13 +614,15 @@ func timeout(op string) error {
 // udpQueue is how many replies may wait for Recv. When it is full, Xray's
 // reader waits as well, and the pipe behind it holds the server back,
 // instead of dropping datagrams like core.DialUDP's 16-slot cache did.
-const udpQueue = 256
+// 128 slots of up to buf.Size (8 KiB) put one flow's two queues at ~2 MiB
+// worst case, while still absorbing a QUIC or game burst losslessly.
+const udpQueue = 128
 
 // udpSendQueue is how many datagrams may wait for the writer. Dispatch
 // blocks in Xray's size-limited pipe while the server is slow or gone, so
 // Send queues instead and drops when the queue is full, as a UDP socket
 // with a full send buffer would.
-const udpSendQueue = 256
+const udpSendQueue = 128
 
 // UDPSession carries one capture flow's UDP through a bridge inside this
 // process. The bridge's SOCKS5 inbound has no UDP ASSOCIATE, so no local
@@ -395,8 +633,11 @@ type UDPSession struct {
 	cancel context.CancelFunc
 	in     chan *pudp.Packet
 	out    chan *buf.Buffer
-	done   chan struct{}
-	once   sync.Once
+	done      chan struct{}
+	once      sync.Once
+	afterMu   sync.Mutex
+	closed    bool
+	stopAfter func() bool
 	// dropped counts datagrams that Send dropped on a full queue.
 	dropped atomic.Uint64
 }
@@ -405,13 +646,28 @@ type UDPSession struct {
 // inbound is addr. It is routed like that inbound: port 53 to Xray's DNS,
 // Direct domains (QUIC) to the direct outbound.
 func DialUDP(addr string) (*UDPSession, error) {
-	b, d, err := dispatcherAt(addr)
+	return DialUDPContext(context.Background(), addr)
+}
+
+// DialUDPContext is DialUDP with a caller context used while waiting for an
+// in-flight fixed-port bridge swap.
+func DialUDPContext(ctx context.Context, addr string) (*UDPSession, error) {
+	b, d, err := dispatcherAt(ctx, addr)
 	if err != nil {
 		return nil, err
 	}
-	// The session lives until Close, not as long as one request.
-	ctx, cancel := context.WithCancel(context.Background())
-	return newUDPSession(b.inboundContext(ctx, "quic"), cancel, d), nil
+	// The session lives until Close or until the bridge closes.
+	sessCtx, cancel := context.WithCancel(b.parentCtx())
+	s := newUDPSession(b.inboundContext(sessCtx, "quic"), cancel, d)
+	s.afterMu.Lock()
+	if !s.closed {
+		s.stopAfter = context.AfterFunc(b.parentCtx(), func() {
+			defer logging.Recover(context.Background(), "vless.udp_stop")
+			_ = s.Close()
+		})
+	}
+	s.afterMu.Unlock()
+	return s, nil
 }
 
 // newUDPSession starts a session on d; cancel ends ctx.
@@ -433,6 +689,7 @@ func newUDPSession(ctx context.Context, cancel context.CancelFunc, d routing.Dis
 // writeLoop is the only caller of Dispatch, which may block on Xray's pipe.
 // Close interrupts that write.
 func (s *UDPSession) writeLoop() {
+	defer logging.Recover(s.ctx, "vless.udp_write")
 	for {
 		select {
 		case <-s.done:
@@ -537,6 +794,14 @@ func (s *UDPSession) Recv(ctx context.Context) (*net.UDPAddr, []byte, error) {
 // Close ends the session and drops the replies nobody read.
 func (s *UDPSession) Close() error {
 	s.once.Do(func() {
+		s.afterMu.Lock()
+		s.closed = true
+		stopAfter := s.stopAfter
+		s.stopAfter = nil
+		s.afterMu.Unlock()
+		if stopAfter != nil {
+			stopAfter()
+		}
 		close(s.done)
 		s.cancel()
 		s.d.RemoveRay()
@@ -721,7 +986,10 @@ func (d gateDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destin
 		}
 	}
 	gc := &gatedConn{Conn: conn, g: g}
-	gc.timer = time.AfterFunc(gateHold, func() { gc.once.Do(func() { g.expired(gc) }) })
+	gc.timer = time.AfterFunc(gateHold, func() {
+		defer logging.Recover(ctx, "vless.gate_timer")
+		gc.once.Do(func() { g.expired(gc) })
+	})
 	return gc, nil
 }
 
@@ -872,10 +1140,10 @@ type gatedConn struct {
 	got   atomic.Bool // the server's first bytes came; set under g.mu
 }
 
-func (c *gatedConn) release() {
+func (c *gatedConn) release(failed bool) {
 	c.once.Do(func() {
 		c.timer.Stop()
-		c.g.release(false)
+		c.g.release(failed)
 	})
 }
 
@@ -884,12 +1152,12 @@ func (c *gatedConn) Read(p []byte) (int, error) {
 	if n > 0 && !c.got.Load() {
 		c.g.answered(c)
 	}
-	c.release()
+	c.release(err != nil && !c.got.Load())
 	return n, err
 }
 
 func (c *gatedConn) Close() error {
-	c.release()
+	c.release(false)
 	return c.Conn.Close()
 }
 

@@ -7,14 +7,19 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	rpprof "runtime/pprof"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,8 +29,10 @@ import (
 	"ashgate/internal/engine"
 	"ashgate/internal/killswitch"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/probe"
 	"ashgate/internal/process"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 	rt "ashgate/internal/runtime"
 	"ashgate/internal/update"
@@ -41,11 +48,43 @@ type hooks struct {
 	autostart    func() (bool, error)
 	setAutostart func(on bool) error
 	// firewall and guard implement the kill switch; nil disables its
-	// firewall part (the engine still never sends proxied apps direct).
-	firewall *killswitch.Firewall
-	guard    func(state string) (stop func(), err error)
+	// WFP/firewall part (the engine still never sends proxied apps direct).
+	firewall   *killswitch.Firewall
+	guard      func(state string) (stop func(), err error)
+	guardWatch func(state string, onUnexpectedExit func(pid int, err error)) (stop func(), err error)
+	// firewallStatus reports whether Windows BFE can enforce WFP kill-switch
+	// filters; nil skips the check.
+	firewallStatus func() killswitch.FirewallStatus
 	// visible reports whether the window is on screen; nil means always.
 	visible func() bool
+	// saveZip asks the user where to save the diagnostic ZIP and returns the
+	// chosen path ("" when cancelled). Nil means no save dialog is available.
+	saveZip func(defaultName string) (string, error)
+}
+
+// ExportLogsFunc builds a diagnostic ZIP at destPath (or chooses a default
+// path if destPath is empty) and returns the final zip path. Wired by
+// internal/app so internal/gui stays independent of internal/diag.
+var ExportLogsFunc func(ctx context.Context, configPath, destPath string) (string, error)
+
+// opIDHeader carries the frontend operation id on API calls. It is matched
+// with the op_id written to the structured log so one user action and the Go
+// work it caused read as one operation.
+const opIDHeader = "X-Ashgate-Op-ID"
+
+// sanitizeOpID keeps at most 32 characters of [A-Za-z0-9_-] from s. The
+// header is untrusted input that ends up in every log record of the call.
+func sanitizeOpID(s string) string {
+	s = strings.TrimSpace(s)
+	var b strings.Builder
+	for i := 0; i < len(s) && b.Len() < 32; i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '_' || c == '-' {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
 }
 
 type controller struct {
@@ -68,28 +107,90 @@ type controller struct {
 	// startSession starts capture; tests replace it. Nil means
 	// runtime.StartWith.
 	startSession func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error)
+	// applySession applies config to a running session; tests replace it.
+	// Nil means (*rt.Session).Apply.
+	applySession func(*rt.Session, *config.Config) error
 	// autoBusy is set while a background autostart read runs.
 	autoBusy bool
 	// alive says, per rule key, whether the rule's app is running; see alive.go.
 	alive     map[string]bool
 	aliveAt   time.Time
 	aliveBusy bool
-	// startMu keeps two Start clicks from opening two capture sessions.
+	// aliveSince is when each rule's app became continuously alive, used to
+	// tell a rule that is merely starting from one that runs but is silent.
+	aliveSince map[string]time.Time
+	// liveMembers are the processes each rule caught without naming them;
+	// liveProcs is the last process snapshot; liveRuleProcs is every process
+	// each rule caught, for companion scoring. Guarded by mu.
+	liveMembers   map[string][]liveMember
+	liveProcs     []rules.Process
+	liveRuleProcs map[string][]rules.Process
+	// inspector reads process metadata for companion scoring.
+	inspector metaInspector
+	// hintsCache is the last background rule-hint scan; see companions.go.
+	hintsCache map[string]ruleHintView
+	hintsAt    time.Time
+	hintsBusy  bool
+	hintsGen   uint64
+	// startMu serializes start, stop, and shutdown.
 	startMu sync.Mutex
+	// shutdownDeadline bounds every wait of one shutdown; zero means the
+	// normal per-wait limits apply. Set by shutdownWithin, read under mu.
+	shutdownDeadline time.Time
+	// sessWg tracks session watcher goroutines launched by start.
+	sessWg sync.WaitGroup
 
 	// Kill switch: ksMu serialises firewall changes; stopping is set while
-	// a Stop is in progress so a sync does not lift the block early.
+	// a Stop is in progress so a sync does not lift the block early;
+	// closed prevents new sessions from starting during shutdown.
 	ksMu      sync.Mutex
 	stopping  bool
+	closed    bool
 	guardStop func()
-	ksMissing []string
-	ksErr     string
+	// Guard watchdog & rate-limited restart state (guarded by ksMu).
+	guardGen          uint64
+	guardStartedAt    time.Time
+	guardCrashStreak  int
+	guardCrashTimes   []time.Time
+	guardNextRestart  time.Time
+	guardRestartTimer *time.Timer
+	// Optional test overrides for guard restart timing (0 = production defaults).
+	guardBackoffBase  time.Duration
+	guardBackoffMax   time.Duration
+	guardStableAfter  time.Duration
+	guardRateWindow   time.Duration
+	guardMaxPerWindow int
+	guardNow          func() time.Time
+	ksMissing         []string
+	ksErr             string
+	// ksFirewallWarn is shown as a yellow warning when Windows Firewall is
+	// confirmed disabled; ksFirewallNote is a neutral grey note when status
+	// could not be queried (e.g. access denied). ksLastFWWarn and ksLastFWWarnAt
+	// debounce the log record so the 15-second sync loop does not spam the log.
+	// Guarded by mu.
+	ksFirewallWarn string
+	ksFirewallNote string
+	ksLastFWWarn   string
+	ksLastFWWarnAt time.Time
 	// ksPending/ksRunning coalesce kill-switch syncs requested by saves.
 	ksPending bool
 	ksRunning bool
-	// ksSaved is the target list last written for the guard; see
-	// saveTargets. Guarded by ksMu.
+	// ksSaved is the target list last written for the guard; ksClean marks
+	// that Ashgate's firewall rules were confirmed absent since the last
+	// block. Guarded by ksMu.
 	ksSaved string
+	ksClean bool
+	// ksDiscovered holds executable paths discovered at runtime while capture
+	// is active, flushed to killswitch-targets.json after ksDebounce.
+	// Guarded by mu.
+	ksDiscovered map[string]string
+	ksDebounce   time.Duration
+	ksFlushTimer *time.Timer
+	ksFlushGen   uint64
+	ksStopSynced *rt.Session
+	// Test hooks for kill-switch sync races (nil in production).
+	ksTargets       func(*config.Config) (paths, missing []string)
+	ksBeforeUnblock func()
 
 	// updateURL is the download page from the last update check that found
 	// a newer version. /api/update/open opens only this link, never one the
@@ -98,11 +199,14 @@ type controller struct {
 
 	// Subscriptions at run time (see subs.go). saveMu serialises
 	// read-modify-write of the config file between the window and
-	// background updates. done stops subsLoop.
+	// background updates. applyMu serialises bridge and session config
+	// updates so older snapshots cannot overwrite newer ones. done stops
+	// subsLoop.
 	subs         map[string]*subGroup
 	subFetching  bool
 	subFetchName string
 	saveMu       sync.Mutex
+	applyMu      sync.Mutex
 	done         chan struct{}
 	doneOnce     sync.Once
 	// loopDone is closed when subsLoop has returned.
@@ -114,6 +218,31 @@ type controller struct {
 	statPrev  map[string]engine.RuleStat
 	statAt    time.Time
 	statRates map[string][2]int64
+	statSess  *rt.Session
+
+	// Fallback RU protection stats when capture is stopped (for example
+	// standalone published socksPort traffic). Guarded by mu.
+	ruFallback ruFallbackStats
+	ruRL       *logging.RateLimiter
+
+	// ctx ends with shutdown; background work derives its contexts from it.
+	ctx    context.Context
+	cancel context.CancelFunc
+
+	// Local test discovery file (%LOCALAPPDATA%\Ashgate\test-api.json).
+	testAPIMu     sync.Mutex
+	testAPIURL    string
+	testAPIPath   string
+	testAPIActive bool
+}
+
+// baseCtx is the controller's context; controllers built without one (in
+// tests) use Background.
+func (c *controller) baseCtx() context.Context {
+	if c.ctx != nil {
+		return c.ctx
+	}
+	return context.Background()
 }
 
 // tokenHeader carries controller.token on every API request.
@@ -132,10 +261,15 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 		cfg = config.Default()
 	}
 	vless.PortOwner = process.TCPOwner
+	ctx, cancel := context.WithCancel(context.Background())
 	c := &controller{
+		ctx: ctx, cancel: cancel,
 		path: path, cfg: cfg, logs: logs, checks: map[string]probe.Report{},
 		bridges: vless.NewManager(), bridgeSt: map[string]vless.Status{}, hooks: h,
 		token: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
+		inspector:  process.NewInspector(),
+		ksDebounce: defaultKSDebounce,
+		ruRL:       logging.NewRateLimiter(30*time.Second, 256),
 	}
 	c.syncSubsLocked(cfg, time.Now())
 	_ = c.syncBridges(c.runtimeCfg())
@@ -158,13 +292,121 @@ func (c *controller) setNotice(text string) {
 	c.mu.Unlock()
 }
 
-// shutdown stops published VLESS bridges. Capture is stopped separately.
+// shutdown prevents any new capture session from starting, stops an active
+// capture session, stops background loops, and closes published VLESS bridges.
 func (c *controller) shutdown() {
-	if c == nil || c.bridges == nil {
+	c.shutdownUntil(time.Time{})
+}
+
+// shutdownUntil is the one implementation of shutdown. A zero deadline waits
+// for startMu without a limit, as a normal exit may. A non-zero deadline is
+// used by shutdownWithin: taking startMu then must not outlast it, or a
+// shutdown on the UI thread could hang behind an in-flight start or stop until
+// Windows kills the process.
+func (c *controller) shutdownUntil(deadline time.Time) {
+	if c == nil {
 		return
 	}
-	c.doneOnce.Do(func() { close(c.done) })
-	c.bridges.Close()
+	// Mark closed before taking startMu so an in-flight startSession sees it
+	// as soon as it returns and never lifts the kill switch.
+	c.mu.Lock()
+	c.closed = true
+	c.stopKillFlushLocked()
+	c.mu.Unlock()
+	c.syncTestAPI(context.Background(), "exit")
+	if deadline.IsZero() {
+		c.startMu.Lock()
+	} else if !lockUntil(&c.startMu, deadline) {
+		// An in-flight start or stop still holds startMu past the budget.
+		// Leave its session and bridges alone rather than racing it, but the
+		// firewall rules must still reach Windows before it restarts the
+		// process, or proxied applications would reconnect directly after the
+		// reboot. Block from the targets already known, without the slow
+		// installed-apps scan the start or stop may be running.
+		_ = c.blockFast()
+		return
+	}
+	_ = c.stopLocked()
+	c.startMu.Unlock()
+	// Bound the watcher wait to match stopLocked's session stop limit (or the
+	// shutdownWithin budget) so wmQuitDone is always posted even if driver
+	// teardown stalls.
+	wgDone := make(chan struct{})
+	go func() {
+		defer logging.Recover(c.baseCtx(), "gui.shutdown-wait")
+		c.sessWg.Wait()
+		close(wgDone)
+	}()
+	select {
+	case <-wgDone:
+	case <-time.After(c.waitLimit(8 * time.Second)):
+	}
+	if c.done != nil {
+		c.doneOnce.Do(func() { close(c.done) })
+	}
+	if c.cancel != nil {
+		c.cancel()
+	}
+	if c.bridges != nil {
+		c.bridges.Close()
+	}
+}
+
+// shutdownWithin stops the controller like shutdown, but bounds all of its
+// waits by limit together. WM_ENDSESSION uses it: Windows gives the process
+// only a few seconds before it is killed, so a slow driver teardown must not
+// turn the last app.stop record into a missing one.
+func (c *controller) shutdownWithin(limit time.Duration) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.shutdownDeadline.IsZero() {
+		c.shutdownDeadline = time.Now().Add(limit)
+	}
+	deadline := c.shutdownDeadline
+	c.mu.Unlock()
+	c.shutdownUntil(deadline)
+}
+
+// lockUntil acquires mu before deadline, polling so a shutdown on the UI
+// thread can never wait forever behind an in-flight start or stop. It reports
+// false when the deadline passes first.
+func lockUntil(mu *sync.Mutex, deadline time.Time) bool {
+	for {
+		if mu.TryLock() {
+			return true
+		}
+		left := time.Until(deadline)
+		if left <= 0 {
+			return false
+		}
+		pause := 10 * time.Millisecond
+		if left < pause {
+			pause = left
+		}
+		time.Sleep(pause)
+	}
+}
+
+// waitLimit caps one shutdown wait by the deadline set by shutdownWithin.
+// Without a deadline it returns fallback unchanged; once the deadline has
+// passed it returns 0, so the wait ends at once.
+func (c *controller) waitLimit(fallback time.Duration) time.Duration {
+	c.mu.Lock()
+	deadline := c.shutdownDeadline
+	c.mu.Unlock()
+	if deadline.IsZero() {
+		return fallback
+	}
+	left := time.Until(deadline)
+	if left <= 0 {
+		return 0
+	}
+	if left < fallback {
+		return left
+	}
+	return fallback
 }
 
 func (c *controller) Handler() http.Handler {
@@ -219,6 +461,16 @@ func jsonRequest(r *http.Request) bool {
 
 func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	// Correlate this request with the user action that produced it. A
+	// mutating request without an id still gets one, so its Go operation can
+	// be found in the log even when the frontend did not send one.
+	opID := sanitizeOpID(r.Header.Get(opIDHeader))
+	if opID == "" && r.Method != http.MethodGet && r.Method != http.MethodHead {
+		opID = logging.NewID()
+	}
+	if opID != "" {
+		r = r.WithContext(logging.WithOpID(r.Context(), opID))
+	}
 	switch r.URL.Path {
 	case "/api/state":
 		if r.Method != http.MethodGet {
@@ -234,9 +486,23 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, c.snapshotSince(since))
 	case "/api/start":
-		c.post(w, r, func() (any, error) { return nil, c.start() })
+		c.post(w, r, func() (any, error) {
+			if err := c.start(); err != nil {
+				logging.Error(r.Context(), "tunnel", logging.EventTunnelSessionStart, "capture failed to start", err)
+				return nil, err
+			}
+			logging.Info(r.Context(), "tunnel", logging.EventTunnelSessionStart, "capture started")
+			return nil, nil
+		})
 	case "/api/stop":
-		c.post(w, r, func() (any, error) { return nil, c.stop() })
+		c.post(w, r, func() (any, error) {
+			if err := c.stop(); err != nil {
+				logging.Error(r.Context(), "tunnel", logging.EventTunnelSessionStop, "capture failed to stop", err)
+				return nil, err
+			}
+			logging.Info(r.Context(), "tunnel", logging.EventTunnelSessionStop, "capture stopped")
+			return nil, nil
+		})
 	case "/api/config":
 		c.post(w, r, func() (any, error) {
 			var body struct {
@@ -246,16 +512,24 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
-			err := c.replace(&body.Config)
+			ctx, op := logging.StartOp(r.Context(), "config", "config.save", "saving config")
+			err := c.replaceCtx(ctx, &body.Config)
 			var warn *applyWarning
-			if err != nil && !errors.As(err, &warn) {
-				return nil, err
+			endErr := err
+			if err != nil && errors.As(err, &warn) {
+				endErr = nil // a warning still means the config was saved
+			}
+			if endErr != nil {
+				op.End(endErr)
+				return nil, endErr
 			}
 			if body.Autostart != nil {
-				if err := c.applyAutostart(*body.Autostart); err != nil {
-					return nil, err
+				if aerr := c.applyAutostart(*body.Autostart); aerr != nil {
+					op.End(aerr)
+					return nil, aerr
 				}
 			}
+			op.End(nil)
 			return savedAnswer(err)
 		})
 	case "/api/vless/parse":
@@ -272,6 +546,17 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			}
 			return parsed, nil
 		})
+	case "/api/proxy/qr":
+		c.post(w, r, func() (any, error) {
+			var body struct {
+				Name string `json:"name"`
+				Mode string `json:"mode,omitempty"`
+			}
+			if err := readJSON(r, &body); err != nil {
+				return nil, err
+			}
+			return c.proxyQR(body.Name, body.Mode)
+		})
 	case "/api/probe":
 		c.post(w, r, func() (any, error) {
 			var body struct {
@@ -281,23 +566,32 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
+			start := time.Now()
+			var rep probe.Report
 			if body.Proxy != nil {
 				// A draft from the proxy dialog: checked as typed, never
 				// stored, so the saved proxy keeps its own result.
 				p, err := draftForProbe(*body.Proxy)
 				if err != nil {
+					logging.Error(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe failed", err)
 					return nil, err
 				}
-				return probeCheck(context.Background(), p), nil
+				rep = probeCheck(r.Context(), p)
+			} else {
+				p, err := c.proxyForProbe(body.Name)
+				if err != nil {
+					logging.Error(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe failed", err)
+					return nil, err
+				}
+				rep = c.probeOneCtx(r.Context(), p)
 			}
-			p, err := c.proxyForProbe(body.Name)
-			if err != nil {
-				return nil, err
-			}
-			return c.probeOne(p), nil
+			logging.Info(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe finished",
+				"duration_ms", time.Since(start).Milliseconds(), "ok", rep.OK)
+			return rep, nil
 		})
 	case "/api/probe-all":
 		c.post(w, r, func() (any, error) {
+			ctx, op := logging.StartOp(r.Context(), "probe", "failover.probe", "probing all proxies")
 			list := c.runtimeCfg().Proxies
 			out := map[string]probe.Report{}
 			var mu sync.Mutex
@@ -306,15 +600,147 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 				wg.Add(1)
 				go func(p config.Proxy) {
 					defer wg.Done()
-					rep := c.probeOne(p)
+					defer logging.Recover(ctx, "gui.probe-all")
+					rep := c.probeOneCtx(ctx, p)
 					mu.Lock()
 					out[p.Name] = rep
 					mu.Unlock()
 				}(p)
 			}
 			wg.Wait()
+			op.End(nil, "proxies", len(list))
 			return out, nil
 		})
+	case "/api/companions/candidates":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		key := ruleKey(r.URL.Query().Get("rule"))
+		eff := c.runtimeCfg().EffectiveRules()
+		var found *config.Rule
+		for i := range eff {
+			if ruleKey(eff[i].Process) == key {
+				found = &eff[i]
+				break
+			}
+		}
+		if found == nil {
+			http.NotFound(w, r)
+			return
+		}
+		c.mu.Lock()
+		procs := append([]rules.Process(nil), c.liveProcs...)
+		ruleProcs := append([]rules.Process(nil), c.liveRuleProcs[key]...)
+		ins := c.inspector
+		if ins == nil {
+			// Create the inspector once and keep it: it caches file metadata
+			// and module lists, which a per-request inspector would re-read
+			// for every candidate.
+			ins = process.NewInspector()
+			c.inspector = ins
+		}
+		sess := c.sess
+		c.mu.Unlock()
+		if len(procs) == 0 {
+			procs = snapshotProcs()
+		}
+		var direct []engine.DirectProc
+		var autoMatches []engine.AutoMatch
+		if sess != nil && sess.Running() {
+			direct, _, _ = sess.DirectSnapshot()
+			autoMatches = sess.AutoMatches()
+		}
+		cands := rankCandidates(*found, eff, ruleProcs, direct, procs, ins, autoMatches, time.Now())
+		if cands == nil {
+			cands = []companionCandidate{}
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"rule": key, "candidates": cands})
+	case "/api/direct":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		since, _ := strconv.ParseUint(r.URL.Query().Get("gen"), 10, 64)
+		c.mu.Lock()
+		sess := c.sess
+		c.mu.Unlock()
+		var procs []engine.DirectProc
+		var evs []logbuf.Event
+		var generation uint64
+		if sess != nil {
+			procs, evs, generation = sess.DirectSnapshot()
+			if !sess.Running() {
+				procs = nil
+			}
+		}
+		same := since != 0 && since == generation
+		var events []eventView
+		if !same {
+			events = eventsToViews(evs)
+		}
+		writeJSON(w, http.StatusOK, directView{
+			Procs:      procs,
+			Events:     events,
+			EventsSame: same,
+			Generation: generation,
+		})
+	case "/api/direct/clear":
+		c.post(w, r, func() (any, error) {
+			c.mu.Lock()
+			sess := c.sess
+			c.mu.Unlock()
+			sess.ClearDirectEvents()
+			return nil, nil
+		})
+	case "/api/ru/classify":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		q := r.URL.Query()
+		proc := q.Get("process")
+		domain := strings.TrimSpace(q.Get("domain"))
+		ipStr := strings.TrimSpace(q.Get("ip"))
+		res := ruClassifyView{
+			RussianApp: rubypass.IsRussianApp(proc),
+			WebView2:   rubypass.IsWebView2(proc),
+			Browser:    rubypass.IsBrowserApp(proc),
+		}
+		if domain != "" || ipStr != "" {
+			cfg := c.runtimeCfg()
+			if domain != "" {
+				isRU := rubypass.IsRussianDomain(domain)
+				isExcluded := rubypass.IsExcludedDomain(domain, cfg.RUBypassExclude)
+				isDirect := !isExcluded && rubypass.MatchDomain(domain, cfg.EffectiveBypassDomains())
+				res.RussianDomain = &isRU
+				res.DirectDomain = &isDirect
+				res.DomainExcluded = &isExcluded
+			}
+			if ipStr != "" {
+				addr, err := netip.ParseAddr(ipStr)
+				valid := err == nil
+				res.ValidIP = &valid
+				isRU := false
+				isExcluded := false
+				isYandex := false
+				if valid {
+					addr = addr.Unmap()
+					isRU = rubypass.ContainsAddr(addr)
+					isYandex = rubypass.IsYandexDNSIP(addr)
+					for _, p := range cfg.ExcludedBypassPrefixes() {
+						if p.Contains(addr) {
+							isExcluded = true
+							break
+						}
+					}
+				}
+				res.RussianIP = &isRU
+				res.IPExcluded = &isExcluded
+				res.YandexDNS = &isYandex
+			}
+		}
+		writeJSON(w, http.StatusOK, res)
 	case "/api/icon":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
@@ -357,7 +783,9 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, apps)
 	case "/api/update/check":
 		c.post(w, r, func() (any, error) {
-			res, err := checkUpdate(r.Context(), nil, update.URL, version.Version)
+			ctx, op := logging.StartOp(r.Context(), "update", "update.check", "checking for updates")
+			res, err := checkUpdate(ctx, nil, update.URL, version.Version)
+			op.End(err)
 			if err != nil {
 				return nil, err
 			}
@@ -375,9 +803,16 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			link := c.updateURL
 			c.mu.Unlock()
 			if link == "" {
-				return nil, errors.New("сначала проверьте обновления")
+				err := errors.New("сначала проверьте обновления")
+				logging.Error(r.Context(), "update", logging.EventUpdateOpen, "update page not opened", err)
+				return nil, err
 			}
-			return nil, openInBrowser(link)
+			if err := openInBrowser(link); err != nil {
+				logging.Error(r.Context(), "update", logging.EventUpdateOpen, "update page not opened", err)
+				return nil, err
+			}
+			logging.Info(r.Context(), "update", logging.EventUpdateOpen, "update page opened")
+			return nil, nil
 		})
 	case "/api/subscription":
 		c.post(w, r, func() (any, error) {
@@ -388,7 +823,10 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
-			return savedAnswer(c.addSub(body.Name, body.URL))
+			_, op := logging.StartOp(r.Context(), "subs", "subs.fetch", "adding subscription")
+			err := c.addSub(body.Name, body.URL)
+			op.End(err)
+			return savedAnswer(err)
 		})
 	case "/api/subscription/refresh":
 		c.post(w, r, func() (any, error) {
@@ -398,7 +836,10 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
-			return nil, c.refreshSub(body.Name)
+			_, op := logging.StartOp(r.Context(), "subs", "subs.fetch", "refreshing subscription")
+			err := c.refreshSub(body.Name)
+			op.End(err)
+			return nil, err
 		})
 	case "/api/reveal":
 		c.post(w, r, func() (any, error) {
@@ -416,7 +857,11 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if path == "" {
 				return map[string]any{"path": "", "cancelled": true}, nil
 			}
-			return map[string]string{"path": path}, nil
+			out := map[string]string{"path": path}
+			if mask, ok := rules.VersionMask(path); ok {
+				out["mask"] = mask
+			}
+			return out, nil
 		})
 	case "/api/log/clear":
 		c.post(w, r, func() (any, error) {
@@ -425,6 +870,22 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			}
 			return nil, nil
 		})
+	case "/api/log/ui":
+		if r.Method != http.MethodPost {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		c.logUI(w, r)
+	case "/api/log/level":
+		c.post(w, r, func() (any, error) {
+			return c.changeLogLevel(r)
+		})
+	case "/api/logs/export":
+		c.post(w, r, func() (any, error) {
+			return c.exportLogs(r)
+		})
+	case "/api/debug/pprof/heap":
+		c.heapProfile(w, r)
 	case "/api/window":
 		c.post(w, r, func() (any, error) {
 			var body struct {
@@ -443,6 +904,51 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// heapProfile serves the Go heap profile on /api/debug/pprof/heap for a
+// support run. Handler already requires the window token, a loopback Host and
+// a same-origin page for every /api/ path; on top of that the endpoint is
+// absent unless ASHGATE_PPROF=1, because a heap profile names allocation
+// sites (file paths, package internals). runtime/pprof is used directly:
+// importing net/http/pprof would register /debug/pprof/ on http.DefaultServeMux
+// process-wide.
+func (c *controller) heapProfile(w http.ResponseWriter, r *http.Request) {
+	if os.Getenv("ASHGATE_PPROF") != "1" {
+		http.NotFound(w, r)
+		return
+	}
+	if r.Method != http.MethodGet {
+		http.Error(w, "method", http.StatusMethodNotAllowed)
+		return
+	}
+	if r.URL.Query().Get("gc") == "1" {
+		// A fresh sample: otherwise the profile may describe an old heap.
+		runtime.GC()
+	}
+	debug := 0
+	if s := r.URL.Query().Get("debug"); s != "" {
+		n, err := strconv.Atoi(s)
+		if err != nil || n < 0 || n > 2 {
+			http.Error(w, "debug", http.StatusBadRequest)
+			return
+		}
+		debug = n
+	}
+	p := rpprof.Lookup("heap")
+	if p == nil {
+		http.Error(w, "heap profile unavailable", http.StatusInternalServerError)
+		return
+	}
+	if debug == 0 {
+		// The compressed protobuf form go tool pprof and `go tool pprof -top`
+		// read.
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="heap.prof"`)
+	} else {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
+	_ = p.WriteTo(w, debug)
+}
+
 func (c *controller) post(w http.ResponseWriter, r *http.Request, fn func() (any, error)) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
@@ -457,6 +963,218 @@ func (c *controller) post(w http.ResponseWriter, r *http.Request, fn func() (any
 		body = map[string]bool{"ok": true}
 	}
 	writeJSON(w, http.StatusOK, body)
+}
+
+// uiLogEvent is one structured event sent by the page's logbridge.js.
+type uiLogEvent struct {
+	Event    string         `json:"event"`
+	Level    string         `json:"level"`
+	Msg      string         `json:"msg"`
+	OpID     string         `json:"op_id"`
+	ParentID string         `json:"parent_id"`
+	Target   string         `json:"target"`
+	Old      any            `json:"old"`
+	New      any            `json:"new"`
+	Meta     map[string]any `json:"meta"`
+}
+
+// logUI accepts a batch of UI events on /api/log/ui. It is deliberately
+// forgiving: a malformed or oversized batch must never break the window, so
+// every answer is 200 {"ok":true} once the request itself is authorized.
+func (c *controller) logUI(w http.ResponseWriter, r *http.Request) {
+	const maxBody = 256 << 10
+	const maxEvents = 100
+	defer r.Body.Close()
+	var batch struct {
+		Events []uiLogEvent `json:"events"`
+	}
+	// A strict decoder would reject the whole batch on one unknown field;
+	// the page is allowed to evolve ahead of this build.
+	if err := json.NewDecoder(io.LimitReader(r.Body, maxBody)).Decode(&batch); err != nil {
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+		return
+	}
+	if n := len(batch.Events); n > maxEvents {
+		batch.Events = batch.Events[:maxEvents]
+	}
+	for _, ev := range batch.Events {
+		emitUIEvent(r.Context(), ev)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+// emitUIEvent sanitizes one page event and writes it through logging. The
+// log package redacts secret-looking keys and text on its own; the event name
+// and level are still validated here so a page bug cannot scatter arbitrary
+// codes through the log.
+func emitUIEvent(ctx context.Context, ev uiLogEvent) {
+	event := strings.TrimSpace(ev.Event)
+	if event == "" || !strings.HasPrefix(event, "ui.") {
+		event = logging.EventUIButtonClick
+	}
+	if len(event) > 64 {
+		event = event[:64]
+	}
+	msg := strings.TrimSpace(ev.Msg)
+	if msg == "" {
+		msg = event
+	}
+	if len(msg) > 4000 {
+		msg = msg[:4000]
+	}
+	level := logging.EventLevel(event)
+	if strings.TrimSpace(ev.Level) != "" {
+		if lvl, ok := logging.ParseLevel(ev.Level); ok {
+			level = lvl
+		}
+	}
+	evCtx := ctx
+	if id := sanitizeOpID(ev.OpID); id != "" {
+		evCtx = logging.WithOpID(evCtx, id)
+	}
+	if id := sanitizeOpID(ev.ParentID); id != "" {
+		evCtx = logging.WithParentID(evCtx, id)
+	}
+	attrs := make([]any, 0, 2*len(ev.Meta)+6)
+	if target := strings.TrimSpace(ev.Target); target != "" {
+		attrs = append(attrs, "target", target)
+	}
+	if ev.Old != nil {
+		attrs = append(attrs, "old", ev.Old)
+	}
+	if ev.New != nil {
+		attrs = append(attrs, "new", ev.New)
+	}
+	// Stable order keeps a record's attributes deterministic in tests and
+	// in a diff of two log lines.
+	keys := make([]string, 0, len(ev.Meta))
+	for k := range ev.Meta {
+		if k == "" || k == "event" || k == "component" {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		attrs = append(attrs, k, ev.Meta[k])
+	}
+	logging.Event(evCtx, level, "ui", event, msg, attrs...)
+}
+
+// changeLogLevel applies a new global level and/or component overrides to
+// the running logger, persists them in config.json and lets the running
+// engine pick up the debug flag. No restart is needed.
+func (c *controller) changeLogLevel(r *http.Request) (any, error) {
+	var body struct {
+		Level      string            `json:"level"`
+		Components map[string]string `json:"components"`
+	}
+	if err := readJSONLoose(r, &body); err != nil {
+		return nil, err
+	}
+	level := strings.ToLower(strings.TrimSpace(body.Level))
+	if level != "" {
+		if _, ok := logging.ParseLevel(level); !ok {
+			return nil, errors.New("недопустимый уровень журнала")
+		}
+	}
+	components := make(map[string]string, len(body.Components))
+	for name, lvl := range body.Components {
+		name = strings.TrimSpace(name)
+		lvl = strings.ToLower(strings.TrimSpace(lvl))
+		if name == "" {
+			return nil, errors.New("пустое имя компонента журнала")
+		}
+		if _, ok := logging.ParseLevel(lvl); !ok {
+			return nil, fmt.Errorf("недопустимый уровень для %s", name)
+		}
+		components[name] = lvl
+	}
+	if level == "" && body.Components == nil {
+		global, comps := logging.Levels().Snapshot()
+		return map[string]any{"level": global, "components": comps}, nil
+	}
+	c.mu.Lock()
+	next := cloneCfg(c.cfg)
+	c.mu.Unlock()
+	if level != "" {
+		next.Log.Level = level
+	}
+	if body.Components != nil {
+		next.Log.Components = components
+	}
+	ctx, op := logging.StartOp(r.Context(), "diag", "log.level", "changing log level")
+	err := c.replaceCtx(ctx, next)
+	op.End(err)
+	if err != nil {
+		return nil, err
+	}
+	// logging.LevelController emits log.level.change itself (unfiltered), so
+	// the record survives even when the new level would hide INFO.
+	global, comps := logging.Levels().Snapshot()
+	return map[string]any{"level": global, "components": comps}, nil
+}
+
+// exportLogs builds the diagnostic ZIP on /api/logs/export. It optionally
+// asks where to save it through the window's save dialog, and can reveal the
+// result in Explorer.
+func (c *controller) exportLogs(r *http.Request) (any, error) {
+	var body struct {
+		Path   string `json:"path"`
+		Prompt *bool  `json:"prompt"`
+		Reveal *bool  `json:"reveal"`
+	}
+	if err := readJSONLoose(r, &body); err != nil {
+		return nil, err
+	}
+	if ExportLogsFunc == nil {
+		return nil, errors.New("экспорт логов недоступен")
+	}
+	ctx, op := logging.StartOp(r.Context(), "diag", "diag.export", "exporting diagnostics")
+	defaultName := fmt.Sprintf("ashgate-diag-%s.zip", time.Now().Format("20060102-150405"))
+	dest := strings.TrimSpace(body.Path)
+	prompt := body.Prompt == nil || *body.Prompt
+	usedDialog := false
+	if dest == "" && prompt && c.hooks.saveZip != nil {
+		picked, err := c.hooks.saveZip(defaultName)
+		if err != nil {
+			op.End(err)
+			return nil, err
+		}
+		if picked == "" {
+			op.End(nil)
+			return map[string]any{"cancelled": true}, nil
+		}
+		dest = picked
+		usedDialog = true
+	}
+	if dest == "" {
+		dest = filepath.Join(filepath.Dir(logging.LogDir()), "exports", defaultName)
+	} else if st, err := os.Stat(dest); err == nil && st.IsDir() {
+		dest = filepath.Join(dest, defaultName)
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+		op.End(err)
+		return nil, err
+	}
+	out, err := ExportLogsFunc(ctx, c.path, dest)
+	if err != nil {
+		op.End(err)
+		return nil, err
+	}
+	if out == "" {
+		out = dest
+	}
+	op.End(nil, "path", out)
+	reveal := !usedDialog
+	if body.Reveal != nil {
+		reveal = *body.Reveal
+	}
+	if reveal && runtime.GOOS == "windows" {
+		// Best effort: the archive exists already, Explorer is a convenience.
+		_ = startReaped(exec.Command(explorerExe(), "/select,"+out))
+	}
+	return map[string]any{"ok": true, "path": out}, nil
 }
 
 type stateView struct {
@@ -483,6 +1201,16 @@ type stateView struct {
 	Subs       map[string]subView      `json:"subs"`
 	// Alive: rule key -> its app is running. Absent until the first scan.
 	Alive map[string]bool `json:"alive,omitempty"`
+	// RuleMasks: rule key -> the rule's path generalized for versioned
+	// (Squirrel) folders, for rules whose saved path still names one
+	// version. The page offers to apply it; nothing changes on its own.
+	RuleMasks map[string]string `json:"ruleMasks,omitempty"`
+	// RuleMembers: rule key -> its companions and the processes it caught.
+	RuleMembers map[string][]ruleMemberView `json:"ruleMembers,omitempty"`
+	// RuleHints: rule key -> a suggested missing companion, or a quiet mark.
+	RuleHints map[string]ruleHintView `json:"ruleHints,omitempty"`
+	// DirectCount is the number of programs sending direct traffic now.
+	DirectCount int `json:"directCount,omitempty"`
 	// Hidden tells the page it is in the tray, so it polls slowly.
 	Hidden     bool        `json:"hidden,omitempty"`
 	Events     []eventView `json:"events"`
@@ -490,20 +1218,50 @@ type stateView struct {
 	Generation uint64      `json:"generation"`
 	// Goroutines is for the end-to-end leak checks; the window ignores it.
 	Goroutines int `json:"goroutines"`
+	// LogLevel, LogComponents and LogDir are the live structured-logging
+	// settings and destination; they are additive fields.
+	LogLevel      string            `json:"logLevel"`
+	LogComponents map[string]string `json:"logComponents,omitempty"`
+	LogDir        string            `json:"logDir"`
+	RUStats       engine.RUStats    `json:"ruStats"`
+	RUPreset      ruPresetView      `json:"ruPreset"`
+}
+
+type ruPresetView struct {
+	Domains  int `json:"domains"`
+	V4Ranges int `json:"v4Ranges"`
+	V6Ranges int `json:"v6Ranges"`
+}
+
+type ruClassifyView struct {
+	RussianApp     bool  `json:"russianApp"`
+	WebView2       bool  `json:"webView2"`
+	Browser        bool  `json:"browser"`
+	RussianDomain  *bool `json:"russianDomain,omitempty"`
+	DirectDomain   *bool `json:"directDomain,omitempty"`
+	DomainExcluded *bool `json:"domainExcluded,omitempty"`
+	ValidIP        *bool `json:"validIP,omitempty"`
+	RussianIP      *bool `json:"russianIP,omitempty"`
+	IPExcluded     *bool `json:"ipExcluded,omitempty"`
+	YandexDNS      *bool `json:"yandexDNS,omitempty"`
 }
 
 type eventView struct {
-	Time      string `json:"time"`
-	Process   string `json:"process"`
-	PID       uint32 `json:"pid"`
-	Proto     string `json:"proto"`
-	Dest      string `json:"dest"`
-	Via       string `json:"via"`
-	Status    string `json:"status"`
-	BytesUp   int64  `json:"bytesUp"`
-	BytesDown int64  `json:"bytesDown"`
-	Error     string `json:"error,omitempty"`
-	Parent    string `json:"parent,omitempty"`
+	Time       string `json:"time"`
+	Process    string `json:"process"`
+	PID        uint32 `json:"pid"`
+	Proto      string `json:"proto"`
+	Dest       string `json:"dest"`
+	Domain     string `json:"domain,omitempty"`
+	Via        string `json:"via"`
+	Status     string `json:"status"`
+	BytesUp    int64  `json:"bytesUp"`
+	BytesDown  int64  `json:"bytesDown"`
+	Error      string `json:"error,omitempty"`
+	Parent     string `json:"parent,omitempty"`
+	Path       string `json:"path,omitempty"`
+	RUViaProxy bool   `json:"ruViaProxy,omitempty"`
+	RUBypassed bool   `json:"ruBypassed,omitempty"`
 }
 
 func (c *controller) snapshot() stateView {
@@ -516,14 +1274,31 @@ func (c *controller) snapshotSince(since uint64) stateView {
 	hidden := c.hooks.visible != nil && !c.hooks.visible()
 	c.refreshAuto()
 	if !hidden {
-		// The running-app scan opens every process. In the tray nobody
-		// sees its result, and the page still polls every 3 seconds.
+		// A tray window never shows the running-app scan or its hints, so
+		// skip both while hidden.
 		c.refreshAlive()
+		c.refreshHints()
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	cfg := cloneCfg(c.cfg)
+	now := time.Now()
 	running := c.sess != nil && c.sess.Running()
+	var stats map[string]engine.RuleStat
+	var autoMatches []engine.AutoMatch
+	var directCount int
+	if c.sess != nil {
+		stats = c.sess.RuleStats()
+		if running {
+			autoMatches = c.sess.AutoMatches()
+			directCount = c.sess.DirectCount(now, directRecent)
+		}
+	}
+	members := buildRuleMembers(cfg, stats, c.liveMembers, autoMatches)
+	hints := c.hintsCache
+	if !running {
+		hints = nil
+	}
 	var tcp, udp int
 	var up, down int64
 	var active int64
@@ -556,34 +1331,54 @@ func (c *controller) snapshotSince(since uint64) stateView {
 	if !same {
 		events = eventViews(c.logs)
 	}
+	logLevel, logComponents := logging.Levels().Snapshot()
+	var ruStats engine.RUStats
+	if c.sess != nil {
+		ruStats = c.sess.RUStats()
+	}
+	ruStats = mergeRUStats(ruStats, c.ruFallback.snapshot())
+	v4Ranges, v6Ranges := rubypass.Stats()
 	return stateView{
-		Version:    version.Version,
-		Build:      version.Build(),
-		Path:       c.path,
-		Running:    running,
-		Active:     active,
-		TCP:        tcp,
-		UDP:        udp,
-		BytesUp:    up,
-		BytesDown:  down,
-		Admin:      c.hooks.admin,
-		Driver:     running,
-		Error:      errText,
-		Notice:     notice,
-		Theme:      theme,
-		Autostart:  c.auto,
-		Config:     cfg,
-		Checks:     checks,
-		Bridges:    bridges,
-		KillSwitch: c.ksSnapshot(killWanted(cfg)),
-		RuleStats:  c.ruleStatsLocked(time.Now()),
-		Subs:       c.subViewsLocked(),
-		Alive:      c.alive,
-		Hidden:     hidden,
-		Events:     events,
-		EventsSame: same,
-		Generation: g,
-		Goroutines: runtime.NumGoroutine(),
+		Version:       version.Version,
+		Build:         version.Build(),
+		Path:          c.path,
+		Running:       running,
+		Active:        active,
+		TCP:           tcp,
+		UDP:           udp,
+		BytesUp:       up,
+		BytesDown:     down,
+		Admin:         c.hooks.admin,
+		Driver:        running,
+		Error:         errText,
+		Notice:        notice,
+		Theme:         theme,
+		Autostart:     c.auto,
+		Config:        cfg,
+		Checks:        checks,
+		Bridges:       bridges,
+		KillSwitch:    c.ksSnapshot(killWanted(cfg)),
+		RuleStats:     c.ruleStatsLocked(now, stats),
+		Subs:          c.subViewsLocked(),
+		Alive:         c.alive,
+		RuleMasks:     ruleMasks(cfg),
+		RuleMembers:   members,
+		RuleHints:     hints,
+		DirectCount:   directCount,
+		Hidden:        hidden,
+		Events:        events,
+		EventsSame:    same,
+		Generation:    g,
+		Goroutines:    runtime.NumGoroutine(),
+		LogLevel:      logLevel,
+		LogComponents: logComponents,
+		LogDir:        logging.LogDir(),
+		RUStats:       ruStats,
+		RUPreset: ruPresetView{
+			Domains:  len(rubypass.BuiltinDomains()),
+			V4Ranges: v4Ranges,
+			V6Ranges: v6Ranges,
+		},
 	}
 }
 
@@ -618,7 +1413,10 @@ func (c *controller) askAuto() {
 	}
 	c.mu.Unlock()
 	if run {
-		go c.readAuto()
+		go func() {
+			defer logging.Recover(c.baseCtx(), "gui.read-auto")
+			c.readAuto()
+		}()
 	}
 }
 
@@ -646,6 +1444,10 @@ func (c *controller) start() error {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
 	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return errors.New("Ashgate завершает работу")
+	}
 	if c.sess != nil && c.sess.Running() {
 		c.mu.Unlock()
 		return nil
@@ -658,18 +1460,72 @@ func (c *controller) start() error {
 		startSession = rt.StartWith
 	}
 	sess, err := startSession(context.Background(), cfg, logs, c.bridges)
-	c.mu.Lock()
 	if err != nil {
+		c.mu.Lock()
 		c.errText = err.Error()
 		c.mu.Unlock()
 		return err
 	}
+	// Hold applyMu BEFORE publishing c.sess so neither ksLoop nor a
+	// concurrent replace's kickKill can see c.sess != nil and lift the kill
+	// switch before bridges and sess.Apply(rcfg) finish reconciling.
+	// Lock order: startMu -> applyMu -> c.mu.
+	c.applyMu.Lock()
+	c.mu.Lock()
+	closedNow := c.closed
+	c.mu.Unlock()
+	if closedNow {
+		c.applyMu.Unlock()
+		stopUnpublished(sess)
+		return errors.New("Ashgate завершает работу")
+	}
+	rcfg := c.runtimeCfg()
+	wired, _ := c.syncBridgesWired(rcfg)
+	var applyErr error
+	if sess.Running() {
+		if c.applySession != nil {
+			applyErr = c.applySession(sess, wired)
+		} else if c.bridges != nil {
+			applyErr = sess.ApplyWired(wired)
+		} else {
+			applyErr = sess.Apply(rcfg)
+		}
+	}
+	if applyErr != nil && !errors.Is(applyErr, rt.ErrNoEngine) {
+		c.mu.Lock()
+		c.errText = applyErr.Error()
+		c.mu.Unlock()
+		c.applyMu.Unlock()
+		stopUnpublished(sess)
+		return applyErr
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		c.applyMu.Unlock()
+		stopUnpublished(sess)
+		return errors.New("Ashgate завершает работу")
+	}
 	c.sess = sess
 	c.errText = ""
+	c.ksDiscovered = nil
+	c.ksStopSynced = nil
+	c.stopKillFlushLocked()
 	// Unlock before anything below takes c.mu again: sync.Mutex is not
 	// reentrant, and holding it here froze the window on Start (0.7.1).
 	c.mu.Unlock()
+	c.applyMu.Unlock()
+	sess.SetOnKillSwitchTarget(c.noteKillTarget)
+	// Capture is up, so the firewall block can be lifted. Wait for it (and
+	// for the guard), like stop does: until then proxied apps are still
+	// blocked, and the window would already say "running". Persist targets
+	// before starting the failure watcher so blockNow has them on an early
+	// failure.
+	_ = c.syncKill()
+	c.sessWg.Add(1)
 	go func() {
+		defer c.sessWg.Done()
+		defer logging.Recover(c.baseCtx(), "gui.session-watch")
 		select {
 		case <-sess.Failed():
 			c.blockNow() // see killswitch.go
@@ -682,22 +1538,69 @@ func (c *controller) start() error {
 				c.errText = e.Error()
 			}
 		}
+		closed := c.closed
+		stopSynced := c.ksStopSynced == sess
+		if stopSynced {
+			c.ksStopSynced = nil
+		}
 		c.mu.Unlock()
-		// Capture ended, by Stop or by a failure: block proxied apps.
-		c.syncKill()
+		if !closed && !stopSynced {
+			// Capture ended, by Stop or by a failure: block proxied apps
+			// before clearing discovered targets.
+			_ = c.syncKill()
+		}
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksDiscovered = nil
+			c.stopKillFlushLocked()
+		}
+		c.mu.Unlock()
 	}()
-	// Capture is up, so the firewall block can be lifted. Wait for it (and
-	// for the guard), like stop does: until then proxied apps are still
-	// blocked, and the window would already say "running".
-	c.syncKill()
 	return nil
 }
 
+func stopUnpublished(sess *rt.Session) {
+	if sess == nil {
+		return
+	}
+	sess.Stop()
+	select {
+	case <-sess.Done():
+	case <-time.After(8 * time.Second):
+	}
+}
+
 func (c *controller) stop() error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
+	return c.stopLocked()
+}
+
+// stopLocked stops the current capture session. Callers hold startMu.
+func (c *controller) stopLocked() error {
 	c.mu.Lock()
 	sess := c.sess
 	c.mu.Unlock()
 	if sess == nil {
+		return nil
+	}
+	if !sess.Running() {
+		err := c.stopBlock()
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksDiscovered = nil
+			c.stopKillFlushLocked()
+		}
+		closing := c.closed
+		c.mu.Unlock()
+		if err != nil {
+			if closing {
+				logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+					"kill switch sync failed during shutdown", "err", err)
+				return nil
+			}
+			return fmt.Errorf("не удалось синхронизировать kill switch: %w", err)
+		}
 		return nil
 	}
 	// Block before capture stops, so there is no moment when proxied
@@ -705,30 +1608,61 @@ func (c *controller) stop() error {
 	c.mu.Lock()
 	c.stopping = true
 	c.mu.Unlock()
-	c.syncKill()
 	defer func() {
 		c.mu.Lock()
 		c.stopping = false
 		c.mu.Unlock()
 	}()
+	if err := c.stopBlock(); err != nil {
+		c.mu.Lock()
+		closing := c.closed
+		c.mu.Unlock()
+		if !closing {
+			return fmt.Errorf("не удалось включить kill switch (%w) — перехват остаётся активным, чтобы избежать утечки трафика", err)
+		}
+		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch failed during shutdown; stopping capture anyway", "err", err)
+	} else {
+		c.mu.Lock()
+		if c.sess == sess {
+			c.ksStopSynced = sess
+		}
+		c.mu.Unlock()
+	}
 	sess.Stop()
 	select {
 	case <-sess.Done():
-	case <-time.After(8 * time.Second):
+	case <-time.After(c.waitLimit(8 * time.Second)):
 		return errors.New("движок не остановился за 8 секунд")
 	}
+	c.mu.Lock()
+	if c.sess == sess {
+		c.ksDiscovered = nil
+		c.stopKillFlushLocked()
+	}
+	c.mu.Unlock()
 	return nil
 }
 
 func (c *controller) replace(next *config.Config) error {
+	return c.replaceCtx(context.Background(), next)
+}
+
+// replaceCtx is replace with the operation context of the call that caused
+// it, so the config.diff record carries the same op_id as the request.
+func (c *controller) replaceCtx(ctx context.Context, next *config.Config) error {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
-	return c.replaceLocked(next)
+	return c.replaceLockedCtx(ctx, next)
 }
 
 // replaceLocked is replace for a caller that holds saveMu: it can copy the
 // current config, change it and save it with no other save in between.
 func (c *controller) replaceLocked(next *config.Config) error {
+	return c.replaceLockedCtx(context.Background(), next)
+}
+
+func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) error {
 	c.mu.Lock()
 	old := c.cfg
 	c.mu.Unlock()
@@ -736,6 +1670,10 @@ func (c *controller) replaceLocked(next *config.Config) error {
 		next.Extra = old.Extra
 	}
 	keepSubs(next, old)
+	if next != nil && old != nil {
+		// The window may not redirect where the elevated process logs.
+		next.Log.File = old.Log.File
+	}
 	cp := cloneCfg(next)
 	cp.ApplyDefaults()
 	if err := cp.Validate(); err != nil {
@@ -747,28 +1685,55 @@ func (c *controller) replaceLocked(next *config.Config) error {
 	if err := config.Save(c.path, cp); err != nil {
 		return err
 	}
+	// The config was saved: apply the logging settings at once and record a
+	// redacted summary of what changed, so a support ZIP explains the state.
+	applyLogLevels(cp)
+	if changes := configDiffChanges(old, cp); len(changes) > 0 {
+		logging.Event(ctx, slog.LevelInfo, "config", logging.EventConfigDiff, "configuration changed", "changes", changes)
+	}
 	c.mu.Lock()
 	c.cfg = cp
+	c.hintsCache = nil
+	c.hintsAt = time.Time{}
+	c.hintsGen++
+	// Rules changed: the next poll must rescan processes right away instead of
+	// showing the old alive/member map until the interval passes.
+	c.aliveAt = time.Time{}
 	for name := range c.checks {
 		if _, ok := cp.ProxyByName(name); !ok {
 			delete(c.checks, name) // deleted or renamed
 		}
 	}
 	c.syncSubsLocked(cp, time.Now())
-	rcfg := c.materializeLocked(cloneCfg(cp))
-	sess := c.sess
-	running := sess != nil && sess.Running()
+	if !c.captureActiveLocked(c.sess) || !sameKillRules(old, cp) {
+		c.ksDiscovered = nil
+		c.stopKillFlushLocked()
+	}
 	c.mu.Unlock()
+	c.syncTestAPI(ctx, "config")
 	if old != nil && engineView(old) == engineView(cp) {
 		// Only window settings changed (theme, a collapsed group): nothing
 		// for the bridges, the engine or the kill switch to redo. Applying
 		// would also clear the engine's per-connection caches.
 		return nil
 	}
-	syncErr := c.syncBridges(rcfg)
+	c.applyMu.Lock()
+	defer c.applyMu.Unlock()
+	rcfg := c.runtimeCfg()
+	c.mu.Lock()
+	sess := c.sess
+	running := sess != nil && sess.Running()
+	c.mu.Unlock()
+	wired, syncErr := c.syncBridgesWired(rcfg)
 	c.kickKill()
 	if running {
-		if err := sess.Apply(rcfg); err != nil && syncErr == nil {
+		var err error
+		if c.bridges != nil {
+			err = sess.ApplyWired(wired)
+		} else {
+			err = sess.Apply(rcfg)
+		}
+		if err != nil && syncErr == nil {
 			syncErr = err
 		}
 	}
@@ -794,9 +1759,317 @@ func savedAnswer(err error) (any, error) {
 	return nil, err
 }
 
-func (c *controller) syncBridges(cfg *config.Config) error {
-	if c == nil || c.bridges == nil || cfg == nil {
+// applyLogLevels pushes a saved config's logging settings into the running
+// level controller. The controller is read on every record, so this takes
+// effect without a restart; the engine picks up its own verbose flag when the
+// config is applied to the session.
+func applyLogLevels(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	lc := logging.Levels()
+	if lvl, ok := logging.ParseLevel(cfg.Log.Level); ok {
+		lc.SetLevel(lvl)
+	}
+	lc.SetComponents(cfg.Log.Components)
+}
+
+// configDiffMax bounds the change list; a pathological config must not turn
+// one save into a giant log record.
+const configDiffMax = 40
+
+// resolverMode normalizes dns.systemResolver for comparison. The field is
+// omitempty, so a stored default is "", while the UI sends "tunnel"; both mean
+// the same mode and the difference between them is noise, not a change.
+func resolverMode(v string) string {
+	if v == "" {
+		return "tunnel"
+	}
+	return v
+}
+
+// configDiffChanges describes the difference between two configs for the
+// config.diff record. It never emits proxy passwords, usernames, links, VLESS
+// UUIDs/REALITY keys or subscription secrets: credentials are reported as a
+// change, addresses only through logging.MaskServerAddr.
+func configDiffChanges(old, next *config.Config) []string {
+	if old == nil || next == nil {
 		return nil
+	}
+	out := make([]string, 0, 16)
+	add := func(format string, args ...any) { out = append(out, fmt.Sprintf(format, args...)) }
+
+	if old.UDPUnsupported != next.UDPUnsupported {
+		add("udpUnsupported: %s → %s", old.UDPUnsupported, next.UDPUnsupported)
+	}
+	if old.BypassPrivate != next.BypassPrivate {
+		add("bypassPrivate: %t → %t", old.BypassPrivate, next.BypassPrivate)
+	}
+	if old.KillSwitch != next.KillSwitch {
+		add("killSwitch: %t → %t", old.KillSwitch, next.KillSwitch)
+	}
+	if old.AllowLocalTests != next.AllowLocalTests {
+		add("allowLocalTests: %t → %t", old.AllowLocalTests, next.AllowLocalTests)
+	}
+	if old.DNS.Mode != next.DNS.Mode {
+		add("dns.mode: %s → %s", old.DNS.Mode, next.DNS.Mode)
+	}
+	if !sameStrings(old.DNS.Servers, next.DNS.Servers) {
+		add("dns.servers: %s → %s", strings.Join(old.DNS.Servers, ", "), strings.Join(next.DNS.Servers, ", "))
+	}
+	if resolverMode(old.DNS.SystemResolver) != resolverMode(next.DNS.SystemResolver) {
+		add("dns.systemResolver: %s → %s", resolverMode(old.DNS.SystemResolver), resolverMode(next.DNS.SystemResolver))
+	}
+	if old.DNS.SystemResolverProxy != next.DNS.SystemResolverProxy {
+		add("dns.systemResolverProxy: %s → %s", old.DNS.SystemResolverProxy, next.DNS.SystemResolverProxy)
+	}
+	if !strings.EqualFold(old.Log.Level, next.Log.Level) {
+		add("log.level: %s → %s", old.Log.Level, next.Log.Level)
+	}
+	if !sameStringMap(old.Log.Components, next.Log.Components) {
+		for _, name := range unionKeys(old.Log.Components, next.Log.Components) {
+			prev, had := old.Log.Components[name]
+			cur, has := next.Log.Components[name]
+			switch {
+			case !had:
+				add("log.components[%s]: добавлен (%s)", name, cur)
+			case !has:
+				add("log.components[%s]: убран", name)
+			case !strings.EqualFold(prev, cur):
+				add("log.components[%s]: %s → %s", name, prev, cur)
+			}
+		}
+	}
+	if old.UI.Theme != next.UI.Theme {
+		add("ui.theme: %s → %s", old.UI.Theme, next.UI.Theme)
+	}
+	if !sameStrings(old.DirectDomains, next.DirectDomains) {
+		add("directDomains: %d → %d", len(old.DirectDomains), len(next.DirectDomains))
+	}
+	if old.RUProtectionEnabled() != next.RUProtectionEnabled() {
+		add("ruProtection: %t → %t", old.RUProtectionEnabled(), next.RUProtectionEnabled())
+	}
+	if old.RUProtectPublishedEnabled() != next.RUProtectPublishedEnabled() {
+		add("ruProtectPublished: %t → %t", old.RUProtectPublishedEnabled(), next.RUProtectPublishedEnabled())
+	}
+	if !sameStrings(old.RUBypassExclude, next.RUBypassExclude) {
+		add("ruBypassExclude: %d → %d", len(old.RUBypassExclude), len(next.RUBypassExclude))
+	}
+	diffProxies(old.Proxies, next.Proxies, add)
+	diffRules(old.Rules, next.Rules, add)
+	diffGroups(old.Groups, next.Groups, add)
+
+	if len(out) > configDiffMax {
+		more := len(out) - configDiffMax
+		out = append(out[:configDiffMax], fmt.Sprintf("… и ещё %d изменений", more))
+	}
+	return out
+}
+
+func diffProxies(old, next []config.Proxy, add func(string, ...any)) {
+	oldByName := make(map[string]config.Proxy, len(old))
+	for _, p := range old {
+		oldByName[p.Name] = p
+	}
+	nextByName := make(map[string]config.Proxy, len(next))
+	for _, p := range next {
+		nextByName[p.Name] = p
+	}
+	for _, name := range unionKeys(oldByName, nextByName) {
+		prev, had := oldByName[name]
+		cur, has := nextByName[name]
+		switch {
+		case !had:
+			add("прокси %q добавлен", name)
+			continue
+		case !has:
+			add("прокси %q удалён", name)
+			continue
+		}
+		if prev.Type != cur.Type {
+			add("прокси %q: тип %s → %s", name, prev.Type, cur.Type)
+		}
+		if prev.Address != cur.Address {
+			add("прокси %q: адрес %s → %s", name, logging.MaskServerAddr(prev.Address), logging.MaskServerAddr(cur.Address))
+		}
+		if prev.Username != cur.Username || prev.Password != cur.Password ||
+			prev.LocalUser != cur.LocalUser || prev.LocalPass != cur.LocalPass {
+			add("прокси %q: учётные данные изменены", name)
+		}
+		if prev.Link != cur.Link || vlessSecretsDiffer(prev.VLESS, cur.VLESS) {
+			add("прокси %q: ключи VLESS изменены", name)
+		}
+		if subscriptionDiffers(prev, cur) {
+			add("прокси %q: подписка изменена", name)
+		}
+		if prev.SOCKSPort != cur.SOCKSPort {
+			add("прокси %q: локальный порт %d → %d", name, prev.SOCKSPort, cur.SOCKSPort)
+		}
+	}
+}
+
+// vlessSecretsDiffer reports a change in the VLESS credential fields. The
+// values themselves are never formatted into a diff line.
+func vlessSecretsDiffer(a, b *vless.Params) bool {
+	if a == nil || b == nil {
+		return a != b
+	}
+	return a.UUID != b.UUID || a.PublicKey != b.PublicKey || a.ShortID != b.ShortID ||
+		a.SpiderX != b.SpiderX || a.PinnedSHA256 != b.PinnedSHA256
+}
+
+func subscriptionDiffers(a, b config.Proxy) bool {
+	if a.Sub == nil || b.Sub == nil {
+		return a.Sub != b.Sub
+	}
+	return a.Sub.Sealed != b.Sub.Sealed || a.Sub.Host != b.Sub.Host
+}
+
+func diffRules(old, next []config.Rule, add func(string, ...any)) {
+	oldByKey := make(map[string]config.Rule, len(old))
+	for _, r := range old {
+		oldByKey[strings.ToLower(r.Process)] = r
+	}
+	nextByKey := make(map[string]config.Rule, len(next))
+	for _, r := range next {
+		nextByKey[strings.ToLower(r.Process)] = r
+	}
+	for _, key := range unionKeys(oldByKey, nextByKey) {
+		prev, had := oldByKey[key]
+		cur, has := nextByKey[key]
+		switch {
+		case !had:
+			add("правило %q добавлено (%s)", cur.Process, ruleRoute(cur))
+			continue
+		case !has:
+			add("правило %q удалено", prev.Process)
+			continue
+		}
+		if prev.Action != cur.Action || prev.Proxy != cur.Proxy {
+			add("правило %q: маршрут %s → %s", prev.Process, ruleRoute(prev), ruleRoute(cur))
+		}
+		if ruleEnabled(prev) != ruleEnabled(cur) {
+			add("правило %q: %s", prev.Process, map[bool]string{true: "включено", false: "выключено"}[ruleEnabled(cur)])
+		}
+		if prev.Group != cur.Group {
+			add("правило %q: группа %q → %q", prev.Process, prev.Group, cur.Group)
+		}
+		if ruleBool(prev.Children) != ruleBool(cur.Children) {
+			add("правило %q: дочерние процессы %t → %t", prev.Process, ruleBool(prev.Children), ruleBool(cur.Children))
+		}
+		if ruleBool(prev.KillSwitch) != ruleBool(cur.KillSwitch) {
+			add("правило %q: kill switch %t → %t", prev.Process, ruleBool(prev.KillSwitch), ruleBool(cur.KillSwitch))
+		}
+		if prev.TCPOnly != cur.TCPOnly {
+			add("правило %q: только TCP %t → %t", prev.Process, prev.TCPOnly, cur.TCPOnly)
+		}
+		if len(prev.Companions) != len(cur.Companions) {
+			add("правило %q: связанных процессов %d → %d", prev.Process, len(prev.Companions), len(cur.Companions))
+		}
+		if len(prev.ExcludeCompanions) != len(cur.ExcludeCompanions) {
+			add("правило %q: исключений %d → %d", prev.Process, len(prev.ExcludeCompanions), len(cur.ExcludeCompanions))
+		}
+	}
+}
+
+func ruleRoute(r config.Rule) string {
+	if r.Action == "proxy" {
+		return "proxy:" + r.Proxy
+	}
+	return r.Action
+}
+
+func ruleEnabled(r config.Rule) bool { return r.Enabled == nil || *r.Enabled }
+
+func ruleBool(v *bool) bool { return v != nil && *v }
+
+func diffGroups(old, next []config.Group, add func(string, ...any)) {
+	oldByName := make(map[string]config.Group, len(old))
+	for _, g := range old {
+		oldByName[g.Name] = g
+	}
+	nextByName := make(map[string]config.Group, len(next))
+	for _, g := range next {
+		nextByName[g.Name] = g
+	}
+	for _, name := range unionKeys(oldByName, nextByName) {
+		prev, had := oldByName[name]
+		cur, has := nextByName[name]
+		switch {
+		case !had:
+			add("группа %q добавлена", name)
+			continue
+		case !has:
+			add("группа %q удалена", name)
+			continue
+		}
+		if prev.IsEnabled() != cur.IsEnabled() {
+			add("группа %q: %s", name, map[bool]string{true: "включена", false: "выключена"}[cur.IsEnabled()])
+		}
+		if prev.Action != cur.Action || prev.Proxy != cur.Proxy {
+			add("группа %q: маршрут %s → %s", name, groupRoute(prev), groupRoute(cur))
+		}
+	}
+}
+
+func groupRoute(g config.Group) string {
+	if g.Action == "proxy" {
+		return "proxy:" + g.Proxy
+	}
+	return g.Action
+}
+
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStringMap(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if b[k] != v {
+			return false
+		}
+	}
+	return true
+}
+
+// unionKeys returns the sorted union of the keys of two maps.
+func unionKeys[V any](a, b map[string]V) []string {
+	keys := make([]string, 0, len(a)+len(b))
+	seen := make(map[string]struct{}, len(a)+len(b))
+	for k := range a {
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	for k := range b {
+		if _, ok := seen[k]; ok {
+			continue
+		}
+		seen[k] = struct{}{}
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func (c *controller) syncBridges(cfg *config.Config) error {
+	_, err := c.syncBridgesWired(cfg)
+	return err
+}
+
+func (c *controller) syncBridgesWired(cfg *config.Config) (*config.Config, error) {
+	if c == nil || c.bridges == nil || cfg == nil {
+		return cfg, nil
 	}
 	cp := cloneCfg(cfg)
 	c.mu.Lock()
@@ -806,7 +2079,7 @@ func (c *controller) syncBridges(cfg *config.Config) error {
 	}
 	logs := c.logs
 	c.mu.Unlock()
-	st, err := rt.WireVLESS(context.Background(), c.bridges, cp)
+	st, err := rt.WireVLESSWithObserver(c.baseCtx(), c.bridges, cp, c.handleRUTraffic)
 	if st == nil {
 		st = map[string]vless.Status{}
 	}
@@ -825,7 +2098,166 @@ func (c *controller) syncBridges(cfg *config.Config) error {
 			logs.Add(logbuf.Event{Process: "ashgate", Proto: "TCP", Dest: s.Published, Via: name, Status: "open"})
 		}
 	}
-	return err
+	return cp, err
+}
+
+const maxFallbackRUKeys = 512
+
+type ruFallbackStats struct {
+	protectedCount  int64
+	viaProxyTotal   int64
+	viaProxyByProc  map[string]int64
+	viaProxyByProxy map[string]int64
+	lastLeak        *engine.RULeakSample
+}
+
+func (s *ruFallbackStats) record(ev vless.RUTrafficEvent, now time.Time) {
+	if !ev.ViaProxy {
+		s.protectedCount++
+		return
+	}
+	s.viaProxyTotal++
+	if ev.Inbound != "" {
+		if s.viaProxyByProc == nil {
+			s.viaProxyByProc = make(map[string]int64, 8)
+		}
+		if _, exists := s.viaProxyByProc[ev.Inbound]; exists || len(s.viaProxyByProc) < maxFallbackRUKeys {
+			s.viaProxyByProc[ev.Inbound]++
+		}
+	}
+	if ev.Proxy != "" {
+		if s.viaProxyByProxy == nil {
+			s.viaProxyByProxy = make(map[string]int64, 4)
+		}
+		if _, exists := s.viaProxyByProxy[ev.Proxy]; exists || len(s.viaProxyByProxy) < maxFallbackRUKeys {
+			s.viaProxyByProxy[ev.Proxy]++
+		}
+	}
+	s.lastLeak = &engine.RULeakSample{
+		Process: ev.Inbound,
+		Dest:    ev.Dest,
+		Domain:  ev.Domain,
+		Proxy:   ev.Proxy,
+		Reason:  ev.Reason,
+		Time:    now,
+	}
+}
+
+func (s *ruFallbackStats) snapshot() engine.RUStats {
+	out := engine.RUStats{
+		ProtectedCount: s.protectedCount,
+		ViaProxyTotal:  s.viaProxyTotal,
+	}
+	if len(s.viaProxyByProc) > 0 {
+		out.ViaProxyByProc = make(map[string]int64, len(s.viaProxyByProc))
+		for k, v := range s.viaProxyByProc {
+			out.ViaProxyByProc[k] = v
+		}
+	}
+	if len(s.viaProxyByProxy) > 0 {
+		out.ViaProxyByProxy = make(map[string]int64, len(s.viaProxyByProxy))
+		for k, v := range s.viaProxyByProxy {
+			out.ViaProxyByProxy[k] = v
+		}
+	}
+	if s.lastLeak != nil {
+		cp := *s.lastLeak
+		out.LastLeak = &cp
+	}
+	return out
+}
+
+func mergeRUStats(a, b engine.RUStats) engine.RUStats {
+	out := engine.RUStats{
+		ProtectedCount:   a.ProtectedCount + b.ProtectedCount,
+		ViaProxyTotal:    a.ViaProxyTotal + b.ViaProxyTotal,
+		YandexDoHBlocked: a.YandexDoHBlocked || b.YandexDoHBlocked,
+	}
+	out.ViaProxyByProc = mergeCountMaps(a.ViaProxyByProc, b.ViaProxyByProc)
+	out.ViaProxyByProxy = mergeCountMaps(a.ViaProxyByProxy, b.ViaProxyByProxy)
+	switch {
+	case a.LastLeak != nil && b.LastLeak != nil:
+		if !b.LastLeak.Time.Before(a.LastLeak.Time) {
+			cp := *b.LastLeak
+			out.LastLeak = &cp
+		} else {
+			cp := *a.LastLeak
+			out.LastLeak = &cp
+		}
+	case a.LastLeak != nil:
+		cp := *a.LastLeak
+		out.LastLeak = &cp
+	case b.LastLeak != nil:
+		cp := *b.LastLeak
+		out.LastLeak = &cp
+	}
+	return out
+}
+
+func mergeCountMaps(a, b map[string]int64) map[string]int64 {
+	if len(a) == 0 && len(b) == 0 {
+		return nil
+	}
+	out := make(map[string]int64, len(a)+len(b))
+	for k, v := range a {
+		out[k] += v
+	}
+	for k, v := range b {
+		out[k] += v
+	}
+	return out
+}
+
+func (c *controller) handleRUTraffic(ev vless.RUTrafficEvent) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	sess := c.sess
+	c.mu.Unlock()
+	if sess != nil && sess.Running() {
+		if rt.ShouldForwardRUTraffic(ev) {
+			sess.RecordExternalRUTraffic(ev.Inbound, ev.Dest, ev.Domain, ev.Proxy, ev.Reason, ev.ViaProxy)
+		}
+		return
+	}
+	c.recordFallbackRUTraffic(ev)
+}
+
+func (c *controller) recordFallbackRUTraffic(ev vless.RUTrafficEvent) {
+	now := time.Now()
+	c.mu.Lock()
+	c.ruFallback.record(ev, now)
+	logs := c.logs
+	rl := c.ruRL
+	c.mu.Unlock()
+
+	if !ev.ViaProxy {
+		return
+	}
+	if logging.Default() != nil {
+		key := "ru_via_proxy|" + ev.Inbound + "|" + ev.Dest + "|" + ev.Domain + "|" + ev.Proxy + "|" + ev.Reason
+		if rl == nil || rl.Record(key) {
+			logging.Warn(c.baseCtx(), "routing", logging.EventRoutingRUViaProxy,
+				"Russian IP or domain routed through a proxy",
+				"process", ev.Inbound,
+				"dest", ev.Dest,
+				"domain_if_known", ev.Domain,
+				"proxy", ev.Proxy,
+				"reason", ev.Reason)
+		}
+	}
+	if logs != nil {
+		logs.Add(logbuf.Event{
+			Process:    ev.Inbound,
+			Proto:      "TCP",
+			Dest:       ev.Dest,
+			Domain:     ev.Domain,
+			Via:        ev.Proxy,
+			Status:     "open",
+			RUViaProxy: true,
+		})
+	}
 }
 
 func (c *controller) applyAutostart(on bool) error {
@@ -873,7 +2305,11 @@ func (c *controller) proxyForProbe(name string) (config.Proxy, error) {
 }
 
 func (c *controller) probeOne(p config.Proxy) probe.Report {
-	rep := probeCheck(context.Background(), p)
+	return c.probeOneCtx(c.baseCtx(), p)
+}
+
+func (c *controller) probeOneCtx(ctx context.Context, p config.Proxy) probe.Report {
+	rep := probeCheck(ctx, p)
 	if p.Name != "" {
 		c.mu.Lock()
 		c.checks[p.Name] = rep
@@ -909,22 +2345,48 @@ func eventViews(logs *logbuf.Buffer) []eventView {
 	all := logs.Recent(300)
 	out := make([]eventView, 0, len(all))
 	for i := len(all) - 1; i >= 0; i-- {
-		e := all[i]
-		out = append(out, eventView{
-			Time:      e.Time.Format("15:04:05"),
-			Process:   e.Process,
-			PID:       e.PID,
-			Proto:     e.Proto,
-			Dest:      e.Dest,
-			Via:       e.Via,
-			Status:    e.Status,
-			BytesUp:   e.BytesUp,
-			BytesDown: e.BytesDown,
-			Error:     e.Error,
-			Parent:    e.Parent,
-		})
+		out = append(out, eventToView(all[i]))
 	}
 	return out
+}
+
+// eventsToViews converts events newest first, matching eventViews and the
+// Connections table order. The direct-traffic ring returns them oldest first.
+func eventsToViews(evs []logbuf.Event) []eventView {
+	out := make([]eventView, 0, len(evs))
+	for i := len(evs) - 1; i >= 0; i-- {
+		out = append(out, eventToView(evs[i]))
+	}
+	return out
+}
+
+func eventToView(e logbuf.Event) eventView {
+	return eventView{
+		Time:       e.Time.Format("15:04:05"),
+		Process:    e.Process,
+		PID:        e.PID,
+		Proto:      e.Proto,
+		Dest:       e.Dest,
+		Domain:     e.Domain,
+		Via:        e.Via,
+		Status:     e.Status,
+		BytesUp:    e.BytesUp,
+		BytesDown:  e.BytesDown,
+		Error:      e.Error,
+		Parent:     e.Parent,
+		Path:       e.Path,
+		RUViaProxy: e.RUViaProxy,
+		RUBypassed: e.RUBypassed,
+	}
+}
+
+// directView is /api/direct: the programs bypassing the rules and the feed
+// of their destinations.
+type directView struct {
+	Procs      []engine.DirectProc `json:"procs"`
+	Events     []eventView         `json:"events"`
+	EventsSame bool                `json:"eventsSame,omitempty"`
+	Generation uint64              `json:"generation"`
 }
 
 func gen(logs *logbuf.Buffer) uint64 {
@@ -942,7 +2404,7 @@ func revealConfigDir(path string) error {
 	if runtime.GOOS != "windows" {
 		return errors.New("папка открывается в Windows")
 	}
-	return exec.Command(explorerExe(), dir).Start()
+	return startReaped(exec.Command(explorerExe(), dir))
 }
 
 // openInBrowser opens an https link in the default browser. Explorer hands
@@ -955,17 +2417,26 @@ func openInBrowser(link string) error {
 	if runtime.GOOS != "windows" {
 		return errors.New("ссылка открывается в Windows")
 	}
-	return exec.Command(explorerExe(), link).Start()
+	return startReaped(exec.Command(explorerExe(), link))
 }
 
 // explorerExe is an absolute path: this process is elevated and must not
 // run an explorer.exe found on PATH.
 func explorerExe() string {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
+	return filepath.Join(windowsDir(), "explorer.exe")
+}
+
+// startReaped starts cmd and waits for it in the background so the process
+// handle is released.
+func startReaped(cmd *exec.Cmd) error {
+	if err := cmd.Start(); err != nil {
+		return err
 	}
-	return filepath.Join(root, "explorer.exe")
+	go func() {
+		defer logging.Recover(context.Background(), "gui.process-wait")
+		_ = cmd.Wait()
+	}()
+	return nil
 }
 
 func ruConfig(err error) string {
@@ -1012,6 +2483,12 @@ func ruConfig(err error) string {
 			bad = strings.Trim(s[i+len("invalid domain "):], `"`)
 		}
 		return "Исключения: «" + bad + "» — не домен. Пишите по одному домену в строке, например gosuslugi.ru."
+	case strings.HasPrefix(s, "ruBypassExclude["):
+		bad := s
+		if i := strings.Index(s, "invalid domain, IP or CIDR "); i >= 0 {
+			bad = strings.Trim(s[i+len("invalid domain, IP or CIDR "):], `"`)
+		}
+		return "Исключения защиты РФ: «" + bad + "» — не домен, IP или CIDR. Пишите по одной записи в строке, например example.ru или 77.88.8.8/32."
 	case strings.HasPrefix(s, "dns server "):
 		return "DNS-сервер указан неверно: нужен IP и порт, например 1.1.1.1:53."
 	default:
@@ -1024,6 +2501,17 @@ func readJSON(r *http.Request, dst any) error {
 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
+		return errors.New("не удалось прочитать запрос")
+	}
+	return nil
+}
+
+// readJSONLoose reads an optional JSON body: an empty body leaves dst at its
+// zero value and unknown fields are ignored, so an older or newer page can
+// still call the endpoint.
+func readJSONLoose(r *http.Request, dst any) error {
+	defer r.Body.Close()
+	if err := json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(dst); err != nil && !errors.Is(err, io.EOF) {
 		return errors.New("не удалось прочитать запрос")
 	}
 	return nil
@@ -1047,22 +2535,27 @@ func writeErr(w http.ResponseWriter, err error) {
 // programs. A full path that no longer exists (an update moved the exe) is
 // looked up by its file name, and a bare name of a program that is neither
 // running nor installed (curl.exe in System32) is searched on PATH.
-func iconPath(process string) string {
-	process = strings.Trim(strings.TrimSpace(process), `"`)
-	exact := rules.IsPath(process) && !strings.ContainsAny(process, "*?")
-	if exact && fileExists(process) {
-		return process
-	}
-	match := process
+func iconPath(proc string) string {
+	proc = strings.Trim(strings.TrimSpace(proc), `"`)
+	exact := rules.IsPath(proc) && !strings.ContainsAny(proc, "*?")
 	if exact {
-		match = rules.Base(process)
+		if !process.IsLocalExePath(proc) {
+			return ""
+		}
+		if fileExists(proc) {
+			return proc
+		}
+	}
+	match := proc
+	if exact {
+		match = rules.Base(proc)
 	}
 	if match == "" {
 		return ""
 	}
 	one := rules.Compile([]config.Rule{{Process: match, Action: "direct"}})
 	hit := func(name, path string) bool {
-		return path != "" && one.Match(rules.Process{Name: name, Path: path}).Action != ""
+		return process.IsLocalExePath(path) && one.Match(rules.Process{Name: name, Path: path}).Action != ""
 	}
 	if apps, err := listRunning(); err == nil {
 		for _, a := range apps {
@@ -1081,12 +2574,12 @@ func iconPath(process string) string {
 		if !strings.HasSuffix(strings.ToLower(name), ".exe") {
 			name += ".exe"
 		}
-		if p, err := lookPath(name); err == nil && p != "" {
+		if p, err := lookPath(name); err == nil && process.IsLocalExePath(p) {
 			return p
 		}
 	}
 	if exact {
-		return process
+		return proc
 	}
 	return ""
 }
@@ -1160,6 +2653,7 @@ var iconPNG = process.ExeIconPNG
 func engineView(cfg *config.Config) string {
 	cp := cloneCfg(cfg)
 	cp.UI = config.UI{}
+	cp.AllowLocalTests = false
 	for i := range cp.Groups {
 		cp.Groups[i].Collapsed = false
 	}

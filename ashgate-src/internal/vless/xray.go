@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/netip"
 	"strings"
@@ -418,10 +419,18 @@ func callObserver(obs LogObserver, level, component, event, message string, fiel
 }
 
 func loadAndStart(raw []byte) (*instance, error) {
-	return loadAndStartWithRU(raw, nil)
+	return loadAndStartWith(raw, nil, nil)
 }
 
 func loadAndStartWithRU(raw []byte, ru *ruGuard) (*instance, error) {
+	return loadAndStartWith(raw, ru, nil)
+}
+
+func loadAndStartWithObserver(raw []byte, obs *ruObserver) (*instance, error) {
+	return loadAndStartWith(raw, nil, obs)
+}
+
+func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, error) {
 	cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
@@ -430,18 +439,36 @@ func loadAndStartWithRU(raw []byte, ru *ruGuard) (*instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	if ru != nil {
+	if ru != nil || obs != nil {
 		if obm, ok := inst.GetFeature(xoutbound.ManagerType()).(xoutbound.Manager); ok {
-			if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
-				directH := obm.GetHandler(tagDirect)
-				blockH := obm.GetHandler(tagBlock)
-				if err := obm.RemoveHandler(context.Background(), tagProxy); err != nil {
-					_ = inst.Close()
-					return nil, err
+			if ru != nil {
+				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
+					directH := obm.GetHandler(tagDirect)
+					blockH := obm.GetHandler(tagBlock)
+					if err := obm.RemoveHandler(context.Background(), tagProxy); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+					if err := obm.AddHandler(context.Background(), wrapProxyOutbound(proxyH, directH, blockH, ru)); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
 				}
-				if err := obm.AddHandler(context.Background(), wrapProxyOutbound(proxyH, directH, blockH, ru)); err != nil {
-					_ = inst.Close()
-					return nil, err
+			}
+			if obs != nil {
+				for _, tag := range []string{tagProxy, tagDirect} {
+					h := obm.GetHandler(tag)
+					if h == nil {
+						continue
+					}
+					if err := obm.RemoveHandler(context.Background(), tag); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+					if err := obm.AddHandler(context.Background(), wrapObservedOutbound(h, obs)); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
 				}
 			}
 		}
@@ -1037,22 +1064,6 @@ func (g *ruGuard) logRUViaProxy(inboundTag string, dest xnet.Destination, domain
 		"Russian IP or domain routed through a proxy", fields)
 }
 
-func outboundDomain(ob *session.Outbound) string {
-	if ob == nil {
-		return ""
-	}
-	if ob.RouteTarget.IsValid() && ob.RouteTarget.Address != nil && ob.RouteTarget.Address.Family().IsDomain() {
-		return ob.RouteTarget.Address.Domain()
-	}
-	if ob.Target.IsValid() && ob.Target.Address != nil && ob.Target.Address.Family().IsDomain() {
-		return ob.Target.Address.Domain()
-	}
-	if ob.OriginalTarget.IsValid() && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address.Family().IsDomain() {
-		return ob.OriginalTarget.Address.Domain()
-	}
-	return ""
-}
-
 func wrapProxyOutbound(proxyH, directH, blockH xoutbound.Handler, ru *ruGuard) xoutbound.Handler {
 	if ph, ok := proxyH.(*proxyman_outbound.Handler); ok {
 		return &guardedProxymanOutbound{Handler: ph, directH: directH, blockH: blockH, ru: ru}
@@ -1092,4 +1103,138 @@ type guardedGenericOutbound struct {
 
 func (o *guardedGenericOutbound) Dispatch(ctx context.Context, link *transport.Link) {
 	dispatchWithRUGuard(ctx, link, o.Handler, o.directH, o.blockH, o.ru)
+}
+
+type ruObserver struct {
+	proxyName        string
+	protectPublished bool
+	directDomains    []string
+	excludeDomains   []string
+	excludePrefixes  []netip.Prefix
+	onRUTraffic      func(RUTrafficEvent)
+}
+
+func newRUObserver(cc ClientConfig) *ruObserver {
+	if cc.Routing.OnRUTraffic == nil {
+		return nil
+	}
+	proxyName := cc.ProxyName
+	if proxyName == "" {
+		proxyName = cc.Routing.ProxyName
+	}
+	_, excludePrefixes := rubypass.SplitExcludes(cc.Routing.ExcludeIPs)
+	return &ruObserver{
+		proxyName:        proxyName,
+		protectPublished: cc.Routing.ProtectPublished,
+		directDomains:    append([]string(nil), cc.Routing.Direct...),
+		excludeDomains:   append([]string(nil), cc.Routing.ExcludeDomains...),
+		excludePrefixes:  excludePrefixes,
+		onRUTraffic:      cc.Routing.OnRUTraffic,
+	}
+}
+
+func (o *ruObserver) isExcluded(domain string, ip net.IP) bool {
+	if domain != "" && rubypass.MatchDomain(domain, o.excludeDomains) {
+		return true
+	}
+	if ip != nil && len(o.excludePrefixes) > 0 {
+		if addr, ok := netip.AddrFromSlice(ip); ok {
+			addr = addr.Unmap()
+			for _, p := range o.excludePrefixes {
+				if p.Contains(addr) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (o *ruObserver) observe(ctx context.Context, outTag string) {
+	if o == nil || o.onRUTraffic == nil {
+		return
+	}
+	if outTag != tagProxy && outTag != tagDirect {
+		return
+	}
+	inb := session.InboundFromContext(ctx)
+	var inboundTag string
+	if inb != nil {
+		inboundTag = inb.Tag
+	}
+	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return
+	}
+	ob := outbounds[len(outbounds)-1]
+	dest := ob.OriginalTarget
+	if !dest.IsValid() {
+		dest = ob.Target
+	}
+	if !dest.IsValid() || dest.Port == 53 {
+		return
+	}
+	domain := outboundDomain(ob)
+	var ip net.IP
+	if dest.Address != nil && dest.Address.Family().IsIP() {
+		ip = dest.Address.IP()
+	}
+	isRUDom := domain != "" && rubypass.IsRussianDomain(domain)
+	isRUIP := ip != nil && rubypass.ContainsIP(ip)
+	if !isRUDom && !isRUIP {
+		return
+	}
+
+	ev := RUTrafficEvent{
+		Proxy:   o.proxyName,
+		Inbound: inboundTag,
+		Dest:    dest.NetAddr(),
+		Domain:  domain,
+	}
+	if outTag == tagDirect {
+		ev.ViaProxy = false
+		if isRUDom && (!isRUIP || rubypass.MatchDomain(domain, o.directDomains)) {
+			ev.Reason = "ru_domain"
+		} else {
+			ev.Reason = "ru_ip"
+		}
+	} else {
+		ev.ViaProxy = true
+		switch {
+		case (inboundTag == tagPublished || inboundTag == tagPublishedHTTP) && !o.protectPublished:
+			ev.Reason = "published_unprotected"
+		case o.isExcluded(domain, ip):
+			ev.Reason = "excluded"
+		default:
+			ev.Reason = "protection_disabled"
+		}
+	}
+	o.onRUTraffic(ev)
+}
+
+func wrapObservedOutbound(h xoutbound.Handler, obs *ruObserver) xoutbound.Handler {
+	if ph, ok := h.(*proxyman_outbound.Handler); ok {
+		return &observedProxymanOutbound{Handler: ph, obs: obs}
+	}
+	return &observedGenericOutbound{Handler: h, obs: obs}
+}
+
+type observedProxymanOutbound struct {
+	*proxyman_outbound.Handler
+	obs *ruObserver
+}
+
+func (o *observedProxymanOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+	o.obs.observe(ctx, o.Tag())
+	o.Handler.Dispatch(ctx, link)
+}
+
+type observedGenericOutbound struct {
+	xoutbound.Handler
+	obs *ruObserver
+}
+
+func (o *observedGenericOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+	o.obs.observe(ctx, o.Tag())
+	o.Handler.Dispatch(ctx, link)
 }

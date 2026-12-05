@@ -1,6 +1,7 @@
 package process
 
 import (
+	"errors"
 	"sync"
 	"testing"
 	"time"
@@ -381,5 +382,262 @@ func TestPruneKeepsSocketsOfUnreadablePIDs(t *testing.T) {
 	}
 	if _, ok := r.exact[exactKey{packet.ProtoTCP, app}]; ok {
 		t.Fatal("the socket of an exited process was kept")
+	}
+}
+
+func TestWildcardCloseClearsExactFlowEntry(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, clock := testResolver(start)
+	wild := packet.V4(0, 0, 0, 0, 54321)
+	exact := packet.V4(192, 168, 1, 10, 54321)
+
+	// Unconnected UDP socket binds 0.0.0.0:54321 and generates an interface-IP
+	// LayerFlow ESTABLISHED event for PID 10.
+	r.Observe(packet.ProtoUDP, wild, 10, false)
+	r.Observe(packet.ProtoUDP, exact, 10, false)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); !ok || p.PID != 10 {
+		t.Fatalf("open socket owner: %+v %v", p, ok)
+	}
+
+	// Closing 0.0.0.0:54321 must retire PID 10's exact flow entry so it cannot
+	// stay open forever and shadow reuse.
+	r.Observe(packet.ProtoUDP, wild, 10, true)
+	r.mu.Lock()
+	_, exactExists := r.exact[exactKey{packet.ProtoUDP, exact}]
+	r.mu.Unlock()
+	if exactExists {
+		t.Fatal("stale exact entry survived wildcard CLOSE")
+	}
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); ok {
+		t.Fatalf("NewFlow returned closed wildcard owner PID %d", p.PID)
+	}
+	// A one-shot datagram within recentClose still resolves via wildcard entry.
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewDatagram, false); !ok || p.PID != 10 {
+		t.Fatalf("NewDatagram within recentClose: %+v %v, want PID 10", p, ok)
+	}
+	*clock = start.Add(recentClose + time.Millisecond)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewDatagram, false); ok {
+		t.Fatalf("NewDatagram after recentClose returned PID %d", p.PID)
+	}
+
+	// Port reuse by PID 20 on 0.0.0.0:54321 must immediately attribute to PID 20.
+	r.Observe(packet.ProtoUDP, wild, 20, false)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); !ok || p.PID != 20 {
+		t.Fatalf("reused port owner: %+v %v, want PID 20", p, ok)
+	}
+}
+
+func TestWildcardBindClearsStaleExactEntry(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, _ := testResolver(start)
+	wild := packet.V4(0, 0, 0, 0, 54322)
+	exact := packet.V4(192, 168, 1, 10, 54322)
+
+	// PID 10 has an exact entry whose CLOSE was missed or delayed.
+	r.Observe(packet.ProtoUDP, exact, 10, false)
+	// PID 20 binds wildcard on the same port.
+	r.Observe(packet.ProtoUDP, wild, 20, false)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); !ok || p.PID != 20 {
+		t.Fatalf("after wildcard bind: %+v %v, want PID 20", p, ok)
+	}
+	// A late EventFlowDeleted for PID 10 must not clobber PID 20.
+	r.Observe(packet.ProtoUDP, exact, 10, true)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); !ok || p.PID != 20 {
+		t.Fatalf("after late DELETED for old PID (NewFlow): %+v %v, want PID 20", p, ok)
+	}
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewDatagram, false); !ok || p.PID != 20 {
+		t.Fatalf("after late DELETED for old PID (NewDatagram): %+v %v, want PID 20", p, ok)
+	}
+}
+
+func TestFlowDeletedAllowsPruneWhileWildcardStaysOpen(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, clock := testResolver(start)
+	wild := packet.V4(0, 0, 0, 0, 54323)
+	exact := packet.V4(192, 168, 1, 10, 54323)
+
+	r.Observe(packet.ProtoUDP, wild, 10, false)
+	r.Observe(packet.ProtoUDP, exact, 10, false)
+	// Flow ends (EventFlowDeleted) while socket stays open.
+	r.Observe(packet.ProtoUDP, exact, 10, true)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); !ok || p.PID != 10 {
+		t.Fatalf("open wildcard owner after flow delete: %+v %v", p, ok)
+	}
+	*clock = start.Add(pruneEvery + closeGrace)
+	r.Observe(packet.ProtoUDP, packet.V4(10, 0, 0, 1, 12345), 11, false)
+	r.mu.Lock()
+	_, exactExists := r.exact[exactKey{packet.ProtoUDP, exact}]
+	_, wildExists := r.wild[wildKey{packet.ProtoUDP, 4, 54323}]
+	r.mu.Unlock()
+	if exactExists {
+		t.Fatal("deleted exact flow entry was not pruned")
+	}
+	if !wildExists {
+		t.Fatal("open wildcard socket entry was pruned")
+	}
+}
+
+// On final = true, Owner must not fall back to a stale IP Helper table when no
+// fresh read ran (rate-limited by helperGap or transient loadHelper error),
+// even if the prior socket's CLOSE event was missed (closed is zero).
+// pruneLocked also expires stale helper maps past closeGrace.
+func TestFinalOwnerRejectsStaleHelperTable(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, clock := testResolver(start)
+	local := packet.V4(10, 0, 0, 9, 55000)
+	var loadErr error
+	r.SetHelper(func() ([]Endpoint, error) {
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		return []Endpoint{{Proto: packet.ProtoUDP, Addr: local, PID: 3}}, nil
+	})
+	// Initial helper load at start records PID 3.
+	if p, ok := r.Lookup(packet.ProtoUDP, local); !ok || p.PID != 3 {
+		t.Fatalf("initial helper lookup: %+v %v", p, ok)
+	}
+	// Within helperGap (< 50 ms) with no CLOSE event observed, a NewFlow final
+	// lookup cannot refresh the table and must reject the older table.
+	*clock = start.Add(20 * time.Millisecond)
+	if p, ok := r.Owner(packet.ProtoUDP, local, NewFlow, true); ok {
+		t.Fatalf("NewFlow final used stale helper table under helperGap: %+v", p)
+	}
+	// Past helperGap, if loadHelper transiently fails, NewFlow final must still
+	// reject the older table.
+	loadErr = errors.New("helper failed")
+	*clock = start.Add(100 * time.Millisecond)
+	if p, ok := r.Owner(packet.ProtoUDP, local, NewFlow, true); ok {
+		t.Fatalf("NewFlow final used stale helper table after load error: %+v", p)
+	}
+	// Continuing final rejects a table older than closeGrace when refresh fails.
+	*clock = start.Add(closeGrace + time.Second)
+	if p, ok := r.Owner(packet.ProtoUDP, local, Continuing, true); ok {
+		t.Fatalf("Continuing final used helper table older than closeGrace: %+v", p)
+	}
+	// pruneLocked expires helper tables older than closeGrace. First Observe
+	// initializes r.pruneAt; the second Observe pruneEvery later runs pruneLocked.
+	r.Observe(packet.ProtoTCP, packet.V4(10, 0, 0, 9, 55001), 4, false)
+	*clock = start.Add(pruneEvery + closeGrace + 2*time.Second)
+	r.Observe(packet.ProtoTCP, packet.V4(10, 0, 0, 9, 55002), 4, false)
+	r.mu.Lock()
+	hLen, wLen, hAt := len(r.helper), len(r.helperWild), r.helperAt
+	r.mu.Unlock()
+	if hLen != 0 || wLen != 0 || !hAt.IsZero() {
+		t.Fatalf("stale helper not expired by pruneLocked: helper=%d wild=%d at=%v", hLen, wLen, hAt)
+	}
+}
+
+func TestObserveFlowDoesNotShadowReusedWildcardPort(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, _ := testResolver(start)
+	wild := packet.V4(0, 0, 0, 0, 54330)
+	exact := packet.V4(192, 168, 1, 10, 54330)
+
+	// PID 10 binds and closes wildcard port; PID 20 binds the same wildcard port.
+	r.Observe(packet.ProtoUDP, wild, 10, false)
+	r.Observe(packet.ProtoUDP, wild, 10, true)
+	r.Observe(packet.ProtoUDP, wild, 20, false)
+
+	// Delayed LayerFlow ESTABLISHED for PID 10 must not insert an open exact entry
+	// that shadows PID 20's open wildcard socket.
+	r.ObserveFlow(packet.ProtoUDP, exact, 10, false)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); !ok || p.PID != 20 {
+		t.Fatalf("delayed ObserveFlow shadowed wildcard owner: %+v %v, want PID 20", p, ok)
+	}
+	if p, ok := r.Owner(packet.ProtoUDP, exact, Continuing, false); !ok || p.PID != 20 {
+		t.Fatalf("delayed ObserveFlow shadowed Continuing owner: %+v %v, want PID 20", p, ok)
+	}
+
+	// Also verify delayed ObserveFlow does not overwrite another PID's open exact socket.
+	exact2 := packet.V4(192, 168, 1, 10, 54331)
+	r.Observe(packet.ProtoTCP, exact2, 20, false)
+	r.ObserveFlow(packet.ProtoTCP, exact2, 10, false)
+	if p, ok := r.Owner(packet.ProtoTCP, exact2, NewFlow, false); !ok || p.PID != 20 {
+		t.Fatalf("delayed ObserveFlow overwrote open exact owner: %+v %v, want PID 20", p, ok)
+	}
+}
+
+func TestObserveFlowDoesNotResurrectClosedSocket(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, _ := testResolver(start)
+	wild := packet.V4(0, 0, 0, 0, 54332)
+	exact := packet.V4(192, 168, 1, 10, 54332)
+
+	// Case 1: LayerSocket already closed PID 10's wildcard socket.
+	r.Observe(packet.ProtoUDP, wild, 10, false)
+	r.Observe(packet.ProtoUDP, wild, 10, true)
+	// Delayed LayerFlow ESTABLISHED for PID 10 must not resurrect an open exact entry.
+	r.ObserveFlow(packet.ProtoUDP, exact, 10, false)
+	if p, ok := r.Owner(packet.ProtoUDP, exact, NewFlow, false); ok {
+		t.Fatalf("delayed ObserveFlow resurrected closed wildcard socket: %+v", p)
+	}
+
+	// Case 2: LayerSocket already closed PID 10's exact socket.
+	exact2 := packet.V4(192, 168, 1, 10, 54333)
+	r.Observe(packet.ProtoTCP, exact2, 10, false)
+	r.Observe(packet.ProtoTCP, exact2, 10, true)
+	// Delayed LayerFlow ESTABLISHED for PID 10 must not resurrect it.
+	r.ObserveFlow(packet.ProtoTCP, exact2, 10, false)
+	if p, ok := r.Owner(packet.ProtoTCP, exact2, NewFlow, false); ok {
+		t.Fatalf("delayed ObserveFlow resurrected closed exact socket: %+v", p)
+	}
+}
+
+func TestWildcardIPFamilySeparationAndDualStack(t *testing.T) {
+	r, _ := testResolver(time.Unix(1000, 0))
+	v4Wild := packet.V4(0, 0, 0, 0, 60000)
+	v6Wild := packet.Addr{Len: 16, Port: 60000}
+	v4Src := packet.V4(192, 168, 1, 5, 60000)
+	v6Src := packet.Addr{IP: [16]byte{0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1}, Len: 16, Port: 60000}
+
+	// IPv4 wildcard must not match IPv6 lookups.
+	r.Observe(packet.ProtoUDP, v4Wild, 10, false)
+	if p, ok := r.Lookup(packet.ProtoUDP, v4Src); !ok || p.PID != 10 {
+		t.Fatalf("v4 lookup: %+v %v", p, ok)
+	}
+	if p, ok := r.Lookup(packet.ProtoUDP, v6Src); ok {
+		t.Fatalf("v4 wildcard matched v6 src: %+v", p)
+	}
+
+	// IPv6 wildcard does not overwrite IPv4 wildcard; each family keeps its own owner.
+	r.Observe(packet.ProtoUDP, v6Wild, 20, false)
+	if p, ok := r.Lookup(packet.ProtoUDP, v4Src); !ok || p.PID != 10 {
+		t.Fatalf("v4 lookup after v6 bind: %+v %v, want PID 10", p, ok)
+	}
+	if p, ok := r.Lookup(packet.ProtoUDP, v6Src); !ok || p.PID != 20 {
+		t.Fatalf("v6 lookup: %+v %v, want PID 20", p, ok)
+	}
+
+	// Dual-stack: IPv6 wildcard on a port with no IPv4 wildcard matches IPv4.
+	v6Dual := packet.Addr{Len: 16, Port: 60001}
+	v4DualSrc := packet.V4(192, 168, 1, 5, 60001)
+	r.Observe(packet.ProtoUDP, v6Dual, 30, false)
+	if p, ok := r.Lookup(packet.ProtoUDP, v4DualSrc); !ok || p.PID != 30 {
+		t.Fatalf("dual-stack v4->v6 fallback: %+v %v, want PID 30", p, ok)
+	}
+}
+
+func TestPruneMaxImagesCallsRelease(t *testing.T) {
+	start := time.Unix(1000, 0)
+	r, clock := testResolver(start)
+	released := 0
+	r.release = func() { released++ }
+	r.mu.Lock()
+	for i := uint32(1); i <= maxImages+5; i++ {
+		r.images[i] = rules.Process{PID: i, Name: "a.exe"}
+	}
+	r.pruneAt = start
+	r.mu.Unlock()
+	*clock = start.Add(pruneEvery)
+	r.Observe(packet.ProtoTCP, packet.V4(10, 0, 0, 1, 1234), 1, false)
+	if released != 1 {
+		t.Fatalf("release called %d times, want 1", released)
+	}
+}
+
+func TestExpandEnvUnmatchedPercentDoesNotSwallowNextVar(t *testing.T) {
+	t.Setenv("ASHGATE_TEST_VAR", "ok")
+	if got := expandEnv("%NO_SUCH_VAR%ASHGATE_TEST_VAR%"); got != "%NO_SUCH_VARok" {
+		t.Fatalf("expandEnv = %q, want %%NO_SUCH_VARok", got)
 	}
 }

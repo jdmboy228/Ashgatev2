@@ -11,14 +11,18 @@ import (
 
 	"ashgate/internal/config"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
+	"ashgate/internal/vless"
 )
 
 type tcpFlow struct {
 	ver  int
 	app  packet.Addr
 	orig packet.Addr
+	// connID correlates every structured log record of this flow.
+	connID string
 	// dial, when set, is where the proxy connects instead of orig (DNS
 	// over TCP goes to the configured servers).
 	dial     packet.Addr
@@ -36,14 +40,24 @@ type tcpFlow struct {
 	live     bool
 	parent   string
 	stat     *ruleStat
-	mu       sync.Mutex
+	// sub is the per-process share of stat's counters; nil for system DNS.
+	sub *subProcStat
+	mu  sync.Mutex
 	// settled is set when the relay got its first bytes back or ended; a
 	// relay asks at most once before that. Guarded by relayBook.mu.
-	settled bool
+	settled    bool
+	ruViaProxy bool
 }
 
 // ServeConn looks up the NAT entry for an accepted local connection and relays it.
-func (e *Engine) ServeConn(conn net.Conn) {
+func (e *Engine) ServeConn(ctx context.Context, conn net.Conn) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		conn.Close()
+		return
+	}
 	ta, ok := conn.RemoteAddr().(*net.TCPAddr)
 	if !ok {
 		conn.Close()
@@ -68,44 +82,86 @@ func (e *Engine) ServeConn(conn net.Conn) {
 		conn.Close()
 		return
 	}
-	e.serveFlow(conn, flow)
+	e.serveFlow(ctx, conn, flow)
 }
 
-func (e *Engine) serveFlow(conn net.Conn, flow *tcpFlow) {
+func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if flow.connID == "" {
+		flow.connID = logging.NewID()
+	}
+	ctx = logging.WithConnID(ctx, flow.connID)
 	defer conn.Close()
 	defer e.finishTCP(flow)
+
+	procName, procPID := display(flow.proc), flow.proc.PID
+	dest := flow.orig.String()
+	server := logging.MaskServerAddr(flow.proxy.Address)
+	start := time.Now()
+	logging.Debug(ctx, "tunnel", logging.EventTunnelConnectStart, "tunnel connection started",
+		"proto", "TCP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 
 	target := flow.orig
 	if !flow.dial.IsZero() {
 		target = flow.dial
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-	upstream, err := e.dial.DialTCP(ctx, flow.proxy, target.NetIP().String(), target.Port)
+	dialCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	upstream, err := e.dial.DialTCP(dialCtx, flow.proxy, target.NetIP().String(), target.Port)
 	cancel()
 	if err != nil {
-		e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		if ctx.Err() != nil {
+			return
+		}
+		if !errors.Is(err, vless.ErrBridgeNotRunning) {
+			e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		}
 		flow.stat.fail(err.Error(), e.now())
 		e.log(logbuf.Event{
-			Process: display(flow.proc),
-			PID:     flow.proc.PID,
-			Proto:   "TCP",
-			Dest:    flow.orig.String(),
-			Via:     flow.proxy.Name,
-			Status:  "error",
-			Error:   err.Error(),
-			Parent:  flow.parent,
+			Process:    procName,
+			PID:        procPID,
+			Proto:      "TCP",
+			Dest:       dest,
+			Via:        flow.proxy.Name,
+			Status:     "error",
+			Error:      err.Error(),
+			Parent:     flow.parent,
+			RUViaProxy: flow.ruViaProxy,
 		})
+		failAttrs := []any{
+			"duration_ms", time.Since(start).Milliseconds(),
+			"result", logging.ClassifyResult(err),
+			"proxy", flow.proxy.Name, "server", server,
+			"dest", dest, "process", procName, "process_pid", procPID,
+		}
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			logging.Warn(ctx, "tunnel", logging.EventTunnelTimeout, "tunnel dial timed out", failAttrs...)
+		}
+		logging.Error(ctx, "tunnel", logging.EventTunnelConnectFailed, "tunnel connection failed", err, failAttrs...)
 		return
 	}
+	logging.Debug(ctx, "tunnel", logging.EventTunnelConnectEnd, "tunnel connection established",
+		"duration_ms", time.Since(start).Milliseconds(), "result", "ok",
+		"proto", "TCP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 	defer upstream.Close()
+	stop := context.AfterFunc(ctx, func() {
+		_ = conn.Close()
+		_ = upstream.Close()
+	})
+	defer stop()
 	e.log(logbuf.Event{
-		Process: display(flow.proc),
-		PID:     flow.proc.PID,
-		Proto:   "TCP",
-		Dest:    flow.orig.String(),
-		Via:     flow.proxy.Name,
-		Status:  "open",
-		Parent:  flow.parent,
+		Process:    display(flow.proc),
+		PID:        flow.proc.PID,
+		Proto:      "TCP",
+		Dest:       flow.orig.String(),
+		Via:        flow.proxy.Name,
+		Status:     "open",
+		Parent:     flow.parent,
+		RUViaProxy: flow.ruViaProxy,
 	})
 	var up, down atomic.Int64
 	// From the app's first bytes until the first ones back, the relay
@@ -122,23 +178,48 @@ func (e *Engine) serveFlow(conn net.Conn, flow *tcpFlow) {
 		e.relays.good(flow.proxy.Name, e.now())
 	}
 	upErr := splice(conn, upstream,
-		counter{flow: &up, total: &e.bytesUp, rule: flow.stat.upCounter(), first: asked},
-		counter{flow: &down, total: &e.bytesDown, rule: flow.stat.downCounter(), first: good})
+		counter{flow: &up, total: &e.bytesUp, rule: flow.stat.upCounter(), sub: flow.sub.upCounter(), subSeen: flow.sub.seenCounter(), first: asked},
+		counter{flow: &down, total: &e.bytesDown, rule: flow.stat.downCounter(), sub: flow.sub.downCounter(), subSeen: flow.sub.seenCounter(), first: good})
 	if down.Load() == 0 && (up.Load() > 0 || upErr != nil) {
 		// The app spoke, or the upstream broke, and nothing came back.
-		e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		// Ignore connections terminated because Ashgate closed/swapped its own
+		// local VLESS bridge — that is not a remote server failure.
+		if cb, ok := upstream.(interface{ BridgeClosed() bool }); !ok || !cb.BridgeClosed() {
+			e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		}
+	}
+	var domain string
+	if dom, ok := upstream.(interface{ Domain() string }); ok {
+		domain = dom.Domain()
+	}
+	var ruBypassed bool
+	if d, ok := upstream.(interface{ Direct() bool }); ok && d.Direct() {
+		if snap := e.snap.Load(); snap != nil && snap.ruProtection {
+			e.ruStats.noteProtected()
+			ruBypassed = true
+			e.logRUBypassed(procName, dest, domain, "vless_direct")
+		}
 	}
 	e.log(logbuf.Event{
-		Process:   display(flow.proc),
-		PID:       flow.proc.PID,
-		Proto:     "TCP",
-		Dest:      flow.orig.String(),
-		Via:       flow.proxy.Name,
-		Status:    "closed",
-		BytesUp:   up.Load(),
-		BytesDown: down.Load(),
-		Parent:    flow.parent,
+		Process:    procName,
+		PID:        procPID,
+		Proto:      "TCP",
+		Dest:       dest,
+		Via:        flow.proxy.Name,
+		Status:     "closed",
+		BytesUp:    up.Load(),
+		BytesDown:  down.Load(),
+		Parent:     flow.parent,
+		Domain:     domain,
+		RUViaProxy: flow.ruViaProxy && !ruBypassed,
+		RUBypassed: ruBypassed,
 	})
+	logging.Debug(ctx, "tunnel", logging.EventTunnelDisconnect, "tunnel disconnected",
+		"duration_ms", time.Since(start).Milliseconds(),
+		"bytes_up", up.Load(), "bytes_down", down.Load(),
+		"result", logging.ClassifyResult(upErr),
+		"proto", "TCP", "proxy", flow.proxy.Name, "server", server,
+		"dest", dest, "process", procName, "process_pid", procPID)
 }
 
 func (e *Engine) finishTCP(flow *tcpFlow) {
@@ -168,6 +249,9 @@ func (e *Engine) closeFlowLocked(flow *tcpFlow) {
 		if flow.stat != nil {
 			flow.stat.flows.Add(-1)
 		}
+		if flow.sub != nil {
+			flow.sub.flows.Add(-1)
+		}
 	}
 	flow.mu.Lock()
 	c := flow.conn
@@ -182,9 +266,10 @@ func (e *Engine) dropFlowLocked(flow *tcpFlow) {
 	if flow == nil {
 		return
 	}
-	if cur, ok := e.byClient[flow.app]; ok && cur == flow {
-		delete(e.byClient, flow.app)
-		e.closedTCP.add(flow.app)
+	key := tcpKey{Src: flow.app, Dst: flow.orig}
+	if cur, ok := e.byClient[key]; ok && cur == flow {
+		delete(e.byClient, key)
+		e.closedTCP.add(key)
 	}
 	if cur, ok := e.byAlloc[allocKey{ver: flow.ver, port: flow.alloc}]; ok && cur == flow {
 		delete(e.byAlloc, allocKey{ver: flow.ver, port: flow.alloc})
@@ -198,6 +283,9 @@ func (e *Engine) dropFlowLocked(flow *tcpFlow) {
 		e.active.Add(-1)
 		if flow.stat != nil {
 			flow.stat.flows.Add(-1)
+		}
+		if flow.sub != nil {
+			flow.sub.flows.Add(-1)
 		}
 	}
 	flow.mu.Lock()
@@ -217,6 +305,8 @@ func (e *Engine) dropFlowLocked(flow *tcpFlow) {
 type counter struct {
 	flow, total *atomic.Int64
 	rule        *atomic.Int64 // may be nil
+	sub         *atomic.Int64 // the process's share of rule; may be nil
+	subSeen     *atomic.Int64 // the process's last activity; may be nil
 	first       func()        // runs on the flow's first bytes; may be nil
 }
 
@@ -227,6 +317,12 @@ func (c counter) add(n int) {
 	c.total.Add(int64(n))
 	if c.rule != nil {
 		c.rule.Add(int64(n))
+	}
+	if c.sub != nil {
+		c.sub.Add(int64(n))
+	}
+	if c.subSeen != nil && n > 0 {
+		c.subSeen.Store(time.Now().UnixMilli())
 	}
 }
 
@@ -280,10 +376,11 @@ func (s *source) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func relay(dst countWriter, src *source) {
+func relay(dst countWriter, src *source) error {
 	bp := relayBufs.Get().(*[]byte)
-	_, _ = io.CopyBuffer(dst, src, *bp)
+	_, err := io.CopyBuffer(dst, src, *bp)
 	relayBufs.Put(bp)
+	return err
 }
 
 // noReplyGrace is how long an upstream that has sent nothing at all may
@@ -294,6 +391,10 @@ func relay(dst countWriter, src *source) {
 // for over a minute after the app was gone).
 var noReplyGrace = 5 * time.Second
 
+// appCloseGrace is how long an idle half-closed app connection (CLOSE_WAIT)
+// may stay open after the upstream finishes cleanly with EOF.
+var appCloseGrace = 30 * time.Second
+
 // splice copies both ways until both ends are done. Each side gets EOF
 // as a half-close when the other stops sending. It returns the error the
 // upstream's reads ended with: nil for EOF or a close of our own.
@@ -303,7 +404,15 @@ func splice(app, upstream net.Conn, up, down counter) error {
 	var grace atomic.Pointer[time.Timer]
 	go func() {
 		defer wg.Done()
-		relay(countWriter{upstream, up}, &source{r: app})
+		defer logging.Recover(context.Background(), "engine.tcp-splice")
+		appSrc := &source{r: app}
+		werr := relay(countWriter{upstream, up}, appSrc)
+		if (appSrc.err != nil && appSrc.err != io.EOF) || (werr != nil && appSrc.err == nil) {
+			// App aborted (RST/Close) or upstream write failed: abort upstream
+			// immediately instead of letting the downlink read block forever.
+			_ = upstream.Close()
+			return
+		}
 		closeWrite(upstream)
 		// The app is gone or finished sending. If the upstream has not
 		// said a single byte, give it noReplyGrace, then close it fully.
@@ -314,9 +423,50 @@ func splice(app, upstream net.Conn, up, down counter) error {
 		}))
 	}()
 	from := &source{r: upstream}
-	relay(countWriter{app, down}, from)
-	closeWrite(app)
+	downErr := relay(countWriter{app, down}, from)
+	var (
+		appMu    sync.Mutex
+		appTimer *time.Timer
+		appDone  bool
+	)
+	if (from.err != nil && from.err != io.EOF) || (downErr != nil && from.err == nil) {
+		// Upstream broke, was closed (e.g. failover/reset), or app write failed:
+		// abort both sides immediately so wg.Wait() cannot hang.
+		_ = app.Close()
+		_ = upstream.Close()
+	} else {
+		closeWrite(app)
+		// Allow legitimate half-closed uploads, but reap silent CLOSE_WAIT sockets.
+		graceDur := appCloseGrace
+		lastUp := up.flow.Load()
+		var check func()
+		check = func() {
+			appMu.Lock()
+			if appDone {
+				appMu.Unlock()
+				return
+			}
+			cur := up.flow.Load()
+			if cur == lastUp {
+				appMu.Unlock()
+				_ = app.Close()
+				return
+			}
+			lastUp = cur
+			appTimer.Reset(graceDur)
+			appMu.Unlock()
+		}
+		appMu.Lock()
+		appTimer = time.AfterFunc(graceDur, check)
+		appMu.Unlock()
+	}
 	wg.Wait()
+	appMu.Lock()
+	appDone = true
+	if appTimer != nil {
+		appTimer.Stop()
+	}
+	appMu.Unlock()
 	if t := grace.Load(); t != nil {
 		t.Stop()
 	}

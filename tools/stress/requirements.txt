@@ -1,0 +1,10 @@
+# Ashgate stress harness — Python 3.11+ (Windows).
+#
+# Install:  python -m pip install -r requirements.txt
+rich>=13.7
+httpx[http2,socks]>=0.27
+psutil>=5.9
+websocket-client>=1.7
+idna>=3.6
+pytest>=8.0
+aioquic>=1.2

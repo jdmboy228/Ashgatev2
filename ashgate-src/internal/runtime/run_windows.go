@@ -9,12 +9,14 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"ashgate/internal/config"
 	"ashgate/internal/engine"
 	"ashgate/internal/logbuf"
+	"ashgate/internal/logging"
 	"ashgate/internal/process"
 	"ashgate/internal/vless"
 	"ashgate/internal/windivert"
@@ -49,6 +51,8 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		return nil, err
 	}
 	if !elevated() {
+		logging.Warn(parent, "windivert", logging.EventSysPrivilegeDenied, "packet capture needs administrator rights",
+			"operation", "capture.start")
 		return nil, errors.New("Ashgate запущен без прав администратора.")
 	}
 	mutex, err := acquireEngine()
@@ -70,7 +74,13 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 			windows.CloseHandle(mutex)
 		}
 	}()
-	statuses, err := WireVLESS(ctx, bridges, cp)
+	var engRef atomic.Pointer[engine.Engine]
+	onRU := func(ev vless.RUTrafficEvent) {
+		if eng := engRef.Load(); eng != nil && ShouldForwardRUTraffic(ev) {
+			eng.RecordExternalRUTraffic(ev.Inbound, ev.Dest, ev.Domain, ev.Proxy, ev.Reason, ev.ViaProxy)
+		}
+	}
+	statuses, err := WireVLESSWithObserver(ctx, bridges, cp, onRU)
 	if ownBridges {
 		LogBridges(logs, statuses)
 	}
@@ -79,10 +89,18 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	}
 
 	res := process.New()
-	eng, err := engine.New(cp, engine.Options{Logs: logs, Resolver: res})
+	ins := process.NewInspector()
+	eng, err := engine.New(cp, engine.Options{Logs: logs, Resolver: res, Inspector: ins})
 	if err != nil {
 		return nil, err
 	}
+	engRef.Store(eng)
+	defer func() {
+		if !ok {
+			engRef.Store(nil)
+			eng.Close()
+		}
+	}()
 	port4, err := relayPort(cp.Relay.TCP4)
 	if err != nil {
 		return nil, err
@@ -93,6 +111,7 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	}
 	netH, err := windivert.Open(netFilter(port4, port6), windivert.LayerNetwork, 0, 0)
 	if err != nil {
+		logging.Error(parent, "windivert", logging.EventDriverError, "WinDivert open failed", err, "layer", "network")
 		return nil, err
 	}
 	opened := []windivert.Handle{netH}
@@ -107,11 +126,13 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		"(tcp or udp) and (event == BIND or event == CONNECT or event == ACCEPT or event == CLOSE)",
 		windivert.LayerSocket, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
 	if err != nil {
+		logging.Error(parent, "windivert", logging.EventDriverError, "WinDivert open failed", err, "layer", "socket")
 		return nil, err
 	}
 	opened = append(opened, sockH)
-	flowH, err := windivert.Open("(tcp or udp) and event == ESTABLISHED", windivert.LayerFlow, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
+	flowH, err := windivert.Open(flowFilter, windivert.LayerFlow, 0, windivert.FlagSniff|windivert.FlagRecvOnly)
 	if err != nil {
+		logging.Error(parent, "windivert", logging.EventDriverError, "WinDivert open failed", err, "layer", "flow")
 		return nil, err
 	}
 	opened = append(opened, flowH)
@@ -120,6 +141,8 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	for _, h := range opened {
 		_ = h.ConfigureQueue()
 	}
+	logging.Info(parent, "windivert", logging.EventDriverStart, "WinDivert driver started",
+		"handles", len(opened), "relay4", cp.Relay.TCP4, "relay6", cp.Relay.TCP6)
 
 	div := &divert{h: netH}
 	eng.SetInjector(div)
@@ -139,46 +162,55 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		err = nil
 	}
 
-	s := &Session{eng: eng, cancel: cancel, done: make(chan struct{}), bridges: bridges, bctx: ctx}
-	var wg sync.WaitGroup
 	udp := newUDPQueue(udpShards, udpShardDepth, logs, func(d engine.UDPDatagram) {
 		_ = eng.ForwardUDP(ctx, d)
 	})
+	s := &Session{eng: eng, cancel: cancel, done: make(chan struct{}), bridges: bridges, bctx: ctx, relay: cp.Relay, udp: udp, started: time.Now(), onRU: onRU}
+	var wg sync.WaitGroup
 	wg.Add(1)
 	go readEvents(ctx, cancel, s, "сокетов", sockH, res, eng, &wg)
 	wg.Add(1)
 	go readEvents(ctx, cancel, s, "потоков", flowH, res, eng, &wg)
-	// Up to 16 batches (1024 packets) wait for consume; the driver's
-	// queue holds the rest.
+	// Up to 16 batches (1024 packets) wait for consume; the driver's queue
+	// holds the rest. A smaller window measured a load-throughput drop in
+	// CI, so the depth stays; the RAM a burst would pin is bounded by
+	// maxRecycleBufCap in capture.go instead.
 	pkts := make(chan netBatch, 16)
+	recycle := make(chan netBatch, 18)
 	wg.Add(1)
-	go recvNet(ctx, cancel, s, netH, pkts, &wg)
+	go recvNet(ctx, cancel, s, netH, pkts, recycle, &wg)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer udp.close()
-		consume(ctx, newCapture(eng, div, udp), pkts)
+		defer logging.Recover(ctx, "runtime.consume")
+		consume(ctx, newCapture(eng, div, udp), pkts, recycle)
 	}()
 	wg.Add(1)
-	go acceptLoop(ln4, eng, &wg)
+	go acceptLoop(ctx, ln4, eng, &wg)
 	if ln6 != nil {
 		wg.Add(1)
-		go acceptLoop(ln6, eng, &wg)
+		go acceptLoop(ctx, ln6, eng, &wg)
 	}
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		defer logging.Recover(ctx, "runtime.janitor")
 		eng.Janitor(ctx)
 	}()
 	wg.Add(1)
 	go refreshLoop(ctx, eng, &wg)
+	wg.Add(1)
+	go trafficStats(ctx, s, eng, &wg)
 
 	go func() {
+		defer logging.Recover(context.Background(), "runtime.teardown")
 		<-ctx.Done()
 		if ownBridges {
 			bridges.Close()
 		}
-		_ = netH.Shutdown(windivert.ShutdownBoth)
+		eng.SetInjector(nil)
+		_ = netH.Shutdown(windivert.ShutdownRecv)
 		_ = sockH.Shutdown(windivert.ShutdownBoth)
 		_ = flowH.Shutdown(windivert.ShutdownBoth)
 		_ = ln4.Close()
@@ -186,8 +218,12 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 			_ = ln6.Close()
 		}
 		wg.Wait()
+		_ = netH.Shutdown(windivert.ShutdownBoth)
+		engRef.Store(nil)
+		eng.Close()
+		eng.Wait()
 		res.Close()
-		_ = netH.Close()
+		_ = div.close()
 		_ = sockH.Close()
 		_ = flowH.Close()
 		// The driver does not unload by itself. Stop it before releasing
@@ -195,14 +231,47 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		if err := windivert.StopDriver(); err != nil && logs != nil {
 			logs.Add(logbuf.Event{Process: "ashgate", Status: "error", Error: "WinDivert: " + err.Error()})
 		}
+		logging.Info(ctx, "tunnel", logging.EventTunnelSessionStop, "tunnel session stopped",
+			"duration_ms", time.Since(s.started).Milliseconds(), "err", s.Err())
 		windows.CloseHandle(mutex)
 		close(s.done)
 	}()
 	if logs != nil {
 		logs.Add(logbuf.Event{Process: "ashgate", Proto: "TCP", Dest: cp.Relay.TCP4, Status: "open", Via: "relay"})
 	}
+	logging.Info(parent, "tunnel", logging.EventTunnelSessionStart, "tunnel session started",
+		"relay4", cp.Relay.TCP4, "relay6", cp.Relay.TCP6,
+		"rules_count", len(cp.Rules), "proxies_count", len(cp.Proxies))
 	ok = true
 	return s, nil
+}
+
+// trafficEvery is how often the running session reports its counters.
+const trafficEvery = 30 * time.Second
+
+// trafficStats reports the session's flow counts and byte totals until ctx
+// ends, so a rising load or a stalled session is visible in the log.
+func trafficStats(ctx context.Context, s *Session, eng *engine.Engine, wg *sync.WaitGroup) {
+	defer wg.Done()
+	defer logging.Recover(ctx, "runtime.traffic_stats")
+	tick := time.NewTicker(trafficEvery)
+	defer tick.Stop()
+	var lastUp, lastDown int64
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+			up, down := eng.Traffic()
+			tcp, udp := eng.FlowCounts()
+			logging.Debug(ctx, "tunnel", logging.EventTunnelTrafficStats, "tunnel traffic",
+				"active_tcp", tcp, "active_udp", udp,
+				"bytes_up", up, "bytes_down", down,
+				"delta_up", up-lastUp, "delta_down", down-lastDown,
+				"interval_ms", trafficEvery.Milliseconds())
+			lastUp, lastDown = up, down
+		}
+	}
 }
 
 // udpProto is IPPROTO_UDP in a socket event.
@@ -214,6 +283,7 @@ const udpProto = 17
 // blind.
 func readEvents(ctx context.Context, cancel context.CancelFunc, s *Session, what string, h windivert.Handle, res *process.Resolver, eng *engine.Engine, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer logging.Recover(ctx, "runtime.read_events")
 	var addr windivert.Address
 	for {
 		if ctx.Err() != nil {
@@ -228,7 +298,11 @@ func readEvents(ctx context.Context, cancel context.CancelFunc, s *Session, what
 		}
 		ev := addr.Event()
 		closing := ev == windivert.EventSocketClose || ev == windivert.EventFlowDeleted
-		res.Observe(addr.Protocol(), addr.Local(), addr.ProcessID(), closing)
+		if ev == windivert.EventFlowEstablished || ev == windivert.EventFlowDeleted {
+			res.ObserveFlow(addr.Protocol(), addr.Local(), addr.ProcessID(), closing)
+		} else {
+			res.Observe(addr.Protocol(), addr.Local(), addr.ProcessID(), closing)
+		}
 		if ev == windivert.EventSocketClose && addr.Protocol() == udpProto {
 			// The port's next socket may be a routed program's.
 			eng.ForgetUDPPort(addr.Local().Port)
@@ -237,9 +311,10 @@ func readEvents(ctx context.Context, cancel context.CancelFunc, s *Session, what
 }
 
 // recvNet reads up to recvBatch packets per call into one reused buffer.
-// Each batch is copied once, and its packets are slices of that copy.
-func recvNet(ctx context.Context, cancel context.CancelFunc, s *Session, h windivert.Handle, out chan<- netBatch, wg *sync.WaitGroup) {
+// Each batch is copied into a recycled buffer, and its packets are slices of that copy.
+func recvNet(ctx context.Context, cancel context.CancelFunc, s *Session, h windivert.Handle, out chan<- netBatch, recycle <-chan netBatch, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer logging.Recover(ctx, "runtime.recv_net")
 	defer close(out)
 	buf := make([]byte, recvBatch*windivert.MTUMax)
 	addrs := make([]windivert.Address, recvBatch)
@@ -255,10 +330,19 @@ func recvNet(ctx context.Context, cancel context.CancelFunc, s *Session, h windi
 		if n == 0 || count == 0 {
 			continue
 		}
-		data := make([]byte, n)
-		copy(data, buf[:n])
-		b := netBatch{pkts: windivert.SplitBatch(data, count, make([][]byte, 0, count))}
-		b.addrs = append([]windivert.Address(nil), addrs[:len(b.pkts)]...)
+		var b netBatch
+		select {
+		case b = <-recycle:
+		default:
+		}
+		if cap(b.buf) < n {
+			b.buf = make([]byte, n)
+		} else {
+			b.buf = b.buf[:n]
+		}
+		copy(b.buf, buf[:n])
+		b.pkts = windivert.SplitBatch(b.buf, count, b.pkts[:0])
+		b.addrs = append(b.addrs[:0], addrs[:len(b.pkts)]...)
 		select {
 		case out <- b:
 		case <-ctx.Done():
@@ -267,14 +351,20 @@ func recvNet(ctx context.Context, cancel context.CancelFunc, s *Session, h windi
 	}
 }
 
-func acceptLoop(ln net.Listener, eng *engine.Engine, wg *sync.WaitGroup) {
+func acceptLoop(ctx context.Context, ln net.Listener, eng *engine.Engine, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer logging.Recover(ctx, "runtime.accept_loop")
 	for {
 		c, err := ln.Accept()
 		if err != nil {
 			return
 		}
-		go eng.ServeConn(c)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer logging.Recover(ctx, "runtime.serve_conn")
+			eng.ServeConn(ctx, c)
+		}()
 	}
 }
 
@@ -286,6 +376,7 @@ const bypassEvery = 30 * time.Minute
 
 func refreshLoop(ctx context.Context, eng *engine.Engine, wg *sync.WaitGroup) {
 	defer wg.Done()
+	defer logging.Recover(ctx, "runtime.refresh")
 	eng.RefreshBypass(ctx)
 	tick := time.NewTicker(bypassEvery)
 	defer tick.Stop()
@@ -307,13 +398,30 @@ type divert struct {
 func (d *divert) send(pkt []byte, addr *windivert.Address) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.h == 0 {
+		return windows.ERROR_INVALID_HANDLE
+	}
 	return d.h.Send(pkt, addr)
 }
 
 func (d *divert) sendBatch(b *windivert.Batch) (int, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
+	if d.h == 0 {
+		return 0, windows.ERROR_INVALID_HANDLE
+	}
 	return d.h.SendBatch(b.Buf, b.Addrs)
+}
+
+func (d *divert) close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.h == 0 {
+		return nil
+	}
+	h := d.h
+	d.h = 0
+	return h.Close()
 }
 
 func (d *divert) InjectInbound(pkt []byte, ifIdx, subIfIdx uint32) error {
