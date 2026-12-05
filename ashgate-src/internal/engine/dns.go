@@ -27,18 +27,12 @@ import (
 // program asked for, so neither goes to the provider's DNS unless the name
 // is a bypass name; everything else goes through one tunnel proxy.
 
-// localNames are the suffixes Xray's DNS always gives to the system
-// resolver (its "localhost" server), on top of dotless names. Passing them
-// here as well keeps such a lookup from looping svchost → Ashgate → Xray →
-// svchost, and keeps LAN names such as router.lan on the LAN.
-var localNames = []string{"local", "localdomain", "localhost", "lan", "home.arpa", "example", "invalid", "test"}
-
 // nameSet holds bypass suffixes.
 type nameSet map[string]struct{}
 
 func newNameSet(domains []string) nameSet {
-	s := nameSet{}
-	for _, d := range append(append([]string(nil), localNames...), domains...) {
+	s := make(nameSet, len(domains))
+	for _, d := range domains {
 		d = strings.Trim(strings.ToLower(d), ".")
 		if d != "" {
 			s[d] = struct{}{}
@@ -55,7 +49,7 @@ func (s nameSet) bypass(name string) bool {
 	if name == "" {
 		return false
 	}
-	if !strings.Contains(name, ".") || privatePTR(name) {
+	if rubypass.IsLocalOrPrivateDNSName(name) {
 		return true
 	}
 	for n := name; ; {
@@ -120,52 +114,6 @@ func (s *snapshot) isExcludedIP(addr netip.Addr) bool {
 	for _, p := range s.excludePrefixes {
 		if p.Contains(addr) {
 			return true
-		}
-	}
-	return false
-}
-
-// privatePTR reports a reverse lookup of a loopback, private or link-local
-// address: only the LAN can answer it.
-func privatePTR(name string) bool {
-	if rest, ok := strings.CutSuffix(name, ".in-addr.arpa"); ok {
-		labels := strings.Split(rest, ".")
-		n := len(labels)
-		a, err := strconv.Atoi(labels[n-1])
-		if err != nil {
-			return false
-		}
-		b := -1
-		if n >= 2 {
-			if v, err := strconv.Atoi(labels[n-2]); err == nil {
-				b = v
-			}
-		}
-		switch {
-		case a == 10, a == 127:
-			return true
-		case a == 192 && b == 168, a == 169 && b == 254:
-			return true
-		case a == 172 && b >= 16 && b <= 31:
-			return true
-		}
-		return false
-	}
-	if rest, ok := strings.CutSuffix(name, ".ip6.arpa"); ok {
-		// Nibbles, lowest first: the last ones are the top of the address.
-		nib := strings.Split(rest, ".")
-		n := len(nib)
-		if n == 32 && nib[0] == "1" && strings.Trim(strings.Join(nib[1:], ""), "0") == "" {
-			return true // ::1
-		}
-		if n < 3 || nib[n-1] != "f" {
-			return false
-		}
-		switch nib[n-2] {
-		case "c", "d": // fc00::/7
-			return true
-		case "e": // fe80::/10
-			return strings.Contains("89ab", nib[n-3]) && len(nib[n-3]) == 1
 		}
 	}
 	return false
@@ -607,19 +555,6 @@ func (e *Engine) pickForeignDNS(snap *snapshot) (packet.Addr, bool) {
 	return pickForeignFromList(config.DefaultDNSServers, n)
 }
 
-func isLocalOrPrivateDNSName(name string) bool {
-	name = strings.TrimSuffix(strings.ToLower(name), ".")
-	if name == "" || !strings.Contains(name, ".") || privatePTR(name) {
-		return true
-	}
-	for _, suf := range localNames {
-		if name == suf || strings.HasSuffix(name, "."+suf) {
-			return true
-		}
-	}
-	return false
-}
-
 // noteDNSAnswer records A and AAAA answer records with their DNS TTL:
 //   - excluded domains go into e.excludedIPs so subsequent flows stay on proxy;
 //   - RU/bypass and non-RU domains go into e.ruResolved so non-CIDR RU IPs
@@ -647,7 +582,7 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 		return
 	}
 	isExcluded := snap.excludeNames.matches(qname)
-	localName := isLocalOrPrivateDNSName(qname)
+	localName := rubypass.IsLocalOrPrivateDNSName(qname)
 	if !isExcluded && localName {
 		return
 	}
@@ -696,14 +631,14 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 			}
 			if addr.IsValid() {
 				ttl := time.Duration(ttlSec) * time.Second
-				cacheable := addr.IsGlobalUnicast() && !addr.IsPrivate() && !rubypass.ContainsAddr(addr) && !rubypass.IsYandexDNSIP(addr)
+				cacheable := rubypass.IsCacheableResolvedIP(addr)
 				if isExcluded {
 					e.excludedIPs.add(addr, now)
 					if cacheable {
-						e.ruResolved.note(addr, qname, false, ttl, now)
+						e.ruResolved.NoteAt(addr, qname, false, ttl, now)
 					}
 				} else if cacheable {
-					if conflict, other := e.ruResolved.note(addr, qname, isRU, ttl, now); conflict {
+					if conflict, other := e.ruResolved.NoteAt(addr, qname, isRU, ttl, now); conflict {
 						e.logRUIPConflict(addr, qname, other, isRU)
 					}
 				}

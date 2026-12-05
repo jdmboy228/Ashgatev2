@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Экран «Логи». Существующие строки (profile, apps, cancel, back …) НЕ дублировать — использовать их. -->
+<resources>
+    <string name="logs">Логи</string>
+
+    <!-- Подзаголовок: число записей и размер файлов журнала. -->
+    <!-- one / few / many: picked by RuPlural, not by the phone language. -->
+    <string-array name="logs_records">
+        <item>%d запись</item>
+        <item>%d записи</item>
+        <item>%d записей</item>
+    </string-array>
+    <string name="logs_sub">%1$s · %2$s</string>
+    <string name="logs_unit_b">Б</string>
+    <string name="logs_unit_kb">КБ</string>
+    <string name="logs_unit_mb">МБ</string>
+
+    <!-- Уровень и фильтры: по уровню и по компоненту (Schema v1). -->
+    <string name="logs_level_label">Уровень логирования</string>
+    <string name="logs_filter_level_title">Уровень</string>
+    <string name="logs_filter_component_title">Компонент</string>
+    <string name="logs_filter_level">Уровень: %s</string>
+    <string name="logs_filter_component">Компонент: %s</string>
+    <string name="logs_filter_all">Все</string>
+    <string name="logs_empty">Записей нет</string>
+
+    <!-- Экспорт и очистка. -->
+    <string name="logs_export">Экспорт</string>
+    <string name="logs_clear">Очистить</string>
+    <string name="logs_share_title">Отправить логи</string>
+    <string name="logs_share_subject">Ashgate — логи, запуск %s</string>
+    <string name="logs_export_failed">Не удалось подготовить архив логов</string>
+    <string name="logs_share_unavailable">Нет приложения, которое принимает архивы</string>
+    <string name="logs_cleared">Логи очищены</string>
+    <string name="logs_clear_title">Очистить логи?</string>
+    <string name="logs_clear_message">Все сохранённые записи будут удалены с устройства.</string>
+
+    <!-- Подробности одной записи (поля Schema v1). -->
+    <string name="logs_detail_title">Запись</string>
+    <string name="logs_close">Закрыть</string>
+    <string name="logs_detail_time">Время: %s</string>
+    <string name="logs_detail_ts_local">Локальное время: %s</string>
+    <string name="logs_detail_level">Уровень: %s</string>
+    <string name="logs_detail_event">Событие: %s</string>
+    <string name="logs_detail_component">Компонент: %s</string>
+    <string name="logs_detail_run_id">Run ID: %s</string>
+    <string name="logs_detail_pid">PID: %d</string>
+    <string name="logs_detail_op_id">op_id: %s</string>
+    <string name="logs_detail_parent_id">parent_id: %s</string>
+    <string name="logs_detail_connection">Соединение: %s</string>
+    <string name="logs_detail_thread">Поток: %s</string>
+    <string name="logs_detail_duration">Длительность: %d мс</string>
+    <string name="logs_detail_result">Результат: %s</string>
+    <string name="logs_detail_message">Сообщение: %s</string>
+    <string name="logs_detail_context">Контекст:</string>
+    <string name="logs_detail_error">Ошибка:</string>
+    <string name="logs_detail_err_type">Тип: %s</string>
+    <string name="logs_detail_err_code">Код: %s</string>
+    <string name="logs_detail_err_chain">Цепочка ошибок:</string>
+</resources>

@@ -7,11 +7,13 @@
 восстанавливается цепочка «действие пользователя → изменение конфига → попытка
 соединения → ошибка» без чтения исходников.
 
-> **Кросс-платформенный стандарт.** Schema v1 — общий контракт для Windows Desktop
-> и Android. На Windows Desktop система полностью внедрена (библиотека
-> `internal/logging`, экспорт и CLI `internal/diag`, сетевой монитор `internal/netmon`,
-> UI-мост и настройки). Android сейчас пишет компактный формат (§1.5) и будет
-> переведён на Schema v1 отдельной задачей.
+> **Кросс-платформенный стандарт.** Schema v1 внедрена на обеих платформах.
+> На Windows Desktop работают библиотека `internal/logging`, экспорт и CLI
+> `internal/diag`, сетевой монитор `internal/netmon`, UI-мост и настройки.
+> Android (0.1.3–0.1.4, каталог `android/`) пишет записи непосредственно в Schema v1:
+> общий каталог и маскировку предоставляет `ashgate-src/internal/logging`,
+> Go-мост — `ashgate-src/mobile`, а Kotlin-сторона (`AppLog`, `LogFormatter`,
+> `LogExporter`) повторяет формат на устройстве (§1.5).
 
 ## 1. Схема v1
 
@@ -95,7 +97,7 @@
 {"component":"config","event":"config.save.start","level":"INFO","msg":"Сохранение конфигурации","op_id":"9f3c1a7e2b40","pid":14208,"run_id":"7c2e9d41ab03","source":"internal/config/config.go:512","ts":"2026-11-29T09:14:02.121Z","ts_local":"2026-11-29T12:14:02.121+03:00"}
 {"added":0,"changed":2,"component":"config","event":"config.diff","level":"INFO","msg":"Конфигурация изменена","op_id":"9f3c1a7e2b40","pid":14208,"removed":0,"revision":43,"run_id":"7c2e9d41ab03","source":"internal/config/config.go:470","ts":"2026-11-29T09:14:02.129Z","ts_local":"2026-11-29T12:14:02.129+03:00"}
 {"component":"config","duration_ms":18,"event":"config.save.end","level":"INFO","msg":"Сохранение конфигурации","op_id":"9f3c1a7e2b40","pid":14208,"result":"ok","run_id":"7c2e9d41ab03","source":"internal/config/config.go:530","ts":"2026-11-29T09:14:02.139Z","ts_local":"2026-11-29T12:14:02.139+03:00"}
-{"component":"tunnel","conn_id":"5b8e0c22d7a1","duration_ms":3502,"err":"VLESS: нет ответа от сервера (таймаут)","err_chain":["dial tcp 203.0.113.10:443: i/o timeout","VLESS: нет ответа от сервера (таймаут)"],"err_code":"net:timeout","err_type":"*net.OpError","event":"tunnel.connect.failed","level":"ERROR","msg":"Туннель не подключился","network":"xhttp","op_id":"9f3c1a7e2b40","pid":14208,"proxy":"aeza","result":"error","run_id":"7c2e9d41ab03","security":"reality","server":"203.0.*.*:443","source":"internal/engine/tcp.go:210","ts":"2026-11-29T09:14:05.640Z","ts_local":"2026-11-29T12:14:05.640+03:00"}
+{"component":"tunnel","conn_id":"5b8e0c22d7a1","duration_ms":3502,"err":"VLESS: нет ответа от сервера (таймаут)","err_chain":["VLESS: нет ответа от сервера (таймаут)","dial tcp 203.0.113.10:443: i/o timeout"],"err_code":"net:timeout","err_type":"*net.OpError","event":"tunnel.connect.failed","level":"ERROR","msg":"Туннель не подключился","network":"xhttp","op_id":"9f3c1a7e2b40","pid":14208,"proxy":"aeza","result":"error","run_id":"7c2e9d41ab03","security":"reality","server":"203.0.*.*:443","source":"internal/engine/tcp.go:210","ts":"2026-11-29T09:14:05.640Z","ts_local":"2026-11-29T12:14:05.640+03:00"}
 ```
 
 Что видно из цепочки:
@@ -107,16 +109,121 @@
 5. Через 3,5 с в той же операции не поднялся туннель: таймаут `dial tcp`,
    сервер замаскирован (`tunnel.connect.failed`, ERROR, есть `conn_id`).
 
-Обратите внимание: адрес в `server` замаскирован (`203.0.*.*:443`), а в
-свободном тексте `err` остался `203.0.113.10` — свободный текст чистится от
-секретов, но не от адресов. Поэтому адрес сервера всегда передавайте отдельным
-полем `server`, а не склеивайте с текстом ошибки.
+Обратите внимание: адрес в `server` замаскирован (`203.0.*.*:443`).
+`err_chain` идёт в порядке обхода `Unwrap`: сначала внешняя ошибка
+(объяснение), затем её причина. В desktop свободный текст `err` и `err_chain`
+чистится от секретов, но не от адресов (в примере остался `203.0.113.10`);
+поэтому адрес сервера всегда передавайте отдельным полем `server`, а не
+склеивайте с текстом ошибки. В Android 0.1.4 Go-мост дополнительно прогоняет
+`err` и `err_chain` через `MaskHostsInText`, и адреса там тоже замаскированы
+(`203.0.*.*:443`, `[2001:db8:*:*]:443`, `v***.example.com:443`).
 
 ### 1.5. Соответствие полей на Android
 
-Schema v1 — общий стандарт для Windows и Android. Сейчас Android пишет
-сокращённый набор полей; миграция на Schema v1 выполняется отдельной задачей.
-До миграции читатель сопоставляет поля по таблице:
+Начиная с Android 0.1.3 приложение пишет записи непосредственно в Schema v1:
+плоский JSONL без вложенного `ctx`, с теми же именами полей, что и desktop
+(библиотека `ashgate-src/internal/logging`; Go-мост — `ashgate-src/mobile`).
+Запись Android содержит все поля схемы: `ts`, `ts_local`, `level`, `event`,
+`component`, `msg`, `run_id`, `pid`, `op_id`, `conn_id`, `parent_id`, `thread`,
+`duration_ms`, `result`, `err`, `err_type`, `err_code`, `err_chain`, `stack`, а
+также плоские атрибуты события. Атрибут, чьё имя совпадает с полем схемы,
+получает приставку `attr_` (`msg` → `attr_msg`), затем `attr_<ключ>_2` — то же
+правило `freeKey`, что и в Go-обработчике. Поле `goroutine` desktop-версии на
+Android называется `thread` (имя потока или корутины); `source` необязательно.
+
+Уровни — `DEBUG`, `INFO`, `WARN`, `ERROR`, промежуточных значений нет. В бете
+уровень по умолчанию — `DEBUG` и в debug-, и в release-сборке, чтобы
+скачанный журнал нёс полную картину; пользователь может поднять уровень на
+экране «Логи». Сохранённый в 0.1.2 уровень `VERBOSE` читается как `DEBUG`;
+алиасы `TRACE`, `V`, `INFORMATION`, `WARNING` и `ERR` принимаются так же, как
+в ядре.
+
+`err_code` на Android использует те же машинные классы, что и desktop-ядро,
+кроме `win32:*`:
+
+| `err_code` | Источник |
+| --- | --- |
+| `net:timeout` | `SocketTimeoutException`, `TimeoutException`, таймаут `net.Error` из Go-моста |
+| `net:dns` | `UnknownHostException` |
+| `net:refused` | `ConnectException` |
+| `net:unreachable` | `NoRouteToHostException` |
+| `net:tls` | `SSLException` |
+| `net:socket` | прочие `SocketException` |
+| `ctx:canceled` | `CancellationException`, `InterruptedException`, `context.Canceled` |
+| `ctx:deadline` | `context.DeadlineExceeded` из Go-моста |
+| `errno:<N>` | `syscall.Errno` из Go-моста (`errno:2`, `errno:111`, …) — аналог `win32:<N>` на Windows |
+| `sys:oom` | `OutOfMemoryError` |
+| `sec:denied` | `SecurityException`, `GeneralSecurityException` |
+| `io:error` | прочие `IOException` |
+
+`win32:*` на Android не используется: системные ошибки Go-моста приходят как
+`errno:<N>`.
+
+Цепочка ошибок. `err_chain` — обход `Unwrap` в прямом порядке: сначала
+внешняя ошибка (объяснение `VLESS: …`), затем её причина. С 0.1.4
+`ExplainedError` меняет только текст `err`, но `Unwrap`, `errors.Is/As`,
+`err_type` и `err_code` по-прежнему видят исходную ошибку (`*net.OpError`,
+`errno:<N>`, `ctx:canceled`, `ctx:deadline`, `net:timeout`). Go-мост
+маскирует хосты в `err` и в каждом элементе `err_chain` (`MaskHostsInText`).
+Нет сети (`ENETUNREACH`/`EHOSTUNREACH`) даёт отдельный текст «VLESS: нет
+подключения к сети», а не «сервер отклонил соединение».
+
+Сеть и DNS (0.1.4). `net.watch` (INFO) — регистрация или снятие монитора
+физической сети и выбранная сеть; `net.vpn.ignored` (DEBUG) — колбэк
+собственного TUN отброшен, чтобы не выглядеть сменой сети. Ошибка DNS из
+DNS-пути (`DNSLog`) идёт событием `dns.query.failed` (component `dns`, WARN) и
+несёт `status="error"`; общие Warning/Error Xray с префиксом `app/dns` тоже
+идут как `dns.query.failed` (component `dns`, WARN), но без поля `status`.
+Отменённый при остановке запрос не пишется. Сервер DNS из `DOH//…`, `TCP//…`
+или `udp://…` логируется только хостом, а IPv6-назначение — как
+`[2001:db8:*:*]:443`, без двойных скобок.
+
+Агрегация DEBUG (0.1.4). `vless.xray.log` и `routing.decision` сворачиваются
+в одну запись на ключ за 30-секундное окно (тот же `event` и `component`).
+Поля сводки: `key`, `count`, `first_ts`, `last_ts`, `window_ms`. `count`
+включает и события, подавленные ограничителем частоты (они вливаются в
+счётчик); `suppressed` несёт только события ключей, вытесненных из окна при
+переполнении (128 ключей), и появляется в первой записи окна.
+`conn_id` остаётся пустым, если в окне были разные сессии. WARN и ERROR не
+агрегируются и пишутся сразу; при уровне выше DEBUG сводки не выдаются.
+
+`perf.snapshot` на Android (INFO, раз в 60 с во время сессии) содержит
+`goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
+`num_gc`. Desktop-поля `active_tcp`, `active_udp`, `udp_queue_drops`,
+`log_queue_len` и `log_dropped` на Android отсутствуют; при уровне выше INFO
+снимок не пишется.
+
+Причины старта и остановки. `tunnel.connect.start` (DEBUG) несёт `reason` и
+`attempt`; успешный `tunnel.connect.end` (Kotlin) — `reason`, а отменённый
+`tunnel.connect.end` из Go (`result="cancelled"`) причины не несёт.
+`tunnel.disconnect` — `reason` и `was_up` (`true` только если состояние было
+`ON`). Стартовые коды: `user_connect`, `profile_switch`, `rules_changed`,
+`system_start`, `user_retry`, `blocked_retry`, `network_change`,
+`network_change_unvalidated`, `network_validated`, `package_added`,
+`package_removed`, `tun_dead`, `core_dead`, `doze_resume`, `health_check`.
+Причины DEFER `no_physical`, `just_changed`, `not_validated` и `doze` до
+`mobile.Start` не доходят: они пишутся в отложенной проверке. Коды
+остановки: `user_disconnect`, `profile_switch`, `rules_changed`,
+`vpn_revoked`, `no_vpn_permission`, `package_removed`, `start_failed`,
+`tun_establish_failed`, `restart_failed`, `need_profile`, `need_apps`,
+`store_unavailable`, `service_destroyed`.
+
+`sys.memory.trim` пишется с уровнем по `trim_level`: INFO для `UI_HIDDEN`,
+`RUNNING_MODERATE` и `BACKGROUND`, ERROR для `RUNNING_CRITICAL` и `COMPLETE`
+(событие тогда `sys.memory.low`), WARN для остальных некритических уровней.
+События `sys.power.idle` и `sys.power.save` пишутся только при изменении
+режима, а не на каждый повторный broadcast.
+
+Обратная совместимость чтения. Экран «Логи» и `summary.md` читают и
+legacy-строки 0.1.2: `lvl` → `level`, `cat` → `component` (алиасы
+`LIFECYCLE` → `app`, `VPN` → `tunnel`, `NET` → `network`, `ROUTE` → `routing`,
+`SYSTEM`/`ERROR` → `diag`), `sid` → `run_id`, `cid` → `conn_id`, `thr` →
+`thread`, вложенный `ctx` → плоские поля, вложенный `err: {}` → `err`,
+`err_type`, `stack`. Отсутствующие необязательные поля считаются пустыми, а не
+ошибкой формата.
+
+Для архивов, собранных до Android 0.1.3, и для чтения legacy-строк
+соответствие полей Schema v1 и Android — по таблице:
 
 | Ashgate Desktop (Schema v1) | Ashgate Android | Примечание |
 | --- | --- | --- |
@@ -139,6 +246,13 @@ Schema v1 — общий стандарт для Windows и Android. Сейча�
 | `stack` | `stack` | Стек потока при панике или зависании. |
 | `source` | `source` | Необязательно; `файл:строка`. |
 
+Пример реальной строки Android 0.1.3 (одна строка, ключи в порядке записи;
+длинная строка прокручивается по горизонтали, переносов внутри JSON нет):
+
+```jsonl
+{"ts":"2026-11-29T09:14:02.118Z","ts_local":"2026-11-29T12:14:02.118+03:00","level":"INFO","event":"tunnel.state.change","component":"tunnel","msg":"туннель подключён","run_id":"7c2e9d41ab03","pid":14208,"op_id":"9f3c1a7e2b40","conn_id":"5b8e0c22d7a1","thread":"main","duration_ms":842,"result":"ok","server":"203.0.*.*:443","proxy":"aeza","network":"xhttp"}
+```
+
 Правило для инструментов (CLI-поиск, экспорт, дашборды): читать `goroutine` и
 `thread` как одно поле, а отсутствующие необязательные поля считать пустыми, а
 не ошибкой формата.
@@ -146,9 +260,11 @@ Schema v1 — общий стандарт для Windows и Android. Сейча�
 ## 2. Каталог event-кодов
 
 Полный машинный список — переменная `Catalog` в
-`ashgate-src/internal/logging/events.go`. Таблицы ниже — её человеческое
-описание; при расхождении прав `events.go`. Все коды живут в этом файле, поэтому
-любой код ищется по вызову одной командой:
+`ashgate-src/internal/logging/events.go`. Android-специфичные коды добавляют
+`ashgate-src/internal/logging/events_android_catalog.go` и
+`events_android_net.go` (§2.7). Таблицы ниже — их человеческое описание; при
+расхождении прав код. Общие коды живут в `events.go`, поэтому любой код
+ищется по вызову одной командой:
 
 ```sh
 rg "EventTunnelConnectFailed" ashgate-src
@@ -306,6 +422,11 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `sys.privilege.denied` | `diag` | WARN | Отказано в привилегии. | `operation`, `err`, `err_code` |
 | `sys.winapi.error` | `diag` | WARN | Вызов Windows API завершился ошибкой. | `call`, `err`, `err_code` |
 
+На Android Warning/Error Xray с префиксом `app/dns` маршрутизируются в
+`dns.query.failed` (component `dns`, WARN) и не несут поля `status`.
+`status="error"` ставит только DNS-путь `DNSLog` (даже если Xray пишет «got
+answer:»). Отменённые при остановке DNS-запросы не пишутся.
+
 ### 2.6. Ошибки, watchdog, производительность, хранилище и диагностика
 
 | event | component | level | Описание | Ключевые поля |
@@ -343,6 +464,69 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 сжимается, и лишние горутины снова видны — это и проверяют e2e-тесты роста.
 Поле `handles` в `perf.snapshot` — число открытых дескрипторов процесса, его
 умеет отдавать только Windows.
+
+На Android `perf.snapshot` содержит только поля, доступные Go-ядру:
+`goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
+`num_gc`. Полей `active_tcp`, `active_udp`, `udp_queue_drops`, `log_queue_len` и
+`log_dropped` там нет: на устройстве нет таблицы соединений в процессе, а
+счётчики журнала ведёт Kotlin.
+
+### 2.7. События Android
+
+Android использует общий каталог `ashgate-src/internal/logging/events.go` и
+дополнительные списки Android-специфичных кодов в
+`ashgate-src/internal/logging/events_android_catalog.go` и
+`events_android_net.go`. Их `init()` дописывает коды в общий `Catalog` и
+`eventIndex`, поэтому поиск по коду, уровень по умолчанию и проверка схемы
+работают одинаково на обеих платформах.
+Kotlin-зеркало кодов — `android/app/src/main/java/io/ashgate/android/LogEvents.kt`.
+
+Файлы названы без суффикса `_android.go` намеренно: в Go суффикс `_android.go`
+означает build tag `GOOS=android`, и такой файл не попал бы в desktop-сборку и
+в обычные тесты. Суффикс `_catalog`/`_net` оставляет их в общей сборке.
+
+Таблица — все Android-специфичные коды каталога. Уровень — значение по
+умолчанию из `AndroidCatalog` и `androidNetCatalog`, его можно переопределить
+на месте вызова.
+
+| event | component | level | Описание |
+| --- | --- | --- | --- |
+| `app.foreground` | `app` | INFO | Приложение вышло на передний план. |
+| `app.background` | `app` | INFO | Приложение ушло в фон. |
+| `app.config.change` | `app` | INFO | Изменилась конфигурация приложения (тема, локаль, настройки). |
+| `app.exit.previous` | `app` | INFO | Предыдущий экземпляр приложения завершился (`ApplicationExitInfo`). |
+| `config.store.unavailable` | `config` | WARN | Хранилище конфигурации недоступно. |
+| `config.store.wiped` | `config` | ERROR | Хранилище конфигурации очищено системой. |
+| `ui.screen.lifecycle` | `ui` | DEBUG | Жизненный цикл `Activity`/`Fragment`. |
+| `ui.profile.import.start` | `ui` | INFO | Начат импорт профиля. |
+| `ui.profile.import.end` | `ui` | INFO | Импорт профиля завершён. |
+| `ui.profile.delete.start` | `ui` | INFO | Начато удаление профиля. |
+| `ui.profile.delete.end` | `ui` | INFO | Удаление профиля завершено. |
+| `ui.qr.scan.start` | `ui` | INFO | Начато сканирование QR-кода. |
+| `ui.qr.scan.end` | `ui` | INFO | Сканирование QR-кода завершено. |
+| `ui.qr.generate.start` | `ui` | DEBUG | Начата генерация QR-кода. |
+| `ui.qr.generate.end` | `ui` | INFO | Генерация QR-кода завершена. |
+| `tunnel.state.change` | `tunnel` | INFO | Состояние туннеля изменилось. |
+| `tunnel.tun.establish` | `tunnel` | INFO | TUN-интерфейс установлен. |
+| `tunnel.permission.result` | `tunnel` | INFO | Результат запроса разрешения VPN. |
+| `tunnel.permission.revoke` | `tunnel` | WARN | Разрешение VPN отозвано. |
+| `vless.xray.log` | `vless` | DEBUG | Сообщение журнала Xray. |
+| `routing.package.change` | `routing` | INFO | Изменился набор приложений для маршрутизации. |
+| `net.capabilities.change` | `network` | INFO | Изменились возможности сети. |
+| `net.dns.change` | `network` | INFO | Изменились DNS-серверы сети. |
+| `net.lost` | `network` | WARN | Сетевое соединение потеряно. |
+| `net.watch` | `network` | INFO | Регистрация/снятие монитора физической сети, выбранная сеть. |
+| `net.vpn.ignored` | `network` | DEBUG | Колбэк собственного VPN/TUN отброшен монитором физической сети. |
+| `sys.memory.trim` | `diag` | WARN | Система запросила освобождение памяти (`trim_level`; уровень зависит от него — см. §1.5). |
+| `sys.memory.low` | `diag` | ERROR | Системе не хватает памяти. |
+| `sys.power.idle` | `diag` | INFO | Устройство перешло в режим ожидания (Doze). |
+| `sys.power.save` | `diag` | INFO | Устройство перешло в режим энергосбережения. |
+| `sys.permission.request` | `diag` | INFO | Запрошено runtime-разрешение. |
+| `sys.permission.result` | `diag` | INFO | Результат запроса runtime-разрешения. |
+| `sys.geodata.copy` | `diag` | INFO | Ассет geodata скопирован. |
+| `sys.camera.error` | `diag` | ERROR | Ошибка камеры при сканировании QR-кода. |
+| `log.clear.start` | `diag` | INFO | Начата очистка журнала. |
+| `log.clear.end` | `diag` | INFO | Очистка журнала завершена. |
 
 ## 3. Хранение файлов и ротация
 
@@ -408,7 +592,7 @@ JSONL — единственный источник для диагностик�
 ZIP. Новый код не должен писать диагностику в `ashgate.log` и не должен
 парсить его вместо JSONL.
 
-### 3.5. Завершение сеанса Windows и маркер запуска
+### 3.5. Завершение сеанса Windows и маркер запуска (Desktop)
 
 Windows может завершить сеанс (выход из системы, перезагрузка, выключение) и
 затем убить процесс через несколько секунд. Поэтому `WM_QUERYENDSESSION` и
@@ -455,6 +639,30 @@ best-effort. Если бюджет исчерпан на взятии `startMu` 
 удаляется, но только если в нём записан PID текущего процесса и, когда время в
 маркере известно, оно совпадает. Два режима используют разные файлы, поэтому
 консольный запуск не затирает маркер окна.
+
+### 3.6. Хранение и ротация на Android
+
+Каталог — `<filesDir>/logs/` в приватном хранилище приложения
+(`AppLog.logsDir`). Активный файл — `ashgate.jsonl`; архивы —
+`ashgate.1.jsonl` (самый новый) … `ashgate.4.jsonl` (самый старый). Всего до
+5 файлов по 5 МиБ, итого до 25 МиБ: при переполнении активный файл
+переименовывается, архивы сдвигаются, самый старый удаляется
+(`RotatingLogStore`). Сжатия нет — файлы читаются на устройстве напрямую и
+целиком попадают в ZIP.
+
+Запись неблокирующая: вызов журналирования кладёт готовую строку в
+`ArrayBlockingQueue(2048)` и сразу возвращается, а единственный daemon-поток
+`ashgate-log-writer` пишет и сбрасывает файл. Переполнение очереди не
+блокирует вызывающего: запись отбрасывается, считается, и при появлении места
+пишется `log.buffer.dropped` (WARN, component `diag`, поле `dropped_count`).
+Ротация пишет `log.rotate` (INFO, component `diag`, поля `file`,
+`size_bytes`, `archive`).
+
+Отдельной приоритетной очереди для `ERROR` на Android нет: при переполнении он
+теряется наравне с остальными уровнями. Единственное исключение — паника:
+глобальный `UncaughtExceptionHandler` пишет `runtime.panic` синхронно
+(`AppLog.logSync`), предварительно дождавшись слива очереди, поэтому запись о
+падении не теряется.
 
 ## 4. Управление уровнями без перезапуска
 
@@ -626,7 +834,7 @@ ashgate logs query --dir "C:\ProgramData\Ashgate\logs" --level WARN --since 2h -
 ashgate logs query --event watchdog.* --since 12h
 ```
 
-### 5.4. Профиль кучи по запросу (pprof)
+### 5.4. Профиль кучи по запросу: pprof (Desktop)
 
 Если рост памяти виден по `perf.anomaly` с полями `heap_alloc_bytes` и
 `goroutines`, снять сырой профиль кучи можно без сборки с отладкой. Запустите
@@ -643,6 +851,24 @@ GET /api/debug/pprof/heap      (обязателен заголовок X-Ashgat
 дамп (`2`). Токен — тот же эфемерный `X-Ashgate-Token`, что и у остального
 локального API; в журнал он не попадает. Эндпоинт не заменяет поиск по JSONL:
 он нужен, когда по логам уже понятно, что растёт, и нужен стек аллокаций.
+
+### 5.5. Экспорт диагностики на Android
+
+Кнопка «Экспорт» на экране «Логи» формирует ZIP
+`ashgate-logs-<run_id>-<YYYYMMDD-HHMMSS>.zip` в `cacheDir/log_export/`
+(`LogExporter`). Содержимое совпадает по смыслу с desktop-архивом:
+
+| Путь в архиве | Что внутри |
+| --- | --- |
+| `summary.md` | Сводка `LogSummary`: версия и код сборки, Android/API/ABI/устройство, период, число записей и повреждённых строк, ошибки по `event`, последние 20 ошибок, failover по серверам, паники, 10 самых медленных операций, аномалии `log.buffer.dropped` и памяти. С 0.1.4 сбой в failover считается один раз на `conn_id`, запланированные (`phase=scheduled`) переподключения не считаются, а сервер строки берётся из записей переподключения. |
+| `system.json` | Те же факты в snake_case: `collected_at`, `ashgate_version`, `version_code`, `platform`, `android_version`, `sdk_int`, `abi`, `device_model`, `manufacturer`, `run_id`, `log_level`. |
+| `logs/ashgate*.jsonl` | Все файлы `RotatingLogStore` (активный `ashgate.jsonl` и архивы `ashgate.N.jsonl`) без изменений. |
+
+Экспорт — одна операция `diag.export`: перед сборкой архива очередь
+сбрасывается, поэтому `diag.export.start` уже находится в копируемых файлах, а
+`diag.export.end` несёт `out`, `files`, `size_bytes` и общий `op_id`. Архив
+отдаётся через `LogExportProvider` (`content://<applicationId>.logexport/…`,
+только чтение) и системный Share-интент; предыдущие архивы в кэше удаляются.
 
 ## 6. Как найти баг по логам
 
@@ -790,7 +1016,7 @@ IPv6 `a:b:*:*`, домен `x***`), маскируется заново и св�
 IP-адреса (только секреты). Не склеивайте адрес сервера с текстом — передавайте
 его отдельным полем `server`.
 
-### 7.5. Адреса назначения (`dest`)
+### 7.5. Адреса назначения (`dest`) (Desktop)
 
 `dest` — куда шёл трафик клиента (сайт, DNS-сервер, удалённый хост). Это не
 секрет: без него нельзя разобрать, почему приложение попало в `direct` или
@@ -809,6 +1035,24 @@ IP-адреса (только секреты). Не склеивайте адр�
 
 GUI-экспорт («Экспорт логов») всегда собирается с маскировкой `dest`.
 
+### 7.6. Android и Go-мост
+
+Android применяет ту же маскировку, что и desktop-ядро.
+`android/app/src/main/java/io/ashgate/android/LogSanitizer.kt` — порт
+`ashgate-src/internal/logging/sanitize.go` с теми же маркерами (`[REDACTED]`,
+`[REDACTED_PROXY_LINK]`, `[REDACTED_UUID]`, `[REDACTED_SUB_URL]`) и теми же
+правилами `MaskServerAddr` (IPv4 — первые два октета, IPv6 — первые две
+группы, имя хоста — первая буква; loopback и RFC1918/ULA не маскируются).
+Go-мост `ashgate-src/mobile` использует `internal/logging` напрямую
+(`SanitizeText`, `SanitizeValue`, `MaskServerAddr`) до передачи события в
+Kotlin и дополнительно маскирует секреты активного профиля (`Profile.Mask`).
+С 0.1.4 мост также прогоняет свободный текст Xray и поля `err`/`err_chain`
+через `MaskHostsInText`, поэтому IP и домены маскируются и внутри сообщений,
+а не только в отдельном поле `server`.
+Поэтому ZIP с Android-устройства не содержит ключей, UUID, паролей,
+VLESS-ссылок и адресов подписок, а адреса серверов в нём замаскированы так же,
+как в desktop-архиве.
+
 ## 8. Состояние реализации и ссылки
 
 | Что | Где | Состояние |
@@ -823,14 +1067,20 @@ GUI-экспорт («Экспорт логов») всегда собирает
 | Монитор адаптеров/маршрутов и сон/пробуждение Windows | `ashgate-src/internal/netmon/`, `internal/gui/host_windows.go` | реализовано |
 | UI-мост, сквозной `X-Ashgate-Op-ID`, кнопка «Экспорт логов» | `internal/gui/ui/logbridge.js`, `app.js`, `apps.js`, `server.go`, `dialog_windows.go` | реализовано |
 | Экспорт ZIP, `summary.md`, `system.json`, CLI `ashgate logs export/query` | `ashgate-src/internal/diag/`, `internal/app/app.go` | реализовано |
-| Миграция Android на Schema v1 | `android/` (отдельная задача, см. §1.5) | запланировано |
+| Android 0.1.3–0.1.4: Schema v1, каталог событий, маскировка, монитор физической сети, health-check, агрегация DEBUG, `perf.snapshot`, экран «Логи» и экспорт ZIP | `android/app/src/main/java/io/ashgate/android/` (`AppLog.kt`, `LogFormatter.kt`, `LogSanitizer.kt`, `LogEvents.kt`, `LogError.kt`, `LogSummary.kt`, `LogExporter.kt`, `LogsActivity.kt`, `NetworkChangeTracker.kt`, `NetworkWatchLifecycle.kt`, `HealthCheckPolicy.kt`, `TunnelLogRules.kt`, `ProfileNameMask.kt`, `MemoryTrim.kt`), `ashgate-src/mobile/logger.go`, `aggregate.go`, `perf.go`, `ashgate-src/internal/logging/events_android_catalog.go`, `events_android_net.go`, `hostmask.go`, `explained.go` | реализовано |
 
 Ссылки:
 
-- `ashgate-src/internal/logging/events.go` — единственный источник кодов
-  событий и их уровней по умолчанию;
+- `ashgate-src/internal/logging/events.go` — общие коды событий и их уровни по
+  умолчанию; `events_android_catalog.go` и `events_android_net.go` —
+  Android-специфичные коды (§2.7);
+- `android/app/src/main/java/io/ashgate/android/LogEvents.kt` — Kotlin-зеркало
+  общих и Android-специфичных кодов;
 - `ashgate-src/internal/logging/logging_test.go`,
   `sanitize_test.go`, `ashgate-src/internal/diag/diag_test.go` — тесты схемы,
   маскировки и проверки отсутствия утечек секретов в экспортируемом ZIP;
+- `ashgate-src/mobile/logger.go` — Go-мост `LogSink` для Android и маскировка
+  событий ядра;
 - `ashgate-src/README.md` — краткое описание журнала для пользователя;
+- `android/README.md` — сборка и устройство Android-приложения;
 - `CLAUDE.md` — правила для разработчиков и ИИ-агентов.

@@ -258,7 +258,7 @@ type Engine struct {
 	// rate limiting / one-time download-child notices.
 	ruStats            ruStatsTracker
 	excludedIPs        excludedIPCache
-	ruResolved         ruResolvedIPCache
+	ruResolved         *rubypass.ResolvedIPCache
 	ruRL               *logging.RateLimiter
 	downloadNoticeSeen map[pidKey]struct{}
 }
@@ -358,6 +358,12 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 		udp:        map[udpKey]*udpFlow{},
 		dnsSem:     make(chan struct{}, httpDNSParallel),
 		stats:      map[string]*ruleStat{},
+		ruResolved: rubypass.NewResolvedIPCacheWithOptions(rubypass.ResolvedIPCacheOptions{
+			MaxEntries: rubypass.MaxResolvedIPs,
+			MinTTL:     0,
+			ZeroTTL:    rubypass.ResolvedIPMinTTL,
+			MaxTTL:     rubypass.ResolvedIPMaxTTL,
+		}),
 		ruRL:       logging.NewRateLimiter(logRateWindow, logRateKeys),
 	}
 	e.direct.init()
@@ -583,7 +589,7 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	if prevSnap == nil || prevSnap.ruProtection != snap.ruProtection ||
 		!sameExcludeNames(prevSnap.ruBypassNames, snap.ruBypassNames) ||
 		!sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
-		e.ruResolved.clear()
+		e.ruResolved.Clear()
 	}
 	clear(e.ksNotified)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()

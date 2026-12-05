@@ -10,7 +10,13 @@ name: Windows E2E
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "android/**"
+      - "docs/**"
   pull_request:
+    paths-ignore:
+      - "android/**"
+      - "docs/**"
   workflow_dispatch:
   schedule:
     - cron: "0 2 * * *"

@@ -247,6 +247,9 @@ func ClassifyResult(err error) string {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return "timeout"
 	}
+	if ExplainedCode(err) == "net:timeout" {
+		return "timeout"
+	}
 	return "error"
 }
 
@@ -278,6 +281,13 @@ func errorTypeName(err error) string {
 				return name
 			}
 		}
+	case "*logging.ExplainedError":
+		// The explanation replaces the cause's message, so report the
+		// cause's type; an explanation without a cause has no type.
+		for _, next := range unwrapped(err) {
+			return errorTypeName(next)
+		}
+		return ""
 	}
 	return t.String()
 }
@@ -301,7 +311,7 @@ func errorCode(err error) string {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return "net:timeout"
 	}
-	return ""
+	return ExplainedCode(err)
 }
 
 // errorChain collects every error in err's unwrap tree in pre-order, removing

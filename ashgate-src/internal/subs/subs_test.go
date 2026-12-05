@@ -67,6 +67,25 @@ func wrap(s string, n int) string {
 	return b.String() + s
 }
 
+// Some panels prepend a UTF-8 BOM; it must not hide the first link, whether
+// the body is plain text or base64 (before or inside the decoded payload).
+func TestParseBOM(t *testing.T) {
+	const bom = "\xef\xbb\xbf"
+	plain := link("xhttp", "x1") + "\n" + link("tcp", "raw1")
+
+	if entries, skipped := Parse([]byte(bom + plain)); names(entries) != "x1,raw1" || skipped != 0 {
+		t.Errorf("plain BOM: entries %q skipped %d", names(entries), skipped)
+	}
+	for name, body := range map[string]string{
+		"bom before base64": bom + base64.StdEncoding.EncodeToString([]byte(plain)),
+		"bom inside base64": base64.StdEncoding.EncodeToString([]byte(bom + plain)),
+	} {
+		if entries, skipped := Parse([]byte(body)); names(entries) != "x1,raw1" || skipped != 0 {
+			t.Errorf("%s: entries %q skipped %d", name, names(entries), skipped)
+		}
+	}
+}
+
 // XHTTP first (primary), RAW second (backup), others after; the
 // subscription order is kept within one transport.
 func TestOrderPriority(t *testing.T) {

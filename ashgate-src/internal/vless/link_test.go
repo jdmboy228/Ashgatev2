@@ -125,6 +125,8 @@ func TestParseRejectsBadLinks(t *testing.T) {
 		"vless://" + sampleUUID + "@203.0.113.10:443?type=tcp&security=reality&pbk=" + samplePBK + "&sid=abc",
 		"vless://" + sampleUUID + "@203.0.113.10:443?type=quic&security=none",
 		"vless://" + sampleUUID + "@203.0.113.10:443?type=grpc&security=tls&sni=a.example",
+		"vless://" + sampleUUID + "@203.0.113.10:0?type=tcp&security=none",
+		"vless://" + sampleUUID + "@203.0.113.10:70000?type=tcp&security=none",
 	}
 	for _, raw := range cases {
 		_, err := ParseLink(raw)

@@ -1,0 +1,93 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- To notice when the real network changes. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SYSTEM_EXEMPTED" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.CAMERA" />
+    <uses-feature android:name="android.hardware.camera" android:required="false" />
+
+    <!-- The app picker lists apps that have a launcher icon. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
+    <!-- No backups and no device-to-device transfer: profiles hold server keys and
+         passwords, and their Keystore key never moves anyway. No cleartext: a plain
+         http:// subscription would show its servers' keys to the network. -->
+    <application
+        android:name=".AshgateApp"
+        android:allowBackup="false"
+        android:dataExtractionRules="@xml/data_extraction_rules"
+        android:icon="@drawable/ic_launcher"
+        android:label="@string/app_name"
+        android:theme="@style/AppTheme"
+        android:usesCleartextTraffic="false"
+        tools:targetApi="31">
+
+        <activity
+            android:name=".MainActivity"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+        <activity
+            android:name=".ProfileActivity"
+            android:configChanges="orientation|screenSize"
+            android:exported="false"
+            android:label="@string/profile"
+            android:theme="@style/AppTheme.Form"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name=".ProfileQrActivity"
+            android:exported="false"
+            android:label="@string/qr_share_desc" />
+        <activity
+            android:name=".QrScanActivity"
+            android:configChanges="orientation|screenSize"
+            android:exported="false"
+            android:label="@string/qr_scan_title" />
+        <activity
+            android:name=".ProfilesActivity"
+            android:exported="false"
+            android:label="@string/profiles" />
+        <activity
+            android:name=".AppsActivity"
+            android:exported="false"
+            android:label="@string/apps" />
+        <activity
+            android:name=".LogsActivity"
+            android:exported="false"
+            android:label="@string/logs" />
+
+        <!-- Read-only, and only for the ZIP archives the log screen has just written:
+             the share sheet grants the receiving app a URI, nothing is exported. -->
+        <provider
+            android:name=".LogExportProvider"
+            android:authorities="${applicationId}.logexport"
+            android:exported="false"
+            android:grantUriPermissions="true" />
+
+        <!-- Для активного VpnService допуск systemExempted даёт appop ACTIVATE_VPN;
+             права SCHEDULE_EXACT_ALARM / USE_EXACT_ALARM не требуются (ложное срабатывание Lint). -->
+        <service
+            android:name=".TunnelService"
+            android:exported="false"
+            android:foregroundServiceType="systemExempted"
+            android:permission="android.permission.BIND_VPN_SERVICE"
+            tools:ignore="ForegroundServicePermission">
+            <intent-filter>
+                <action android:name="android.net.VpnService" />
+            </intent-filter>
+        </service>
+    </application>
+</manifest>

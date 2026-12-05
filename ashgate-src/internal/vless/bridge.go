@@ -370,6 +370,145 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 	if c.User == "" || (c.Published.Port != 0 && c.Published.User == "") {
 		return nil, errors.New("VLESS: локальный прокси без логина")
 	}
+	proxy, err := outbound(c.Server, c.ServerPort, p)
+	if err != nil {
+		return nil, err
+	}
+	sniff := map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
+	private := map[string]any{
+		"tag":      tagAshgate,
+		"listen":   "127.0.0.1",
+		"port":     c.Port,
+		"protocol": "socks",
+		"settings": socksSettings(c.User, c.Pass),
+	}
+	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection || c.Routing.OnRUTraffic != nil {
+		// Route by the name the program asked for (TLS SNI, HTTP Host,
+		// QUIC); the connection still goes to the IP it chose.
+		private["sniffing"] = sniff
+	}
+	inbounds := []any{private}
+	if pub := c.Published; pub.Port != 0 {
+		pubSniff := (c.Routing.ProtectPublished && (len(c.Routing.Direct) > 0 || c.Routing.RUProtection)) || c.Routing.OnRUTraffic != nil
+		pubSOCKS := map[string]any{
+			"tag": tagPublished, "listen": "127.0.0.1", "port": pub.Port,
+			"protocol": "socks", "settings": socksSettings(pub.User, pub.Pass),
+		}
+		if pubSniff {
+			pubSOCKS["sniffing"] = sniff
+		}
+		inbounds = append(inbounds, pubSOCKS)
+		if pub.Port < 65535 {
+			pubHTTP := map[string]any{
+				"tag": tagPublishedHTTP, "listen": "127.0.0.1", "port": pub.Port + 1,
+				"protocol": "http", "settings": httpSettings(pub.User, pub.Pass),
+			}
+			if pubSniff {
+				pubHTTP["sniffing"] = sniff
+			}
+			inbounds = append(inbounds, pubHTTP)
+		}
+	}
+	outbounds := []any{proxy}
+	var rules []any
+	targetInbounds := []string{tagAshgate}
+	if c.Routing.ProtectPublished && c.Published.Port != 0 {
+		targetInbounds = append(targetInbounds, tagPublished)
+		if c.Published.Port < 65535 {
+			targetInbounds = append(targetInbounds, tagPublishedHTTP)
+		}
+	}
+	doc := map[string]any{
+		"log":      map[string]any{"loglevel": "info"},
+		"inbounds": inbounds,
+		// Xray closes a connection idle for 300 s by default, which drops
+		// quiet SSH and IMAP sessions: 30 minutes. After one side finishes,
+		// Xray's default gives the other side 1 s of silence, which cuts a
+		// slow answer to a half-closed request: 2 s and 5 s, as V2Ray had.
+		//
+		// bufferSize is left at Xray's 512 KiB default on purpose. Shrinking
+		// it to 128 KiB measured a 7-9% load-throughput drop in CI, and 256
+		// KiB did not recover it: the per-pipe buffer is what keeps a
+		// pipelined download from stalling, so throughput wins over the few
+		// MiB it pins. The memory savings we keep are elsewhere (the
+		// WinDivert recycle cap and the soft GC limit).
+		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
+			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5,
+		}}},
+	}
+	if len(c.Routing.DNS) > 0 {
+		dnsOut := map[string]any{"tag": tagDNS, "protocol": "dns"}
+		if host, port, err := net.SplitHostPort(c.Routing.Raw); err == nil && net.ParseIP(host) != nil {
+			// A and AAAA go to Xray's DNS below. Other types (HTTPS, SRV,
+			// TXT, MX) go as they are to Raw, over TCP through the tunnel:
+			// to the original server they would reach the provider, and
+			// refused they break SRV and TXT lookups of every program
+			// once Windows' own DNS goes this way.
+			portNum, _ := net.LookupPort("tcp", port)
+			dnsOut["settings"] = map[string]any{
+				"rewriteNetwork": "tcp", "rewriteAddress": host, "rewritePort": portNum,
+				"rules": []any{
+					map[string]any{"action": "hijack", "qType": "1,28"},
+					map[string]any{"action": "direct"},
+				},
+			}
+			dnsOut["streamSettings"] = map[string]any{"sockopt": map[string]any{"dialerProxy": tagProxy}}
+		} else {
+			// Other query types would otherwise go to the original server
+			// outside Xray's DNS.
+			dnsOut["settings"] = map[string]any{"nonIPQuery": "reject"}
+		}
+		outbounds = append(outbounds, dnsOut)
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{tagAshgate}, "port": "53", "outboundTag": tagDNS})
+		servers := []any{}
+		if len(c.Routing.ExcludeDomains) > 0 {
+			servers = append(servers, map[string]any{
+				"address":      c.Routing.DNS[0],
+				"domains":      domainRules(c.Routing.ExcludeDomains),
+				"skipFallback": true,
+				"finalQuery":   true,
+			})
+		}
+		if len(c.Routing.Direct) > 0 {
+			servers = append(servers, map[string]any{"address": "localhost", "domains": domainRules(c.Routing.Direct), "skipFallback": true})
+		}
+		for _, s := range c.Routing.DNS {
+			servers = append(servers, s)
+		}
+		doc["dns"] = map[string]any{"servers": servers, "queryStrategy": "UseIP"}
+	}
+	if len(c.Routing.ExcludeDomains) > 0 {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.ExcludeDomains), "outboundTag": tagProxy})
+	}
+	if len(c.Routing.ExcludeIPs) > 0 {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": c.Routing.ExcludeIPs, "outboundTag": tagProxy})
+	}
+	if len(c.Routing.Direct) > 0 {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.Direct), "outboundTag": tagDirect})
+	}
+	if c.Routing.RUProtection {
+		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": ruCIDRs(), "outboundTag": tagDirect})
+	}
+	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection {
+		outbounds = append(outbounds, map[string]any{"tag": tagDirect, "protocol": "freedom"})
+	}
+	doc["outbounds"] = outbounds
+	if len(rules) > 0 {
+		doc["routing"] = map[string]any{"domainStrategy": "AsIs", "rules": rules}
+	}
+	return json.Marshal(doc)
+}
+
+// Outbound is Xray's VLESS outbound for one server, tagged "proxy". The
+// desktop bridge and the Android core build their documents around it.
+func Outbound(server string, port int, p Params) (map[string]any, error) {
+	if err := p.Normalize(); err != nil {
+		return nil, err
+	}
+	return outbound(server, port, p)
+}
+
+func outbound(server string, port int, p Params) (map[string]any, error) {
 	vuser := map[string]any{
 		"id":         p.UUID,
 		"encryption": "none",
@@ -462,140 +601,18 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 			}
 		}
 	}
-	sniff := map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
-	private := map[string]any{
-		"tag":      tagAshgate,
-		"listen":   "127.0.0.1",
-		"port":     c.Port,
-		"protocol": "socks",
-		"settings": socksSettings(c.User, c.Pass),
-	}
-	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection || c.Routing.OnRUTraffic != nil {
-		// Route by the name the program asked for (TLS SNI, HTTP Host,
-		// QUIC); the connection still goes to the IP it chose.
-		private["sniffing"] = sniff
-	}
-	inbounds := []any{private}
-	if pub := c.Published; pub.Port != 0 {
-		pubSniff := (c.Routing.ProtectPublished && (len(c.Routing.Direct) > 0 || c.Routing.RUProtection)) || c.Routing.OnRUTraffic != nil
-		pubSOCKS := map[string]any{
-			"tag": tagPublished, "listen": "127.0.0.1", "port": pub.Port,
-			"protocol": "socks", "settings": socksSettings(pub.User, pub.Pass),
-		}
-		if pubSniff {
-			pubSOCKS["sniffing"] = sniff
-		}
-		inbounds = append(inbounds, pubSOCKS)
-		if pub.Port < 65535 {
-			pubHTTP := map[string]any{
-				"tag": tagPublishedHTTP, "listen": "127.0.0.1", "port": pub.Port + 1,
-				"protocol": "http", "settings": httpSettings(pub.User, pub.Pass),
-			}
-			if pubSniff {
-				pubHTTP["sniffing"] = sniff
-			}
-			inbounds = append(inbounds, pubHTTP)
-		}
-	}
-	outbounds := []any{map[string]any{
+	return map[string]any{
 		"tag":      tagProxy,
 		"protocol": "vless",
 		"settings": map[string]any{
 			"vnext": []any{map[string]any{
-				"address": c.Server,
-				"port":    c.ServerPort,
+				"address": server,
+				"port":    port,
 				"users":   []any{vuser},
 			}},
 		},
 		"streamSettings": stream,
-	}}
-	var rules []any
-	targetInbounds := []string{tagAshgate}
-	if c.Routing.ProtectPublished && c.Published.Port != 0 {
-		targetInbounds = append(targetInbounds, tagPublished)
-		if c.Published.Port < 65535 {
-			targetInbounds = append(targetInbounds, tagPublishedHTTP)
-		}
-	}
-	doc := map[string]any{
-		"log":      map[string]any{"loglevel": "info"},
-		"inbounds": inbounds,
-		// Xray closes a connection idle for 300 s by default, which drops
-		// quiet SSH and IMAP sessions: 30 minutes. After one side finishes,
-		// Xray's default gives the other side 1 s of silence, which cuts a
-		// slow answer to a half-closed request: 2 s and 5 s, as V2Ray had.
-		//
-		// bufferSize is left at Xray's 512 KiB default on purpose. Shrinking
-		// it to 128 KiB measured a 7-9% load-throughput drop in CI, and 256
-		// KiB did not recover it: the per-pipe buffer is what keeps a
-		// pipelined download from stalling, so throughput wins over the few
-		// MiB it pins. The memory savings we keep are elsewhere (the
-		// WinDivert recycle cap and the soft GC limit).
-		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
-			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5,
-		}}},
-	}
-	if len(c.Routing.DNS) > 0 {
-		dnsOut := map[string]any{"tag": tagDNS, "protocol": "dns"}
-		if host, port, err := net.SplitHostPort(c.Routing.Raw); err == nil && net.ParseIP(host) != nil {
-			// A and AAAA go to Xray's DNS below. Other types (HTTPS, SRV,
-			// TXT, MX) go as they are to Raw, over TCP through the tunnel:
-			// to the original server they would reach the provider, and
-			// refused they break SRV and TXT lookups of every program
-			// once Windows' own DNS goes this way.
-			portNum, _ := net.LookupPort("tcp", port)
-			dnsOut["settings"] = map[string]any{
-				"rewriteNetwork": "tcp", "rewriteAddress": host, "rewritePort": portNum,
-				"rules": []any{
-					map[string]any{"action": "hijack", "qType": "1,28"},
-					map[string]any{"action": "direct"},
-				},
-			}
-			dnsOut["streamSettings"] = map[string]any{"sockopt": map[string]any{"dialerProxy": tagProxy}}
-		} else {
-			// Other query types would otherwise go to the original server
-			// outside Xray's DNS.
-			dnsOut["settings"] = map[string]any{"nonIPQuery": "reject"}
-		}
-		outbounds = append(outbounds, dnsOut)
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{tagAshgate}, "port": "53", "outboundTag": tagDNS})
-		servers := []any{}
-		if len(c.Routing.ExcludeDomains) > 0 {
-			servers = append(servers, map[string]any{
-				"address":      c.Routing.DNS[0],
-				"domains":      domainRules(c.Routing.ExcludeDomains),
-				"skipFallback": true,
-				"finalQuery":   true,
-			})
-		}
-		if len(c.Routing.Direct) > 0 {
-			servers = append(servers, map[string]any{"address": "localhost", "domains": domainRules(c.Routing.Direct), "skipFallback": true})
-		}
-		for _, s := range c.Routing.DNS {
-			servers = append(servers, s)
-		}
-		doc["dns"] = map[string]any{"servers": servers, "queryStrategy": "UseIP"}
-	}
-	if len(c.Routing.ExcludeDomains) > 0 {
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.ExcludeDomains), "outboundTag": tagProxy})
-	}
-	if len(c.Routing.ExcludeIPs) > 0 {
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": c.Routing.ExcludeIPs, "outboundTag": tagProxy})
-	}
-	if len(c.Routing.Direct) > 0 {
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.Direct), "outboundTag": tagDirect})
-	}
-	if c.Routing.RUProtection {
-		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": ruCIDRs(), "outboundTag": tagDirect})
-	}
-	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection {
-		outbounds = append(outbounds, map[string]any{"tag": tagDirect, "protocol": "freedom"})
-	}
-	doc["outbounds"] = outbounds
-	if len(rules) > 0 {
-		doc["routing"] = map[string]any{"domainStrategy": "AsIs", "rules": rules}
-	}
-	return json.Marshal(doc)
+	}, nil
 }
 
 var (

@@ -5,10 +5,12 @@ import (
 	"errors"
 	"io"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	xraylog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -17,6 +19,8 @@ import (
 	"github.com/xtls/xray-core/transport"
 	"github.com/xtls/xray-core/transport/internet"
 	"github.com/xtls/xray-core/transport/pipe"
+
+	"ashgate/internal/logging"
 )
 
 // pipeDialer hands out in-memory connections and keeps their far ends,
@@ -172,7 +176,7 @@ func TestHandshakeGate(t *testing.T) {
 	}
 
 	// Another destination is not gated.
-	other := xnet.TCPDestination(xnet.ParseAddress("198.51.100.1"), 443)
+	other := xnet.TCPDestination(xnet.ParseAddress("203.0.113.1"), 443)
 	for i := 0; i < gateHigh+2; i++ {
 		c, err := d.Dial(context.Background(), nil, other, nil)
 		if err != nil {
@@ -291,6 +295,422 @@ func TestUDPSendDoesNotBlockOnStuckServer(t *testing.T) {
 		t.Fatalf("%d datagrams left queued after Close", n)
 	}
 }
+
+type dummyPacketConn struct {
+	net.PacketConn
+	closed bool
+}
+
+func (d *dummyPacketConn) Close() error {
+	d.closed = true
+	return nil
+}
+
+// Stopping a Run tracker immediately closes tracked TCP and UDP sockets
+// (keeping *xnet.PacketConnWrapper's concrete type for freedom UDP) and
+// aborts in-flight dials.
+func TestRunTrackerClosesLiveSockets(t *testing.T) {
+	tr := newRunTracker()
+	setActiveTracker(tr)
+	t.Cleanup(func() { clearActiveTracker(tr) })
+
+	pd := &pipeDialer{}
+	d := gateDialer{base: pd}
+	dest := xnet.TCPDestination(xnet.ParseAddress("203.0.113.20"), 443)
+	tcpConn, err := d.Dial(context.Background(), nil, dest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pc := &dummyPacketConn{}
+	udpWrap := &xnet.PacketConnWrapper{PacketConn: pc}
+	trackedUDP, err := tr.track(udpWrap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := trackedUDP.(*xnet.PacketConnWrapper); !ok {
+		t.Fatalf("UDP wrapper lost concrete type: %T", trackedUDP)
+	}
+
+	// Normal close removes a socket from the tracker immediately.
+	shortConn, err := d.Dial(context.Background(), nil, dest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = shortConn.Close()
+	tr.mu.Lock()
+	activeBeforeStop := len(tr.conns)
+	tr.mu.Unlock()
+	if activeBeforeStop != 2 {
+		t.Fatalf("active conns = %d, want 2", activeBeforeStop)
+	}
+
+	tr.closeAll()
+	if !pc.closed {
+		t.Fatal("tracked UDP PacketConn was not closed on stop")
+	}
+	if _, err := tcpConn.Write([]byte("x")); err == nil {
+		t.Fatal("tracked TCP conn remained writable after stop")
+	}
+}
+
+func TestLogHookMarksTunDead(t *testing.T) {
+	r := &runInstance{inst: &instance{}, tr: newRunTracker()}
+	setActiveRun(r)
+	t.Cleanup(func() { clearActiveRun(r) })
+
+	if r.tunDead.Load() {
+		t.Fatal("tunDead must start false")
+	}
+	logHook{}.Handle(fakeMsg("[tun] failed to read a packet: bad file descriptor"))
+	if !r.tunDead.Load() {
+		t.Fatal("logHook did not mark tunDead on TUN read failure")
+	}
+	if err := Check(r); err == nil || err.Error() != "VLESS: локальный интерфейс TUN остановился" {
+		t.Fatalf("Check with dead TUN = %v", err)
+	}
+
+	// Рутинный Info-лог на горячем пути соединений не должен попадать в кольцо диагностики.
+	clearLog()
+	since := time.Now().Add(-time.Second)
+	logHook{}.Handle(&xraylog.GeneralMessage{Severity: xraylog.Severity_Info, Content: "proxy/tun: processing from 10.0.0.1:1234 to example.com:443"})
+	if got := RecentLog(since); got != "" {
+		t.Fatalf("routine TUN info line was stored in diagnostic ring: %q", got)
+	}
+}
+
+// TestMaskedDestinationIPv6 keeps one pair of brackets around an IPv6 target
+// and preserves the port.
+func TestMaskedDestinationIPv6(t *testing.T) {
+	cases := []struct {
+		addr string
+		port xnet.Port
+		want string
+	}{
+		{"2001:db8::1", 443, "[2001:db8:*:*]:443"},
+		{"203.0.113.10", 443, "203.0.*.*:443"},
+		{"example.com", 443, "e***.com:443"},
+	}
+	for _, c := range cases {
+		d := xnet.TCPDestination(xnet.ParseAddress(c.addr), c.port)
+		if got := maskedDestination(d); got != c.want {
+			t.Errorf("maskedDestination(%s) = %q, want %q", c.addr, got, c.want)
+		}
+	}
+	if got := maskedDestination(nil); got != "" {
+		t.Errorf("maskedDestination(nil) = %q, want empty", got)
+	}
+}
+
+// TestObserveDNSMarksError checks a failed DNS log line: status is "error"
+// (not Xray's "got answer:"), the event is dns.query.failed at WARN, and the
+// server host, name and error text are masked.
+func TestObserveDNSMarksError(t *testing.T) {
+	// A fresh bucket, so a preceding test cannot suppress the event.
+	logRates.mu.Lock()
+	logRates.b = [rateBuckets]rateBucket{}
+	logRates.mu.Unlock()
+
+	var level, component, event string
+	var fields map[string]any
+	SetLogObserver(func(l, c, e, _ string, f map[string]any) {
+		level, component, event, fields = l, c, e, f
+	})
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	observeDNS(&xraylog.DNSLog{
+		Server: "DOH//dns.example.com",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+		Error:  errors.New("dial tcp 203.0.113.10:443: i/o timeout"),
+	})
+	if level != "WARN" || component != "dns" || event != logging.EventDNSQueryFailed {
+		t.Fatalf("level/component/event = %s/%s/%s", level, component, event)
+	}
+	if got := fields["status"]; got != "error" {
+		t.Errorf("status = %v, want error (not got answer:)", got)
+	}
+	if got := fields["server"]; got != "d***.example.com" {
+		t.Errorf("server = %v, want d***.example.com", got)
+	}
+	if got := fields["name"]; got != "a***.example.com" {
+		t.Errorf("name = %v, want a***.example.com", got)
+	}
+	if got := fields["err"]; got != "dial tcp 203.0.*.*:443: i/o timeout" {
+		t.Errorf("err = %v, want the masked dial error", got)
+	}
+}
+
+// TestObserveDNSSkipsCancellation keeps a session shutdown out of the log:
+// context cancellations are not failed lookups and must not become WARN.
+func TestObserveDNSSkipsCancellation(t *testing.T) {
+	logRates.mu.Lock()
+	logRates.b = [rateBuckets]rateBucket{}
+	logRates.mu.Unlock()
+
+	var got int
+	SetLogObserver(func(_, _, _, _ string, _ map[string]any) { got++ })
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	for _, err := range []error{
+		context.Canceled,
+		errors.New("lookup example.com: context canceled"),
+		errors.New("operation was canceled"),
+	} {
+		got = 0
+		observeDNS(&xraylog.DNSLog{
+			Server: "DOH//dns.example.com",
+			Domain: "api.example.com.",
+			Status: xraylog.DNSQueried,
+			Error:  err,
+		})
+		if got != 0 {
+			t.Fatalf("observeDNS(%v) emitted %d events, want 0", err, got)
+		}
+	}
+
+	// The same cancellation surfaces as an app/dns warning on some transports.
+	got = 0
+	observeGeneral(xraylog.Severity_Warning, "[Warning] app/dns: failed to lookup ip for domain example.com: context canceled")
+	if got != 0 {
+		t.Fatalf("observeGeneral(cancelled app/dns) emitted %d events, want 0", got)
+	}
+	// A cancellation must not consume the NET budget or count as suppressed,
+	// or it would hide a real warning behind it.
+	logRates.mu.Lock()
+	bucket := logRates.b[rateNet]
+	logRates.mu.Unlock()
+	if bucket.n != 0 || bucket.sup != 0 {
+		t.Fatalf("cancelled app/dns touched the NET bucket: n=%d sup=%d", bucket.n, bucket.sup)
+	}
+	got = 0
+	observeGeneral(xraylog.Severity_Warning, "[Warning] app/dns: failed to lookup ip for domain example.com: i/o timeout")
+	if got != 1 {
+		t.Fatalf("app/dns warning after a cancellation = %d, want 1", got)
+	}
+
+	// A real failure still reaches the log.
+	got = 0
+	observeDNS(&xraylog.DNSLog{
+		Server: "DOH//dns.example.com",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+		Error:  errors.New("dial tcp 203.0.113.10:443: i/o timeout"),
+	})
+	if got != 1 {
+		t.Fatalf("observeDNS(timeout) emitted %d events, want 1", got)
+	}
+}
+
+// TestObserveGeneralAppDNS pins the app/dns classification: Warning/Error
+// become dns.query.failed at WARN, Info stays a masked vless.xray.log DEBUG,
+// and a genuine transport error keeps ERROR vless.bridge.failed.
+func TestObserveGeneralAppDNS(t *testing.T) {
+	// Four events below would stay under logRateMax anyway; resetting the
+	// bucket keeps a preceding test from suppressing one of them.
+	logRates.mu.Lock()
+	logRates.b = [rateBuckets]rateBucket{}
+	logRates.mu.Unlock()
+
+	type captured struct {
+		level, component, event, message string
+	}
+	var got []captured
+	SetLogObserver(func(l, c, e, m string, _ map[string]any) {
+		got = append(got, captured{l, c, e, m})
+	})
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	const msg = "[Error] app/dns: failed to lookup ip for domain example.com at server DOH//dns.example.com"
+	const masked = "[Error] app/dns: failed to lookup ip for domain e***.com at server DOH//d***.example.com"
+
+	observeGeneral(xraylog.Severity_Error, msg)
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if g := got[0]; g.level != "WARN" || g.component != "dns" || g.event != logging.EventDNSQueryFailed || g.message != masked {
+		t.Fatalf("app/dns Error = %+v, want WARN dns dns.query.failed with masked text", g)
+	}
+
+	got = nil
+	observeGeneral(xraylog.Severity_Warning, "[Warning] app/dns: failed to lookup ip for domain example.com at server DOH//dns.example.com")
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if g := got[0]; g.level != "WARN" || g.component != "dns" || g.event != logging.EventDNSQueryFailed {
+		t.Fatalf("app/dns Warning = %+v, want WARN dns dns.query.failed", g)
+	}
+
+	got = nil
+	observeGeneral(xraylog.Severity_Info, "[Info] app/dns: failed to lookup ip for domain example.com at server DOH//dns.example.com")
+	if len(got) != 1 {
+		t.Fatalf("got %d events, want 1", len(got))
+	}
+	if g := got[0]; g.level != "DEBUG" || g.component != "dns" || g.event != logging.EventVLESSXrayLog {
+		t.Fatalf("app/dns Info = %+v, want DEBUG dns vless.xray.log", g)
+	}
+
+	got = nil
+	observeGeneral(xraylog.Severity_Error, "[Error] proxy/vless/outbound: failed to dial")
+	if len(got) != 1 || got[0].level != "ERROR" || got[0].event != logging.EventVLESSBridgeFailed {
+		t.Fatalf("transport error = %+v, want ERROR vless.bridge.failed", got)
+	}
+}
+
+func TestIsDiagnosticInfoSplitHTTP(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{
+			name: "routine xhttp dialing excluded",
+			line: "[Info] [12345] transport/internet/splithttp: XHTTP is dialing to https://example.com/xh",
+			want: false,
+		},
+		{
+			name: "routine xhttp dialing with fail in host excluded",
+			line: "[Info] [12345] transport/internet/splithttp: XHTTP is dialing to https://fail.example.com/xh",
+			want: false,
+		},
+		{
+			name: "splithttp failed to POST kept",
+			line: "[Info] [12345] transport/internet/splithttp: failed to POST https://example.com/xh > dial tcp 203.0.113.10:443: i/o timeout",
+			want: true,
+		},
+		{
+			name: "splithttp unexpected status kept",
+			line: "[Info] [12345] transport/internet/splithttp: unexpected status 404",
+			want: true,
+		},
+		{
+			name: "splithttp bad status kept",
+			line: "[Info] transport/internet/splithttp: bad status code 502",
+			want: true,
+		},
+		{
+			name: "splithttp connection refused kept",
+			line: "[Info] splithttp: connection refused",
+			want: true,
+		},
+		{
+			name: "splithttp network unreachable kept",
+			line: "[Info] splithttp: network is unreachable",
+			want: true,
+		},
+		{
+			name: "splithttp EOF kept",
+			line: "[Info] transport/internet/splithttp: EOF",
+			want: true,
+		},
+		{
+			name: "splithttp reset kept",
+			line: "[Info] transport/internet/splithttp: read: connection reset by peer",
+			want: true,
+		},
+		{
+			name: "splithttp closed kept",
+			line: "[Info] transport/internet/splithttp: upload stream closed",
+			want: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isDiagnosticInfo(c.line); got != c.want {
+				t.Fatalf("isDiagnosticInfo(%q) = %v, want %v", c.line, got, c.want)
+			}
+		})
+	}
+}
+
+func TestObserveDNSEventAccuracyAndNoDataSeverity(t *testing.T) {
+	resetBucket := func() {
+		logRates.mu.Lock()
+		logRates.b = [rateBuckets]rateBucket{}
+		logRates.mu.Unlock()
+	}
+
+	var level, component, event string
+	var fields map[string]any
+	SetLogObserver(func(l, c, e, _ string, f map[string]any) {
+		level, component, event, fields = l, c, e, f
+	})
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	// 1. Successful localhost query -> dns.query.direct at DEBUG.
+	resetBucket()
+	observeDNS(&xraylog.DNSLog{
+		Server: "localhost",
+		Domain: "mail.ru.",
+		Status: xraylog.DNSQueried,
+	})
+	if level != "DEBUG" || component != "dns" || event != logging.EventDNSQueryDirect {
+		t.Fatalf("localhost ok: got %s/%s/%s, want DEBUG/dns/%s", level, component, event, logging.EventDNSQueryDirect)
+	}
+
+	// 2. Successful remote DoH query -> dns.query.proxy at DEBUG.
+	resetBucket()
+	observeDNS(&xraylog.DNSLog{
+		Server: "DOH//dns.example.com",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+	})
+	if level != "DEBUG" || component != "dns" || event != logging.EventDNSQueryProxy {
+		t.Fatalf("proxy ok: got %s/%s/%s, want DEBUG/dns/%s", level, component, event, logging.EventDNSQueryProxy)
+	}
+
+	// 3. Normal empty/no-record answers -> DEBUG with status="nodata", err populated, and direct/proxy event.
+	for _, tc := range []struct {
+		name      string
+		server    string
+		errText   string
+		wantEvent string
+	}{
+		{"record not found proxy", "DOH//dns.example.com", "app/dns: record not found", logging.EventDNSQueryProxy},
+		{"empty response proxy", "DOH//dns.example.com", "features/dns: empty response", logging.EventDNSQueryProxy},
+		{"record not found local", "localhost", "app/dns: record not found", logging.EventDNSQueryDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetBucket()
+			level, component, event, fields = "", "", "", nil
+			observeDNS(&xraylog.DNSLog{
+				Server: tc.server,
+				Domain: "api.example.com.",
+				Status: xraylog.DNSQueried,
+				Error:  errors.New(tc.errText),
+			})
+			if level != "DEBUG" || component != "dns" || event != tc.wantEvent {
+				t.Fatalf("got %s/%s/%s, want DEBUG/dns/%s", level, component, event, tc.wantEvent)
+			}
+			if got := fields["status"]; got != "nodata" {
+				t.Fatalf("status = %v, want nodata", got)
+			}
+			if got, _ := fields["err"].(string); !strings.Contains(got, tc.errText) {
+				t.Fatalf("err = %q, want substring %q", got, tc.errText)
+			}
+		})
+	}
+
+	// 4. Real DNS transport error -> WARN dns.query.failed with status="error".
+	resetBucket()
+	level, component, event, fields = "", "", "", nil
+	observeDNS(&xraylog.DNSLog{
+		Server: "localhost",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+		Error:  errors.New("read udp 127.0.0.1:53: i/o timeout"),
+	})
+	if level != "WARN" || component != "dns" || event != logging.EventDNSQueryFailed {
+		t.Fatalf("real transport error: got %s/%s/%s, want WARN/dns/%s", level, component, event, logging.EventDNSQueryFailed)
+	}
+	if got := fields["status"]; got != "error" {
+		t.Fatalf("status = %v, want error", got)
+	}
+}
+
+type fakeMsg string
+
+func (m fakeMsg) String() string { return string(m) }
 
 // TestBridgeCloseInterruptsBlockedXHTTPRead reproduces the ServerStall failure:
 // an in-flight XHTTP DialTCP read stuck on a blackholed server must fail as

@@ -1,5 +1,7 @@
 # История изменений
 
+## Desktop
+
 ## 0.9.21
 
 - **Бесшовный перезапуск мостов VLESS без окна простоя (`internal/vless`, `internal/dialer`, `internal/engine`, `internal/logging`, `docs/logging.md`):** `Manager.Sync` перезапускает мосты без конфликта фиксированного порта по схеме make-before-break (новый мост запускается до остановки старого, а таблица псевдонимов `superseded` мгновенно переводит новые вызовы `DialTCPContext`/`DialUDPContext` на новый адрес без ошибки `«VLESS: локальный мост не запущен»`). Для мостов с конфликтующим фиксированным `Inbound.Port` адрес сервера предварительно резолвится до остановки, а конкурентные подключения ждут завершения переключения на канале `swapping`. Добавлено событие `INFO vless.bridge.restart` с причиной и списком изменившихся несекретных полей; ошибки `ErrBridgeNotRunning` и закрытия соединений при плановой смене моста (`BridgeClosed`) больше не засчитываются в `e.relays.dead` и не вызывают ложный failover.
@@ -757,3 +759,108 @@ hit-test родителя до них не доходил. Рамка снова
 
 Встроенный VLESS через Xray-core: ссылка `vless://`, локальный SOCKS5 для
 уже существующего перехвата, UDP где это возможно. Отдельный клиент не нужен.
+
+## Android
+
+## Android 0.1.5
+
+Аудит логов и стабильности: устранены штормы переподключений, портирована RU-защита с ПК, исправлен всплеск горутин/памяти и наведён порядок в логах.
+
+- Переподключения и ошибки: `network_validated` срабатывает только при реальном переходе `false → true` (`Kind.VALIDATED`), а не на RSSI/bandwidth или первичном `SEEDED`; при потере физической сети (`LOST_ACTIVE`) pending-рестарт отменяется и автоповтор `BLOCKED` ставится на паузу до возврата сети (`BlockedRetryPolicy`). В `vless/explain.go` `network is unreachable` / `no route to host` / `no such host` классифицируются и по XHTTP-логу (с фильтрацией `proxy/freedom`/`app/dns`), добавлены стабильные `err_code` (`net:refused`, `net:unreachable`, `net:dns`, `net:timeout`, `net:tls`, `auth:failed`, `vless:reality`, `vless:xhttp_status`). В `HealthCheckPolicy` исправлены русские паттерны («отклонил», «нет подключения к сети»).
+- RU-защита, DNS, IPv6 и безопасность: подключён общий с ПК пакет `internal/rubypass` (пресет RU-доменов + RU IPv4/IPv6 CIDR), добавлен кэш `ResolvedIPCache` с правилом конфликта общих CDN (`routing.ru_ip_conflict`) и наблюдатель `routing.ru_via_proxy`. Яндекс DoH/DoT переведён с `TagProxy` на `TagBlock` (до правила порта 853). В сетях без глобального IPv6 (`PhysicalIpv6`) прямые RU IPv6-соединения немедленно отклоняются через `TagBlock` без 5× retry `proxy/freedom`. Портированы `sanitizeExtra`/`sanitizeXmux` в `vless/link.go`, фиксы `bootstrap.go` и снятие UTF-8 BOM в `subs.go`.
+- Память, горутины и батарея: в `vless.Run` подключён handshake gate (`gateAdd`/`gateRemove`), отключён `enableParallelQuery`, ограничены мобильные буферы (`bufferSize` 64/16 KiB, `DNSLevel connIdle=10s`), задан `debug.SetMemoryLimit(80 MiB)` и `debug.FreeOSMemory()` при остановке ядра. `perf.snapshot` переведён в адаптивный режим (`5m` active / `15m` idle, `DEBUG` в норме и `WARN` при аномалиях `goroutines ≥ 500` или `heap ≥ 128 MiB`).
+- Диагностика и журнал: поле агрегатора переименовано в `agg_key` (не затирается санитайзером), из ключей `vless.xray.log` вырезаются ID сессий и эфемерные порты, рутинный `XHTTP is dialing` исключён из `isDiagnosticInfo`; `localhost` DNS пишется как `dns.query.direct`, а штатные `record not found` / `empty response` понижены до `DEBUG`; замещённые сессии в `Mobile.Start()` пишут `tunnel.session.stop (reason=replaced)`; `tunnel.connect.start`/`failed` несут `transport` и `validated`; в `LogSummary` рутинные `INFO sys.memory.trim` не считаются аномалиями; поворот экрана (`app.config.change` только по `orientation`) понижен до `DEBUG`.
+
+## Android 0.1.4
+
+Сеть, health-check и журнал: меньше ложных перезапусков и одна запись на факт.
+
+- A1. Физическая сеть. `TunnelService` следит только за физической сетью:
+  запрос с `NOT_VPN` на API 28+, фильтр `TRANSPORT_VPN` на 24–27; колбэк
+  собственного TUN отбрасывается как `net.vpn.ignored` и не выглядит сменой
+  сети. На API 31+ используется `registerBestMatchingNetworkCallback`, на
+  24–30 трекер сам выбирает лучшую сеть (validated → ETHERNET/WIFI/CELLULAR →
+  netId). Смена выбранной сети и смена локального IP перезапускают Xray с
+  причиной `network_change`; потеря выбранной сети сама перезапуска не даёт —
+  он происходит на заменившей её сети (тоже `network_change`), а потеря
+  пишется как `net.lost`. Если сеть не подтвердилась за таймаут, перезапуск
+  идёт с `network_change_unvalidated`. Settle/cooldown сдерживают пакет
+  событий одной смены. Регистрация, снятие и выбранная сеть пишутся `net.watch`.
+- A2. Health-check. При отсутствии физической сети, невалидированной сети или
+  сразу после смены проверка откладывается (DEFER), а не считается сбоем
+  сервера; в записи есть `late_ms`, `deferrals`, `deferral_age_ms`. Откладывания
+  ограничены (6 подряд или 60 с), после чего проверка идёт всё равно. Поздняя
+  проверка после Doze (`late_ms` > 60 с) на валидированной сети делает мягкий
+  перезапуск Xray (`doze_resume`) вместо BLOCKED. Один сбой — WARN и повтор (до
+  трёх повторов), затем мягкий перезапуск; мёртвый TUN пересоздаётся, мёртвое
+  ядро перезапускается. Автоповтор из BLOCKED разделён на `phase=scheduled`
+  (план, DEBUG) и `phase=executed` (попытка, INFO). Добавлена одноразовая
+  подсказка об оптимизации батареи.
+- B. Ошибки сохраняют причину. `ExplainedError` отдаёт понятный текст, но
+  `Unwrap` и `errors.Is/As` ведут к исходной ошибке; `err_chain` идёт от
+  внешней ошибки к причине (сначала объяснение, затем `dial tcp`/errno),
+  `err_code` — `errno:N`, `ctx:canceled`, `ctx:deadline` или `net:timeout`.
+  Нет сети (`ENETUNREACH`/`EHOSTUNREACH`) — отдельное сообщение «VLESS: нет
+  подключения к сети», не «сервер отклонил соединение».
+- C. Маскировка и DNS. Хосты маскируются и в свободном тексте Xray
+  (`MaskHostsInText`): IPv4, IPv6 в скобках и без, домены; `DOH//…`, `TCP//…`,
+  `udp://…` сводятся к хосту, IPv6-назначение больше не даёт `[[…]]`. Ошибка
+  DNS из DNS-пути несёт `status="error"`; Warning/Error Xray с префиксом
+  `app/dns` тоже идут как `dns.query.failed` (component `dns`, WARN), но без
+  поля `status`. Отменённые при остановке запросы не пишутся.
+- D. Один факт — одна запись. `tunnel.connect.start` — DEBUG с `reason` и
+  `attempt`, успешный `tunnel.connect.end` один (Kotlin), а отменённый
+  `tunnel.connect.end` из Go идёт без `reason`; `tunnel.connect.failed`
+  пишет только Go. `tunnel.session.stop` пишется до закрытия Xray и только при
+  живом экземпляре; `tunnel.disconnect` несёт `reason` и `was_up` (true только
+  для состояния `ON`). Причины старта и остановки — коды `TunnelLogRules` и
+  `NetworkChangeTracker` (`user_connect`, `network_change`,
+  `network_change_unvalidated`, `profile_switch`, `vpn_revoked`, …);
+  `profile_name`, похожее на адрес, маскируется. `sys.memory.trim` — INFO/WARN/
+  ERROR по `trim_level`, критическое давление — `sys.memory.low`; Doze и
+  энергосбережение пишутся только при изменении. Сводка failover считает сбой
+  один раз на `conn_id`, пропускает `phase=scheduled` и берёт `server` из
+  записей переподключения. DEBUG `vless.xray.log` и `routing.decision`
+  агрегируются за 30 с с полями `key`, `count`, `first_ts`, `last_ts`,
+  `window_ms`, `suppressed`; WARN и ERROR идут сразу. `perf.snapshot` раз в 60 с:
+  `goroutines`, `heap_alloc_bytes`, `heap_sys_bytes`, `total_alloc_bytes`,
+  `num_gc`.
+- `versionName` — 0.1.4; `versionCode` по-прежнему берётся из
+  `github.run_number`. UI и сценарии проверяются в CI и на устройстве.
+
+## Android 0.1.3
+
+Единая схема логирования Schema v1, общая с desktop-версией:
+
+- Android-логирование и Go-мост переведены на Schema v1: плоский JSONL с
+  полями `ts`, `ts_local`, `level`, `event`, `component`, `msg`, `run_id`,
+  `pid`, `op_id`, `conn_id`, `parent_id`, `thread`, `duration_ms`, `result`,
+  `err`, `err_type`, `err_code`, `err_chain`, `stack`. Вложенный `ctx` больше
+  не пишется; атрибуты события лежат в строке, а совпавшие с полем схемы
+  получают приставку `attr_`.
+- Стабильные машинные event-коды: общие из `internal/logging/events.go` и
+  Android-специфичные из `internal/logging/events_android_catalog.go` и
+  `LogEvents.kt`. Действия UI и фоновые операции размечены сквозным `op_id` с
+  `duration_ms` и `result`; ошибки получают `err_type`, `err_code` и
+  `err_chain`.
+- Маскировка секретов и адресов серверов общая с desktop-ядром: Go-мост
+  (`ashgate-src/mobile`, `internal/vless`) использует `internal/logging`
+  напрямую, `LogSanitizer.kt` повторяет те же маркеры (`[REDACTED]`,
+  `[REDACTED_PROXY_LINK]`, `[REDACTED_UUID]`, `[REDACTED_SUB_URL]`) и правила
+  `MaskServerAddr`.
+- Обновлённый экспорт ZIP (`summary.md`, `system.json`, `logs/*.jsonl`) с
+  операцией `diag.export` и общим `op_id`; экран «Логи» показывает поля Schema
+  v1 и фильтрует по компоненту.
+- Обратная совместимость чтения: строки 0.1.2 (`lvl`, `cat`, `sid`, `cid`,
+  `thr`, вложенные `ctx` и `err`) читаются экраном «Логи» и `summary.md`.
+- Уровень логирования по умолчанию в бете — `DEBUG`, в том числе в
+  release-сборке; сохранённый ранее `VERBOSE` читается как `DEBUG`.
+
+## Android 0.1.2
+
+Подробное структурированное логирование для диагностики проблем на Android:
+
+- Единый асинхронный логгер (`AppLog`) в формате JSON Lines (`.jsonl`) с ротацией во внутреннем хранилище (5 файлов по 5 МБ), сквозными `sessionId` и `connectionId`, уровнями `VERBOSE`..`ERROR` (по умолчанию `INFO` в release и `VERBOSE` в debug) и 7 категориями (`LIFECYCLE`, `UI`, `VPN`, `NET`, `ROUTING`, `ERROR`, `SYSTEM`).
+- Покрыты жизненный цикл приложения, всех Activity и `TunnelService` (включая фон/передний план и смену конфигурации), все UI-действия и диалоги, запуск/переподключения/health-check VPN, события `ConnectivityManager`, DoH/DNS и ошибки сокетов из Go-ядра, маршрутизация приложений (package + uid) и rate-limited решения Xray, глобальный `UncaughtExceptionHandler`, ANR-watchdog, нехватка памяти/OOM, Doze/оптимизация батареи и `ApplicationExitInfo`.
+- Обязательная маскировка секретов (`LogSanitizer` и `Profile.Mask`): UUID, ключи (`pbk`/`sid`/`spx`), пароли, токены, полные ссылки `vless://`/подписки и содержимое трафика никогда не попадают в лог; адреса серверов маскируются частично.
+- Экран «Логи» на главном экране: просмотр последних записей, фильтры по уровню и категории, переключение уровня логирования, очистка и экспорт ZIP-архива (с шапкой версии/устройства/ABI/`sessionId`) через системный Share-интент.
