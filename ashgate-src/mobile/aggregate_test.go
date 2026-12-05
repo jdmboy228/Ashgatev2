@@ -68,9 +68,12 @@ func TestAggregateXrayLogsCount(t *testing.T) {
 	if m["window_ms"] != float64(aggregateWindow/time.Millisecond) {
 		t.Fatalf("window_ms = %v, want %d", m["window_ms"], aggregateWindow/time.Millisecond)
 	}
-	key, _ := m["key"].(string)
+	if _, hasLegacyKey := m["key"]; hasLegacyKey {
+		t.Fatalf("legacy field \"key\" emitted in summary: %v", m)
+	}
+	key, _ := m["agg_key"].(string)
 	if key != "vless|connection accepted" {
-		t.Fatalf("key = %q, want component plus message prefix", key)
+		t.Fatalf("agg_key = %q, want component plus message prefix", key)
 	}
 	first, ok := m["first_ts"].(string)
 	if !ok {
@@ -116,7 +119,7 @@ func TestAggregateRoutingDetourGrouping(t *testing.T) {
 			t.Fatalf("summary header = %+v", rec)
 		}
 		m := decodeCtx(t, rec.ctx)
-		key, _ := m["key"].(string)
+		key, _ := m["agg_key"].(string)
 		count, _ := m["count"].(float64)
 		got[key] = count
 	}
@@ -149,9 +152,9 @@ func TestAggregateSanitizesRoutingKey(t *testing.T) {
 	if len(summaries) != 1 {
 		t.Fatalf("got %d summaries, want 1", len(summaries))
 	}
-	key, _ := decodeCtx(t, summaries[0].ctx)["key"].(string)
+	key, _ := decodeCtx(t, summaries[0].ctx)["agg_key"].(string)
 	if key == "" || key == "unknown" {
-		t.Fatalf("key = %q, want a sanitized non-empty tag", key)
+		t.Fatalf("agg_key = %q, want a sanitized non-empty tag", key)
 	}
 	if strings.Contains(key, "203.0.113.10") {
 		t.Fatalf("routing key leaked the profile host: %q", key)
@@ -480,5 +483,48 @@ func TestAggregateNoLossDuringSessionEnd(t *testing.T) {
 	noise.dataMu.Unlock()
 	if keys != 0 {
 		t.Fatalf("%d stranded entries after the race", keys)
+	}
+}
+
+// Xray log lines differing only by volatile session IDs or ephemeral local TCP
+// source ports collapse into a single summary with count > 1 and emit "agg_key"
+// (never "key").
+func TestAggregateXrayCollapsesVolatileSessionAndSourcePort(t *testing.T) {
+	resetLogger(t)
+	clearNoise(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+
+	msgs := []string{
+		"[Info] [1234567890] transport/internet/tcp: dialing 10.111.222.1:44896->203.0.*.*:443",
+		"[Info] [987654321] transport/internet/tcp: dialing 10.111.222.1:51234->203.0.*.*:443",
+		"[Info] [265***438] transport/internet/tcp: dialing 10.111.222.1:60001->203.0.*.*:443",
+	}
+	for _, msg := range msgs {
+		emitLog("DEBUG", "network", logging.EventVLESSXrayLog, msg, nil)
+	}
+	noise.stopAndFlush()
+
+	summaries := summariesOf(sink.events(), logging.EventVLESSXrayLog)
+	if len(summaries) != 1 {
+		t.Fatalf("got %d summaries, want 1 collapsed summary: %+v", len(summaries), summaries)
+	}
+	m := decodeCtx(t, summaries[0].ctx)
+	if got := m["count"]; got != float64(len(msgs)) {
+		t.Fatalf("count = %v, want %d", got, len(msgs))
+	}
+	if _, hasLegacyKey := m["key"]; hasLegacyKey {
+		t.Fatalf("legacy field \"key\" emitted in summary: %v", m)
+	}
+	aggKey, _ := m["agg_key"].(string)
+	if aggKey == "" {
+		t.Fatalf("agg_key missing in summary: %v", m)
+	}
+	if strings.Contains(aggKey, "1234567890") || strings.Contains(aggKey, "44896") {
+		t.Fatalf("agg_key %q still contains volatile session ID or source port", aggKey)
+	}
+	if !strings.Contains(aggKey, "10.111.222.1:*->") {
+		t.Fatalf("agg_key = %q, want ephemeral source port normalized to 10.111.222.1:*->", aggKey)
 	}
 }

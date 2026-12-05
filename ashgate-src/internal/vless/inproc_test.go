@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -552,6 +553,157 @@ func TestObserveGeneralAppDNS(t *testing.T) {
 	observeGeneral(xraylog.Severity_Error, "[Error] proxy/vless/outbound: failed to dial")
 	if len(got) != 1 || got[0].level != "ERROR" || got[0].event != logging.EventVLESSBridgeFailed {
 		t.Fatalf("transport error = %+v, want ERROR vless.bridge.failed", got)
+	}
+}
+
+func TestIsDiagnosticInfoSplitHTTP(t *testing.T) {
+	cases := []struct {
+		name string
+		line string
+		want bool
+	}{
+		{
+			name: "routine xhttp dialing excluded",
+			line: "[Info] [12345] transport/internet/splithttp: XHTTP is dialing to https://example.com/xh",
+			want: false,
+		},
+		{
+			name: "routine xhttp dialing with fail in host excluded",
+			line: "[Info] [12345] transport/internet/splithttp: XHTTP is dialing to https://fail.example.com/xh",
+			want: false,
+		},
+		{
+			name: "splithttp failed to POST kept",
+			line: "[Info] [12345] transport/internet/splithttp: failed to POST https://example.com/xh > dial tcp 203.0.113.10:443: i/o timeout",
+			want: true,
+		},
+		{
+			name: "splithttp unexpected status kept",
+			line: "[Info] [12345] transport/internet/splithttp: unexpected status 404",
+			want: true,
+		},
+		{
+			name: "splithttp bad status kept",
+			line: "[Info] transport/internet/splithttp: bad status code 502",
+			want: true,
+		},
+		{
+			name: "splithttp connection refused kept",
+			line: "[Info] splithttp: connection refused",
+			want: true,
+		},
+		{
+			name: "splithttp network unreachable kept",
+			line: "[Info] splithttp: network is unreachable",
+			want: true,
+		},
+		{
+			name: "splithttp EOF kept",
+			line: "[Info] transport/internet/splithttp: EOF",
+			want: true,
+		},
+		{
+			name: "splithttp reset kept",
+			line: "[Info] transport/internet/splithttp: read: connection reset by peer",
+			want: true,
+		},
+		{
+			name: "splithttp closed kept",
+			line: "[Info] transport/internet/splithttp: upload stream closed",
+			want: true,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := isDiagnosticInfo(c.line); got != c.want {
+				t.Fatalf("isDiagnosticInfo(%q) = %v, want %v", c.line, got, c.want)
+			}
+		})
+	}
+}
+
+func TestObserveDNSEventAccuracyAndNoDataSeverity(t *testing.T) {
+	resetBucket := func() {
+		logRates.mu.Lock()
+		logRates.b = [rateBuckets]rateBucket{}
+		logRates.mu.Unlock()
+	}
+
+	var level, component, event string
+	var fields map[string]any
+	SetLogObserver(func(l, c, e, _ string, f map[string]any) {
+		level, component, event, fields = l, c, e, f
+	})
+	t.Cleanup(func() { SetLogObserver(nil) })
+
+	// 1. Successful localhost query -> dns.query.direct at DEBUG.
+	resetBucket()
+	observeDNS(&xraylog.DNSLog{
+		Server: "localhost",
+		Domain: "mail.ru.",
+		Status: xraylog.DNSQueried,
+	})
+	if level != "DEBUG" || component != "dns" || event != logging.EventDNSQueryDirect {
+		t.Fatalf("localhost ok: got %s/%s/%s, want DEBUG/dns/%s", level, component, event, logging.EventDNSQueryDirect)
+	}
+
+	// 2. Successful remote DoH query -> dns.query.proxy at DEBUG.
+	resetBucket()
+	observeDNS(&xraylog.DNSLog{
+		Server: "DOH//dns.example.com",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+	})
+	if level != "DEBUG" || component != "dns" || event != logging.EventDNSQueryProxy {
+		t.Fatalf("proxy ok: got %s/%s/%s, want DEBUG/dns/%s", level, component, event, logging.EventDNSQueryProxy)
+	}
+
+	// 3. Normal empty/no-record answers -> DEBUG with status="nodata", err populated, and direct/proxy event.
+	for _, tc := range []struct {
+		name      string
+		server    string
+		errText   string
+		wantEvent string
+	}{
+		{"record not found proxy", "DOH//dns.example.com", "app/dns: record not found", logging.EventDNSQueryProxy},
+		{"empty response proxy", "DOH//dns.example.com", "features/dns: empty response", logging.EventDNSQueryProxy},
+		{"record not found local", "localhost", "app/dns: record not found", logging.EventDNSQueryDirect},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resetBucket()
+			level, component, event, fields = "", "", "", nil
+			observeDNS(&xraylog.DNSLog{
+				Server: tc.server,
+				Domain: "api.example.com.",
+				Status: xraylog.DNSQueried,
+				Error:  errors.New(tc.errText),
+			})
+			if level != "DEBUG" || component != "dns" || event != tc.wantEvent {
+				t.Fatalf("got %s/%s/%s, want DEBUG/dns/%s", level, component, event, tc.wantEvent)
+			}
+			if got := fields["status"]; got != "nodata" {
+				t.Fatalf("status = %v, want nodata", got)
+			}
+			if got, _ := fields["err"].(string); !strings.Contains(got, tc.errText) {
+				t.Fatalf("err = %q, want substring %q", got, tc.errText)
+			}
+		})
+	}
+
+	// 4. Real DNS transport error -> WARN dns.query.failed with status="error".
+	resetBucket()
+	level, component, event, fields = "", "", "", nil
+	observeDNS(&xraylog.DNSLog{
+		Server: "localhost",
+		Domain: "api.example.com.",
+		Status: xraylog.DNSQueried,
+		Error:  errors.New("read udp 127.0.0.1:53: i/o timeout"),
+	})
+	if level != "WARN" || component != "dns" || event != logging.EventDNSQueryFailed {
+		t.Fatalf("real transport error: got %s/%s/%s, want WARN/dns/%s", level, component, event, logging.EventDNSQueryFailed)
+	}
+	if got := fields["status"]; got != "error" {
+		t.Fatalf("status = %v, want error", got)
 	}
 }
 

@@ -116,15 +116,20 @@ func (logHook) Handle(msg xraylog.Message) {
 
 func isDiagnosticInfo(s string) bool {
 	low := strings.ToLower(s)
-	if strings.Contains(low, "processing from ") || strings.Contains(low, "connection ends") || strings.Contains(low, "taking detour") {
+	if strings.Contains(low, "processing from ") ||
+		strings.Contains(low, "connection ends") ||
+		strings.Contains(low, "taking detour") ||
+		strings.Contains(low, "xhttp is dialing") {
 		return false
+	}
+	if strings.Contains(low, "splithttp") && isSplitHTTPDiagnostic(low) {
+		return true
 	}
 	return strings.Contains(low, "fail") ||
 		strings.Contains(low, "error") ||
 		strings.Contains(low, "unexpected status") ||
 		strings.Contains(low, "bad status") ||
 		strings.Contains(low, "reality") ||
-		strings.Contains(low, "splithttp") ||
 		strings.Contains(low, "x509:") ||
 		strings.Contains(low, "certificate") ||
 		strings.Contains(low, "handshake") ||
@@ -134,6 +139,14 @@ func isDiagnosticInfo(s string) bool {
 		strings.Contains(low, "no route to host") ||
 		strings.Contains(low, "no such host") ||
 		strings.Contains(low, "name resolution")
+}
+
+func isSplitHTTPDiagnostic(low string) bool {
+	return strings.Contains(low, "status") ||
+		strings.Contains(low, "close") ||
+		strings.Contains(low, "eof") ||
+		strings.Contains(low, "reset") ||
+		strings.Contains(low, "deadline")
 }
 
 // LogObserver receives structured events from Xray following logging Schema
@@ -270,32 +283,51 @@ func observeDNS(l *xraylog.DNSLog) {
 	if !ok {
 		return
 	}
-	fields := make(map[string]any, 6)
-	if l.Error != nil {
-		// Xray fills Status with "got answer:" even when the query failed.
-		fields["status"] = "error"
-	} else {
-		fields["status"] = string(l.Status)
-	}
+	fields := make(map[string]any, 7)
 	if l.Domain != "" {
 		fields["name"] = logging.MaskServerAddr(strings.TrimSuffix(l.Domain, "."))
 	}
 	fields["ip_count"] = len(l.Result)
+	isLocal := false
 	if l.Server != "" {
 		if host := hostFromServerName(l.Server); host != "" {
 			fields["server"] = logging.MaskServerAddr(host)
+			isLocal = strings.EqualFold(host, "localhost")
 		}
 	}
 	if l.Elapsed > 0 {
 		fields["duration_ms"] = l.Elapsed.Milliseconds()
 	}
 	level, event := "DEBUG", logging.EventDNSQueryProxy
+	if isLocal {
+		event = logging.EventDNSQueryDirect
+	}
 	if l.Error != nil {
-		level, event = "WARN", logging.EventDNSQueryFailed
 		fields["err"] = logging.MaskHostsInText(logging.SanitizeText(l.Error.Error()))
+		if isEmptyDNSAnswer(l.Error) {
+			fields["status"] = "nodata"
+		} else {
+			// Xray fills Status with "got answer:" even when the query failed.
+			fields["status"] = "error"
+			level, event = "WARN", logging.EventDNSQueryFailed
+		}
+	} else {
+		fields["status"] = string(l.Status)
 	}
 	putSuppressed(fields, sup)
 	callObserver(obs, level, "dns", event, "dns query", fields)
+}
+
+// isEmptyDNSAnswer reports a DNS error that reflects a normal empty/no-record
+// answer (e.g. AAAA under UseIPv4 or NXDOMAIN/NODATA) rather than a DNS
+// transport or server failure.
+func isEmptyDNSAnswer(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "record not found") ||
+		strings.Contains(low, "empty response")
 }
 
 // isCanceledDNS reports a DNS error that is only the tunnel being torn down

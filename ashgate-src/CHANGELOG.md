@@ -1,5 +1,14 @@
 # История изменений
 
+## Android 0.1.5
+
+Аудит логов и стабильности: устранены штормы переподключений, портирована RU-защита с ПК, исправлен всплеск горутин/памяти и наведён порядок в логах.
+
+- Переподключения и ошибки: `network_validated` срабатывает только при реальном переходе `false → true` (`Kind.VALIDATED`), а не на RSSI/bandwidth или первичном `SEEDED`; при потере физической сети (`LOST_ACTIVE`) pending-рестарт отменяется и автоповтор `BLOCKED` ставится на паузу до возврата сети (`BlockedRetryPolicy`). В `vless/explain.go` `network is unreachable` / `no route to host` / `no such host` классифицируются и по XHTTP-логу (с фильтрацией `proxy/freedom`/`app/dns`), добавлены стабильные `err_code` (`net:refused`, `net:unreachable`, `net:dns`, `net:timeout`, `net:tls`, `auth:failed`, `vless:reality`, `vless:xhttp_status`). В `HealthCheckPolicy` исправлены русские паттерны («отклонил», «нет подключения к сети»).
+- RU-защита, DNS, IPv6 и безопасность: подключён общий с ПК пакет `internal/rubypass` (пресет RU-доменов + RU IPv4/IPv6 CIDR), добавлен кэш `ResolvedIPCache` с правилом конфликта общих CDN (`routing.ru_ip_conflict`) и наблюдатель `routing.ru_via_proxy`. Яндекс DoH/DoT переведён с `TagProxy` на `TagBlock` (до правила порта 853). В сетях без глобального IPv6 (`PhysicalIpv6`) прямые RU IPv6-соединения немедленно отклоняются через `TagBlock` без 5× retry `proxy/freedom`. Портированы `sanitizeExtra`/`sanitizeXmux` в `vless/link.go`, фиксы `bootstrap.go` и снятие UTF-8 BOM в `subs.go`.
+- Память, горутины и батарея: в `vless.Run` подключён handshake gate (`gateAdd`/`gateRemove`), отключён `enableParallelQuery`, ограничены мобильные буферы (`bufferSize` 64/16 KiB, `DNSLevel connIdle=10s`), задан `debug.SetMemoryLimit(80 MiB)` и `debug.FreeOSMemory()` при остановке ядра. `perf.snapshot` переведён в адаптивный режим (`5m` active / `15m` idle, `DEBUG` в норме и `WARN` при аномалиях `goroutines ≥ 500` или `heap ≥ 128 MiB`).
+- Диагностика и журнал: поле агрегатора переименовано в `agg_key` (не затирается санитайзером), из ключей `vless.xray.log` вырезаются ID сессий и эфемерные порты, рутинный `XHTTP is dialing` исключён из `isDiagnosticInfo`; `localhost` DNS пишется как `dns.query.direct`, а штатные `record not found` / `empty response` понижены до `DEBUG`; замещённые сессии в `Mobile.Start()` пишут `tunnel.session.stop (reason=replaced)`; `tunnel.connect.start`/`failed` несут `transport` и `validated`; в `LogSummary` рутинные `INFO sys.memory.trim` не считаются аномалиями; поворот экрана (`app.config.change` только по `orientation`) понижен до `DEBUG`.
+
 ## Android 0.1.4
 
 Сеть, health-check и журнал: меньше ложных перезапусков и одна запись на факт.

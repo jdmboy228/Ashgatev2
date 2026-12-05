@@ -44,6 +44,12 @@ class AshgateApp : Application() {
     private var lastIdleMode: Boolean? = null
     private var lastPowerSaveMode: Boolean? = null
 
+    /**
+     * The last configuration seen apart from orientation. A rotation changes
+     * only the orientation, so the change is a DEBUG line instead of INFO.
+     */
+    private var lastConfigNonOrientation: Triple<String, String, Float>? = null
+
     override fun onCreate() {
         super.onCreate()
         AppLog.init(this)
@@ -74,17 +80,30 @@ class AshgateApp : Application() {
                 else -> "unknown"
             }
             val locale = newConfig.locales.get(0)?.toLanguageTag() ?: ""
-            AppLog.i(
-                LogComponent.APP,
-                LogEvents.APP_CONFIG_CHANGE,
-                "configuration changed",
-                mapOf(
-                    "orientation" to orientation,
-                    "ui_mode" to uiMode,
-                    "locale" to locale,
-                    "font_scale" to newConfig.fontScale,
-                ),
+            val nonOrientation = Triple(uiMode, locale, newConfig.fontScale)
+            val onlyOrientationChanged = lastConfigNonOrientation == nonOrientation
+            lastConfigNonOrientation = nonOrientation
+            val fields = mapOf(
+                "orientation" to orientation,
+                "ui_mode" to uiMode,
+                "locale" to locale,
+                "font_scale" to newConfig.fontScale,
             )
+            if (onlyOrientationChanged) {
+                AppLog.d(
+                    LogComponent.APP,
+                    LogEvents.APP_CONFIG_CHANGE,
+                    "configuration changed",
+                    fields,
+                )
+            } else {
+                AppLog.i(
+                    LogComponent.APP,
+                    LogEvents.APP_CONFIG_CHANGE,
+                    "configuration changed",
+                    fields,
+                )
+            }
         } catch (_: Throwable) {
             // Nothing to report and nothing to break.
         }

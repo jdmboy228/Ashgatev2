@@ -241,6 +241,51 @@ class LogSummaryTest {
     }
 
     @Test
+    fun ignoresRoutineInfoMemoryTrims() {
+        // A hidden UI or a background trim is INFO and normal lifecycle, so
+        // it is not a performance anomaly.
+        val records = listOf(
+            rec(
+                ts(0), LogLevel.INFO, LogEvents.SYS_MEMORY_TRIM, LogComponent.DIAG.wireName,
+                msg = "memory trim", fields = mapOf("trim_level" to MemoryTrim.UI_HIDDEN),
+            ),
+            rec(
+                ts(1), LogLevel.INFO, LogEvents.SYS_MEMORY_TRIM, LogComponent.DIAG.wireName,
+                msg = "memory trim", fields = mapOf("trim_level" to MemoryTrim.BACKGROUND),
+            ),
+        )
+
+        val markdown = LogSummary.generateFromRecords(records, meta).markdown
+
+        assertTrue(markdown.contains("No performance anomalies recorded."))
+        assertFalse(markdown.contains("| sys.memory.trim |"))
+    }
+
+    @Test
+    fun countsWarnAndErrorMemoryTrimsAsAnomalies() {
+        val records = listOf(
+            rec(
+                ts(0), LogLevel.WARN, LogEvents.SYS_MEMORY_TRIM, LogComponent.DIAG.wireName,
+                msg = "memory trim", fields = mapOf("trim_level" to 60),
+            ),
+            rec(
+                ts(1), LogLevel.ERROR, LogEvents.SYS_MEMORY_TRIM, LogComponent.DIAG.wireName,
+                msg = "memory trim", fields = mapOf("trim_level" to MemoryTrim.COMPLETE),
+            ),
+            // An INFO trim in the same batch is still not counted.
+            rec(
+                ts(2), LogLevel.INFO, LogEvents.SYS_MEMORY_TRIM, LogComponent.DIAG.wireName,
+                msg = "memory trim", fields = mapOf("trim_level" to MemoryTrim.UI_HIDDEN),
+            ),
+        )
+
+        val markdown = LogSummary.generateFromRecords(records, meta).markdown
+
+        assertTrue(markdown.contains("| sys.memory.trim | 2 |"))
+        assertFalse(markdown.contains("No performance anomalies recorded."))
+    }
+
+    @Test
     fun countsOneFailurePerConnection() {
         val records = listOf(
             // One session: the connect failure and the failed probe are the

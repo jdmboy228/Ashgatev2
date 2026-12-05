@@ -100,7 +100,36 @@ var (
 	// unicast IPv6 address, set by Kotlin via SetPhysicalIPv6 before Start.
 	physicalIPv6Set atomic.Bool
 	physicalIPv6    atomic.Bool
+
+	// physicalNet records the active physical network transport and validation
+	// state, set by Kotlin via SetPhysicalNetwork before Start.
+	physicalNet atomic.Pointer[physicalNetState]
 )
+
+type physicalNetState struct {
+	transport string
+	validated bool
+}
+
+// SetPhysicalNetwork records the active physical (non-VPN) network's
+// transport ("WIFI", "CELLULAR", "ETHERNET", etc.) and validation flag so
+// tunnel.connect.start and tunnel.connect.failed include physical network context.
+func SetPhysicalNetwork(transport string, validated bool) {
+	t := strings.TrimSpace(transport)
+	if t == "" {
+		physicalNet.Store(nil)
+		return
+	}
+	s := physicalNetState{transport: t, validated: validated}
+	physicalNet.Store(&s)
+}
+
+func addPhysicalNetworkFields(fields map[string]any) {
+	if s := physicalNet.Load(); s != nil && s.transport != "" {
+		fields["transport"] = s.transport
+		fields["validated"] = s.validated
+	}
+}
 
 // SetPhysicalIPv6 records whether the active physical (non-VPN) network
 // currently has a global unicast IPv6 address. When false, direct Russian IPv6
@@ -253,14 +282,16 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		return err
 	}
 	allowIPv6 := allowDirectIPv6()
-	emitLog("DEBUG", "tunnel", logging.EventTunnelConnectStart, "tunnel connect start", map[string]any{
+	startFields := map[string]any{
 		"kind":          p.Kind,
 		"server":        host,
 		"port":          p.Port,
 		"reason":        reason,
 		"attempt":       attempt,
 		"physical_ipv6": allowIPv6,
-	})
+	}
+	addPhysicalNetworkFields(startFields)
+	emitLog("DEBUG", "tunnel", logging.EventTunnelConnectStart, "tunnel connect start", startFields)
 
 	startMu.Lock()
 	defer startMu.Unlock()
@@ -274,6 +305,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	gen++
 	myGen := gen
 	prev := running
+	prevConnID := runningConnID
 	running = nil
 	runningConnID = ""
 	// The id belongs to this attempt: Kotlin sets it before calling Start.
@@ -298,6 +330,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	}()
 
 	if prev != nil {
+		emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", map[string]any{"reason": "replaced"}, prevConnID)
 		_ = prev.Close()
 		debug.FreeOSMemory()
 	}
@@ -422,6 +455,7 @@ func emitStartFailed(p mobilecfg.Profile, reason string, attempt int, started ti
 	if server := profileServer(p); server != "" {
 		fields["server"] = server
 	}
+	addPhysicalNetworkFields(fields)
 	emitLog("ERROR", "tunnel", logging.EventTunnelConnectFailed, "tunnel connect failed", addErrorFields(fields, err))
 }
 

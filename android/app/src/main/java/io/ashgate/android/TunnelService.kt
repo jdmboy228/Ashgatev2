@@ -172,6 +172,14 @@ class TunnelService : VpnService() {
             }
         }
 
+        private fun setCorePhysicalNetwork(transport: String, validated: Boolean) {
+            try {
+                Mobile.setPhysicalNetwork(transport, validated)
+            } catch (_: Throwable) {
+                // The core is not bound in this process.
+            }
+        }
+
         private fun setCoreInteractive(interactive: Boolean) {
             try {
                 Mobile.setInteractive(interactive)
@@ -593,7 +601,7 @@ class TunnelService : VpnService() {
         set(State.STARTING, reason = reason)
         // Переводим сервис в foreground сразу, не дожидаясь Mobile.start (Verify может занять до ~19 с).
         foreground(NoteMode.STARTING)
-        val sessionPhysicalIpv6 = hasPhysicalGlobalIpv6()
+        val physNet = physicalNetworkContext()
         AppLog.i(
             LogComponent.TUNNEL,
             LogEvents.TUNNEL_SESSION_START,
@@ -603,7 +611,9 @@ class TunnelService : VpnService() {
                 "attempt" to attempt,
                 "delay_ms" to delayMs,
                 "has_tun" to (tun != null),
-                "physical_ipv6" to sessionPhysicalIpv6,
+                "physical_ipv6" to physNet.hasIpv6,
+                "transport" to physNet.transport,
+                "validated" to physNet.validated,
             ),
             opId = opId,
             connId = cid,
@@ -738,7 +748,7 @@ class TunnelService : VpnService() {
         setCoreConnId(cid)
         set(State.STARTING, reason = reason)
         foreground(NoteMode.STARTING)
-        val sessionPhysicalIpv6 = hasPhysicalGlobalIpv6()
+        val physNet = physicalNetworkContext()
         AppLog.i(
             LogComponent.TUNNEL,
             LogEvents.TUNNEL_SESSION_START,
@@ -747,7 +757,9 @@ class TunnelService : VpnService() {
                 "reason" to reason,
                 "attempt" to attempt,
                 "delay_ms" to delayMs,
-                "physical_ipv6" to sessionPhysicalIpv6,
+                "physical_ipv6" to physNet.hasIpv6,
+                "transport" to physNet.transport,
+                "validated" to physNet.validated,
             ),
             opId = opId,
             connId = cid,
@@ -769,13 +781,15 @@ class TunnelService : VpnService() {
     ) {
         if (destroyed || active !== this || seq != commandSeq.get()) return
         cancelHealthCheck()
-        val hasIpv6 = hasPhysicalGlobalIpv6()
+        val physNet = physicalNetworkContext()
         val interactive = isInteractive()
         val started = SystemClock.elapsedRealtime()
         try {
-            // Передаём флаг наличия глобального IPv6 на физической сети до запуска Xray,
-            // чтобы прямые RU IPv6-соединения немедленно закрывались при отсутствии IPv6.
-            setCorePhysicalIpv6(hasIpv6)
+            // Передаём флаг наличия глобального IPv6 и контекст физической сети до запуска Xray,
+            // чтобы прямые RU IPv6-соединения немедленно закрывались при отсутствии IPv6,
+            // а tunnel.connect.start / tunnel.connect.failed содержали transport и validated.
+            setCorePhysicalIpv6(physNet.hasIpv6)
+            setCorePhysicalNetwork(physNet.transport, physNet.validated)
             setCoreInteractive(interactive)
             // Останавливает предыдущий Xray (если есть), запускает новый на этом fd
             // и проверяет стабильность соединения через прокси-сервер. Go уже
@@ -1474,19 +1488,40 @@ class TunnelService : VpnService() {
         return parts
     }
 
+    private data class PhysicalNetworkContext(
+        val transport: String,
+        val validated: Boolean,
+        val hasIpv6: Boolean,
+    )
+
     /**
-     * Inspects the active physical (non-VPN) network's [LinkProperties] to
-     * determine whether it currently has a global unicast IPv6 address.
+     * Inspects the active physical (non-VPN) network to obtain its transport,
+     * validation state, and whether its [LinkProperties] currently carries a
+     * global unicast IPv6 address.
      */
     @Suppress("DEPRECATION")
-    private fun hasPhysicalGlobalIpv6(
+    private fun physicalNetworkContext(
         preferredNetId: String? = netTracker?.snapshot()?.takeIf { it.known }?.netId,
-    ): Boolean {
+    ): PhysicalNetworkContext {
         val manager = try {
             getSystemService(ConnectivityManager::class.java)
         } catch (_: Exception) {
             null
-        } ?: return false
+        } ?: return PhysicalNetworkContext("NONE", false, false)
+
+        fun contextFor(network: Network, caps: NetworkCapabilities): PhysicalNetworkContext {
+            val snap = describeNetwork(caps)
+            val hasIpv6 = try {
+                hasGlobalIpv6(manager.getLinkProperties(network))
+            } catch (_: Exception) {
+                false
+            }
+            return PhysicalNetworkContext(
+                transport = snap.transport,
+                validated = snap.validated,
+                hasIpv6 = hasIpv6,
+            )
+        }
 
         if (preferredNetId != null) {
             try {
@@ -1494,7 +1529,7 @@ class TunnelService : VpnService() {
                     if (network.toString() == preferredNetId) {
                         val caps = manager.getNetworkCapabilities(network)
                         if (caps != null && !caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) {
-                            return hasGlobalIpv6(manager.getLinkProperties(network))
+                            return contextFor(network, caps)
                         }
                     }
                 }
@@ -1504,7 +1539,7 @@ class TunnelService : VpnService() {
         }
 
         var bestNetwork: Network? = null
-        var bestValidated = false
+        var bestSnap: NetSnapshot? = null
         var bestRank = Int.MAX_VALUE
         var bestNetId = ""
         try {
@@ -1521,35 +1556,49 @@ class TunnelService : VpnService() {
                 }
                 val id = network.toString()
                 val better = bestNetwork == null ||
-                    (snap.validated != bestValidated && snap.validated) ||
-                    (snap.validated == bestValidated && (rank < bestRank || (rank == bestRank && id < bestNetId)))
+                    (snap.validated != (bestSnap?.validated ?: false) && snap.validated) ||
+                    (snap.validated == (bestSnap?.validated ?: false) && (rank < bestRank || (rank == bestRank && id < bestNetId)))
                 if (better) {
                     bestNetwork = network
-                    bestValidated = snap.validated
+                    bestSnap = snap
                     bestRank = rank
                     bestNetId = id
                 }
             }
         } catch (_: Exception) {
             bestNetwork = null
+            bestSnap = null
         }
-        if (bestNetwork != null) {
-            return try {
+        if (bestNetwork != null && bestSnap != null) {
+            val hasIpv6 = try {
                 hasGlobalIpv6(manager.getLinkProperties(bestNetwork))
             } catch (_: Exception) {
                 false
             }
+            return PhysicalNetworkContext(
+                transport = bestSnap.transport,
+                validated = bestSnap.validated,
+                hasIpv6 = hasIpv6,
+            )
         }
 
         return try {
-            val activeNet = manager.activeNetwork ?: return false
-            val caps = manager.getNetworkCapabilities(activeNet) ?: return false
-            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return false
-            hasGlobalIpv6(manager.getLinkProperties(activeNet))
+            val activeNet = manager.activeNetwork ?: return PhysicalNetworkContext("NONE", false, false)
+            val caps = manager.getNetworkCapabilities(activeNet) ?: return PhysicalNetworkContext("NONE", false, false)
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return PhysicalNetworkContext("NONE", false, false)
+            contextFor(activeNet, caps)
         } catch (_: Exception) {
-            false
+            PhysicalNetworkContext("NONE", false, false)
         }
     }
+
+    /**
+     * Inspects the active physical (non-VPN) network's [LinkProperties] to
+     * determine whether it currently has a global unicast IPv6 address.
+     */
+    private fun hasPhysicalGlobalIpv6(
+        preferredNetId: String? = netTracker?.snapshot()?.takeIf { it.known }?.netId,
+    ): Boolean = physicalNetworkContext(preferredNetId).hasIpv6
 
     private fun hasGlobalIpv6(linkProperties: LinkProperties?): Boolean {
         if (linkProperties == null) return false

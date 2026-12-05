@@ -397,6 +397,13 @@ object LogSummary {
         for (kind in kinds) rows[kind] = AnomalyCount()
         for (record in records) {
             val row = rows[record.event] ?: continue
+            // A routine trim (hidden UI, background) is normal Android
+            // lifecycle, logged at INFO; only WARN and above is an anomaly.
+            if (record.event == LogEvents.SYS_MEMORY_TRIM &&
+                record.level.priority < LogLevel.WARN.priority
+            ) {
+                continue
+            }
             row.count++
             row.latest = record
         }

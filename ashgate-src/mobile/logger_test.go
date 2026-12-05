@@ -93,6 +93,7 @@ func resetLogger(t *testing.T) {
 		SetLogger(nil)
 		SetLogLevel("INFO")
 		SetConnID("")
+		SetPhysicalNetwork("", false)
 		mu.Lock()
 		activeProfile = mobilecfg.Profile{}
 		logProfile = mobilecfg.Profile{}
@@ -950,5 +951,127 @@ func TestCheckWritesOneEndAndNothingOnCancel(t *testing.T) {
 	}
 	if n := countEvents(sink.events(), logging.EventFailoverCheckEnd); n != 0 {
 		t.Fatalf("failover.check.end on cancel = %d, want 0", n)
+	}
+}
+
+// Replacing an already-running session via Start emits tunnel.session.stop
+// with the previous session's conn_id and reason="replaced" before closing it.
+func TestStartReplacingRunningEmitsSessionStop(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	oldStart, oldVerify := startCore, verifyCore
+	t.Cleanup(func() {
+		startCore = oldStart
+		verifyCore = oldVerify
+	})
+	startCore = func([]byte) (io.Closer, error) { return fakeCore{}, nil }
+	verifyCore = func(io.Closer) error { return nil }
+
+	p, err := mobilecfg.Proxy("socks5", "test", "203.0.113.10", 1080, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	SetConnID("conn-first")
+	if err := Start(string(raw), 0, "", "user_connect", 1); err != nil {
+		t.Fatalf("first Start: %v", err)
+	}
+
+	sink.reset()
+	SetConnID("conn-second")
+	if err := Start(string(raw), 0, "", "net_switch", 1); err != nil {
+		t.Fatalf("second Start: %v", err)
+	}
+
+	events := sink.events()
+	if n := countEvents(events, logging.EventTunnelSessionStop); n != 1 {
+		t.Fatalf("tunnel.session.stop = %d, want 1 (%+v)", n, events)
+	}
+	stopEv := findEvent(t, events, logging.EventTunnelSessionStop)
+	if stopEv.level != "INFO" {
+		t.Fatalf("session.stop level = %s, want INFO", stopEv.level)
+	}
+	m := decodeCtx(t, stopEv.ctx)
+	if m["conn_id"] != "conn-first" {
+		t.Fatalf("session.stop conn_id = %v, want conn-first", m["conn_id"])
+	}
+	if m["reason"] != "replaced" {
+		t.Fatalf("session.stop reason = %v, want replaced", m["reason"])
+	}
+
+	startEv := findEvent(t, events, logging.EventTunnelConnectStart)
+	if got := decodeCtx(t, startEv.ctx)["conn_id"]; got != "conn-second" {
+		t.Fatalf("connect.start conn_id = %v, want conn-second", got)
+	}
+}
+
+// SetPhysicalNetwork attaches transport and validated to both
+// tunnel.connect.start and tunnel.connect.failed when transport is non-empty.
+func TestStartIncludesPhysicalNetworkContext(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	t.Cleanup(Stop)
+
+	oldStart, oldVerify := startCore, verifyCore
+	t.Cleanup(func() {
+		startCore = oldStart
+		verifyCore = oldVerify
+	})
+	startCore = func([]byte) (io.Closer, error) { return fakeCore{}, nil }
+	verifyCore = func(io.Closer) error {
+		return fmt.Errorf("verify: %w", context.DeadlineExceeded)
+	}
+
+	p, err := mobilecfg.Proxy("socks5", "test", "203.0.113.10", 1080, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	SetPhysicalNetwork("WIFI", true)
+	if err := Start(string(raw), 0, "", "user_connect", 1); err == nil {
+		t.Fatal("Start succeeded, want verification error")
+	}
+
+	events := sink.events()
+	startEv := findEvent(t, events, logging.EventTunnelConnectStart)
+	startMap := decodeCtx(t, startEv.ctx)
+	if startMap["transport"] != "WIFI" || startMap["validated"] != true {
+		t.Fatalf("connect.start physical context = %v, want transport=WIFI validated=true", startMap)
+	}
+
+	failEv := findEvent(t, events, logging.EventTunnelConnectFailed)
+	failMap := decodeCtx(t, failEv.ctx)
+	if failMap["transport"] != "WIFI" || failMap["validated"] != true {
+		t.Fatalf("connect.failed physical context = %v, want transport=WIFI validated=true", failMap)
+	}
+
+	// Clearing transport omits both fields.
+	sink.reset()
+	SetPhysicalNetwork("", false)
+	if err := Start(string(raw), 0, "", "user_connect", 2); err == nil {
+		t.Fatal("Start succeeded, want verification error")
+	}
+	events = sink.events()
+	startMap = decodeCtx(t, findEvent(t, events, logging.EventTunnelConnectStart).ctx)
+	if _, ok := startMap["transport"]; ok {
+		t.Fatalf("connect.start unexpectedly carried transport: %v", startMap)
+	}
+	failMap = decodeCtx(t, findEvent(t, events, logging.EventTunnelConnectFailed).ctx)
+	if _, ok := failMap["transport"]; ok {
+		t.Fatalf("connect.failed unexpectedly carried transport: %v", failMap)
 	}
 }

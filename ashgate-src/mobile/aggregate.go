@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -30,10 +31,21 @@ func isAggregatedEvent(event string) bool {
 	return false
 }
 
+var (
+	// reXraySessionID matches volatile Xray session IDs like [1234567890] or
+	// masked forms like [265***438] so repeated Xray messages share one bucket.
+	reXraySessionID = regexp.MustCompile(`\[[0-9][0-9*]+\]`)
+	// reEphemeralSrcPort matches ephemeral local TCP source ports in Xray
+	// dial/connection logs (e.g. 10.111.222.1:44896->) so repeated flows
+	// collapse into one aggregation key.
+	reEphemeralSrcPort = regexp.MustCompile(`:[0-9]{1,5}->`)
+)
+
 // aggregateKey builds the grouping key for one DEBUG event. routing.decision
 // groups by its normalized detour (or outbound); vless.xray.log groups by
-// component plus a whitespace-normalized message prefix. The key is what a
-// reader sees in the summary record's "key" field.
+// component plus a normalized, whitespace-collapsed message prefix (with
+// volatile Xray session IDs and ephemeral local source ports stripped). The
+// key is what a reader sees in the summary record's "agg_key" field.
 //
 // The routing tag passes through the active profile's masker: an outbound tag
 // is normally one of mobilecfg's fixed tags, but it must never be able to carry
@@ -50,9 +62,18 @@ func aggregateKey(component, event, message string, fields map[string]any) strin
 		}
 		return "unknown"
 	case logging.EventVLESSXrayLog:
-		return normalizeToken(component) + "|" + messagePrefix(message)
+		return normalizeToken(component) + "|" + messagePrefix(normalizeXrayAggregateMessage(message))
 	}
 	return ""
+}
+
+// normalizeXrayAggregateMessage strips volatile Xray session IDs and ephemeral
+// local source ports before messagePrefix truncation so identical events from
+// different connections share one aggregation key.
+func normalizeXrayAggregateMessage(s string) string {
+	s = reXraySessionID.ReplaceAllString(s, "")
+	s = reEphemeralSrcPort.ReplaceAllString(s, ":*->")
+	return s
 }
 
 // normalizeToken trims, lowercases and collapses internal whitespace so that
@@ -424,10 +445,11 @@ func (a *aggregator) flush() {
 // a summary can never be re-buffered, and it still respects the sink and the
 // configured level: raising the level above DEBUG discards pending summaries.
 //
-// key is a schema field of the summary, not a credential, so it is added after
-// SanitizeValue (whose sensitive-name list would otherwise turn it into
-// [REDACTED]). Its value is built from an already-masked message or a sanitized
-// outbound tag and passes SanitizeText one last time.
+// agg_key is a schema field of the summary, not a credential (named agg_key
+// rather than key so downstream sanitizers such as Kotlin's LogSanitizer do
+// not treat it as a secret key name and redact it). Its value is built from an
+// already-masked message or a sanitized outbound tag and passes SanitizeText
+// one last time.
 func emitAggregatedRecord(component, event, message, key, connID string, fields map[string]any) {
 	sink := loadSink()
 	if sink == nil || levelRank("DEBUG") < logLevel.Load() {
@@ -439,7 +461,7 @@ func emitAggregatedRecord(component, event, message, key, connID string, fields 
 	}
 	all["conn_id"] = connID
 	sanitized := sanitizeFields(all)
-	sanitized["key"] = logging.SanitizeText(key)
+	sanitized["agg_key"] = logging.SanitizeText(key)
 	ctx := "{}"
 	if raw, err := json.Marshal(sanitized); err == nil {
 		ctx = string(raw)
