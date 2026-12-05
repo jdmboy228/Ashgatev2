@@ -429,14 +429,21 @@ func Run(raw []byte) (io.Closer, error) {
 	clearLog()
 	tr := newRunTracker()
 	setActiveTracker(tr)
+	server := extractProxyServer(raw)
+	if server != "" {
+		gateAdd(server)
+	}
 	ru := newRUGuard(raw)
 	inst, err := loadAndStartWithRU(raw, ru)
 	if err != nil {
+		if server != "" {
+			gateRemove(server)
+		}
 		tr.closeAll()
 		clearActiveTracker(tr)
 		return nil, err
 	}
-	r := &runInstance{inst: inst, tr: tr, ru: ru}
+	r := &runInstance{inst: inst, tr: tr, ru: ru, server: server}
 	setActiveRun(r)
 	// Capture GeneralMessage dial/handshake failures in the in-memory ring
 	// buffer even when the config's log section is "none" (nothing ever goes
@@ -680,6 +687,7 @@ type runInstance struct {
 	inst    *instance
 	tr      *runTracker
 	ru      *ruGuard
+	server  string
 	tunDead atomic.Bool
 	once    sync.Once
 }
@@ -689,12 +697,79 @@ func (r *runInstance) Close() error {
 	r.once.Do(func() {
 		clearActiveRun(r)
 		clearActiveTracker(r.tr)
+		if r.server != "" {
+			gateRemove(r.server)
+		}
 		r.tr.cancel()
 		// Сначала принудительно закрываем активные сокеты, чтобы не блокироваться внутри inst.Close().
 		r.tr.closeAll()
 		err = r.inst.Close()
 	})
 	return err
+}
+
+// extractProxyServer returns the canonical host:port of the primary proxy
+// outbound in raw Xray JSON so vless.Run can attach the same handshake gate as
+// desktop bridges. Returns "" if no valid server address is present.
+func extractProxyServer(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var doc struct {
+		Outbounds []struct {
+			Tag      string `json:"tag"`
+			Protocol string `json:"protocol"`
+			Settings struct {
+				Address string `json:"address"`
+				Port    int    `json:"port"`
+				Vnext   []struct {
+					Address string `json:"address"`
+					Port    int    `json:"port"`
+				} `json:"vnext"`
+				Servers []struct {
+					Address string `json:"address"`
+					Port    int    `json:"port"`
+				} `json:"servers"`
+			} `json:"settings"`
+		} `json:"outbounds"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil || len(doc.Outbounds) == 0 {
+		return ""
+	}
+	idx := 0
+	for i, ob := range doc.Outbounds {
+		if ob.Tag == tagProxy {
+			idx = i
+			break
+		}
+	}
+	ob := doc.Outbounds[idx]
+	var host string
+	var port int
+	switch ob.Protocol {
+	case "vless":
+		if len(ob.Settings.Vnext) > 0 {
+			host = ob.Settings.Vnext[0].Address
+			port = ob.Settings.Vnext[0].Port
+		}
+	case "socks", "http":
+		if ob.Settings.Address != "" && ob.Settings.Port > 0 {
+			host = ob.Settings.Address
+			port = ob.Settings.Port
+		} else if len(ob.Settings.Servers) > 0 {
+			host = ob.Settings.Servers[0].Address
+			port = ob.Settings.Servers[0].Port
+		}
+	}
+	host = strings.TrimSpace(host)
+	if host == "" || port < 1 || port > 65535 {
+		return ""
+	}
+	addr := xnet.ParseAddress(host)
+	if addr == nil {
+		return ""
+	}
+	return xnet.TCPDestination(addr, xnet.Port(port)).NetAddr()
 }
 
 const (

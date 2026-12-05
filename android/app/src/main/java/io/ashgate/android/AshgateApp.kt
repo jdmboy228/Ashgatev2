@@ -18,6 +18,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import io.ashgate.mobile.Mobile
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -317,6 +318,7 @@ class AshgateApp : Application() {
                 } else {
                     isForeground = true
                     AppLog.i(LogComponent.APP, LogEvents.APP_FOREGROUND, "app foreground")
+                    setCoreInteractive(isDeviceInteractive())
                 }
             }
         }
@@ -365,6 +367,7 @@ class AshgateApp : Application() {
                     isForeground = false
                     configChangePending = false
                     AppLog.i(LogComponent.APP, LogEvents.APP_BACKGROUND, "app background")
+                    setCoreInteractive(false)
                 }
             }
         }
@@ -416,6 +419,7 @@ class AshgateApp : Application() {
                                 )
                                 lastIdleMode = now
                             }
+                            setCoreInteractive(pm.isInteractive && !now)
                         }
 
                         PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
@@ -503,6 +507,21 @@ class AshgateApp : Application() {
         }, WATCHDOG_NAME)
         thread.isDaemon = true
         thread.start()
+    }
+
+    private fun isDeviceInteractive(): Boolean = try {
+        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+        (pm?.isInteractive ?: true) && !(pm?.isDeviceIdleMode ?: false)
+    } catch (_: Throwable) {
+        true
+    }
+
+    private fun setCoreInteractive(interactive: Boolean) {
+        try {
+            Mobile.setInteractive(interactive)
+        } catch (_: Throwable) {
+            // The core is not bound in this process.
+        }
     }
 
     private fun memoryContext(extra: Pair<String, Any?>? = null): Map<String, Any?> {

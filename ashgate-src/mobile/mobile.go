@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +28,16 @@ import (
 
 // Mtu is the TUN's MTU; VpnService.Builder gets the same value.
 const Mtu = mobilecfg.MTU
+
+// mobileMemoryLimitBytes caps Go's soft memory limit for the Android VPN
+// process so burst allocations (such as HTTP/2 stream buffers in sync.Pool)
+// trigger GC and OS scavenging instead of letting GOGC=100 double the GC
+// threshold to hundreds of megabytes after a traffic spike.
+const mobileMemoryLimitBytes = 80 << 20 // 80 MiB
+
+func init() {
+	debug.SetMemoryLimit(mobileMemoryLimitBytes)
+}
 
 // ParseLink reads a vless:// link (XHTTP only) into a profile.
 func ParseLink(link string) (string, error) {
@@ -288,6 +299,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 
 	if prev != nil {
 		_ = prev.Close()
+		debug.FreeOSMemory()
 	}
 	// The previous session's sampler and noise ticker must not outlive this
 	// attempt: if the new Start fails, neither may be left behind. A successful
@@ -528,4 +540,5 @@ func Stop() {
 	perf.detachFor(stoppedGen)
 	_ = r.Close()
 	noise.endSession(stoppedGen)
+	debug.FreeOSMemory()
 }

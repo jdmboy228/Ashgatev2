@@ -13,12 +13,12 @@ import (
 	"ashgate/internal/mobilecfg"
 )
 
-// A direct sample carries the runtime counters and the mobile field set.
+// A direct sample carries the runtime counters and the mobile field set at DEBUG level.
 func TestEmitPerfSnapshot(t *testing.T) {
 	resetLogger(t)
 	sink := &captureSink{}
 	SetLogger(sink)
-	SetLogLevel("INFO")
+	SetLogLevel("DEBUG")
 
 	emitPerfSnapshot()
 
@@ -27,14 +27,17 @@ func TestEmitPerfSnapshot(t *testing.T) {
 		t.Fatalf("got %d records, want 1: %+v", len(events), events)
 	}
 	rec := events[0]
-	if rec.level != "INFO" || rec.component != "perf" || rec.event != logging.EventPerfSnapshot {
-		t.Fatalf("rec = %+v, want INFO perf perf.snapshot", rec)
+	if rec.level != "DEBUG" || rec.component != "perf" || rec.event != logging.EventPerfSnapshot {
+		t.Fatalf("rec = %+v, want DEBUG perf perf.snapshot", rec)
 	}
 	m := decodeCtx(t, rec.ctx)
 	for _, key := range []string{"goroutines", "heap_alloc_bytes", "heap_sys_bytes", "total_alloc_bytes", "num_gc"} {
 		if _, ok := m[key]; !ok {
 			t.Fatalf("%s missing from snapshot: %v", key, m)
 		}
+	}
+	if _, ok := m["anomaly"]; ok {
+		t.Fatalf("normal snapshot must not carry anomaly: %v", m)
 	}
 	if g, _ := m["goroutines"].(float64); g < 1 {
 		t.Fatalf("goroutines = %v, want >= 1", m["goroutines"])
@@ -49,13 +52,124 @@ func TestEmitPerfSnapshot(t *testing.T) {
 	}
 }
 
+// Normal snapshots stay suppressed at INFO/ERROR, and ReadMemStats is skipped
+// when no sink is attached or log level is above WARN.
+func TestEmitPerfSnapshotLevelsAndSkip(t *testing.T) {
+	resetLogger(t)
+	oldReader := readPerfStats
+	t.Cleanup(func() { readPerfStats = oldReader })
+
+	reads := 0
+	currentStats := perfStats{goroutines: 25, heapAlloc: 8 << 20, heapSys: 16 << 20, totalAlloc: 32 << 20, numGC: 3}
+	readPerfStats = func() perfStats {
+		reads++
+		return currentStats
+	}
+
+	// No sink: never reads stats.
+	SetLogger(nil)
+	SetLogLevel("DEBUG")
+	emitPerfSnapshot()
+	if reads != 0 {
+		t.Fatalf("reads with nil sink = %d, want 0", reads)
+	}
+
+	sink := &captureSink{}
+	SetLogger(sink)
+
+	// ERROR level: never reads stats (neither DEBUG nor WARN can pass).
+	SetLogLevel("ERROR")
+	emitPerfSnapshot()
+	if reads != 0 {
+		t.Fatalf("reads at ERROR = %d, want 0", reads)
+	}
+
+	// INFO level with normal stats: nothing emitted.
+	SetLogLevel("INFO")
+	emitPerfSnapshot()
+	if got := len(sink.events()); got != 0 {
+		t.Fatalf("INFO emitted %d normal snapshots, want 0: %+v", got, sink.events())
+	}
+
+	// Just below anomaly thresholds: still DEBUG, suppressed at INFO, emitted at DEBUG.
+	currentStats = perfStats{
+		goroutines: perfAnomalyGoroutines - 1,
+		heapAlloc:  perfAnomalyHeapAllocBytes - 1,
+		heapSys:    256 << 20,
+		totalAlloc: 512 << 20,
+		numGC:      10,
+	}
+	emitPerfSnapshot()
+	if got := len(sink.events()); got != 0 {
+		t.Fatalf("below-threshold at INFO emitted %d records, want 0", got)
+	}
+	SetLogLevel("DEBUG")
+	emitPerfSnapshot()
+	events := sink.events()
+	if len(events) != 1 || events[0].level != "DEBUG" {
+		t.Fatalf("below-threshold at DEBUG = %+v, want 1 DEBUG record", events)
+	}
+	if m := decodeCtx(t, events[0].ctx); m["anomaly"] != nil {
+		t.Fatalf("below-threshold snapshot carried anomaly: %v", m)
+	}
+}
+
+// Resource anomalies elevate perf.snapshot to WARN with an anomaly marker so
+// they remain visible even at default INFO/WARN log levels.
+func TestEmitPerfSnapshotAnomalies(t *testing.T) {
+	resetLogger(t)
+	oldReader := readPerfStats
+	t.Cleanup(func() { readPerfStats = oldReader })
+
+	cases := []struct {
+		name  string
+		level string
+		stats perfStats
+	}{
+		{
+			name:  "goroutines_threshold_at_info",
+			level: "INFO",
+			stats: perfStats{goroutines: perfAnomalyGoroutines, heapAlloc: 4 << 20, heapSys: 8 << 20, totalAlloc: 16 << 20, numGC: 1},
+		},
+		{
+			name:  "heap_threshold_at_warn",
+			level: "WARN",
+			stats: perfStats{goroutines: 20, heapAlloc: perfAnomalyHeapAllocBytes, heapSys: 160 << 20, totalAlloc: 320 << 20, numGC: 12},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := &captureSink{}
+			SetLogger(sink)
+			SetLogLevel(tc.level)
+			readPerfStats = func() perfStats { return tc.stats }
+
+			emitPerfSnapshot()
+
+			events := sink.events()
+			if len(events) != 1 {
+				t.Fatalf("got %d records, want 1: %+v", len(events), events)
+			}
+			rec := events[0]
+			if rec.level != "WARN" || rec.component != "perf" || rec.event != logging.EventPerfSnapshot {
+				t.Fatalf("rec = %+v, want WARN perf perf.snapshot", rec)
+			}
+			m := decodeCtx(t, rec.ctx)
+			if m["anomaly"] != "high_resources" {
+				t.Fatalf("anomaly = %v, want high_resources (%v)", m["anomaly"], m)
+			}
+		})
+	}
+}
+
 // The sampler starts one goroutine, a second start is a no-op, and after
 // stopSampler no further snapshot is taken.
 func TestPerfSamplerStopsCleanly(t *testing.T) {
 	resetLogger(t)
 	sink := &captureSink{}
 	SetLogger(sink)
-	SetLogLevel("INFO")
+	SetLogLevel("DEBUG")
 
 	p := newPerfSampler(5 * time.Millisecond)
 	p.start()
@@ -140,7 +254,7 @@ func TestPerfConcurrentStopsWaitForSampler(t *testing.T) {
 	resetLogger(t)
 	sink := &captureSink{}
 	SetLogger(sink)
-	SetLogLevel("INFO")
+	SetLogLevel("DEBUG")
 
 	p := newPerfSampler(time.Millisecond)
 	p.start()
@@ -223,5 +337,70 @@ func TestSessionStartsAndStopsPerfSampler(t *testing.T) {
 	}
 	if samplerRunning() {
 		t.Fatal("failed Start left a sampler running")
+	}
+}
+
+// Non-interactive mode uses the longer idle interval; switching back to
+// interactive resumes the shorter active interval immediately.
+func TestPerfSamplerInteractiveAdaptiveInterval(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+
+	p := newPerfSamplerWithIdle(8*time.Millisecond, 5*time.Second)
+	t.Cleanup(p.stopSampler)
+
+	// Start in idle/non-interactive mode: no sample should fire within 40ms.
+	p.setInteractive(false)
+	if got := p.currentInterval(); got != 5*time.Second {
+		t.Fatalf("idle currentInterval = %v, want 5s", got)
+	}
+	p.start()
+	time.Sleep(40 * time.Millisecond)
+	if n := countEvents(sink.events(), logging.EventPerfSnapshot); n != 0 {
+		t.Fatalf("idle sampler emitted %d snapshots in 40ms, want 0", n)
+	}
+
+	// Switch to interactive: since >8ms elapsed since start, a snapshot fires
+	// promptly and subsequent snapshots follow the active 8ms cadence.
+	p.setInteractive(true)
+	if got := p.currentInterval(); got != 8*time.Millisecond {
+		t.Fatalf("active currentInterval = %v, want 8ms", got)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for countEvents(sink.events(), logging.EventPerfSnapshot) < 2 && time.Now().Before(deadline) {
+		time.Sleep(2 * time.Millisecond)
+	}
+	if n := countEvents(sink.events(), logging.EventPerfSnapshot); n < 2 {
+		t.Fatalf("interactive sampler emitted %d snapshots, want >= 2", n)
+	}
+
+	// Switch back to idle: stop any in-flight sample by observing count after a
+	// short settle and verifying no new samples arrive over 40ms.
+	p.setInteractive(false)
+	time.Sleep(15 * time.Millisecond)
+	settled := countEvents(sink.events(), logging.EventPerfSnapshot)
+	time.Sleep(40 * time.Millisecond)
+	if got := countEvents(sink.events(), logging.EventPerfSnapshot); got != settled {
+		t.Fatalf("sampler kept firing in idle mode: %d -> %d", settled, got)
+	}
+}
+
+// Package-level SetInteractive defaults to true and updates the global sampler's
+// effective interval between 5m (active) and 15m (idle).
+func TestSetInteractiveGlobalSampler(t *testing.T) {
+	t.Cleanup(func() { SetInteractive(true) })
+
+	if got := perf.currentInterval(); got != defaultPerfInterval {
+		t.Fatalf("default global interval = %v, want %v", got, defaultPerfInterval)
+	}
+	SetInteractive(false)
+	if got := perf.currentInterval(); got != idlePerfInterval {
+		t.Fatalf("idle global interval = %v, want %v", got, idlePerfInterval)
+	}
+	SetInteractive(true)
+	if got := perf.currentInterval(); got != defaultPerfInterval {
+		t.Fatalf("restored global interval = %v, want %v", got, defaultPerfInterval)
 	}
 }

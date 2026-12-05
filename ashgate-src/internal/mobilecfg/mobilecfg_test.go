@@ -335,11 +335,15 @@ func TestRejectsPlainDownload(t *testing.T) {
 }
 
 // DNS flows stay open until they idle out, so theirs is short; mobile
-// level-0 connections idle out after 5 minutes to save cellular battery.
+// level-0 connections idle out after 5 minutes to save cellular battery, and
+// both levels cap per-connection pipe bufferSize.
 func TestDNSFlowsIdleOutQuickly(t *testing.T) {
 	for name, p := range profiles(t) {
 		levels := doc(t, p)["policy"].(map[string]any)["levels"].(map[string]any)
-		if levels["0"].(map[string]any)["connIdle"] != float64(300) || levels["1"].(map[string]any)["connIdle"] != float64(30) {
+		l0 := levels["0"].(map[string]any)
+		l1 := levels["1"].(map[string]any)
+		if l0["connIdle"] != float64(300) || l0["bufferSize"] != float64(64) ||
+			l1["connIdle"] != float64(10) || l1["bufferSize"] != float64(16) {
 			t.Fatalf("%s: levels = %v", name, levels)
 		}
 		for _, o := range outbounds(t, p) {
@@ -366,9 +370,11 @@ func TestDNSThroughTunnel(t *testing.T) {
 		}
 		// The system resolver answers only the names that go direct: the
 		// same list as the routing rule, and no fallback to it or from it.
+		// enableParallelQuery is false so non-direct queries hit primary DoH
+		// first and only fall back on failure instead of doubling XHTTP streams.
 		local := servers[0].(map[string]any)
 		direct := d["routing"].(map[string]any)["rules"].([]any)[5].(map[string]any)["domain"]
-		if local["address"] != "localhost" || local["skipFallback"] != true || local["finalQuery"] != true || dns["disableFallbackIfMatch"] != true || dns["enableParallelQuery"] != true || !reflect.DeepEqual(local["domains"], direct) {
+		if local["address"] != "localhost" || local["skipFallback"] != true || local["finalQuery"] != true || dns["disableFallbackIfMatch"] != true || dns["enableParallelQuery"] != false || !reflect.DeepEqual(local["domains"], direct) {
 			t.Fatalf("%s: system resolver entry = %v (dns = %v)", name, local, dns)
 		}
 		// Every other name goes to DoH, which leaves through the proxy.

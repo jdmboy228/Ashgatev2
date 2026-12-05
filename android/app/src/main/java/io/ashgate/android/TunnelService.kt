@@ -172,6 +172,14 @@ class TunnelService : VpnService() {
             }
         }
 
+        private fun setCoreInteractive(interactive: Boolean) {
+            try {
+                Mobile.setInteractive(interactive)
+            } catch (_: Throwable) {
+                // The core is not bound in this process.
+            }
+        }
+
         private fun onWorker(block: () -> Unit) {
             worker.execute {
                 try {
@@ -762,11 +770,13 @@ class TunnelService : VpnService() {
         if (destroyed || active !== this || seq != commandSeq.get()) return
         cancelHealthCheck()
         val hasIpv6 = hasPhysicalGlobalIpv6()
+        val interactive = isInteractive()
         val started = SystemClock.elapsedRealtime()
         try {
             // Передаём флаг наличия глобального IPv6 на физической сети до запуска Xray,
             // чтобы прямые RU IPv6-соединения немедленно закрывались при отсутствии IPv6.
             setCorePhysicalIpv6(hasIpv6)
+            setCoreInteractive(interactive)
             // Останавливает предыдущий Xray (если есть), запускает новый на этом fd
             // и проверяет стабильность соединения через прокси-сервер. Go уже
             // записал tunnel.connect.failed; здесь его не дублируем.
@@ -939,6 +949,7 @@ class TunnelService : VpnService() {
     private fun scheduleHealthCheck(seq: Int, delayMs: Long? = null) {
         cancelHealthCheck()
         val interactive = isInteractive()
+        setCoreInteractive(interactive)
         val delay = delayMs ?: nextHealthDelayMs(interactive)
         healthDueAtMs = SystemClock.elapsedRealtime() + delay
         healthScheduledDelayMs = delay

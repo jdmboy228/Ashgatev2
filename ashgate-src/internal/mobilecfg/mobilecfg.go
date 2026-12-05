@@ -443,7 +443,7 @@ func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]
 		// fail on IPv4-only networks or IPv4-only proxy servers.
 		"dns": map[string]any{
 			"tag": TagDNSIn, "servers": servers, "queryStrategy": "UseIPv4",
-			"disableFallbackIfMatch": true, "enableParallelQuery": true,
+			"disableFallbackIfMatch": true, "enableParallelQuery": false,
 		},
 		"inbounds": []any{tun},
 		"outbounds": []any{
@@ -459,9 +459,11 @@ func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]
 		"routing": map[string]any{"domainStrategy": "AsIs", "rules": rules},
 		// Idle connections live 5 minutes (instead of the desktop's 30) so idle
 		// sockets and UDP flows do not keep the phone's cellular radio awake.
+		// Explicit bufferSize caps per-connection pipe memory uniformly across
+		// ABIs (64 KiB for traffic, 16 KiB for short-lived DNS flows).
 		"policy": map[string]any{"levels": map[string]any{
-			"0":                    map[string]any{"connIdle": 300, "uplinkOnly": 2, "downlinkOnly": 5},
-			strconv.Itoa(DNSLevel): map[string]any{"connIdle": 30},
+			"0":                    map[string]any{"connIdle": 300, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64},
+			strconv.Itoa(DNSLevel): map[string]any{"connIdle": 10, "bufferSize": 16},
 		}},
 	}
 	return json.Marshal(doc)

@@ -3,12 +3,49 @@ package mobile
 import (
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ashgate/internal/logging"
 )
 
-const defaultPerfInterval = 60 * time.Second
+const (
+	defaultPerfInterval = 5 * time.Minute
+	idlePerfInterval    = 15 * time.Minute
+
+	perfAnomalyGoroutines     = 500
+	perfAnomalyHeapAllocBytes = 128 * 1024 * 1024 // 128 MiB
+)
+
+type perfStats struct {
+	goroutines int
+	heapAlloc  uint64
+	heapSys    uint64
+	totalAlloc uint64
+	numGC      uint64
+}
+
+var readPerfStats = defaultReadPerfStats
+
+func defaultReadPerfStats() perfStats {
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	return perfStats{
+		goroutines: runtime.NumGoroutine(),
+		heapAlloc:  ms.HeapAlloc,
+		heapSys:    ms.HeapSys,
+		totalAlloc: ms.TotalAlloc,
+		numGC:      uint64(ms.NumGC),
+	}
+}
+
+// SetInteractive tells the performance sampler whether the device/app is
+// interactive. When false, sampling backs off from 5m to 15m to avoid waking
+// the logging pipeline while the screen is off or the app is backgrounded.
+// Defaults to true.
+func SetInteractive(interactive bool) {
+	perf.setInteractive(interactive)
+}
 
 // perfSampler owns the per-session resource snapshot goroutine. It is a
 // mobile-only implementation: it deliberately does not reuse
@@ -16,25 +53,54 @@ const defaultPerfInterval = 60 * time.Second
 // (active_tcp/active_udp) that have no meaning on Android and whose sampler is
 // owned by the desktop logger.
 type perfSampler struct {
-	interval time.Duration
+	interval     time.Duration
+	idleInterval time.Duration
+	interactive  atomic.Bool
 
 	// stopMu serializes every stop/detach and is held while waiting for the
 	// loop. A second concurrent Stop therefore waits for an in-flight sample
 	// instead of returning while it completes.
 	stopMu sync.Mutex
 
-	// runMu guards the channel pair and the generation the loop belongs to.
+	// runMu guards the channel trio and the generation the loop belongs to.
 	runMu sync.Mutex
 	gen   uint64
 	stop  chan struct{}
 	done  chan struct{}
+	wake  chan struct{}
 }
 
 func newPerfSampler(interval time.Duration) *perfSampler {
+	return newPerfSamplerWithIdle(interval, 0)
+}
+
+func newPerfSamplerWithIdle(interval, idleInterval time.Duration) *perfSampler {
 	if interval <= 0 {
 		interval = defaultPerfInterval
 	}
-	return &perfSampler{interval: interval}
+	if idleInterval <= 0 {
+		if interval == defaultPerfInterval {
+			idleInterval = idlePerfInterval
+		} else {
+			idleInterval = interval * 3
+		}
+	}
+	s := &perfSampler{
+		interval:     interval,
+		idleInterval: idleInterval,
+	}
+	s.interactive.Store(true)
+	return s
+}
+
+func (p *perfSampler) currentInterval() time.Duration {
+	if p == nil {
+		return defaultPerfInterval
+	}
+	if p.interactive.Load() {
+		return p.interval
+	}
+	return p.idleInterval
 }
 
 // perf is the process-wide sampler driven by Start and Stop.
@@ -58,24 +124,71 @@ func (p *perfSampler) startFor(gen uint64) {
 	}
 	stop := make(chan struct{})
 	done := make(chan struct{})
+	wake := make(chan struct{}, 1)
 	p.gen = gen
 	p.stop = stop
 	p.done = done
+	p.wake = wake
 	p.runMu.Unlock()
-	go p.loop(stop, done)
+	go p.loop(stop, done, wake)
 }
 
-func (p *perfSampler) loop(stop, done chan struct{}) {
+func (p *perfSampler) setInteractive(interactive bool) {
+	if p == nil {
+		return
+	}
+	if p.interactive.Swap(interactive) == interactive {
+		return
+	}
+	p.runMu.Lock()
+	wake := p.wake
+	p.runMu.Unlock()
+	if wake != nil {
+		select {
+		case wake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (p *perfSampler) loop(stop, done, wake chan struct{}) {
 	defer close(done)
 	defer func() { _ = recover() }()
-	ticker := time.NewTicker(p.interval)
-	defer ticker.Stop()
+	lastSample := time.Now()
+	timer := time.NewTimer(p.currentInterval())
+	defer timer.Stop()
 	for {
 		select {
 		case <-stop:
 			return
-		case <-ticker.C:
+		case <-wake:
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			remaining := p.currentInterval() - time.Since(lastSample)
+			if remaining <= 0 {
+				emitPerfSnapshot()
+				lastSample = time.Now()
+				remaining = p.currentInterval()
+			}
+			timer.Reset(remaining)
+		case <-timer.C:
+			select {
+			case <-stop:
+				return
+			default:
+			}
 			emitPerfSnapshot()
+			lastSample = time.Now()
+			timer.Reset(p.currentInterval())
 		}
 	}
 }
@@ -96,7 +209,7 @@ func (p *perfSampler) detachFor(gen uint64) bool {
 		return false
 	}
 	stop, done := p.stop, p.done
-	p.stop, p.done = nil, nil
+	p.stop, p.done, p.wake = nil, nil, nil
 	p.runMu.Unlock()
 	close(stop)
 	<-done
@@ -115,7 +228,7 @@ func (p *perfSampler) stopSampler() {
 	defer p.stopMu.Unlock()
 	p.runMu.Lock()
 	stop, done := p.stop, p.done
-	p.stop, p.done = nil, nil
+	p.stop, p.done, p.wake = nil, nil, nil
 	p.runMu.Unlock()
 	if stop != nil {
 		close(stop)
@@ -125,17 +238,32 @@ func (p *perfSampler) stopSampler() {
 	}
 }
 
-// emitPerfSnapshot writes one INFO perf.snapshot with the runtime counters the
-// Go core can see on Android. The desktop fields active_tcp/active_udp are
-// omitted on purpose: there is no in-process connection table here.
+// emitPerfSnapshot writes one perf.snapshot with the runtime counters the Go
+// core can see on Android. Normal snapshots are emitted at DEBUG so they stay
+// out of default INFO logs, while resource anomalies (goroutines >= 500 or
+// heap_alloc_bytes >= 128 MiB) are emitted at WARN with anomaly="high_resources".
+// The desktop fields active_tcp/active_udp are omitted on purpose: there is no
+// in-process connection table here.
 func emitPerfSnapshot() {
-	var ms runtime.MemStats
-	runtime.ReadMemStats(&ms)
-	emitLog("INFO", "perf", logging.EventPerfSnapshot, "resource snapshot", map[string]any{
-		"goroutines":        runtime.NumGoroutine(),
-		"heap_alloc_bytes":  ms.HeapAlloc,
-		"heap_sys_bytes":    ms.HeapSys,
-		"total_alloc_bytes": ms.TotalAlloc,
-		"num_gc":            uint64(ms.NumGC),
-	})
+	if loadSink() == nil || logLevel.Load() > levelWarn {
+		return
+	}
+	stats := readPerfStats()
+	anomaly := stats.goroutines >= perfAnomalyGoroutines || stats.heapAlloc >= perfAnomalyHeapAllocBytes
+	if !anomaly && logLevel.Load() > levelDebug {
+		return
+	}
+	level := "DEBUG"
+	fields := map[string]any{
+		"goroutines":        stats.goroutines,
+		"heap_alloc_bytes":  stats.heapAlloc,
+		"heap_sys_bytes":    stats.heapSys,
+		"total_alloc_bytes": stats.totalAlloc,
+		"num_gc":            stats.numGC,
+	}
+	if anomaly {
+		level = "WARN"
+		fields["anomaly"] = "high_resources"
+	}
+	emitLog(level, "perf", logging.EventPerfSnapshot, "resource snapshot", fields)
 }
