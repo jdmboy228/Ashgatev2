@@ -837,7 +837,7 @@ class TunnelService : VpnService() {
                 "server" to serverAddress(profile),
                 "attempt" to attempt,
                 "reason" to reason,
-                "physical_ipv6" to hasIpv6,
+                "physical_ipv6" to physNet.hasIpv6,
             ),
             opId = opId,
             connId = connectionId,
