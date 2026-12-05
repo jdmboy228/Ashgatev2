@@ -8,6 +8,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"ashgate/internal/rubypass"
 )
 
 // Fake servers only: documentation addresses and made-up keys.
@@ -212,18 +214,19 @@ func TestRouting(t *testing.T) {
 		if r := rule(1); r["outboundTag"] != TagProxy || !reflect.DeepEqual(r["inboundTag"], []any{TagDNSIn}) || len(r) != 3 {
 			t.Fatalf("%s: rule 1 = %v", name, r)
 		}
-		// Encrypted DNS of the apps goes through the proxy, before any direct rule.
-		if r := rule(2); r["port"] != "853" || r["outboundTag"] != TagProxy || !reflect.DeepEqual(r["inboundTag"], tun) || len(r) != 4 {
-			t.Fatalf("%s: rule 2 (DoT) = %v", name, r)
+		// Yandex DoH/DoT domains and IPs MUST be blocked BEFORE port 853 (DoT) -> proxy and direct RU rules.
+		if r := rule(2); !contains(r["domain"].([]any), "domain:dns.yandex.net") || !contains(r["domain"].([]any), "domain:dns.yandex.ru") || r["outboundTag"] != TagBlock {
+			t.Fatalf("%s: rule 2 (Yandex DoH/DoT names) = %v", name, r)
 		}
-		if r := rule(3); !contains(r["domain"].([]any), "domain:dns.yandex.net") || r["outboundTag"] != TagProxy {
-			t.Fatalf("%s: rule 3 (DoH names) = %v", name, r)
+		if r := rule(3); !contains(r["ip"].([]any), "77.88.8.0/24") || !contains(r["ip"].([]any), "2a02:6b8::feed:0ff") || r["outboundTag"] != TagBlock {
+			t.Fatalf("%s: rule 3 (Yandex DoH/DoT addresses) = %v", name, r)
 		}
-		if r := rule(4); !contains(r["ip"].([]any), "77.88.8.0/24") || r["outboundTag"] != TagProxy {
-			t.Fatalf("%s: rule 4 (DoH addresses) = %v", name, r)
+		// Non-Russian DoT goes through the proxy, after Yandex blocks and before direct rules.
+		if r := rule(4); r["port"] != "853" || r["outboundTag"] != TagProxy || !reflect.DeepEqual(r["inboundTag"], tun) || len(r) != 4 {
+			t.Fatalf("%s: rule 4 (DoT) = %v", name, r)
 		}
 		domains := rule(5)["domain"].([]any)
-		for _, want := range []string{"domain:ru", "domain:su", "domain:xn--p1ai", "geosite:category-ru"} {
+		for _, want := range []string{"domain:ru", "domain:su", "domain:xn--p1ai", "domain:wbbasket.net", "domain:yandex.net", "domain:gosuslugi.ru", "geosite:category-ru"} {
 			if !contains(domains, want) {
 				t.Errorf("%s: %s is not direct", name, want)
 			}
@@ -231,8 +234,17 @@ func TestRouting(t *testing.T) {
 		if rule(5)["outboundTag"] != TagDirect {
 			t.Fatalf("%s: rule 5 = %v", name, rule(5))
 		}
-		// Only the local network goes direct by address: no geoip:ru.
-		if r := rule(6); !contains(r["ip"].([]any), "192.168.0.0/16") ||
+		// RU IPv4 CIDRs and RU IPv6 CIDRs go direct when allowDirectIPv6=true.
+		wantV4 := rubypass.V4CIDRs()
+		wantV6 := rubypass.V6CIDRs()
+		if r := rule(6); len(r["ip"].([]any)) != len(wantV4) || r["ip"].([]any)[0] != wantV4[0] || r["outboundTag"] != TagDirect {
+			t.Fatalf("%s: rule 6 (RU v4 CIDRs) len=%d want=%d outbound=%v", name, len(r["ip"].([]any)), len(wantV4), r["outboundTag"])
+		}
+		if r := rule(7); len(r["ip"].([]any)) != len(wantV6) || r["ip"].([]any)[0] != wantV6[0] || r["outboundTag"] != TagDirect {
+			t.Fatalf("%s: rule 7 (RU v6 CIDRs) len=%d want=%d outbound=%v", name, len(r["ip"].([]any)), len(wantV6), r["outboundTag"])
+		}
+		// LAN ranges go direct by address: no geoip:ru.
+		if r := rule(8); !contains(r["ip"].([]any), "192.168.0.0/16") ||
 			!contains(r["ip"].([]any), "fc00::/7") ||
 			!contains(r["ip"].([]any), "127.0.0.0/8") ||
 			!contains(r["ip"].([]any), "::1/128") ||
@@ -240,22 +252,24 @@ func TestRouting(t *testing.T) {
 			!contains(r["ip"].([]any), "255.255.255.255/32") ||
 			!contains(r["ip"].([]any), "ff00::/8") ||
 			r["outboundTag"] != TagDirect {
-			t.Fatalf("%s: rule 6 = %v", name, r)
+			t.Fatalf("%s: rule 8 = %v", name, r)
 		}
 		if strings.Contains(fmt.Sprint(rules), "geoip:") {
 			t.Fatalf("%s: a geoip rule is left: %v", name, rules)
 		}
-		// Nothing else is direct.
+		// Only direct domains (5), RU v4 CIDRs (6), RU v6 CIDRs (7), and LANRanges (8) are direct.
 		for i := range rules {
-			if i != 5 && i != 6 && rule(i)["outboundTag"] == TagDirect {
-				t.Fatalf("%s: rule %d is direct: %v", name, i, rule(i))
+			if i < 5 || i > 8 {
+				if rule(i)["outboundTag"] == TagDirect {
+					t.Fatalf("%s: rule %d is direct: %v", name, i, rule(i))
+				}
 			}
 		}
 		if p.Kind == KindHTTP {
-			if r := rule(7); r["network"] != "udp" || r["outboundTag"] != TagBlock || len(rules) != 8 {
-				t.Fatalf("http: rule 7 = %v (%d rules)", r, len(rules))
+			if r := rule(9); r["network"] != "udp" || r["outboundTag"] != TagBlock || len(rules) != 10 {
+				t.Fatalf("http: rule 9 = %v (%d rules)", r, len(rules))
 			}
-		} else if len(rules) != 7 {
+		} else if len(rules) != 9 {
 			t.Fatalf("%s: %d rules", name, len(rules))
 		}
 	}
@@ -291,7 +305,9 @@ func TestRejectsUnencryptedLink(t *testing.T) {
 	}
 }
 
-// The download leg of XHTTP may not drop the encryption the link promises.
+// Any non-null downloadSettings in extra is rejected by vless.ParseLink's
+// extra sanitizer (prevents arbitrary StreamConfig / masterKeyLog / plaintext
+// download legs); null no-ops from 3x-ui exports and safe tuning keys pass.
 func TestRejectsPlainDownload(t *testing.T) {
 	link := func(extra string) string { return xhttpLink + "&extra=" + url.QueryEscape(extra) }
 	for _, extra := range []string{
@@ -300,16 +316,18 @@ func TestRejectsPlainDownload(t *testing.T) {
 		`{"DownloadSettings":{"security":"NONE"}}`,
 		`{"downloadSettings":{"security":1}}`,
 		`{"downloadSettings":{"security":"tls","xhttpSettings":{"extra":{"downloadSettings":{"security":"none"}}}}}`,
+		`{"downloadSettings":{"security":"TLS"}}`,
+		`{"downloadSettings":{"security":"reality"}}`,
 	} {
 		raw := strings.Replace(link(extra), "#Test%20XHTTP", "", 1)
-		if _, err := FromLink(raw); err != errPlainExtra {
-			t.Errorf("%s: err = %v", extra, err)
+		if _, err := FromLink(raw); err == nil {
+			t.Errorf("%s: expected error, got nil", extra)
 		}
-		if _, err := XrayJSON(Profile{Kind: KindVLESS, Link: raw}); err != errPlainExtra {
-			t.Errorf("saved %s: err = %v", extra, err)
+		if _, err := XrayJSON(Profile{Kind: KindVLESS, Link: raw}); err == nil {
+			t.Errorf("saved %s: expected error, got nil", extra)
 		}
 	}
-	for _, extra := range []string{`{"xPaddingBytes":"100-1000"}`, `{"downloadSettings":{"security":"TLS"}}`, `{"downloadSettings":{"security":"reality"}}`} {
+	for _, extra := range []string{`{"xPaddingBytes":"100-1000"}`, `{"downloadSettings":null}`} {
 		if _, err := FromLink(strings.Replace(link(extra), "#Test%20XHTTP", "", 1)); err != nil {
 			t.Errorf("%s: %v", extra, err)
 		}
@@ -408,14 +426,14 @@ func TestMask(t *testing.T) {
 	if got := s.Mask("auth alice/secret to 192.0.2.10:1080 failed"); got != "auth ***/*** to ***:1080 failed" {
 		t.Fatalf("got %q", got)
 	}
-	// Extra downloadSettings fields, custom string tokens, path, and uppercase UUIDs are masked too.
-	extraJSON := `{"headers":{"X-Custom-Token":"my-secret-header-token"},"downloadSettings":{"address":"203.0.113.55","security":"reality","realitySettings":{"serverName":"dl.example.org","publicKey":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB","shortId":"ef56"},"xhttpSettings":{"host":"dl-cdn.example.org","path":"/dl-secret"}}}`
+	// Allowed extra custom string tokens, path, and uppercase UUIDs are masked too.
+	extraJSON := `{"headers":{"X-Custom-Token":"my-secret-header-token"},"xPaddingKey":"my-pad-secret","xPaddingHeader":"X-Pad-Secret"}`
 	withExtra, err := FromLink(strings.Replace(xhttpLink, "#Test%20XHTTP", "&extra="+url.QueryEscape(extraJSON)+"#Test%20XHTTP", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
-	leakMsg := "uuid " + strings.ToUpper(fakeUUID) + " path /api dl 203.0.113.55 sni dl.example.org key BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB sid ef56 host dl-cdn.example.org dlpath /dl-secret hdr my-secret-header-token"
-	if got := withExtra.Mask(leakMsg); got != "uuid *** path *** dl *** sni *** key *** sid *** host *** dlpath *** hdr ***" {
+	leakMsg := "uuid " + strings.ToUpper(fakeUUID) + " path /api hdr my-secret-header-token padkey my-pad-secret padhdr X-Pad-Secret"
+	if got := withExtra.Mask(leakMsg); got != "uuid *** path *** hdr *** padkey *** padhdr ***" {
 		t.Fatalf("got %q", got)
 	}
 }
@@ -443,5 +461,78 @@ func TestXrayJSONWithAddressPreservesSNI(t *testing.T) {
 	tlsSettings := out["streamSettings"].(map[string]any)["tlsSettings"].(map[string]any)
 	if tlsSettings["serverName"] != "vpn.example.org" {
 		t.Fatalf("serverName = %v, want vpn.example.org", tlsSettings["serverName"])
+	}
+}
+
+func TestDirectDomainsDeduplicatedAndShared(t *testing.T) {
+	list := DirectDomains()
+	seen := make(map[string]bool, len(list))
+	for _, d := range list {
+		if seen[d] {
+			t.Fatalf("duplicate entry in DirectDomains: %q", d)
+		}
+		seen[d] = true
+	}
+	for _, want := range []string{
+		"domain:ru", "domain:su", "domain:xn--p1ai",
+		"domain:wbbasket.net", "domain:yandex.net", "domain:vk.com",
+		"domain:gosuslugi.ru", "domain:sberbank.ru", "geosite:category-ru",
+	} {
+		if !seen[want] {
+			t.Fatalf("DirectDomains missing %q", want)
+		}
+	}
+	if list[len(list)-1] != "geosite:category-ru" {
+		t.Fatalf("last entry = %q, want geosite:category-ru", list[len(list)-1])
+	}
+}
+
+func TestRoutingDisallowsDirectIPv6WhenNoPhysicalIPv6(t *testing.T) {
+	wantV4 := rubypass.V4CIDRs()
+	wantV6 := rubypass.V6CIDRs()
+	for name, p := range profiles(t) {
+		raw, err := XrayJSONWithOptions(p, "", false)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		var d map[string]any
+		if err := json.Unmarshal(raw, &d); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		rules := d["routing"].(map[string]any)["rules"].([]any)
+		rule := func(i int) map[string]any { return rules[i].(map[string]any) }
+
+		// Rule 5 (immediately BEFORE domain: direct -> TagDirect) MUST block direct domains on ::/0.
+		r5 := rule(5)
+		if r5["outboundTag"] != TagBlock || !contains(r5["ip"].([]any), "::/0") || !contains(r5["domain"].([]any), "domain:ru") {
+			t.Fatalf("%s: rule 5 (direct domain IPv6 block) = %v", name, r5)
+		}
+		// Rule 6 is domain: direct -> TagDirect.
+		r6 := rule(6)
+		if r6["outboundTag"] != TagDirect || !contains(r6["domain"].([]any), "domain:ru") {
+			t.Fatalf("%s: rule 6 (direct domain) = %v", name, r6)
+		}
+		// Rule 7 is RU v4 CIDRs -> TagDirect.
+		r7 := rule(7)
+		if r7["outboundTag"] != TagDirect || len(r7["ip"].([]any)) != len(wantV4) || r7["ip"].([]any)[0] != wantV4[0] {
+			t.Fatalf("%s: rule 7 (RU v4 CIDRs) len=%d want=%d outbound=%v", name, len(r7["ip"].([]any)), len(wantV4), r7["outboundTag"])
+		}
+		// Rule 8 is RU v6 CIDRs -> TagBlock.
+		r8 := rule(8)
+		if r8["outboundTag"] != TagBlock || len(r8["ip"].([]any)) != len(wantV6) || r8["ip"].([]any)[0] != wantV6[0] {
+			t.Fatalf("%s: rule 8 (RU v6 CIDRs block) len=%d want=%d outbound=%v", name, len(r8["ip"].([]any)), len(wantV6), r8["outboundTag"])
+		}
+		// Rule 9 is LANRanges -> TagDirect.
+		r9 := rule(9)
+		if r9["outboundTag"] != TagDirect || !contains(r9["ip"].([]any), "fc00::/7") {
+			t.Fatalf("%s: rule 9 (LANRanges) = %v", name, r9)
+		}
+		if p.Kind == KindHTTP {
+			if r := rule(10); r["network"] != "udp" || r["outboundTag"] != TagBlock || len(rules) != 11 {
+				t.Fatalf("http: rule 10 = %v (%d rules)", r, len(rules))
+			}
+		} else if len(rules) != 10 {
+			t.Fatalf("%s: %d rules, want 10", name, len(rules))
+		}
 	}
 }

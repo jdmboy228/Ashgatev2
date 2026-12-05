@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,8 +60,8 @@ func TestRouter(t *testing.T) {
 		domain  string // the sniffed name, if any
 		want    string
 	}
-	// russian is an address in Russia outside Yandex DNS.
-	const foreign, russian, yandexDNS = "1.1.1.1", "87.250.250.242", "77.88.8.8"
+	// russian is an address in Russia outside Yandex DNS; russianV6 is a RU IPv6 address outside Yandex DNS.
+	const foreign, russian, russianV6, yandexDNS = "1.1.1.1", "87.250.250.242", "2a02:6b8::1", "77.88.8.8"
 	common := []conn{
 		{"a foreign site", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "example.com", mobilecfg.TagProxy},
 		{"a foreign address without a name", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "", mobilecfg.TagProxy},
@@ -70,22 +71,23 @@ func TestRouter(t *testing.T) {
 		{".su", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "example.su", mobilecfg.TagDirect},
 		{".рф", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "example.xn--p1ai", mobilecfg.TagDirect},
 		{"geosite:category-ru", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "vk.com", mobilecfg.TagDirect},
-		{"a Russian address without a name", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "", mobilecfg.TagProxy},
-		{"a Russian address with a foreign name", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "example.com", mobilecfg.TagProxy},
+		{"non-.ru RU ecosystem domain", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "wbbasket.net", mobilecfg.TagDirect},
+		{"a Russian address without a name", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "", mobilecfg.TagDirect},
+		{"a Russian address with a foreign name", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "example.com", mobilecfg.TagDirect},
 		{"a local address", mobilecfg.TagTun, xnet.Network_TCP, "192.168.1.10", 443, "", mobilecfg.TagDirect},
 		{"a local IPv6 address", mobilecfg.TagTun, xnet.Network_TCP, "fd00::10", 443, "", mobilecfg.TagDirect},
 		{"a name that only ends like .ru", mobilecfg.TagTun, xnet.Network_TCP, foreign, 443, "example.guru", mobilecfg.TagProxy},
 		{"DNS over UDP", mobilecfg.TagTun, xnet.Network_UDP, foreign, 53, "", mobilecfg.TagDNS},
 		{"DNS over TCP", mobilecfg.TagTun, xnet.Network_TCP, foreign, 53, "", mobilecfg.TagDNS},
 		{"DNS to a Russian server", mobilecfg.TagTun, xnet.Network_UDP, yandexDNS, 53, "", mobilecfg.TagDNS},
-		// Encrypted DNS never leaves the tunnel, even to a Russian resolver.
+		// Non-Russian DoT goes through the proxy; Yandex DoH/DoT is blocked.
 		{"DoT to a foreign resolver", mobilecfg.TagTun, xnet.Network_TCP, foreign, 853, "", mobilecfg.TagProxy},
-		{"DoT to a Russian resolver", mobilecfg.TagTun, xnet.Network_TCP, yandexDNS, 853, "", mobilecfg.TagProxy},
-		{"DoT by a Russian name", mobilecfg.TagTun, xnet.Network_TCP, russian, 853, "common.dot.dns.yandex.net", mobilecfg.TagProxy},
-		{"DoQ to a Russian resolver", mobilecfg.TagTun, xnet.Network_UDP, yandexDNS, 853, "", mobilecfg.TagProxy},
-		{"DoH to a Russian resolver's address", mobilecfg.TagTun, xnet.Network_TCP, yandexDNS, 443, "", mobilecfg.TagProxy},
-		{"DoH to a Russian resolver's name", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "common.dot.dns.yandex.net", mobilecfg.TagProxy},
-		{"DoH to Yandex DNS over IPv6", mobilecfg.TagTun, xnet.Network_TCP, "2a02:6b8::feed:0ff", 443, "", mobilecfg.TagProxy},
+		{"DoT to a Russian resolver", mobilecfg.TagTun, xnet.Network_TCP, yandexDNS, 853, "", mobilecfg.TagBlock},
+		{"DoT by a Russian name", mobilecfg.TagTun, xnet.Network_TCP, russian, 853, "common.dot.dns.yandex.net", mobilecfg.TagBlock},
+		{"DoQ to a Russian resolver", mobilecfg.TagTun, xnet.Network_UDP, yandexDNS, 853, "", mobilecfg.TagBlock},
+		{"DoH to a Russian resolver's address", mobilecfg.TagTun, xnet.Network_TCP, yandexDNS, 443, "", mobilecfg.TagBlock},
+		{"DoH to a Russian resolver's name", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "common.dot.dns.yandex.net", mobilecfg.TagBlock},
+		{"DoH to Yandex DNS over IPv6", mobilecfg.TagTun, xnet.Network_TCP, "2a02:6b8::feed:0ff", 443, "", mobilecfg.TagBlock},
 		{"another Yandex site stays direct", mobilecfg.TagTun, xnet.Network_TCP, russian, 443, "ya.ru", mobilecfg.TagDirect},
 		{"Xray's own DNS query", mobilecfg.TagDNSIn, xnet.Network_TCP, foreign, 443, "", mobilecfg.TagProxy},
 	}
@@ -97,47 +99,60 @@ func TestRouter(t *testing.T) {
 		"socks5": {socks, mobilecfg.TagProxy},
 		"http":   {httpProxy, mobilecfg.TagBlock},
 	} {
-		t.Run(name, func(t *testing.T) {
-			var p mobilecfg.Profile
-			if err := json.Unmarshal([]byte(tc.profile), &p); err != nil {
-				t.Fatal(err)
+		for _, allowIPv6 := range []bool{true, false} {
+			subName := name + "/ipv6-direct"
+			ruV6Want := mobilecfg.TagDirect
+			if !allowIPv6 {
+				subName = name + "/ipv6-block"
+				ruV6Want = mobilecfg.TagBlock
 			}
-			raw, err := mobilecfg.XrayJSON(p)
-			if err != nil {
-				t.Fatal(err)
-			}
-			cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if len(cfg.Inbound) != 1 {
-				t.Fatalf("%d inbounds", len(cfg.Inbound))
-			}
-			inst, err := core.New(cfg)
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer inst.Close()
-			router := inst.GetFeature(routing.RouterType()).(routing.Router)
+			t.Run(subName, func(t *testing.T) {
+				var p mobilecfg.Profile
+				if err := json.Unmarshal([]byte(tc.profile), &p); err != nil {
+					t.Fatal(err)
+				}
+				raw, err := mobilecfg.XrayJSONWithOptions(p, "", allowIPv6)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(cfg.Inbound) != 1 {
+					t.Fatalf("%d inbounds", len(cfg.Inbound))
+				}
+				inst, err := core.New(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer inst.Close()
+				router := inst.GetFeature(routing.RouterType()).(routing.Router)
 
-			conns := append([]conn{{"foreign UDP", mobilecfg.TagTun, xnet.Network_UDP, foreign, 443, "", tc.udp}}, common...)
-			for _, c := range conns {
-				target := xnet.Destination{Network: c.network, Address: xnet.ParseAddress(c.ip), Port: xnet.Port(c.port)}
-				out := &session.Outbound{Target: target}
-				if c.domain != "" {
-					out.RouteTarget = xnet.Destination{Network: c.network, Address: xnet.DomainAddress(c.domain), Port: xnet.Port(c.port)}
+				conns := append([]conn{
+					{"foreign UDP", mobilecfg.TagTun, xnet.Network_UDP, foreign, 443, "", tc.udp},
+					{"RU IPv6 address without a name", mobilecfg.TagTun, xnet.Network_TCP, russianV6, 443, "", ruV6Want},
+					{"RU domain over RU IPv6", mobilecfg.TagTun, xnet.Network_TCP, russianV6, 443, "ya.ru", ruV6Want},
+					{"RU domain over foreign IPv6", mobilecfg.TagTun, xnet.Network_TCP, "2606:4700:4700::1111", 443, "example.ru", ruV6Want},
+				}, common...)
+				for _, c := range conns {
+					target := xnet.Destination{Network: c.network, Address: xnet.ParseAddress(c.ip), Port: xnet.Port(c.port)}
+					out := &session.Outbound{Target: target}
+					if c.domain != "" {
+						out.RouteTarget = xnet.Destination{Network: c.network, Address: xnet.DomainAddress(c.domain), Port: xnet.Port(c.port)}
+					}
+					ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: c.inbound})
+					ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{out})
+					got := mobilecfg.TagProxy // the first outbound takes what no rule matches
+					if route, err := router.PickRoute(routingsession.AsRoutingContext(ctx)); err == nil {
+						got = route.GetOutboundTag()
+					}
+					if got != c.want {
+						t.Errorf("%s goes to %q, want %q", c.what, got, c.want)
+					}
 				}
-				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: c.inbound})
-				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{out})
-				got := mobilecfg.TagProxy // the first outbound takes what no rule matches
-				if route, err := router.PickRoute(routingsession.AsRoutingContext(ctx)); err == nil {
-					got = route.GetOutboundTag()
-				}
-				if got != c.want {
-					t.Errorf("%s goes to %q, want %q", c.what, got, c.want)
-				}
-			}
-		})
+			})
+		}
 	}
 }
 
@@ -181,4 +196,108 @@ func TestStopDoesNotBlockOnCheckAndIdempotent(t *testing.T) {
 		}
 	}()
 	<-done
+}
+
+func TestSetPhysicalIPv6AndHelper(t *testing.T) {
+	t.Cleanup(func() {
+		physicalIPv6Set.Store(false)
+		physicalIPv6.Store(false)
+	})
+	SetPhysicalIPv6(true)
+	if !allowDirectIPv6() {
+		t.Fatal("allowDirectIPv6() = false after SetPhysicalIPv6(true)")
+	}
+	SetPhysicalIPv6(false)
+	if allowDirectIPv6() {
+		t.Fatal("allowDirectIPv6() = true after SetPhysicalIPv6(false)")
+	}
+
+	for _, bad := range []string{
+		"192.0.2.1", "::1", "fe80::1", "fc00::1", "fd6f:a5b9:7e11::1", "ff02::1", "fec0::1", "::",
+	} {
+		if isGlobalUnicastIPv6(net.ParseIP(bad)) {
+			t.Errorf("isGlobalUnicastIPv6(%s) = true, want false", bad)
+		}
+	}
+	for _, good := range []string{"2001:db8::1", "2a02:6b8::1", "2606:4700:4700::1111"} {
+		if !isGlobalUnicastIPv6(net.ParseIP(good)) {
+			t.Errorf("isGlobalUnicastIPv6(%s) = false, want true", good)
+		}
+	}
+}
+
+// TestRouterWithoutGeodata verifies real Xray routing from mobilecfg without
+// requiring geosite.dat (stripping only geosite:category-ru from the JSON),
+// including Yandex DoH/DoT blocking, RU CIDRs, and allowDirectIPv6 fast-fail.
+func TestRouterWithoutGeodata(t *testing.T) {
+	p, err := mobilecfg.FromLink(fakeLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stripGeosite := func(raw []byte) []byte {
+		return bytes.ReplaceAll(raw, []byte(`,"geosite:category-ru"`), nil)
+	}
+
+	for _, allowIPv6 := range []bool{true, false} {
+		name := "allowIPv6"
+		ruV6Want := mobilecfg.TagDirect
+		if !allowIPv6 {
+			name = "blockIPv6"
+			ruV6Want = mobilecfg.TagBlock
+		}
+		t.Run(name, func(t *testing.T) {
+			raw, err := mobilecfg.XrayJSONWithOptions(p, "192.0.2.99", allowIPv6)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := serial.LoadJSONConfig(bytes.NewReader(stripGeosite(raw)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			inst, err := core.New(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inst.Close()
+			router := inst.GetFeature(routing.RouterType()).(routing.Router)
+
+			cases := []struct {
+				what    string
+				inbound string
+				network xnet.Network
+				ip      string
+				port    uint16
+				domain  string
+				want    string
+			}{
+				{"Yandex DoT IP", mobilecfg.TagTun, xnet.Network_TCP, "77.88.8.8", 853, "", mobilecfg.TagBlock},
+				{"Yandex DoT domain", mobilecfg.TagTun, xnet.Network_TCP, "87.250.250.242", 853, "common.dot.dns.yandex.net", mobilecfg.TagBlock},
+				{"Yandex DoH IPv6", mobilecfg.TagTun, xnet.Network_TCP, "2a02:6b8::feed:0ff", 443, "", mobilecfg.TagBlock},
+				{"Foreign DoT", mobilecfg.TagTun, xnet.Network_TCP, "1.1.1.1", 853, "", mobilecfg.TagProxy},
+				{"RU domain v4", mobilecfg.TagTun, xnet.Network_TCP, "1.1.1.1", 443, "example.ru", mobilecfg.TagDirect},
+				{"RU ecosystem domain v4", mobilecfg.TagTun, xnet.Network_TCP, "1.1.1.1", 443, "wbbasket.net", mobilecfg.TagDirect},
+				{"RU domain v6", mobilecfg.TagTun, xnet.Network_TCP, "2606:4700:4700::1111", 443, "example.ru", ruV6Want},
+				{"RU v4 CIDR", mobilecfg.TagTun, xnet.Network_TCP, "87.250.250.242", 443, "", mobilecfg.TagDirect},
+				{"RU v6 CIDR", mobilecfg.TagTun, xnet.Network_TCP, "2a02:6b8::1", 443, "", ruV6Want},
+				{"Foreign v6", mobilecfg.TagTun, xnet.Network_TCP, "2606:4700:4700::1111", 443, "", mobilecfg.TagProxy},
+				{"LAN v6", mobilecfg.TagTun, xnet.Network_TCP, "fd00::10", 443, "", mobilecfg.TagDirect},
+			}
+			for _, c := range cases {
+				target := xnet.Destination{Network: c.network, Address: xnet.ParseAddress(c.ip), Port: xnet.Port(c.port)}
+				out := &session.Outbound{Target: target}
+				if c.domain != "" {
+					out.RouteTarget = xnet.Destination{Network: c.network, Address: xnet.DomainAddress(c.domain), Port: xnet.Port(c.port)}
+				}
+				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: c.inbound})
+				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{out})
+				got := mobilecfg.TagProxy
+				if route, err := router.PickRoute(routingsession.AsRoutingContext(ctx)); err == nil {
+					got = route.GetOutboundTag()
+				}
+				if got != c.want {
+					t.Errorf("%s goes to %q, want %q", c.what, got, c.want)
+				}
+			}
+		})
+	}
 }

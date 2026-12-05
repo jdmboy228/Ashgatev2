@@ -14,8 +14,10 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"ashgate/internal/config"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/subs"
 	"ashgate/internal/vless"
 )
@@ -224,9 +226,10 @@ var (
 	RawDNS     = "1.1.1.1"
 )
 
-// Encrypted DNS of the apps (DoT, or DoH to a Russian resolver, which the
-// direct rules would otherwise match) goes through the proxy, so "Private
-// DNS" set to a Russian provider does not take every name around the tunnel.
+// Encrypted DNS of the apps: non-Russian DoT (port 853) goes through the
+// proxy, while Russian DNS resolvers (Yandex DoH/DoT domains and IPs) are
+// blocked so "Private DNS" set to a Russian provider cannot leak queries
+// around the tunnel or send Russian DNS traffic over the foreign proxy.
 var (
 	DoTPort                = "853"
 	RussianResolverDomains = []string{"domain:dns.yandex.net", "domain:dns.yandex.ru"}
@@ -257,32 +260,62 @@ const DNSLevel = 1
 
 var defaultDirectDomains = func() []string {
 	c := config.Config{DirectDomains: config.DefaultDirectDomains}
-	out := make([]string, 0, len(c.DirectDomains)+1)
-	for _, d := range c.BypassDomains() {
-		out = append(out, "domain:"+d)
+	builtin := rubypass.BuiltinDomainsASCII()
+	bypass := c.BypassDomains()
+	seen := make(map[string]bool, len(builtin)+len(bypass))
+	out := make([]string, 0, len(builtin)+len(bypass)+1)
+	for _, d := range builtin {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, "domain:"+d)
+		}
+	}
+	for _, d := range bypass {
+		if d != "" && !seen[d] {
+			seen[d] = true
+			out = append(out, "domain:"+d)
+		}
 	}
 	return append(out, "geosite:category-ru")
 }()
 
-// DirectDomains are the desktop's direct list (.ru, .рф, .su, Russian
-// services) as Xray rules, plus geosite:category-ru. Only names go direct:
-// a Russian address without such a name goes through the proxy.
+var (
+	ruCIDROnce sync.Once
+	ruV4CIDRs  []string
+	ruV6CIDRs  []string
+)
+
+func ruCIDRs() (v4, v6 []string) {
+	ruCIDROnce.Do(func() {
+		ruV4CIDRs = rubypass.V4CIDRs()
+		ruV6CIDRs = rubypass.V6CIDRs()
+	})
+	return ruV4CIDRs, ruV6CIDRs
+}
+
+// DirectDomains returns the shared Russian domain bypass list (rubypass
+// built-ins merged and deduplicated with config.DefaultDirectDomains) as Xray
+// rules, plus geosite:category-ru.
 func DirectDomains() []string {
 	return append([]string(nil), defaultDirectDomains...)
 }
 
-// XrayJSON is the Xray document for a profile.
-//
-// Routing, first match wins:
+// Routing in XrayJSON / XrayJSONWithOptions, first match wins:
 //  1. port 53 from the TUN goes to Xray's DNS: direct names are asked of
 //     the system resolver, all others of DNSServers;
 //  2. Xray's own DNS queries go to the proxy;
-//  3. encrypted DNS of the apps (DoT on 853, Russian DoH resolvers) goes
-//     to the proxy;
-//  4. Russian domains (by the name the app asked for) go direct;
-//  5. addresses of the local network go direct;
-//  6. an HTTP proxy cannot carry UDP, so the rest of UDP is dropped;
-//  7. everything else goes to the proxy.
+//  3. Russian DNS resolvers (Yandex DoH/DoT domains and IPs) are blocked
+//     (TagBlock) before port 853 and before direct RU rules;
+//  4. non-Russian DoT on port 853 goes to the proxy;
+//  5. when allowDirectIPv6 is false, direct domains over IPv6 ("::/0") are
+//     blocked immediately for fast fallback;
+//  6. Russian domains (by the name the app asked for) go direct;
+//  7. Russian IPv4 CIDRs (rubypass.V4CIDRs) go direct;
+//  8. Russian IPv6 CIDRs (rubypass.V6CIDRs) go direct when allowDirectIPv6 is
+//     true, or block when false;
+//  9. addresses of the local network go direct;
+// 10. an HTTP proxy cannot carry UDP, so the rest of UDP is dropped;
+// 11. everything else goes to the proxy.
 // ServerHost возвращает хост прокси-сервера, который нужно зарезолвить до старта Xray.
 func ServerHost(p Profile) (string, error) {
 	switch p.Kind {
@@ -306,18 +339,29 @@ func ServerHost(p Profile) (string, error) {
 
 // XrayJSON строит JSON-документ Xray для профиля (с исходным адресом из профиля).
 func XrayJSON(p Profile) ([]byte, error) {
-	return XrayJSONWithAddress(p, "")
+	return XrayJSONWithOptions(p, "", true)
 }
 
 // XrayJSONWithAddress строит JSON-документ Xray для профиля. Если resolvedIP не пуст,
 // Xray подключается напрямую по этому IP (без утечки имени сервера в системный DNS),
 // сохраняя исходное доменное имя для TLS/REALITY SNI и HTTP Host.
 func XrayJSONWithAddress(p Profile, resolvedIP string) ([]byte, error) {
+	return XrayJSONWithOptions(p, resolvedIP, true)
+}
+
+// XrayJSONWithOptions строит JSON-документ Xray для профиля.
+// allowDirectIPv6 управляет прямыми RU IPv6-подключениями: при false (когда на
+// физической сети нет глобального IPv6) прямые RU-домены на IPv6 ("::/0") и
+// RU IPv6 CIDR (rubypass.V6CIDRs) немедленно отправляются в TagBlock (blackhole)
+// для быстрого fallback без таймаутов freedom, тогда как зарубежный IPv6
+// продолжает идти через TagProxy.
+func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]byte, error) {
 	proxy, err := proxyOutbound(p, resolvedIP)
 	if err != nil {
 		return nil, err
 	}
 	direct := DirectDomains()
+	v4CIDRs, v6CIDRs := ruCIDRs()
 	tun := map[string]any{
 		"tag":      TagTun,
 		"protocol": "tun",
@@ -346,15 +390,37 @@ func XrayJSONWithAddress(p Profile, resolvedIP string) ([]byte, error) {
 		},
 		"streamSettings": map[string]any{"sockopt": map[string]any{"dialerProxy": TagProxy}},
 	}
+	// RussianResolverDomains and RussianResolverIPs MUST precede DoTPort (853)
+	// and direct RU rules so Yandex DoH/DoT is always blocked instead of going
+	// through the proxy or bypassing via RU CIDR/domain rules.
 	rules := []any{
 		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "port": "53", "outboundTag": TagDNS},
 		map[string]any{"type": "field", "inboundTag": []string{TagDNSIn}, "outboundTag": TagProxy},
+		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "domain": RussianResolverDomains, "outboundTag": TagBlock},
+		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": RussianResolverIPs, "outboundTag": TagBlock},
 		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "port": DoTPort, "outboundTag": TagProxy},
-		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "domain": RussianResolverDomains, "outboundTag": TagProxy},
-		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": RussianResolverIPs, "outboundTag": TagProxy},
-		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "domain": direct, "outboundTag": TagDirect},
-		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": LANRanges, "outboundTag": TagDirect},
 	}
+	if !allowDirectIPv6 {
+		rules = append(rules, map[string]any{
+			"type":        "field",
+			"inboundTag":  []string{TagTun},
+			"domain":      direct,
+			"ip":          []string{"::/0"},
+			"outboundTag": TagBlock,
+		})
+	}
+	rules = append(rules,
+		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "domain": direct, "outboundTag": TagDirect},
+		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": v4CIDRs, "outboundTag": TagDirect},
+	)
+	v6Outbound := TagDirect
+	if !allowDirectIPv6 {
+		v6Outbound = TagBlock
+	}
+	rules = append(rules,
+		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": v6CIDRs, "outboundTag": v6Outbound},
+		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": LANRanges, "outboundTag": TagDirect},
+	)
 	if p.Kind == KindHTTP {
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": []string{TagTun}, "network": "udp", "outboundTag": TagBlock})
 	}

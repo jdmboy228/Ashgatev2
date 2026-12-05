@@ -10,11 +10,13 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ashgate/internal/bootstrap"
@@ -82,7 +84,80 @@ var (
 	startCore  = vless.Run
 	verifyCore = vless.Verify
 	checkCore  = vless.Check
+
+	// physicalIPv6 tracks whether the active physical network has a global
+	// unicast IPv6 address, set by Kotlin via SetPhysicalIPv6 before Start.
+	physicalIPv6Set atomic.Bool
+	physicalIPv6    atomic.Bool
 )
+
+// SetPhysicalIPv6 records whether the active physical (non-VPN) network
+// currently has a global unicast IPv6 address. When false, direct Russian IPv6
+// connections are routed to blackhole so they fail fast instead of waiting on
+// freedom retries.
+func SetPhysicalIPv6(hasIPv6 bool) {
+	physicalIPv6.Store(hasIPv6)
+	physicalIPv6Set.Store(true)
+}
+
+func allowDirectIPv6() bool {
+	if physicalIPv6Set.Load() {
+		return physicalIPv6.Load()
+	}
+	return hasGlobalIPv6Interface()
+}
+
+func hasGlobalIPv6Interface() bool {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return false
+	}
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagLoopback != 0 {
+			continue
+		}
+		if strings.HasPrefix(strings.ToLower(iface.Name), "tun") {
+			continue
+		}
+		addrs, err := iface.Addrs()
+		if err != nil {
+			continue
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			}
+			if isGlobalUnicastIPv6(ip) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isGlobalUnicastIPv6(ip net.IP) bool {
+	if ip == nil || ip.To4() != nil {
+		return false
+	}
+	addr, ok := netip.AddrFromSlice(ip)
+	if !ok {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.Is6() || !addr.IsGlobalUnicast() || addr.IsPrivate() {
+		return false
+	}
+	b := addr.As16()
+	// Exclude deprecated site-local IPv6 (fec0::/10).
+	if b[0] == 0xfe && (b[1]&0xc0) == 0xc0 {
+		return false
+	}
+	return true
+}
 
 // resolveServerIP резолвит доменное имя сервера через DoH по IP (internal/bootstrap),
 // чтобы имя VPN-сервера не утекало в системный DNS провайдера.
@@ -166,12 +241,14 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		emitStartFailed(p, reason, attempt, started, err)
 		return err
 	}
+	allowIPv6 := allowDirectIPv6()
 	emitLog("DEBUG", "tunnel", logging.EventTunnelConnectStart, "tunnel connect start", map[string]any{
-		"kind":    p.Kind,
-		"server":  host,
-		"port":    p.Port,
-		"reason":  reason,
-		"attempt": attempt,
+		"kind":          p.Kind,
+		"server":        host,
+		"port":          p.Port,
+		"reason":        reason,
+		"attempt":       attempt,
+		"physical_ipv6": allowIPv6,
 	})
 
 	startMu.Lock()
@@ -236,7 +313,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		emitStartFailed(p, reason, attempt, started, err)
 		return formatError(p, err)
 	}
-	raw, err := mobilecfg.XrayJSONWithAddress(p, resolvedIP)
+	raw, err := mobilecfg.XrayJSONWithOptions(p, resolvedIP, allowDirectIPv6())
 	if err != nil {
 		emitStartFailed(p, reason, attempt, started, err)
 		return err

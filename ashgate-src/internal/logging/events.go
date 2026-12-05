@@ -63,6 +63,8 @@ const (
 	EventRoutingDecision         = "routing.decision"
 	EventRoutingDecisionSummary  = "routing.decision.summary"
 	EventRoutingConfigApply      = "routing.config.apply"
+	EventRoutingRUViaProxy       = "routing.ru_via_proxy"
+	EventRoutingRUIPConflict     = "routing.ru_ip_conflict"
 )
 
 // Tunnels, VLESS, failover and subscriptions.
@@ -187,6 +189,8 @@ var Catalog = []EventDef{
 	{EventRoutingDecision, "routing", slog.LevelDebug, "routing decision made"},
 	{EventRoutingDecisionSummary, "routing", slog.LevelInfo, "suppressed routing decisions summarised"},
 	{EventRoutingConfigApply, "routing", slog.LevelInfo, "routing configuration applied"},
+	{EventRoutingRUViaProxy, "routing", slog.LevelWarn, "Russian IP or domain routed through a proxy"},
+	{EventRoutingRUIPConflict, "routing", slog.LevelDebug, "IP resolved for both Russian and non-Russian domains; skipping RU IP cache bypass"},
 
 	// Tunnels, VLESS, failover and subscriptions.
 	{EventTunnelSessionStart, "tunnel", slog.LevelInfo, "tunnel session started"},

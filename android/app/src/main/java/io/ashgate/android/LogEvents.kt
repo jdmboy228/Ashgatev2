@@ -43,6 +43,8 @@ object LogEvents {
     // Routing.
     const val ROUTING_DECISION = "routing.decision"
     const val ROUTING_CONFIG_APPLY = "routing.config.apply"
+    const val ROUTING_RU_VIA_PROXY = "routing.ru_via_proxy"
+    const val ROUTING_RU_IP_CONFLICT = "routing.ru_ip_conflict"
 
     // Tunnels, VLESS, failover and subscriptions.
     const val TUNNEL_SESSION_START = "tunnel.session.start"

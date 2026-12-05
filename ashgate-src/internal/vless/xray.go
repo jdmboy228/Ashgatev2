@@ -4,23 +4,31 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math/rand/v2"
 	"net/http"
+	"net/netip"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	applog "github.com/xtls/xray-core/app/log"
+	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
+	"github.com/xtls/xray-core/common"
 	xraylog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
+	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
+	xoutbound "github.com/xtls/xray-core/features/outbound"
 	"github.com/xtls/xray-core/infra/conf/serial"
+	"github.com/xtls/xray-core/transport"
 
 	"ashgate/internal/logging"
+	"ashgate/internal/rubypass"
 
 	_ "github.com/xtls/xray-core/app/dispatcher"
 	_ "github.com/xtls/xray-core/app/dns"
@@ -237,19 +245,25 @@ func maskedDestination(to any) string {
 	return logging.MaskServerAddr(maskedHostPort(d.Address.String(), d.Port.Value()))
 }
 
-// observeDNS emits one DNS answer: status, masked server and domain, and the
-// number of addresses, never the addresses themselves in full.
+// observeDNS records A/AAAA answers into the active run's ResolvedIPCache and
+// emits one DNS answer log: status, masked server and domain, and the number
+// of addresses, never the addresses themselves in full.
 func observeDNS(l *xraylog.DNSLog) {
 	if l == nil {
-		return
-	}
-	obs := getLogObserver()
-	if obs == nil {
 		return
 	}
 	// A query cancelled because the session is going away is not a DNS
 	// failure: no WARN, and no record to inherit a later session's conn_id.
 	if isCanceledDNS(l.Error) {
+		return
+	}
+	if l.Error == nil && len(l.Result) > 0 {
+		if ru := activeRUGuard(); ru != nil {
+			ru.noteDNS(l)
+		}
+	}
+	obs := getLogObserver()
+	if obs == nil {
 		return
 	}
 	sup, ok := logRates.allow(rateDNS)
@@ -372,6 +386,10 @@ func callObserver(obs LogObserver, level, component, event, message string, fiel
 }
 
 func loadAndStart(raw []byte) (*instance, error) {
+	return loadAndStartWithRU(raw, nil)
+}
+
+func loadAndStartWithRU(raw []byte, ru *ruGuard) (*instance, error) {
 	cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
@@ -379,6 +397,22 @@ func loadAndStart(raw []byte) (*instance, error) {
 	inst, err := core.New(cfg)
 	if err != nil {
 		return nil, err
+	}
+	if ru != nil {
+		if obm, ok := inst.GetFeature(xoutbound.ManagerType()).(xoutbound.Manager); ok {
+			if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
+				directH := obm.GetHandler(tagDirect)
+				blockH := obm.GetHandler(tagBlock)
+				if err := obm.RemoveHandler(context.Background(), tagProxy); err != nil {
+					_ = inst.Close()
+					return nil, err
+				}
+				if err := obm.AddHandler(context.Background(), wrapProxyOutbound(proxyH, directH, blockH, ru)); err != nil {
+					_ = inst.Close()
+					return nil, err
+				}
+			}
+		}
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
@@ -395,13 +429,14 @@ func Run(raw []byte) (io.Closer, error) {
 	clearLog()
 	tr := newRunTracker()
 	setActiveTracker(tr)
-	inst, err := loadAndStart(raw)
+	ru := newRUGuard(raw)
+	inst, err := loadAndStartWithRU(raw, ru)
 	if err != nil {
 		tr.closeAll()
 		clearActiveTracker(tr)
 		return nil, err
 	}
-	r := &runInstance{inst: inst, tr: tr}
+	r := &runInstance{inst: inst, tr: tr, ru: ru}
 	setActiveRun(r)
 	// Capture GeneralMessage dial/handshake failures in the in-memory ring
 	// buffer even when the config's log section is "none" (nothing ever goes
@@ -631,9 +666,20 @@ func markActiveTunDead() {
 	}
 }
 
+func activeRUGuard() *ruGuard {
+	activeRunMu.Lock()
+	r := activeRun
+	activeRunMu.Unlock()
+	if r == nil {
+		return nil
+	}
+	return r.ru
+}
+
 type runInstance struct {
 	inst    *instance
 	tr      *runTracker
+	ru      *ruGuard
 	tunDead atomic.Bool
 	once    sync.Once
 }
@@ -649,4 +695,294 @@ func (r *runInstance) Close() error {
 		err = r.inst.Close()
 	})
 	return err
+}
+
+const (
+	tagBlock = "block"
+	tagDNSIn = "dns-in"
+)
+
+// ruGuard protects the Android tunnel from Russian-traffic leaks through TagProxy
+// and handles non-CIDR RU domains (via DNS answer caching with shared-CDN
+// conflict detection) and fast-fail IPv6 blocking when physical IPv6 is absent.
+type ruGuard struct {
+	cache           *rubypass.ResolvedIPCache
+	directDomains   []string
+	allowDirectIPv6 bool
+	rl              *logging.RateLimiter
+}
+
+func newRUGuard(raw []byte) *ruGuard {
+	directDomains, allowDirectIPv6 := parseRUGuardConfig(raw)
+	return &ruGuard{
+		cache:           rubypass.NewResolvedIPCache(),
+		directDomains:   directDomains,
+		allowDirectIPv6: allowDirectIPv6,
+		rl:              logging.NewRateLimiter(30*time.Second, 256),
+	}
+}
+
+// parseRUGuardConfig extracts direct domain suffixes and whether direct RU
+// IPv6 is allowed from the rendered Xray JSON routing rules.
+func parseRUGuardConfig(raw []byte) (directDomains []string, allowDirectIPv6 bool) {
+	allowDirectIPv6 = true
+	if len(raw) == 0 {
+		return nil, true
+	}
+	var doc struct {
+		Routing struct {
+			Rules []struct {
+				Domain      []string `json:"domain"`
+				IP          []string `json:"ip"`
+				OutboundTag string   `json:"outboundTag"`
+			} `json:"rules"`
+		} `json:"routing"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, true
+	}
+	seen := make(map[string]struct{})
+	for _, r := range doc.Routing.Rules {
+		switch r.OutboundTag {
+		case tagDirect:
+			for _, d := range r.Domain {
+				dom, ok := strings.CutPrefix(d, "domain:")
+				if !ok {
+					continue
+				}
+				dom = strings.TrimSpace(strings.ToLower(dom))
+				if dom == "" {
+					continue
+				}
+				if _, dup := seen[dom]; !dup {
+					seen[dom] = struct{}{}
+					directDomains = append(directDomains, dom)
+				}
+			}
+		case tagBlock:
+			for _, ipRule := range r.IP {
+				if ipRule == "::/0" {
+					allowDirectIPv6 = false
+					break
+				}
+			}
+		}
+	}
+	return directDomains, allowDirectIPv6
+}
+
+func (g *ruGuard) isDirectDomain(domain string) bool {
+	return len(g.directDomains) > 0 && rubypass.MatchDomain(domain, g.directDomains)
+}
+
+// noteDNS records A/AAAA addresses from Xray's DNSLog into ResolvedIPCache.
+// Xray's DNSLog does not expose per-record DNS RR TTL, so Android records each
+// answer with rubypass.ResolvedIPDefaultTTL (5m), clamped to [30s, 15m].
+func (g *ruGuard) noteDNS(l *xraylog.DNSLog) {
+	if g == nil || g.cache == nil || l == nil || l.Error != nil || len(l.Result) == 0 {
+		return
+	}
+	dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(l.Domain)), ".")
+	if rubypass.IsLocalOrPrivateDNSName(dom) {
+		return
+	}
+	isRU := rubypass.IsRussianDomain(dom) || g.isDirectDomain(dom)
+	for _, ip := range l.Result {
+		addr, ok := netip.AddrFromSlice(ip)
+		if !ok {
+			continue
+		}
+		addr = addr.Unmap()
+		if !rubypass.IsCacheableResolvedIP(addr) {
+			continue
+		}
+		if conflict, other := g.cache.Note(addr, dom, isRU, rubypass.ResolvedIPDefaultTTL); conflict {
+			g.logConflict(addr, dom, other, isRU)
+		}
+	}
+}
+
+func (g *ruGuard) logConflict(addr netip.Addr, domain, other string, domainIsRU bool) {
+	obs := getLogObserver()
+	if obs == nil {
+		return
+	}
+	ruDom, nonRUDom := other, domain
+	if domainIsRU {
+		ruDom, nonRUDom = domain, other
+	}
+	ipStr := addr.String()
+	key := "ru_ip_conflict|" + ipStr + "|" + ruDom + "|" + nonRUDom
+	emit, sup := g.rl.Allow(key)
+	if !emit {
+		return
+	}
+	fields := map[string]any{
+		"ip":            logging.MaskServerAddr(ipStr),
+		"ru_domain":     logging.MaskServerAddr(ruDom),
+		"non_ru_domain": logging.MaskServerAddr(nonRUDom),
+	}
+	putSuppressed(fields, int(sup))
+	callObserver(obs, "DEBUG", "routing", logging.EventRoutingRUIPConflict,
+		"IP resolved for both Russian and non-Russian domains; skipping RU IP cache bypass", fields)
+}
+
+// prepareDispatch inspects a connection about to be dispatched to TagProxy.
+// If it matches an active non-conflicted RU DNS cache entry without a sniffed
+// non-RU domain, it returns directH (or blockH for IPv6 when physical IPv6 is
+// unavailable) and blockInline=true if blockH is absent. Otherwise it returns
+// nil and emits WARN routing.ru_via_proxy if the connection is Russian.
+func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound.Handler) (reroute xoutbound.Handler, blockInline bool) {
+	if g == nil {
+		return nil, false
+	}
+	inb := session.InboundFromContext(ctx)
+	var inboundTag string
+	if inb != nil {
+		inboundTag = inb.Tag
+	}
+	outbounds := session.OutboundsFromContext(ctx)
+	if len(outbounds) == 0 {
+		return nil, false
+	}
+	ob := outbounds[len(outbounds)-1]
+	dest := ob.OriginalTarget
+	if !dest.IsValid() {
+		dest = ob.Target
+	}
+	if !dest.IsValid() || dest.Port == 53 {
+		return nil, false
+	}
+	var addr netip.Addr
+	if dest.Address != nil && dest.Address.Family().IsIP() {
+		if a, ok := netip.AddrFromSlice(dest.Address.IP()); ok {
+			addr = a.Unmap()
+		}
+	}
+	domain := outboundDomain(ob)
+	isRUDom := domain != "" && (rubypass.IsRussianDomain(domain) || g.isDirectDomain(domain))
+
+	// 1. Reroute non-CIDR RU IPs learned from DNS when no non-RU domain is sniffed.
+	if inboundTag != tagDNSIn &&
+		dest.Port != 853 &&
+		addr.IsValid() && addr.IsGlobalUnicast() && !addr.IsPrivate() &&
+		(domain == "" || isRUDom) &&
+		g.cache.IsDirectRU(addr) {
+		if addr.Is6() && !g.allowDirectIPv6 {
+			if blockH != nil {
+				ob.Tag = tagBlock
+				return blockH, false
+			}
+			ob.Tag = tagBlock
+			return nil, true
+		}
+		if directH != nil {
+			ob.Tag = tagDirect
+			return directH, false
+		}
+	}
+
+	// 2. Observer: report Russian domain or IP traffic still reaching TagProxy.
+	if dest.Port == 853 && !isRUDom {
+		return nil, false
+	}
+	isRUIP := addr.IsValid() && rubypass.ContainsAddr(addr)
+	if !isRUDom && !isRUIP {
+		return nil, false
+	}
+	g.logRUViaProxy(inboundTag, dest, domain, isRUDom)
+	return nil, false
+}
+
+func (g *ruGuard) logRUViaProxy(inboundTag string, dest xnet.Destination, domain string, isRUDom bool) {
+	obs := getLogObserver()
+	if obs == nil {
+		return
+	}
+	reason := "ru_ip"
+	if isRUDom {
+		reason = "ru_domain"
+	}
+	dstMasked := maskedDestination(dest)
+	domMasked := ""
+	if domain != "" {
+		domMasked = logging.MaskServerAddr(domain)
+	}
+	key := "ru_via_proxy|" + inboundTag + "|" + reason + "|" + dstMasked + "|" + domMasked
+	emit, sup := g.rl.Allow(key)
+	if !emit {
+		return
+	}
+	fields := map[string]any{
+		"reason": reason,
+	}
+	if inboundTag != "" {
+		fields["inbound"] = inboundTag
+	}
+	if dstMasked != "" {
+		fields["dst"] = dstMasked
+	}
+	if domMasked != "" {
+		fields["domain_if_known"] = domMasked
+	}
+	putSuppressed(fields, int(sup))
+	callObserver(obs, "WARN", "routing", logging.EventRoutingRUViaProxy,
+		"Russian IP or domain routed through a proxy", fields)
+}
+
+func outboundDomain(ob *session.Outbound) string {
+	if ob == nil {
+		return ""
+	}
+	if ob.RouteTarget.IsValid() && ob.RouteTarget.Address != nil && ob.RouteTarget.Address.Family().IsDomain() {
+		return ob.RouteTarget.Address.Domain()
+	}
+	if ob.Target.IsValid() && ob.Target.Address != nil && ob.Target.Address.Family().IsDomain() {
+		return ob.Target.Address.Domain()
+	}
+	if ob.OriginalTarget.IsValid() && ob.OriginalTarget.Address != nil && ob.OriginalTarget.Address.Family().IsDomain() {
+		return ob.OriginalTarget.Address.Domain()
+	}
+	return ""
+}
+
+func wrapProxyOutbound(proxyH, directH, blockH xoutbound.Handler, ru *ruGuard) xoutbound.Handler {
+	if ph, ok := proxyH.(*proxyman_outbound.Handler); ok {
+		return &guardedProxymanOutbound{Handler: ph, directH: directH, blockH: blockH, ru: ru}
+	}
+	return &guardedGenericOutbound{Handler: proxyH, directH: directH, blockH: blockH, ru: ru}
+}
+
+type guardedProxymanOutbound struct {
+	*proxyman_outbound.Handler
+	directH xoutbound.Handler
+	blockH  xoutbound.Handler
+	ru      *ruGuard
+}
+
+func dispatchWithRUGuard(ctx context.Context, link *transport.Link, proxyH, directH, blockH xoutbound.Handler, ru *ruGuard) {
+	if reroute, blockInline := ru.prepareDispatch(ctx, directH, blockH); blockInline {
+		common.Interrupt(link.Writer)
+		common.Interrupt(link.Reader)
+		return
+	} else if reroute != nil {
+		reroute.Dispatch(ctx, link)
+		return
+	}
+	proxyH.Dispatch(ctx, link)
+}
+
+func (o *guardedProxymanOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+	dispatchWithRUGuard(ctx, link, o.Handler, o.directH, o.blockH, o.ru)
+}
+
+type guardedGenericOutbound struct {
+	xoutbound.Handler
+	directH xoutbound.Handler
+	blockH  xoutbound.Handler
+	ru      *ruGuard
+}
+
+func (o *guardedGenericOutbound) Dispatch(ctx context.Context, link *transport.Link) {
+	dispatchWithRUGuard(ctx, link, o.Handler, o.directH, o.blockH, o.ru)
 }

@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -21,6 +22,7 @@ import (
 	"time"
 
 	"ashgate/internal/atomicfile"
+	"ashgate/internal/logging"
 
 	"golang.org/x/net/dns/dnsmessage"
 )
@@ -45,6 +47,7 @@ const (
 // Resolver looks up host names over DoH and caches the answers.
 type Resolver struct {
 	mu      sync.Mutex
+	writeMu sync.Mutex
 	servers []string
 	cache   map[string]entry
 	file    string
@@ -120,14 +123,16 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 	r.mu.Unlock()
 	now := r.now()
 	if ok && now.Before(cached.Until) {
-		return cached.IPs, nil
+		return append([]net.IP(nil), cached.IPs...), nil
 	}
 	if len(servers) == 0 {
 		servers = DefaultServers
 	}
+	ctx, op := logging.StartOp(ctx, "dns", "dns.bootstrap", "bootstrap DNS lookup",
+		"server", logging.MaskServerAddr(host), "resolvers", len(servers))
 	var errs []string
-	for _, url := range servers {
-		ips, ttl, err := r.ask(ctx, url, host)
+	for _, doh := range servers {
+		ips, ttl, err := r.ask(ctx, doh, host)
 		if err != nil {
 			errs = append(errs, err.Error())
 			if ctx.Err() != nil {
@@ -136,12 +141,26 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 			continue
 		}
 		r.store(host, ips, ttl)
+		op.End(nil, "resolver", resolverHost(doh))
 		return ips, nil
 	}
 	if ok && now.Sub(cached.At) < staleFor {
-		return cached.IPs, nil
+		op.End(nil, "resolver", "stale-cache")
+		return append([]net.IP(nil), cached.IPs...), nil
 	}
-	return nil, fmt.Errorf("DoH не ответил: %s", strings.Join(errs, "; "))
+	err := fmt.Errorf("DoH не ответил: %s", strings.Join(errs, "; "))
+	op.End(err, "resolver", "")
+	return nil, err
+}
+
+// resolverHost names a DoH endpoint without its path: the endpoint is
+// public and debugging needs to know which one answered.
+func resolverHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return raw
+	}
+	return u.Host
 }
 
 // lanName reports localhost, dotless names and LAN suffixes.
@@ -167,10 +186,15 @@ func (r *Resolver) ask(ctx context.Context, url, host string) ([]net.IP, time.Du
 		err error
 	}
 	out := make(chan res, 2)
+	var v4, v6 []net.IP
 	for _, t := range []dnsmessage.Type{dnsmessage.TypeA, dnsmessage.TypeAAAA} {
 		go func(t dnsmessage.Type) {
-			ips, ttl, err := r.query(ctx, url, host, t)
-			out <- res{ips, ttl, err}
+			var got res
+			// Registered after Recover so a panic still answers the caller,
+			// which waits for both queries.
+			defer func() { out <- got }()
+			defer logging.Recover(ctx, "dns.bootstrap_query")
+			got.ips, got.ttl, got.err = r.query(ctx, url, host, t)
 		}(t)
 	}
 	var ips []net.IP
@@ -186,11 +210,18 @@ func (r *Resolver) ask(ctx context.Context, url, host string) ([]net.IP, time.Du
 			continue
 		}
 		answered = true
-		ips = append(ips, x.ips...)
+		for _, ip := range x.ips {
+			if ip.To4() != nil {
+				v4 = append(v4, ip)
+			} else {
+				v6 = append(v6, ip)
+			}
+		}
 		if len(x.ips) > 0 && x.ttl < ttl {
 			ttl = x.ttl
 		}
 	}
+	ips = append(v4, v6...)
 	if !answered {
 		return nil, 0, firstErr
 	}
@@ -293,6 +324,8 @@ func parseAnswer(raw []byte, t dnsmessage.Type) ([]net.IP, time.Duration, error)
 func (r *Resolver) store(host string, ips []net.IP, ttl time.Duration) {
 	ttl = max(minTTL, min(ttl, maxTTL))
 	now := r.now()
+	r.writeMu.Lock()
+	defer r.writeMu.Unlock()
 	r.mu.Lock()
 	r.cache[host] = entry{IPs: ips, Until: now.Add(ttl), At: now}
 	file := r.file
@@ -340,7 +373,12 @@ func Dial(ctx context.Context, network, addr string) (net.Conn, error) {
 	var d net.Dialer
 	var last error
 	for _, ip := range ips {
-		c, err := d.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		dctx, cancel := ctx, context.CancelFunc(func() {})
+		if len(ips) > 1 {
+			dctx, cancel = context.WithTimeout(ctx, 5*time.Second)
+		}
+		c, err := d.DialContext(dctx, network, net.JoinHostPort(ip.String(), port))
+		cancel()
 		if err == nil {
 			return c, nil
 		}
