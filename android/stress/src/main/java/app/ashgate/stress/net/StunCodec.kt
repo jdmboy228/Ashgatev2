@@ -103,7 +103,7 @@ object StunCodec {
         timeoutMs: Int = 3000
     ): StunProbeResult {
         val startNs = System.nanoTime()
-        return try {
+        try {
             val candidates = InetAddress.getAllByName(hostOrIp)
             val targetAddr = if (preferIpv6) {
                 candidates.firstOrNull { it is Inet6Address }
@@ -152,7 +152,7 @@ object StunCodec {
                 socket.close()
             }
         } catch (e: Exception) {
-            StunProbeResult(
+            return StunProbeResult(
                 server = hostOrIp,
                 port = port,
                 success = false,

@@ -569,7 +569,7 @@ class StressService : Service() {
         ) {
             val intent = Intent(context, StressService::class.java)
                 .setAction(ACTION_FULL)
-                .putExtra(EXTRA_CUSTOM_DNS_DOMAIN, customDnsDomain)
+                .putExtra(EXTRA_CUSTOM_DNS_DOMAIN, customDnsEchoDomain)
                 .putExtra(EXTRA_WINDOW_SEC, windowDurationSec)
                 .putExtra(EXTRA_STRICT_KILL_SWITCH, strictKillSwitch)
             startServiceCompat(context, intent)
