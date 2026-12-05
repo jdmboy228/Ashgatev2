@@ -40,14 +40,14 @@ func (Net) DialTCP(ctx context.Context, p config.Proxy, host string, port uint16
 		return httpproxy.Dial(ctx, p, host, port)
 	case "vless":
 		if p.Local == "" {
-			return nil, errors.New("VLESS: локальный мост не запущен")
+			return nil, vless.ErrBridgeNotRunning
 		}
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
 		// In-process: a loopback SOCKS5 hop would double the packets
 		// capture sees and cost a handshake per connection.
-		c, err := vless.DialTCP(p.Local, host, port)
+		c, err := vless.DialTCPContext(ctx, p.Local, host, port)
 		if err != nil {
 			return nil, vless.Explain(err)
 		}
@@ -65,10 +65,13 @@ func (Net) DialUDP(ctx context.Context, p config.Proxy) (Session, error) {
 		return socks5.Associate(ctx, p)
 	case "vless":
 		if p.Local == "" {
-			return nil, errors.New("VLESS: локальный мост не запущен")
+			return nil, vless.ErrBridgeNotRunning
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 		// In-process: the bridge's SOCKS5 inbound has no UDP ASSOCIATE.
-		s, err := vless.DialUDP(p.Local)
+		s, err := vless.DialUDPContext(ctx, p.Local)
 		if err != nil {
 			return nil, err
 		}

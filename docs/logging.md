@@ -187,6 +187,8 @@ rg "tunnel.connect.failed" ashgate-src
 | `update.check.start` | `update` | INFO | Начата проверка обновлений. | `current_version` |
 | `update.check.end` | `update` | INFO | Проверка обновлений завершена. | `latest_version`, `available`, `result` |
 | `update.open` | `update` | INFO | Открыта страница обновления. | `version` |
+| `test_api.enabled` | `app` | INFO | Локальный тестовый API включён, создан `test-api.json`. | `path`, `url`, `pid` |
+| `test_api.disabled` | `app` | INFO | Локальный тестовый API выключен, `test-api.json` удалён. | `path`, `reason` |
 
 `prev_run_unclean` в `app.start` — `true`, если предыдущий запуск того же режима
 оставил после себя маркер `run-gui.marker` / `run-run.marker` (§3.5), то есть
@@ -229,10 +231,11 @@ rg "tunnel.connect.failed" ashgate-src
 | `routing.rule.child_inherit` | `routing` | DEBUG | Дочерний процесс унаследовал правило. | `process`, `parent`, `rule` |
 | `routing.rule.companion` | `routing` | DEBUG | Компаньон направлен по правилу родителя. | `process`, `rule`, `reason` |
 | `routing.decision` | `routing` | DEBUG | Принято решение о маршруте пакета или потока. | `process`, `dst`, `action`, `proxy`, `rule_key` |
-| `routing.decision.summary` | `routing` | INFO | Подавленные повторные решения по одной паре (процесс, правило, действие) сведены в одну запись. | `process`, `process_pid`, `rule`, `action`, `proxy`, `dest`, `count`, `first_seen`, `last_seen` |
+| `routing.decision.summary` | `routing` | INFO | Подавленные повторные решения по одной паре (процесс, правило, действие) сведены в одну запись. | `process`, `process_pid`, `proto`, `rule`, `action`, `proxy`, `dest`, `count`, `first_seen`, `last_seen` |
 | `routing.config.apply` | `routing` | INFO | Конфигурация маршрутизации применена; повторное применение той же конфигурации не логируется. | `rules`, `proxies`, `groups`, `revision` |
-| `routing.ru_via_proxy` | `routing` | WARN | Российский IP-адрес или домен направлен через прокси — вероятная утечка RU-трафика. | `process`, `dest`, `domain_if_known`, `proxy`, `reason` |
+| `routing.ru_via_proxy` | `routing` | WARN | Российский IP-адрес или домен направлен через прокси — вероятная утечка RU-трафика. | `process`, `process_pid`, `proto`, `dest`, `domain_if_known`, `proxy`, `reason` |
 | `routing.ru_bypassed` | `routing` | DEBUG | Российский IP-адрес или домен направлен напрямую защитой RU-трафика. | `process`, `dest`, `domain_if_known`, `reason` |
+| `routing.ru_ip_conflict` | `routing` | DEBUG | Один и тот же IP резолвился для RU-домена и зарубежного домена за время TTL (общий CDN); кэш RU-обхода для него отключён. | `ip`, `ru_domain`, `non_ru_domain` |
 | `routing.rule.child_download_skip` | `routing` | INFO | Процесс, запущенный из Downloads/Temp, не унаследовал правило прокси браузера. | `process`, `path`, `parent`, `rule` |
 
 `routing.decision.summary` заменяет подавленные повторы, но сохраняет их
@@ -261,6 +264,7 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `tunnel.traffic.stats` | `tunnel` | DEBUG | Статистика трафика туннеля. | `proxy`, `bytes_in`, `bytes_out`, `rate_bps` |
 | `vless.bridge.start` | `vless` | INFO | Локальный мост VLESS запущен. | `proxy`, `listen`, `network` |
 | `vless.bridge.stop` | `vless` | INFO | Локальный мост VLESS остановлен. | `proxy`, `uptime_ms` |
+| `vless.bridge.restart` | `vless` | INFO | Локальный мост VLESS перезапущен из-за изменения его параметров. | `proxy`, `reason`, `changed_fields`, `mode`, `duration_ms`, `result` |
 | `vless.bridge.failed` | `vless` | ERROR | Сбой локального моста VLESS. | `proxy`, `err`, `err_chain` |
 | `failover.suspect` | `failover` | WARN | Сервер заподозрен в неработоспособности. | `proxy`, `reason` |
 | `failover.check.start` | `failover` | DEBUG/INFO | Начата проверка через туннель. | `proxy`, `server`, `trigger` |
@@ -296,6 +300,7 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `dns.query.direct` | `dns` | DEBUG | DNS-запрос ушёл напрямую. | `process`, `name`, `server`, `reason` |
 | `dns.query.failed` | `dns` | WARN | DNS-запрос не удался. | `process`, `name`, `server`, `err`, `err_code` |
 | `dns.system.route` | `dns` | DEBUG | DNS-запрос пошёл системным путём. | `process`, `name`, `reason` |
+| `dns.redirected` | `dns` | INFO | DNS-запрос к российскому резолверу перенаправлен на зарубежный резолвер через туннель. | `orig_dest`, `new_dest`, `proto`, `proxy`, `process`, `process_pid`, `reason` |
 | `sys.power.suspend` | `diag` | INFO | Система переходит в сон. | `reason` |
 | `sys.power.resume` | `diag` | INFO | Система проснулась. | `sleep_ms` |
 | `sys.privilege.denied` | `diag` | WARN | Отказано в привилегии. | `operation`, `err`, `err_code` |

@@ -1,5 +1,5 @@
 {
-  "version": "0.9.19",
+  "version": "0.9.21",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Защита IP зарубежного моста от утечки российского трафика: встроенная база RU IPv4/IPv6 из RIPE NCC, расширенный нередактируемый пресет российских доменов и CDN вне .ru/.рф/.su, переключатель ruProtection и исключения ruBypassExclude, защита локального порта SOCKS5/HTTP, блокировка системного Яндекс DoH через мост, стоп-лист российских издателей в autoMatcher и защита от наследования прокси браузера процессами из Загрузок/Temp, наблюдаемость routing.ru_via_proxy, счётчики, предупреждения и фильтр «РФ через мост» в UI."
+  "release_notes": "Бесшовный перезапуск локальных мостов VLESS без окна простоя (make-before-break для приватных мостов, предрезолв и ожидание переключения для фиксированных портов, событие vless.bridge.restart, защита от ложного failover при смене моста) и DNS-кэш ruResolvedIPs с защитой от конфликтов общих CDN (событие routing.ru_ip_conflict) для RU-доменов вне RIPE RU CIDR."
 }

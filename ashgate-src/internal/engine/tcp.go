@@ -14,6 +14,7 @@ import (
 	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
+	"ashgate/internal/vless"
 )
 
 type tcpFlow struct {
@@ -114,7 +115,9 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		if ctx.Err() != nil {
 			return
 		}
-		e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		if !errors.Is(err, vless.ErrBridgeNotRunning) {
+			e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		}
 		flow.stat.fail(err.Error(), e.now())
 		e.log(logbuf.Event{
 			Process:    procName,
@@ -179,7 +182,11 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		counter{flow: &down, total: &e.bytesDown, rule: flow.stat.downCounter(), sub: flow.sub.downCounter(), subSeen: flow.sub.seenCounter(), first: good})
 	if down.Load() == 0 && (up.Load() > 0 || upErr != nil) {
 		// The app spoke, or the upstream broke, and nothing came back.
-		e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		// Ignore connections terminated because Ashgate closed/swapped its own
+		// local VLESS bridge — that is not a remote server failure.
+		if cb, ok := upstream.(interface{ BridgeClosed() bool }); !ok || !cb.BridgeClosed() {
+			e.relays.dead(flow.proxy.Name, flow.created, e.now())
+		}
 	}
 	var domain string
 	if dom, ok := upstream.(interface{ Domain() string }); ok {

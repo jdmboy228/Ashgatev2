@@ -13,6 +13,7 @@ import (
 	"mime"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -227,6 +228,12 @@ type controller struct {
 	// ctx ends with shutdown; background work derives its contexts from it.
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	// Local test discovery file (%LOCALAPPDATA%\Ashgate\test-api.json).
+	testAPIMu     sync.Mutex
+	testAPIURL    string
+	testAPIPath   string
+	testAPIActive bool
 }
 
 // baseCtx is the controller's context; controllers built without one (in
@@ -306,6 +313,7 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	c.closed = true
 	c.stopKillFlushLocked()
 	c.mu.Unlock()
+	c.syncTestAPI(context.Background(), "exit")
 	if deadline.IsZero() {
 		c.startMu.Lock()
 	} else if !lockUntil(&c.startMu, deadline) {
@@ -690,12 +698,49 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
-		proc := r.URL.Query().Get("process")
-		writeJSON(w, http.StatusOK, ruClassifyView{
+		q := r.URL.Query()
+		proc := q.Get("process")
+		domain := strings.TrimSpace(q.Get("domain"))
+		ipStr := strings.TrimSpace(q.Get("ip"))
+		res := ruClassifyView{
 			RussianApp: rubypass.IsRussianApp(proc),
 			WebView2:   rubypass.IsWebView2(proc),
 			Browser:    rubypass.IsBrowserApp(proc),
-		})
+		}
+		if domain != "" || ipStr != "" {
+			cfg := c.runtimeCfg()
+			if domain != "" {
+				isRU := rubypass.IsRussianDomain(domain)
+				isExcluded := rubypass.IsExcludedDomain(domain, cfg.RUBypassExclude)
+				isDirect := !isExcluded && rubypass.MatchDomain(domain, cfg.EffectiveBypassDomains())
+				res.RussianDomain = &isRU
+				res.DirectDomain = &isDirect
+				res.DomainExcluded = &isExcluded
+			}
+			if ipStr != "" {
+				addr, err := netip.ParseAddr(ipStr)
+				valid := err == nil
+				res.ValidIP = &valid
+				isRU := false
+				isExcluded := false
+				isYandex := false
+				if valid {
+					addr = addr.Unmap()
+					isRU = rubypass.ContainsAddr(addr)
+					isYandex = rubypass.IsYandexDNSIP(addr)
+					for _, p := range cfg.ExcludedBypassPrefixes() {
+						if p.Contains(addr) {
+							isExcluded = true
+							break
+						}
+					}
+				}
+				res.RussianIP = &isRU
+				res.IPExcluded = &isExcluded
+				res.YandexDNS = &isYandex
+			}
+		}
+		writeJSON(w, http.StatusOK, res)
 	case "/api/icon":
 		if r.Method != http.MethodGet {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
@@ -1189,9 +1234,16 @@ type ruPresetView struct {
 }
 
 type ruClassifyView struct {
-	RussianApp bool `json:"russianApp"`
-	WebView2   bool `json:"webView2"`
-	Browser    bool `json:"browser"`
+	RussianApp     bool  `json:"russianApp"`
+	WebView2       bool  `json:"webView2"`
+	Browser        bool  `json:"browser"`
+	RussianDomain  *bool `json:"russianDomain,omitempty"`
+	DirectDomain   *bool `json:"directDomain,omitempty"`
+	DomainExcluded *bool `json:"domainExcluded,omitempty"`
+	ValidIP        *bool `json:"validIP,omitempty"`
+	RussianIP      *bool `json:"russianIP,omitempty"`
+	IPExcluded     *bool `json:"ipExcluded,omitempty"`
+	YandexDNS      *bool `json:"yandexDNS,omitempty"`
 }
 
 type eventView struct {
@@ -1428,14 +1480,16 @@ func (c *controller) start() error {
 		return errors.New("Ashgate завершает работу")
 	}
 	rcfg := c.runtimeCfg()
-	_ = c.syncBridges(rcfg)
+	wired, _ := c.syncBridgesWired(rcfg)
 	var applyErr error
 	if sess.Running() {
-		applyFn := c.applySession
-		if applyFn == nil {
-			applyFn = (*rt.Session).Apply
+		if c.applySession != nil {
+			applyErr = c.applySession(sess, wired)
+		} else if c.bridges != nil {
+			applyErr = sess.ApplyWired(wired)
+		} else {
+			applyErr = sess.Apply(rcfg)
 		}
-		applyErr = applyFn(sess, rcfg)
 	}
 	if applyErr != nil && !errors.Is(applyErr, rt.ErrNoEngine) {
 		c.mu.Lock()
@@ -1656,6 +1710,7 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 		c.stopKillFlushLocked()
 	}
 	c.mu.Unlock()
+	c.syncTestAPI(ctx, "config")
 	if old != nil && engineView(old) == engineView(cp) {
 		// Only window settings changed (theme, a collapsed group): nothing
 		// for the bridges, the engine or the kill switch to redo. Applying
@@ -1669,10 +1724,16 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 	sess := c.sess
 	running := sess != nil && sess.Running()
 	c.mu.Unlock()
-	syncErr := c.syncBridges(rcfg)
+	wired, syncErr := c.syncBridgesWired(rcfg)
 	c.kickKill()
 	if running {
-		if err := sess.Apply(rcfg); err != nil && syncErr == nil {
+		var err error
+		if c.bridges != nil {
+			err = sess.ApplyWired(wired)
+		} else {
+			err = sess.Apply(rcfg)
+		}
+		if err != nil && syncErr == nil {
 			syncErr = err
 		}
 	}
@@ -1746,6 +1807,9 @@ func configDiffChanges(old, next *config.Config) []string {
 	}
 	if old.KillSwitch != next.KillSwitch {
 		add("killSwitch: %t → %t", old.KillSwitch, next.KillSwitch)
+	}
+	if old.AllowLocalTests != next.AllowLocalTests {
+		add("allowLocalTests: %t → %t", old.AllowLocalTests, next.AllowLocalTests)
 	}
 	if old.DNS.Mode != next.DNS.Mode {
 		add("dns.mode: %s → %s", old.DNS.Mode, next.DNS.Mode)
@@ -1999,8 +2063,13 @@ func unionKeys[V any](a, b map[string]V) []string {
 }
 
 func (c *controller) syncBridges(cfg *config.Config) error {
+	_, err := c.syncBridgesWired(cfg)
+	return err
+}
+
+func (c *controller) syncBridgesWired(cfg *config.Config) (*config.Config, error) {
 	if c == nil || c.bridges == nil || cfg == nil {
-		return nil
+		return cfg, nil
 	}
 	cp := cloneCfg(cfg)
 	c.mu.Lock()
@@ -2029,7 +2098,7 @@ func (c *controller) syncBridges(cfg *config.Config) error {
 			logs.Add(logbuf.Event{Process: "ashgate", Proto: "TCP", Dest: s.Published, Via: name, Status: "open"})
 		}
 	}
-	return err
+	return cp, err
 }
 
 const maxFallbackRUKeys = 512
@@ -2584,6 +2653,7 @@ var iconPNG = process.ExeIconPNG
 func engineView(cfg *config.Config) string {
 	cp := cloneCfg(cfg)
 	cp.UI = config.UI{}
+	cp.AllowLocalTests = false
 	for i := range cp.Groups {
 		cp.Groups[i].Collapsed = false
 	}

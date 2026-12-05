@@ -560,6 +560,7 @@ function settingsHTML() {
     row("doc", "Подробный журнал", "Уровень debug вместо info в ashgate.log", toggle("verbose", c.log && c.log.level === "debug", "Подробный журнал")),
     row("sliders", "Уровень диагностики", "Применяется сразу, без перезапуска. DEBUG пишет больше всего", logLevelSelect()),
     row("folder", "Экспорт логов", "Соберёт журналы и настройки в ZIP-файл для поддержки", `<button class="btn sm" type="button" data-act="export-logs">Экспорт логов</button>`),
+    row("sliders", "Разрешить локальные тесты", "Записывает %LOCALAPPDATA%\\Ashgate\\test-api.json с адресом и токеном для локальных автотестов (доступ только текущему пользователю; удаляется при выключении и выходе)", toggle("local-tests", !!c.allowLocalTests, "Разрешить локальные тесты")),
   ])}
   ${group("О программе", [aboutRow(), updateRow()])}`;
 }
@@ -2252,6 +2253,8 @@ function readSettings() {
   // The select is the source of truth; the verbose toggle only writes it.
   const lvlSel = document.getElementById("log-level");
   s.logLevel = lvlSel ? lvlSel.value : (on("verbose") ? "debug" : "info");
+  const lt = document.querySelector('[data-key="local-tests"]');
+  s.allowLocalTests = lt ? lt.classList.contains("on") : !!(cfg() && cfg().allowLocalTests);
   s.auto = on("auto");
   return s;
 }
@@ -2265,6 +2268,7 @@ function applySettings(c, s) {
   c.bypassPrivate = s.bypassPrivate;
   if (s.directDomains) c.directDomains = s.directDomains;
   c.killSwitch = s.killSwitch;
+  c.allowLocalTests = !!s.allowLocalTests;
   c.ruProtection = s.ruProtection;
   c.ruProtectPublished = s.ruProtectPublished;
   if (s.ruBypassExclude && s.ruBypassExclude.length) c.ruBypassExclude = s.ruBypassExclude;

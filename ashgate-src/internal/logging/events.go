@@ -33,6 +33,8 @@ const (
 	EventUpdateCheckStart           = "update.check.start"
 	EventUpdateCheckEnd             = "update.check.end"
 	EventUpdateOpen                 = "update.open"
+	EventTestAPIEnabled             = "test_api.enabled"
+	EventTestAPIDisabled            = "test_api.disabled"
 )
 
 // UI.
@@ -68,6 +70,7 @@ const (
 	EventRoutingConfigApply        = "routing.config.apply"
 	EventRoutingRUViaProxy         = "routing.ru_via_proxy"
 	EventRoutingRUBypassed         = "routing.ru_bypassed"
+	EventRoutingRUIPConflict       = "routing.ru_ip_conflict"
 	EventRoutingChildDownloadBlock = "routing.rule.child_download_skip"
 )
 
@@ -84,6 +87,7 @@ const (
 	EventTunnelTrafficStats       = "tunnel.traffic.stats"
 	EventVLESSBridgeStart         = "vless.bridge.start"
 	EventVLESSBridgeStop          = "vless.bridge.stop"
+	EventVLESSBridgeRestart       = "vless.bridge.restart"
 	EventVLESSBridgeFailed        = "vless.bridge.failed"
 	EventFailoverSuspect          = "failover.suspect"
 	EventFailoverCheckStart       = "failover.check.start"
@@ -108,6 +112,7 @@ const (
 	EventDNSQueryDirect     = "dns.query.direct"
 	EventDNSQueryFailed     = "dns.query.failed"
 	EventDNSSystemRoute     = "dns.system.route"
+	EventDNSRedirected      = "dns.redirected"
 	EventSysPowerSuspend    = "sys.power.suspend"
 	EventSysPowerResume     = "sys.power.resume"
 	EventSysPrivilegeDenied = "sys.privilege.denied"
@@ -167,6 +172,8 @@ var Catalog = []EventDef{
 	{EventUpdateCheckStart, "update", slog.LevelInfo, "update check started"},
 	{EventUpdateCheckEnd, "update", slog.LevelInfo, "update check finished"},
 	{EventUpdateOpen, "update", slog.LevelInfo, "update page opened"},
+	{EventTestAPIEnabled, "app", slog.LevelInfo, "local test API discovery file enabled"},
+	{EventTestAPIDisabled, "app", slog.LevelInfo, "local test API discovery file disabled"},
 
 	// UI.
 	{EventUIWindowOpen, "ui", slog.LevelInfo, "window opened"},
@@ -198,6 +205,7 @@ var Catalog = []EventDef{
 	{EventRoutingConfigApply, "routing", slog.LevelInfo, "routing configuration applied"},
 	{EventRoutingRUViaProxy, "routing", slog.LevelWarn, "Russian IP or domain routed through a proxy"},
 	{EventRoutingRUBypassed, "routing", slog.LevelDebug, "Russian IP or domain bypassed directly by RU protection"},
+	{EventRoutingRUIPConflict, "routing", slog.LevelDebug, "IP resolved for both Russian and non-Russian domains; skipping RU IP cache bypass"},
 	{EventRoutingChildDownloadBlock, "routing", slog.LevelInfo, "process from Downloads/Temp skipped browser proxy inheritance"},
 
 	// Tunnels, VLESS, failover and subscriptions.
@@ -212,6 +220,7 @@ var Catalog = []EventDef{
 	{EventTunnelTrafficStats, "tunnel", slog.LevelDebug, "tunnel traffic statistics"},
 	{EventVLESSBridgeStart, "vless", slog.LevelInfo, "VLESS bridge started"},
 	{EventVLESSBridgeStop, "vless", slog.LevelInfo, "VLESS bridge stopped"},
+	{EventVLESSBridgeRestart, "vless", slog.LevelInfo, "VLESS bridge restarting due to configuration change"},
 	{EventVLESSBridgeFailed, "vless", slog.LevelError, "VLESS bridge failure"},
 	{EventFailoverSuspect, "failover", slog.LevelWarn, "server suspected unhealthy"},
 	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started (INFO after a suspicion)"},
@@ -234,6 +243,7 @@ var Catalog = []EventDef{
 	{EventDNSQueryDirect, "dns", slog.LevelDebug, "DNS query sent directly"},
 	{EventDNSQueryFailed, "dns", slog.LevelWarn, "DNS query failed"},
 	{EventDNSSystemRoute, "dns", slog.LevelDebug, "DNS query took the system path"},
+	{EventDNSRedirected, "dns", slog.LevelInfo, "DNS query to a Russian resolver redirected to a foreign tunnel resolver"},
 	{EventSysPowerSuspend, "diag", slog.LevelInfo, "system is suspending"},
 	{EventSysPowerResume, "diag", slog.LevelInfo, "system resumed"},
 	{EventSysPrivilegeDenied, "diag", slog.LevelWarn, "privilege denied"},
