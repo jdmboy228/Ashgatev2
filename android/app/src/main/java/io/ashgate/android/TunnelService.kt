@@ -75,9 +75,6 @@ class TunnelService : VpnService() {
         private const val HEALTH_MAX_INTERVAL_MS = 120_000L
         private const val HEALTH_IDLE_INTERVAL_MS = 180_000L
 
-        /** Экспоненциальные задержки автоповтора в состоянии BLOCKED. */
-        private val BLOCKED_RETRY_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
-
         /**
          * Один поток на все экземпляры сервиса (Go-ядро одно на процесс):
          * подключения и отключения не пересекаются, даже при смене инстанса.
@@ -290,8 +287,8 @@ class TunnelService : VpnService() {
     private var healthScheduledDelayMs = 0L
 
     private val healthPolicy = HealthCheckPolicy()
+    private val blockedPolicy = BlockedRetryPolicy()
     private var blockedRetry: ScheduledFuture<*>? = null
-    private var blockedAttempt = 0
 
     /** Short id of the profile the tunnel was last brought up with. */
     private var activeProfileId: String? = null
@@ -375,7 +372,7 @@ class TunnelService : VpnService() {
             when {
                 disconnect -> stop(null, seq, opId, connectReason)
                 else -> {
-                    blockedAttempt = 0
+                    blockedPolicy.reset()
                     cancelBlockedRetry()
                     cancelRestart()
                     start(seq, connectReason, opId = opId)
@@ -454,6 +451,7 @@ class TunnelService : VpnService() {
             cancelRestart()
             cancelHealthCheck()
             cancelBlockedRetry()
+            blockedPolicy.reset()
             unwatch()
             close(stopCore = shouldStopCore)
             AppLog.i(
@@ -493,6 +491,20 @@ class TunnelService : VpnService() {
                 restartFull = false
                 restartReason = null
                 if (destroyed || active !== this || seq != commandSeq.get() || state == State.OFF || state == State.STARTING) {
+                    return@Runnable
+                }
+                val tracker = netTracker
+                if (!rebuild && tracker != null && !tracker.snapshot().known) {
+                    AppLog.d(
+                        LogComponent.TUNNEL,
+                        LogEvents.LOG_MESSAGE,
+                        "restart skipped",
+                        mapOf("reason" to TunnelLogRules.NO_PHYSICAL, "pending_reason" to why),
+                        result = "cancelled",
+                    )
+                    if (state == State.BLOCKED) {
+                        blockedPolicy.onLostActiveWhileBlocked()
+                    }
                     return@Runnable
                 }
                 AppLog.d(
@@ -748,7 +760,7 @@ class TunnelService : VpnService() {
             Mobile.stop()
             return
         }
-        blockedAttempt = 0
+        blockedPolicy.reset()
         healthOkStreak = 0
         healthFailures = 0
         healthDeferrals = 0
@@ -1165,10 +1177,9 @@ class TunnelService : VpnService() {
     /** Планирует автоповтор подключения из состояния BLOCKED с экспоненциальным backoff. */
     private fun scheduleBlockedRetry(seq: Int) {
         cancelBlockedRetry()
-        val idx = blockedAttempt.coerceAtMost(BLOCKED_RETRY_MS.lastIndex)
-        val delayMs = BLOCKED_RETRY_MS[idx]
-        blockedAttempt++
-        val attempt = blockedAttempt
+        val plan = blockedPolicy.nextSchedule()
+        val attempt = plan.attempt
+        val delayMs = plan.delayMs
         // phase=scheduled is DEBUG: only an executed attempt counts as a
         // reconnect in the summary.
         AppLog.d(
@@ -1180,7 +1191,7 @@ class TunnelService : VpnService() {
                 delayMs = delayMs,
                 phase = "scheduled",
                 full = false,
-                includeMaxDelay = true,
+                maxDelayMs = plan.maxDelayMs,
             ),
         )
         blockedRetry = worker.schedule(
@@ -1189,30 +1200,74 @@ class TunnelService : VpnService() {
                 if (destroyed || active !== this || seq != commandSeq.get() || state != State.BLOCKED) {
                     return@Runnable
                 }
-                // Two restarts on the same descriptor failed: stop trusting
-                // it. A lost descriptor also forces the rebuild path.
-                val full = attempt > 2 || tun == null
-                AppLog.i(
-                    LogComponent.FAILOVER,
-                    LogEvents.FAILOVER_RECONNECT_ATTEMPT,
-                    "blocked reconnect attempt",
-                    reconnectFields(
-                        attempt = attempt,
-                        delayMs = delayMs,
-                        phase = "executed",
-                        full = full,
-                        includeMaxDelay = false,
-                    ),
-                )
-                if (full) {
-                    start(seq, TunnelLogRules.BLOCKED_RETRY, attempt, delayMs)
-                } else {
-                    guarded(null) { restartXray(seq, TunnelLogRules.BLOCKED_RETRY, attempt, delayMs) }
+                val tracker = netTracker
+                val physicalKnown = tracker?.snapshot()?.known ?: false
+                when (val decision = blockedPolicy.onRetryFired(
+                    attempt = attempt,
+                    delayMs = delayMs,
+                    trackerAvailable = tracker != null,
+                    physicalKnown = physicalKnown,
+                    tunPresent = tun != null,
+                )) {
+                    is BlockedRetryPolicy.FireDecision.Defer -> {
+                        AppLog.d(
+                            LogComponent.FAILOVER,
+                            LogEvents.LOG_MESSAGE,
+                            "blocked reconnect deferred",
+                            deferredReconnectFields(
+                                attempt = decision.attempt,
+                                delayMs = decision.delayMs,
+                                reason = decision.reason,
+                            ),
+                            result = "cancelled",
+                        )
+                    }
+                    is BlockedRetryPolicy.FireDecision.Execute -> {
+                        AppLog.i(
+                            LogComponent.FAILOVER,
+                            LogEvents.FAILOVER_RECONNECT_ATTEMPT,
+                            "blocked reconnect attempt",
+                            reconnectFields(
+                                attempt = decision.attempt,
+                                delayMs = decision.delayMs,
+                                phase = "executed",
+                                full = decision.full,
+                                maxDelayMs = null,
+                            ),
+                        )
+                        if (decision.full) {
+                            start(seq, TunnelLogRules.BLOCKED_RETRY, decision.attempt, decision.delayMs)
+                        } else {
+                            guarded(null) {
+                                restartXray(seq, TunnelLogRules.BLOCKED_RETRY, decision.attempt, decision.delayMs)
+                            }
+                        }
+                    }
                 }
             },
             delayMs,
             TimeUnit.MILLISECONDS,
         )
+    }
+
+    /** Pauses pending blocked reconnects on physical-network loss without burning backoff. */
+    private fun deferBlockedRetryNoPhysical() {
+        val hadPending = blockedRetry != null
+        cancelBlockedRetry()
+        val newlyDeferred = blockedPolicy.onLostActiveWhileBlocked()
+        if (hadPending || newlyDeferred) {
+            AppLog.d(
+                LogComponent.FAILOVER,
+                LogEvents.LOG_MESSAGE,
+                "blocked reconnect deferred",
+                deferredReconnectFields(
+                    attempt = blockedPolicy.attemptCount + 1,
+                    delayMs = null,
+                    reason = TunnelLogRules.NO_PHYSICAL,
+                ),
+                result = "cancelled",
+            )
+        }
     }
 
     private fun cancelBlockedRetry() {
@@ -1231,14 +1286,27 @@ class TunnelService : VpnService() {
         delayMs: Long,
         phase: String,
         full: Boolean,
-        includeMaxDelay: Boolean,
+        maxDelayMs: Long?,
     ): Map<String, Any?> {
         val fields = LinkedHashMap<String, Any?>()
         fields["attempt"] = attempt
         fields["delay_ms"] = delayMs
         fields["phase"] = phase
-        if (includeMaxDelay) fields["max_delay_ms"] = BLOCKED_RETRY_MS.last()
+        if (maxDelayMs != null) fields["max_delay_ms"] = maxDelayMs
         if (phase == "executed") fields["full"] = full
+        if (activeServer.isNotEmpty()) fields["server"] = activeServer
+        return fields
+    }
+
+    private fun deferredReconnectFields(
+        attempt: Int,
+        delayMs: Long?,
+        reason: String,
+    ): Map<String, Any?> {
+        val fields = LinkedHashMap<String, Any?>()
+        fields["attempt"] = attempt
+        fields["reason"] = reason
+        if (delayMs != null) fields["delay_ms"] = delayMs
         if (activeServer.isNotEmpty()) fields["server"] = activeServer
         return fields
     }
@@ -1277,7 +1345,7 @@ class TunnelService : VpnService() {
         // A start or blocked session that fails still deserves the down note.
         val notify = tun != null || expectedUp
         expectedUp = false
-        blockedAttempt = 0
+        blockedPolicy.reset()
         healthFailures = 0
         healthDeferrals = 0
         healthFirstDeferralAt = null
@@ -1513,7 +1581,8 @@ class TunnelService : VpnService() {
                         return@later
                     }
                     else -> {
-                        blockedAttempt = 0
+                        blockedPolicy.reset()
+                        if (state == State.BLOCKED) cancelBlockedRetry()
                         restartSoon(full = false, reason = reason)
                         tracker.takePendingRestart()
                     }
@@ -1634,6 +1703,27 @@ class TunnelService : VpnService() {
             }
             if (decision.restart) {
                 requestRestart(decision.restartReason ?: TunnelLogRules.NETWORK_CHANGE)
+            } else if (!fromTick) {
+                when (decision.kind) {
+                    NetworkChangeTracker.Kind.LOST_ACTIVE -> later {
+                        cancelRestart()
+                        if (state == State.BLOCKED) deferBlockedRetryNoPhysical()
+                    }
+                    NetworkChangeTracker.Kind.VALIDATED,
+                    NetworkChangeTracker.Kind.SEEDED -> if (!decision.pendingRestart) {
+                        later {
+                            if (state != State.BLOCKED) return@later
+                            val action = blockedPolicy.onBlockedNetworkEvent(decision)
+                            if (action.shouldRestart && action.restartReason != null) {
+                                cancelBlockedRetry()
+                                restartSoon(full = false, reason = action.restartReason)
+                            } else if (action.shouldScheduleRetry && blockedRetry == null) {
+                                scheduleBlockedRetry(commandSeq.get())
+                            }
+                        }
+                    }
+                    else -> Unit
+                }
             }
             scheduleTick()
         }
@@ -1708,18 +1798,6 @@ class TunnelService : VpnService() {
                         transport = transport,
                     )
                     onDecision(decision, transport, n)
-                    // The pre-tracker behaviour: a validated network unblocks a
-                    // BLOCKED tunnel. When the tracker already has a restart
-                    // pending, let it own the decision so the two paths never
-                    // schedule two restarts.
-                    if (validated && !decision.restart && !decision.pendingRestart) {
-                        later {
-                            if (!destroyed && active === this@TunnelService && state == State.BLOCKED) {
-                                blockedAttempt = 0
-                                restartSoon(full = false, reason = TunnelLogRules.NETWORK_VALIDATED)
-                            }
-                        }
-                    }
                 }
             }
 
@@ -2028,7 +2106,7 @@ class TunnelService : VpnService() {
     private fun flushPendingNetworkRestart() {
         if (destroyed || active !== this || state != State.ON) return
         val pending = netTracker?.takePendingRestart() ?: return
-        blockedAttempt = 0
+        blockedPolicy.reset()
         restartSoon(full = false, reason = pending.reason)
     }
 

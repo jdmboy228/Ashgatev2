@@ -95,3 +95,59 @@ func TestErrorCodePrefersErrnoOverTimeout(t *testing.T) {
 		t.Fatalf("err_code = %q, want errno %q before net:timeout", got, want)
 	}
 }
+
+func TestExplainedErrorWithCodeFallbackAndPriority(t *testing.T) {
+	closedPipe := errors.New("connection ends > io: read/write on closed pipe")
+	explained := NewExplainedErrorWithCode(closedPipe, "net:unreachable", "VLESS: нет подключения к сети")
+	if explained.Error() != "VLESS: нет подключения к сети" {
+		t.Fatalf("Error() = %q", explained.Error())
+	}
+	if !errors.Is(explained, closedPipe) {
+		t.Fatal("errors.Is lost closedPipe")
+	}
+	var ex *ExplainedError
+	if !errors.As(explained, &ex) || ex.Code() != "net:unreachable" {
+		t.Fatalf("Code() = %v, want net:unreachable", ex)
+	}
+	if got := ExplainedCode(explained); got != "net:unreachable" {
+		t.Fatalf("ExplainedCode = %q, want net:unreachable", got)
+	}
+	if got := errorCode(explained); got != "net:unreachable" {
+		t.Fatalf("errorCode(closedPipe) = %q, want net:unreachable", got)
+	}
+
+	// Concrete causes still take precedence over the fallback code.
+	withErrno := NewExplainedErrorWithCode(fmt.Errorf("dial: %w", syscall.ECONNREFUSED), "net:refused", "VLESS: сервер отклонил соединение")
+	wantErrno := "win32:" + strconv.FormatUint(uint64(syscall.ECONNREFUSED), 10)
+	if got := errorCode(withErrno); got != wantErrno {
+		t.Fatalf("errorCode(withErrno) = %q, want %q", got, wantErrno)
+	}
+	withDeadline := NewExplainedErrorWithCode(fmt.Errorf("dial: %w", context.DeadlineExceeded), "net:timeout", "VLESS: нет ответа от сервера (таймаут)")
+	if got := errorCode(withDeadline); got != "ctx:deadline" {
+		t.Fatalf("errorCode(withDeadline) = %q, want ctx:deadline", got)
+	}
+	withCancel := NewExplainedErrorWithCode(context.Canceled, "net:refused", "cancelled")
+	if got := errorCode(withCancel); got != "ctx:canceled" {
+		t.Fatalf("errorCode(withCancel) = %q, want ctx:canceled", got)
+	}
+	withNetTimeout := NewExplainedErrorWithCode(timeoutError{}, "net:refused", "timeout")
+	if got := errorCode(withNetTimeout); got != "net:timeout" {
+		t.Fatalf("errorCode(withNetTimeout) = %q, want net:timeout", got)
+	}
+
+	// Wrapped and nested ExplainedErrors keep the fallback code reachable.
+	outer := NewExplainedError(fmt.Errorf("wrap: %w", explained), "outer")
+	if got := errorCode(outer); got != "net:unreachable" {
+		t.Fatalf("errorCode(nested) = %q, want net:unreachable", got)
+	}
+	joined := errors.Join(errors.New("other"), explained)
+	if got := errorCode(joined); got != "net:unreachable" {
+		t.Fatalf("errorCode(joined) = %q, want net:unreachable", got)
+	}
+
+	// Fallback net:timeout classifies the operation result as timeout.
+	xhttpTimeout := NewExplainedErrorWithCode(closedPipe, "net:timeout", "VLESS: нет ответа от сервера (таймаут)")
+	if got := ClassifyResult(xhttpTimeout); got != "timeout" {
+		t.Fatalf("ClassifyResult(xhttpTimeout) = %q, want timeout", got)
+	}
+}

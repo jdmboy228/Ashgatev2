@@ -400,7 +400,7 @@ func errorCode(err error) string {
 	if errors.As(err, &ne) && ne.Timeout() {
 		return "net:timeout"
 	}
-	return ""
+	return logging.ExplainedCode(err)
 }
 
 // errorChain collects every error in err's unwrap tree in pre-order, removing

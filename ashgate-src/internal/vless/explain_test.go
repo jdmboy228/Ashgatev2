@@ -159,3 +159,149 @@ func TestExplainUnknownAndTunnelErrorPreserveCause(t *testing.T) {
 		t.Fatalf("fallback = %q", fallback.Error())
 	}
 }
+
+func TestExplainXHTTPDialLogsAndCodes(t *testing.T) {
+	closedPipe := errors.New("connection ends > failed to decode response header > io: read/write on closed pipe")
+	cases := []struct {
+		name     string
+		logLine  string
+		wantMsg  string
+		wantCode string
+	}{
+		{
+			name:     "network is unreachable",
+			logLine:  "[Info] transport/internet/splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: connect: network is unreachable",
+			wantMsg:  noNetwork,
+			wantCode: "net:unreachable",
+		},
+		{
+			name:     "no route to host",
+			logLine:  "[Info] splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: connect: no route to host",
+			wantMsg:  noNetwork,
+			wantCode: "net:unreachable",
+		},
+		{
+			name:     "host unreachable",
+			logLine:  "[Info] splithttp: failed to POST https://example.com/xh > dial tcp 203.0.113.10:443: connect: host unreachable",
+			wantMsg:  noNetwork,
+			wantCode: "net:unreachable",
+		},
+		{
+			name:     "no such host",
+			logLine:  "[Info] transport/internet/splithttp: failed to GET https://bad.invalid/xh > dial tcp: lookup bad.invalid: no such host",
+			wantMsg:  "VLESS: не удалось найти адрес сервера",
+			wantCode: "net:dns",
+		},
+		{
+			name:     "name resolution",
+			logLine:  "[Info] splithttp: failed to GET https://bad.invalid/xh > temporary failure in name resolution",
+			wantMsg:  "VLESS: не удалось найти адрес сервера",
+			wantCode: "net:dns",
+		},
+		{
+			name:     "io timeout",
+			logLine:  "[Info] transport/internet/splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: i/o timeout",
+			wantMsg:  "VLESS: нет ответа от сервера (таймаут)",
+			wantCode: "net:timeout",
+		},
+		{
+			name:     "context deadline exceeded",
+			logLine:  "[Info] transport/internet/splithttp: failed to GET https://example.com/xh > context deadline exceeded",
+			wantMsg:  "VLESS: нет ответа от сервера (таймаут)",
+			wantCode: "net:timeout",
+		},
+		{
+			name:     "connection refused",
+			logLine:  "[Info] splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: connect: connection refused",
+			wantMsg:  "VLESS: сервер отклонил соединение",
+			wantCode: "net:refused",
+		},
+		{
+			name:     "xhttp status",
+			logLine:  "[Info] transport/internet/splithttp: unexpected status 404",
+			wantMsg:  "VLESS: сервер отклонил запрос XHTTP. Проверьте path и host",
+			wantCode: "vless:xhttp_status",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			clearLog()
+			start := time.Now().Add(-10 * time.Millisecond)
+			pushLog(c.logLine)
+			for _, got := range []error{Explain(closedPipe), TunnelError(start, closedPipe)} {
+				if got.Error() != c.wantMsg {
+					t.Fatalf("got %q, want %q", got.Error(), c.wantMsg)
+				}
+				if !errors.Is(got, closedPipe) {
+					t.Fatal("lost original closedPipe cause")
+				}
+				if code := logging.ExplainedCode(got); code != c.wantCode {
+					t.Fatalf("ExplainedCode = %q, want %q", code, c.wantCode)
+				}
+			}
+		})
+	}
+}
+
+func TestExplainIgnoresFreedomAndDNSLogs(t *testing.T) {
+	clearLog()
+	start := time.Now().Add(-10 * time.Millisecond)
+	closedPipe := errors.New("connection ends > failed to decode response header > io: read/write on closed pipe")
+
+	// Background proxy/freedom IPv6 failure or app/dns lookup failure must not
+	// turn an unrelated VLESS closed pipe into noNetwork or DNS failure.
+	pushLog("[Info] app/proxyman/outbound: failed to process outbound traffic > proxy/freedom: failed to open connection to tcp:[2001:db8::1]:443 > dial tcp [2001:db8::1]:443: connect: network is unreachable")
+	pushLog("[Warning] app/dns: failed to lookup ip for domain missing.example: no such host")
+	pushLog("[Info] proxy/freedom: failed to open connection to tcp:198.51.100.1:443 > dial tcp 198.51.100.1:443: i/o timeout")
+
+	if got := Explain(closedPipe); got != closedPipe {
+		t.Fatalf("Explain(closedPipe with freedom/dns logs) = %q, want original error", got)
+	}
+	got := TunnelError(start, closedPipe)
+	if got.Error() != notAnswered {
+		t.Fatalf("TunnelError(closedPipe with freedom/dns logs) = %q, want %q", got.Error(), notAnswered)
+	}
+	if code := logging.ExplainedCode(got); code != "" {
+		t.Fatalf("ExplainedCode(notAnswered) = %q, want empty", code)
+	}
+
+	// When a real splithttp error occurs alongside a background freedom IPv6
+	// error, the splithttp error wins.
+	pushLog("[Info] transport/internet/splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: connect: connection refused")
+	got = TunnelError(start, closedPipe)
+	if got.Error() != "VLESS: сервер отклонил соединение" {
+		t.Fatalf("TunnelError(mixed logs) = %q, want connection refused", got.Error())
+	}
+	if code := logging.ExplainedCode(got); code != "net:refused" {
+		t.Fatalf("ExplainedCode(mixed logs) = %q, want net:refused", code)
+	}
+}
+
+func TestExplainErrorPrecedenceAndIdempotency(t *testing.T) {
+	clearLog()
+	// An older timeout in the log must not override a concrete refusal in err.
+	pushLog("[Info] transport/internet/splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: i/o timeout")
+	refused := errors.New("dial tcp 203.0.113.10:443: connect: connection refused")
+	if got := Explain(refused); got.Error() != "VLESS: сервер отклонил соединение" {
+		t.Fatalf("Explain(refused with log timeout) = %q", got.Error())
+	}
+
+	// SOCKS5 general failure is an opaque fallback, so a specific splithttp log
+	// cause still wins over it.
+	clearLog()
+	pushLog("[Info] transport/internet/splithttp: failed to GET https://example.com/xh > dial tcp 203.0.113.10:443: connect: network is unreachable")
+	if got := Explain(errors.New("socks5: general failure")); got.Error() != noNetwork {
+		t.Fatalf("Explain(general failure + xhttp unreachable) = %q, want %q", got.Error(), noNetwork)
+	}
+
+	// context.Canceled must never be reclassified by log lines.
+	if got := Explain(context.Canceled); !errors.Is(got, context.Canceled) || got != context.Canceled {
+		t.Fatalf("Explain(context.Canceled) = %v, want context.Canceled unchanged", got)
+	}
+
+	// Already-explained errors are not double-wrapped.
+	first := Explain(refused)
+	if second := Explain(first); second != first {
+		t.Fatalf("Explain(Explain(err)) wrapped twice: %#v != %#v", second, first)
+	}
+}

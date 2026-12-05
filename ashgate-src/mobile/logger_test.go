@@ -12,6 +12,7 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"ashgate/internal/logging"
 	"ashgate/internal/mobilecfg"
@@ -372,6 +373,53 @@ func TestErrorFieldsExplainedError(t *testing.T) {
 	deadline := vless.Explain(fmt.Errorf("dial: %w", context.DeadlineExceeded))
 	if got := errorFields(deadline)["err_code"]; got != "ctx:deadline" {
 		t.Fatalf("deadline err_code = %v, want ctx:deadline", got)
+	}
+}
+
+// TestErrorFieldsXHTTPFallbackCodes ensures opaque XHTTP closed-pipe errors
+// wrapped with an explanation still carry a stable machine err_code, while
+// concrete syscall.Errno and context errors continue to take precedence.
+func TestErrorFieldsXHTTPFallbackCodes(t *testing.T) {
+	closedPipe := errors.New("connection ends > failed to decode response header > io: read/write on closed pipe")
+	cases := []struct {
+		name     string
+		err      error
+		wantCode string
+	}{
+		{"xhttp refused", logging.NewExplainedErrorWithCode(closedPipe, "net:refused", "VLESS: сервер отклонил соединение"), "net:refused"},
+		{"xhttp unreachable", logging.NewExplainedErrorWithCode(closedPipe, "net:unreachable", "VLESS: нет подключения к сети"), "net:unreachable"},
+		{"xhttp timeout", logging.NewExplainedErrorWithCode(closedPipe, "net:timeout", "VLESS: нет ответа от сервера (таймаут)"), "net:timeout"},
+		{"xhttp status", logging.NewExplainedErrorWithCode(closedPipe, "vless:xhttp_status", "VLESS: сервер отклонил запрос XHTTP. Проверьте path и host"), "vless:xhttp_status"},
+		{"text unreachable", vless.Explain(errors.New("connect: network is unreachable")), "net:unreachable"},
+		{"text dns", vless.Explain(errors.New("dial tcp: lookup bad.invalid: no such host")), "net:dns"},
+		{"text timeout", vless.Explain(errors.New("read tcp 127.0.0.1:1: i/o timeout")), "net:timeout"},
+		{"text tls", vless.Explain(errors.New("x509: certificate signed by unknown authority")), "net:tls"},
+		{"text reality", vless.Explain(errors.New("REALITY: handshake failed")), "vless:reality"},
+		{"proxy auth", vless.Explain(errors.New("VLESS: отклонена авторизация прокси")), "auth:failed"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			fields := errorFields(c.err)
+			if got := fields["err_code"]; got != c.wantCode {
+				t.Fatalf("err_code = %v, want %q", got, c.wantCode)
+			}
+			if typ, _ := fields["err_type"].(string); typ == "" || typ == "*logging.ExplainedError" {
+				t.Fatalf("err_type = %q, want cause type", typ)
+			}
+		})
+	}
+
+	// Unknown closed-pipe errors stay without err_code.
+	unknown := vless.TunnelError(time.Now(), closedPipe)
+	if got, ok := errorFields(unknown)["err_code"]; ok {
+		t.Fatalf("unknown closed pipe err_code = %v, want absent", got)
+	}
+
+	// Syscall errno still overrides the fallback code on ExplainedError.
+	errnoUnreach := vless.Explain(fmt.Errorf("dial: %w", syscall.ENETUNREACH))
+	wantErrno := "errno:" + strconv.FormatUint(uint64(syscall.ENETUNREACH), 10)
+	if got := errorFields(errnoUnreach)["err_code"]; got != wantErrno {
+		t.Fatalf("errno err_code = %v, want %q", got, wantErrno)
 	}
 }
 

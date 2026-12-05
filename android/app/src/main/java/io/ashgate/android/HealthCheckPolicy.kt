@@ -272,11 +272,13 @@ class HealthCheckPolicy(
                     "авториз" in m || "аутентифик" in m ||
                     "401" in m || "403" in m || "invalid uuid" in m -> FailureClass.AUTH
                 "unreachable" in m || "no route" in m || "no network" in m ||
-                    "enetunreach" in m || "ehostunreach" in m || "нет сети" in m ->
+                    "enetunreach" in m || "ehostunreach" in m || "нет сети" in m ||
+                    "нет подключения к сети" in m ->
                     FailureClass.NO_NETWORK
                 "timed out" in m || "timeout" in m || "таймаут" in m ||
                     "нет ответа" in m -> FailureClass.TIMEOUT
-                "refused" in m || "отказано" in m -> FailureClass.REFUSED
+                "refused" in m || "отказано" in m || "отклонил" in m ->
+                    FailureClass.REFUSED
                 "unknown host" in m || "dns" in m || "resolve" in m ||
                     "разрешить" in m -> FailureClass.DNS
                 else -> null

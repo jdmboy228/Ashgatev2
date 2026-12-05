@@ -365,6 +365,36 @@ class HealthCheckPolicyTest {
     }
 
     @Test
+    fun classifiesRussianRefusalAndNetworkMessages() {
+        // The Go core wraps a refused server as "сервер отклонил соединение"
+        // (VLESS and the legacy proxy wording); the old "отказано" match
+        // missed it, so a refusal was logged as OTHER.
+        assertEquals(
+            FailureClass.REFUSED,
+            policy.classifyFailure(Exception("VLESS: сервер отклонил соединение")),
+        )
+        assertEquals(
+            FailureClass.REFUSED,
+            policy.classifyFailure(Exception("Прокси: сервер отклонил соединение")),
+        )
+        // "нет сети" is not a substring of "нет подключения к сети".
+        assertEquals(
+            FailureClass.NO_NETWORK,
+            policy.classifyFailure(Exception("VLESS: нет подключения к сети")),
+        )
+        // AUTH stays ahead of REFUSED and "отклонена" is not "отклонил".
+        assertEquals(
+            FailureClass.AUTH,
+            policy.classifyFailure(Exception("VLESS: отклонена авторизация прокси")),
+        )
+        // TIMEOUT stays ahead of REFUSED for a message that also says "нет ответа".
+        assertEquals(
+            FailureClass.TIMEOUT,
+            policy.classifyFailure(Exception("VLESS: нет ответа от сервера (таймаут)")),
+        )
+    }
+
+    @Test
     fun classifiesAWrappedCause() {
         val wrapped = RuntimeException("start failed", SocketTimeoutException("read timed out"))
 

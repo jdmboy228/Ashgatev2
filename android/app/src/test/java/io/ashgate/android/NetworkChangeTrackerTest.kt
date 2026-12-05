@@ -446,4 +446,92 @@ class NetworkChangeTrackerTest {
         assertFalse(again.pendingRestart)
         assertNull(t.takePendingRestart())
     }
+
+    @Test
+    fun capabilitiesAfterValidatedSeededReturnsSameNotValidated() {
+        val single = tracker()
+        val seedSingle = single.onAvailable("net-1", validated = true)
+        assertEquals(NetworkChangeTracker.Kind.SEEDED, seedSingle.kind)
+        val capsSingle = single.onCapabilitiesChanged("net-1", validated = true)
+        assertEquals(NetworkChangeTracker.Kind.SAME, capsSingle.kind)
+        assertFalse(capsSingle.restart)
+        assertFalse(capsSingle.pendingRestart)
+
+        val set = setTracker()
+        val seedSet = set.onAvailable("net-1", validated = true, transport = "WIFI")
+        assertEquals(NetworkChangeTracker.Kind.SEEDED, seedSet.kind)
+        val capsSet = set.onCapabilitiesChanged("net-1", validated = true, transport = "WIFI")
+        assertEquals(NetworkChangeTracker.Kind.SAME, capsSet.kind)
+        assertFalse(capsSet.restart)
+        assertFalse(capsSet.pendingRestart)
+    }
+
+    @Test
+    fun validationTransitionOnSeededNetworkReturnsValidatedOnceInBothModes() {
+        val single = tracker()
+        assertEquals(NetworkChangeTracker.Kind.SEEDED, single.onAvailable("net-1", validated = false).kind)
+        val singleValidated = single.onCapabilitiesChanged("net-1", validated = true)
+        assertEquals(NetworkChangeTracker.Kind.VALIDATED, singleValidated.kind)
+        assertFalse(singleValidated.restart)
+        assertFalse(singleValidated.pendingRestart)
+        assertEquals(NetworkChangeTracker.Kind.SAME, single.onCapabilitiesChanged("net-1", validated = true).kind)
+
+        val set = setTracker()
+        assertEquals(
+            NetworkChangeTracker.Kind.SEEDED,
+            set.onAvailable("net-1", validated = false, transport = "WIFI").kind,
+        )
+        val setValidated = set.onCapabilitiesChanged("net-1", validated = true, transport = "WIFI")
+        assertEquals(NetworkChangeTracker.Kind.VALIDATED, setValidated.kind)
+        assertFalse(setValidated.restart)
+        assertFalse(setValidated.pendingRestart)
+        assertEquals(
+            NetworkChangeTracker.Kind.SAME,
+            set.onCapabilitiesChanged("net-1", validated = true, transport = "WIFI").kind,
+        )
+    }
+
+    @Test
+    fun lostActiveThenSameNetIdReturnsAfterTombstoneTriggersSwitchedRestart() {
+        // API 31+ mode
+        val single = tracker(settleMs = 1000L)
+        single.onAvailable("net-1", validated = true)
+        now = 100
+        assertEquals(NetworkChangeTracker.Kind.LOST_ACTIVE, single.onLost("net-1").kind)
+        assertFalse(single.snapshot().known)
+
+        // Within tombstone, late onCapabilitiesChanged is suppressed.
+        now = 500
+        assertEquals(NetworkChangeTracker.Kind.SAME, single.onCapabilitiesChanged("net-1", validated = true).kind)
+        assertFalse(single.snapshot().known)
+
+        // After tombstone, returning same netId triggers SWITCHED and restarts.
+        now = 2500
+        val returnedSingle = single.onCapabilitiesChanged("net-1", validated = true)
+        assertEquals(NetworkChangeTracker.Kind.SWITCHED, returnedSingle.kind)
+        assertTrue(returnedSingle.snapshot.known)
+        assertTrue(returnedSingle.pendingRestart)
+        now = 3500
+        val singleTick = requireNotNull(single.tick())
+        assertTrue(singleTick.restart)
+        assertEquals(NetworkChangeTracker.REASON_NETWORK_CHANGE, singleTick.restartReason)
+
+        // API 24-30 mode
+        now = 0
+        val set = setTracker(settleMs = 1000L, tombstoneMs = 2000L)
+        set.onAvailable("net-1", validated = true, transport = "WIFI")
+        now = 100
+        assertEquals(NetworkChangeTracker.Kind.LOST_ACTIVE, set.onLost("net-1").kind)
+        assertFalse(set.snapshot().known)
+
+        now = 2500
+        val returnedSet = set.onCapabilitiesChanged("net-1", validated = true, transport = "WIFI")
+        assertEquals(NetworkChangeTracker.Kind.SWITCHED, returnedSet.kind)
+        assertTrue(returnedSet.snapshot.known)
+        assertTrue(returnedSet.pendingRestart)
+        now = 3500
+        val setTick = requireNotNull(set.tick())
+        assertTrue(setTick.restart)
+        assertEquals(NetworkChangeTracker.REASON_NETWORK_CHANGE, setTick.restartReason)
+    }
 }

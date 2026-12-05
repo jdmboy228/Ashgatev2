@@ -121,7 +121,11 @@ func isDiagnosticInfo(s string) bool {
 		strings.Contains(low, "certificate") ||
 		strings.Contains(low, "handshake") ||
 		strings.Contains(low, "refused") ||
-		strings.Contains(low, "timeout")
+		strings.Contains(low, "timeout") ||
+		strings.Contains(low, "unreachable") ||
+		strings.Contains(low, "no route to host") ||
+		strings.Contains(low, "no such host") ||
+		strings.Contains(low, "name resolution")
 }
 
 // LogObserver receives structured events from Xray following logging Schema
