@@ -187,6 +187,11 @@ func (handler) Execute(args []string, requests <-chan svc.ChangeRequest, changes
 		return false, 1
 	}
 	defer logs.Close()
+	if err := runtime.CheckHeadlessSupport(cfg); err != nil {
+		logs.Add(logbuf.Event{Process: "ashgate", Status: "error", Error: err.Error()})
+		logging.Error(context.Background(), "service", logging.EventServiceStart, "service failed to start", err)
+		return false, 1
+	}
 	sess, err := runtime.Start(nil, cfg, logs)
 	if err != nil {
 		logs.Add(logbuf.Event{Process: "ashgate", Status: "error", Error: err.Error()})

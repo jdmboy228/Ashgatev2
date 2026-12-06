@@ -288,3 +288,157 @@ func TestConcurrentStoreDoesNotRace(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func hangingDoH(t *testing.T, started, canceled *atomic.Int32, done chan struct{}) string {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		started.Add(1)
+		defer func() {
+			if done != nil {
+				done <- struct{}{}
+			}
+		}()
+		select {
+		case <-req.Context().Done():
+			canceled.Add(1)
+		case <-time.After(30 * time.Second):
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv.URL + "/dns-query"
+}
+
+func TestLookupParallelRaceCancelsHangingResolvers(t *testing.T) {
+	var started, canceled atomic.Int32
+	done := make(chan struct{}, 16)
+	hang1 := hangingDoH(t, &started, &canceled, done)
+	hang2 := hangingDoH(t, &started, &canceled, done)
+	hang3 := hangingDoH(t, &started, &canceled, done)
+
+	var hits atomic.Int32
+	var down atomic.Bool
+	fast := fakeDoH(t, &hits, &down)
+
+	r := New()
+	if tr, ok := r.client.Transport.(*http.Transport); !ok || tr.MaxIdleConns < 8 {
+		t.Fatalf("MaxIdleConns = %v, want >= 8", r.client.Transport)
+	}
+	r.SetServers([]string{hang1, hang2, hang3, fast})
+
+	start := time.Now()
+	ips, err := r.LookupIP(context.Background(), "vps.example.net")
+	elapsed := time.Since(start)
+	if err != nil || len(ips) != 1 || !ips[0].Equal(net.ParseIP("203.0.113.7")) {
+		t.Fatalf("LookupIP = %v, %v", ips, err)
+	}
+	if elapsed >= time.Second {
+		t.Fatalf("LookupIP took %s, want < 1s", elapsed)
+	}
+
+	// All started hanging handlers must observe request cancellation promptly.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		s := started.Load()
+		if s > 0 && canceled.Load() >= s {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if s := started.Load(); s == 0 || canceled.Load() != s {
+		t.Fatalf("hanging handlers: started=%d, canceled=%d", s, canceled.Load())
+	}
+}
+
+func TestLookupAllHangingReturnsWithinOverallTimeout(t *testing.T) {
+	var started, canceled atomic.Int32
+	done := make(chan struct{}, 16)
+	servers := []string{
+		hangingDoH(t, &started, &canceled, done),
+		hangingDoH(t, &started, &canceled, done),
+		hangingDoH(t, &started, &canceled, done),
+		hangingDoH(t, &started, &canceled, done),
+	}
+
+	r := New()
+	r.SetServers(servers)
+
+	start := time.Now()
+	_, err := r.LookupIP(context.Background(), "vps.example.net")
+	elapsed := time.Since(start)
+	if err == nil {
+		t.Fatal("expected error when all resolvers hang")
+	}
+	if elapsed > overallTimeout+1500*time.Millisecond {
+		t.Fatalf("LookupIP took %s, want <= %s + margin (not 4*perServer)", elapsed, overallTimeout)
+	}
+
+	// Verify all 8 in-flight handlers (4 servers x A/AAAA) exited via cancellation.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if canceled.Load() >= 8 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if canceled.Load() != 8 {
+		t.Fatalf("canceled=%d, started=%d, want 8", canceled.Load(), started.Load())
+	}
+}
+
+func TestLookupRaceBoundedByCallerContextAndIgnoresEarlyFailures(t *testing.T) {
+	var hits atomic.Int32
+	var down atomic.Bool
+	down.Store(true)
+	failing := fakeDoH(t, &hits, &down)
+
+	var emptyHits atomic.Int32
+	var emptyDown atomic.Bool
+	emptySrv := fakeDoH(t, &emptyHits, &emptyDown) // returns no addresses for slow.example.net
+
+	slowOK := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		time.Sleep(40 * time.Millisecond)
+		body, _ := io.ReadAll(req.Body)
+		var q dnsmessage.Message
+		if err := q.Unpack(body); err != nil || len(q.Questions) != 1 {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		resp := dnsmessage.Message{
+			Header:    dnsmessage.Header{ID: q.ID, Response: true, RecursionAvailable: true},
+			Questions: q.Questions,
+		}
+		if q.Questions[0].Type == dnsmessage.TypeA {
+			resp.Answers = []dnsmessage.Resource{{
+				Header: dnsmessage.ResourceHeader{Name: q.Questions[0].Name, Type: dnsmessage.TypeA, Class: dnsmessage.ClassINET, TTL: 60},
+				Body:   &dnsmessage.AResource{A: [4]byte{198, 51, 100, 9}},
+			}}
+		}
+		out, _ := resp.Pack()
+		w.Header().Set("Content-Type", "application/dns-message")
+		_, _ = w.Write(out)
+	}))
+	t.Cleanup(slowOK.Close)
+
+	r := New()
+	r.SetServers([]string{failing, emptySrv, slowOK.URL + "/dns-query"})
+	ips, err := r.LookupIP(context.Background(), "slow.example.net")
+	if err != nil || len(ips) != 1 || !ips[0].Equal(net.ParseIP("198.51.100.9")) {
+		t.Fatalf("LookupIP = %v, %v", ips, err)
+	}
+
+	// Caller context shorter than overallTimeout bounds LookupIP.
+	var started, canceled atomic.Int32
+	hang := hangingDoH(t, &started, &canceled, nil)
+	r2 := New()
+	r2.SetServers([]string{hang})
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	if _, err := r2.LookupIP(ctx, "timeout.example.net"); err == nil {
+		t.Fatal("expected error on caller context timeout")
+	}
+	if elapsed := time.Since(start); elapsed >= time.Second {
+		t.Fatalf("caller timeout took %s, want < 1s", elapsed)
+	}
+}

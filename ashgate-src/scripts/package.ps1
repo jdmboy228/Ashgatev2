@@ -47,6 +47,10 @@ Copy-Item (Join-Path $root "configs\ashgate.example.json") (Join-Path dist "ashg
 Copy-Item (Join-Path $root "README.md") (Join-Path dist "README.md") -Force
 Copy-Item (Join-Path $root "LICENSE") (Join-Path dist "LICENSE") -Force
 Copy-Item (Join-Path $root "THIRD_PARTY_NOTICES.md") (Join-Path dist "THIRD_PARTY_NOTICES.md") -Force
+# Copy the third-party license texts as a folder, not nested inside an old one.
+$licenses = Join-Path dist "LICENSES"
+if (Test-Path $licenses) { Remove-Item -Recurse -Force $licenses }
+Copy-Item (Join-Path $root "LICENSES") $licenses -Recurse -Force
 
 $rel = "0.3.0"
 $verFile = Join-Path $root "internal\version\version.go"
@@ -65,7 +69,8 @@ $files = @(
     (Join-Path dist "ashgate.example.json"),
     (Join-Path dist "README.md"),
     (Join-Path dist "LICENSE"),
-    (Join-Path dist "THIRD_PARTY_NOTICES.md")
+    (Join-Path dist "THIRD_PARTY_NOTICES.md"),
+    (Join-Path dist "LICENSES")
 )
 Compress-Archive -Path $files -DestinationPath $zipOut
 Copy-Item $zipOut $zipLegacy

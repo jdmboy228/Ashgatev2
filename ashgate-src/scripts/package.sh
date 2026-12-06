@@ -46,6 +46,8 @@ cp "$dll" dist/WinDivert.dll
 cp "$sys" dist/WinDivert64.sys
 cp configs/ashgate.example.json dist/ashgate.example.json
 cp README.md LICENSE THIRD_PARTY_NOTICES.md dist/
+rm -rf dist/LICENSES
+cp -R LICENSES dist/
 rel=$(sed -n 's/^const Version = "\([^"]*\)".*/\1/p' internal/version/version.go)
 name="ashgate-${rel}-windows-amd64.zip"
 rm -f "dist/$name" dist/ashgate-windows-amd64.zip
@@ -53,7 +55,7 @@ rm -f "dist/$name" dist/ashgate-windows-amd64.zip
   cd dist
   zip -q "$name" \
     ashgate.exe WinDivert.dll WinDivert64.sys ashgate.example.json \
-    README.md LICENSE THIRD_PARTY_NOTICES.md
+    README.md LICENSE THIRD_PARTY_NOTICES.md LICENSES
   cp "$name" ashgate-windows-amd64.zip
 )
 echo "wrote dist/$name"

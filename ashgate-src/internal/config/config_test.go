@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"ashgate/internal/secret"
 	"ashgate/internal/vless"
 )
 
@@ -193,7 +194,7 @@ func TestBlockActionRoundTrip(t *testing.T) {
 	if cfg.Rules[1].Action != "block" || cfg.Rules[1].Proxy != "" {
 		t.Fatalf("%+v", cfg.Rules[1])
 	}
-	cfg.UI.Theme = "light"
+	cfg.UI.Theme = "dark"
 	if err := Save(path, cfg); err != nil {
 		t.Fatal(err)
 	}
@@ -201,7 +202,7 @@ func TestBlockActionRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if again.UI.Theme != "light" || again.Rules[0].Action != "proxy" {
+	if again.UI.Theme != "dark" || again.Rules[0].Action != "proxy" {
 		t.Fatalf("%+v", again)
 	}
 }
@@ -922,5 +923,279 @@ func TestEffectiveRulesKeepOrderAndDuplicates(t *testing.T) {
 	}
 	if !eff[0].IsEnabled() || eff[2].IsEnabled() || !eff[3].IsEnabled() {
 		t.Fatalf("EffectiveRules changed the switches: %+v", eff)
+	}
+}
+
+func sealedMachinePrefix() string {
+	if runtime.GOOS == "windows" {
+		return "dpapi-lm:"
+	}
+	return "plain-lm:"
+}
+
+func TestSecretsEncryptedAtRestRoundTrip(t *testing.T) {
+	const (
+		socksPass = "SocksSecretPass!42"
+		localPass = "LocalBridgeSecret!99"
+		uuid      = "b7e2c1a0-4f3a-4c2b-9a11-111111111111"
+		pbk       = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		sid       = "ab12cd34"
+		link      = "vless://" + uuid + "@203.0.113.10:443?encryption=none&security=reality&type=xhttp&path=%2Fxhttp&mode=auto&sni=www.microsoft.com&fp=chrome&pbk=" + pbk + "&sid=" + sid + "#aeza-se"
+	)
+
+	cfg := Default()
+	cfg.Proxies = []Proxy{
+		{
+			Name:     "socks",
+			Type:     "socks5",
+			Address:  "203.0.113.20:1080",
+			Username: "u1",
+			Password: socksPass,
+		},
+		{
+			Name:      "aeza",
+			Type:      "vless",
+			Address:   "203.0.113.10:443",
+			Link:      link,
+			LocalUser: "locu",
+			LocalPass: localPass,
+			VLESS: &vless.Params{
+				UUID:        uuid,
+				Network:     "xhttp",
+				Security:    "reality",
+				SNI:         "www.microsoft.com",
+				Fingerprint: "chrome",
+				PublicKey:   pbk,
+				ShortID:     sid,
+				Path:        "/xhttp",
+				Mode:        "auto",
+			},
+		},
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+
+	// Caller's cfg must never be mutated by Save.
+	if cfg.Proxies[0].Password != socksPass ||
+		cfg.Proxies[1].LocalPass != localPass ||
+		cfg.Proxies[1].Link != link ||
+		cfg.Proxies[1].VLESS.UUID != uuid ||
+		cfg.Proxies[1].VLESS.PublicKey != pbk ||
+		cfg.Proxies[1].VLESS.ShortID != sid {
+		t.Fatalf("Save mutated caller cfg: %+v", cfg.Proxies)
+	}
+
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawStr := string(raw)
+	for _, plain := range []string{socksPass, localPass, link, uuid, pbk, sid} {
+		if strings.Contains(rawStr, plain) {
+			t.Errorf("plaintext secret %q found on disk:\n%s", plain, rawStr)
+		}
+	}
+
+	var diskCfg Config
+	if err := json.Unmarshal(raw, &diskCfg); err != nil {
+		t.Fatal(err)
+	}
+	wantPfx := sealedMachinePrefix()
+	for _, field := range []string{
+		diskCfg.Proxies[0].Password,
+		diskCfg.Proxies[1].LocalPass,
+		diskCfg.Proxies[1].Link,
+		diskCfg.Proxies[1].VLESS.UUID,
+		diskCfg.Proxies[1].VLESS.PublicKey,
+		diskCfg.Proxies[1].VLESS.ShortID,
+	} {
+		if !strings.HasPrefix(field, wantPfx) {
+			t.Errorf("on-disk field %q does not start with %q", field, wantPfx)
+		}
+	}
+
+	loaded, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.Proxies[0].Password != socksPass {
+		t.Errorf("Password = %q, want %q", loaded.Proxies[0].Password, socksPass)
+	}
+	if loaded.Proxies[1].LocalPass != localPass {
+		t.Errorf("LocalPass = %q, want %q", loaded.Proxies[1].LocalPass, localPass)
+	}
+	if loaded.Proxies[1].Link != link {
+		t.Errorf("Link = %q, want %q", loaded.Proxies[1].Link, link)
+	}
+	if loaded.Proxies[1].VLESS.UUID != uuid ||
+		loaded.Proxies[1].VLESS.PublicKey != pbk ||
+		loaded.Proxies[1].VLESS.ShortID != sid {
+		t.Errorf("VLESS secrets mismatch: %+v", loaded.Proxies[1].VLESS)
+	}
+}
+
+func TestLegacyPlaintextConfigMigration(t *testing.T) {
+	const (
+		socksPass = "LegacyPlainPass1"
+		localPass = "LegacyLocalPass2"
+		uuid      = "b7e2c1a0-4f3a-4c2b-9a11-111111111111"
+		pbk       = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		sid       = "cafe"
+		link      = "vless://" + uuid + "@203.0.113.10:443?encryption=none&security=reality&type=xhttp&path=%2Fx&mode=auto&sni=example.com&fp=chrome&pbk=" + pbk + "&sid=" + sid
+	)
+	legacySub, err := secret.Seal([]byte(`{"url":"https://sub.example.com/sub/tok","links":["` + link + `"]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw := []byte(`{
+		"version": 1,
+		"proxies": [
+			{"name": "s", "type": "socks5", "address": "203.0.113.1:1080", "username": "u", "password": "` + socksPass + `"},
+			{"name": "v", "type": "vless", "address": "203.0.113.10:443", "link": "` + link + `", "localUser": "lu", "localPass": "` + localPass + `", "vless": {"uuid": "` + uuid + `", "network": "xhttp", "security": "reality", "sni": "example.com", "fp": "chrome", "pbk": "` + pbk + `", "sid": "` + sid + `", "path": "/x", "mode": "auto"}},
+			{"name": "sub", "type": "vless", "address": "", "subscription": {"sealed": "` + legacySub + `", "count": 1}}
+		],
+		"rules": []
+	}`)
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Load must accept plaintext transparently without mutating the file on disk.
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Proxies[0].Password != socksPass ||
+		cfg.Proxies[1].LocalPass != localPass ||
+		cfg.Proxies[1].VLESS.UUID != uuid ||
+		cfg.Proxies[1].VLESS.PublicKey != pbk ||
+		cfg.Proxies[1].VLESS.ShortID != sid {
+		t.Fatalf("legacy plaintext not preserved in memory: %+v", cfg.Proxies)
+	}
+	afterLoad, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(afterLoad, raw) {
+		t.Fatal("Load mutated legacy config.json on disk")
+	}
+
+	// First Save encrypts all secret fields and upgrades legacy subscription blob.
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	savedRaw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, plain := range []string{socksPass, localPass, link, uuid, pbk, sid} {
+		if strings.Contains(string(savedRaw), plain) {
+			t.Errorf("plaintext %q survived Save:\n%s", plain, savedRaw)
+		}
+	}
+	var diskCfg Config
+	if err := json.Unmarshal(savedRaw, &diskCfg); err != nil {
+		t.Fatal(err)
+	}
+	if diskCfg.Proxies[2].Sub.Sealed != legacySub {
+		t.Errorf("user-scoped subscription should stay preserved across Save: got %q", diskCfg.Proxies[2].Sub.Sealed)
+	}
+	openedSub, err := secret.Open(diskCfg.Proxies[2].Sub.Sealed)
+	if err != nil || !strings.Contains(string(openedSub), "https://sub.example.com/sub/tok") {
+		t.Fatalf("subscription corrupted: %q %v", openedSub, err)
+	}
+}
+
+func TestLoadFailsOnCorruptSealedField(t *testing.T) {
+	raw := []byte(`{
+		"version": 1,
+		"proxies": [
+			{"name": "s", "type": "socks5", "address": "127.0.0.1:1080", "password": "dpapi-lm:not-valid-base64!!!"}
+		],
+		"rules": []
+	}`)
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Load(path); err == nil {
+		t.Fatal("Load succeeded on corrupt sealed password")
+	}
+}
+
+func TestSaveAndValidateRejectMaskedSecret(t *testing.T) {
+	const validUUID = "b7e2c1a0-4f3a-4c2b-9a11-111111111111"
+	const validLink = "vless://" + validUUID + "@203.0.113.10:443?encryption=none&type=tcp&security=none"
+
+	cases := []struct {
+		name  string
+		proxy Proxy
+	}{
+		{"password", Proxy{Name: "p", Type: "socks5", Address: "127.0.0.1:1080", Password: MaskedSecret}},
+		{"localPass", Proxy{Name: "p", Type: "vless", Address: "203.0.113.10:443", Link: validLink, LocalUser: "u", LocalPass: MaskedSecret}},
+		{"link", Proxy{Name: "p", Type: "vless", Address: "203.0.113.10:443", Link: MaskedSecret, VLESS: &vless.Params{UUID: validUUID, Network: "tcp", Security: "none"}}},
+		{"vless.uuid", Proxy{Name: "p", Type: "vless", Address: "203.0.113.10:443", VLESS: &vless.Params{UUID: MaskedSecret, Network: "tcp", Security: "none"}}},
+		{"vless.pbk", Proxy{Name: "p", Type: "vless", Address: "203.0.113.10:443", VLESS: &vless.Params{UUID: validUUID, Network: "xhttp", Security: "reality", SNI: "example.com", PublicKey: MaskedSecret}}},
+		{"vless.sid", Proxy{Name: "p", Type: "vless", Address: "203.0.113.10:443", VLESS: &vless.Params{UUID: validUUID, Network: "xhttp", Security: "reality", SNI: "example.com", PublicKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", ShortID: MaskedSecret}}},
+		{"sub.sealed", Proxy{Name: "p", Type: "vless", Sub: &Subscription{Sealed: MaskedSecret, Count: 1}}},
+	}
+
+	path := filepath.Join(t.TempDir(), "config.json")
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := Default()
+			cfg.Proxies = []Proxy{tc.proxy}
+			if err := cfg.Validate(); err == nil {
+				t.Fatalf("Validate accepted MaskedSecret in %s", tc.name)
+			}
+			if err := Save(path, cfg); err == nil {
+				t.Fatalf("Save accepted MaskedSecret in %s", tc.name)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("Save wrote file despite MaskedSecret in %s", tc.name)
+			}
+		})
+	}
+}
+
+func TestUIThemeLightNormalizesToDark(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	if err := os.WriteFile(path, []byte(`{"version": 1, "ui": {"theme": "light"}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load legacy light theme failed: %v", err)
+	}
+	if cfg.UI.Theme != "dark" {
+		t.Fatalf("UI.Theme = %q, want %q", cfg.UI.Theme, "dark")
+	}
+	if err := Save(path, cfg); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), `"light"`) {
+		t.Fatalf("saved config still contains light theme:\n%s", raw)
+	}
+}
+
+func TestDeepCopyHelper(t *testing.T) {
+	if DeepCopy(nil) != nil {
+		t.Fatal("DeepCopy(nil) != nil")
+	}
+	orig := Default()
+	orig.Proxies = []Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080", Password: "sec"}}
+	cp := DeepCopy(orig)
+	cp.Proxies[0].Password = "changed"
+	if orig.Proxies[0].Password != "sec" {
+		t.Fatal("DeepCopy mutated original")
 	}
 }

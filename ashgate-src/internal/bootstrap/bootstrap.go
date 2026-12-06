@@ -36,9 +36,10 @@ var DefaultServers = []string{
 }
 
 const (
-	perServer = 5 * time.Second
-	minTTL    = 5 * time.Minute
-	maxTTL    = 24 * time.Hour
+	perServer      = 5 * time.Second
+	overallTimeout = 5 * time.Second
+	minTTL         = 5 * time.Minute
+	maxTTL         = 24 * time.Hour
 	// staleFor is how long a cached answer still serves when every
 	// resolver fails, so a server known yesterday is still reachable.
 	staleFor = 30 * 24 * time.Hour
@@ -79,7 +80,7 @@ func New() *Resolver {
 			ForceAttemptHTTP2:   true,
 			DialContext:         (&net.Dialer{Timeout: perServer}).DialContext,
 			TLSHandshakeTimeout: perServer,
-			MaxIdleConns:        4,
+			MaxIdleConns:        16,
 			IdleConnTimeout:     30 * time.Second,
 		}},
 		now: time.Now,
@@ -119,7 +120,7 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 	r.mu.Lock()
 	r.loadLocked()
 	cached, ok := r.cache[host]
-	servers := r.servers
+	servers := append([]string(nil), r.servers...)
 	r.mu.Unlock()
 	now := r.now()
 	if ok && now.Before(cached.Until) {
@@ -130,19 +131,48 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 	}
 	ctx, op := logging.StartOp(ctx, "dns", "dns.bootstrap", "bootstrap DNS lookup",
 		"server", logging.MaskServerAddr(host), "resolvers", len(servers))
-	var errs []string
+	raceCtx, cancel := context.WithTimeout(ctx, overallTimeout)
+	defer cancel()
+
+	type attempt struct {
+		doh string
+		ips []net.IP
+		ttl time.Duration
+		err error
+	}
+	ch := make(chan attempt, len(servers))
 	for _, doh := range servers {
-		ips, ttl, err := r.ask(ctx, doh, host)
-		if err != nil {
-			errs = append(errs, err.Error())
-			if ctx.Err() != nil {
-				break
+		go func(doh string) {
+			var res attempt
+			res.doh = doh
+			// Registered after Recover so a panic still delivers an attempt
+			// and never stalls the race.
+			defer func() { ch <- res }()
+			defer logging.Recover(raceCtx, "dns.bootstrap_race")
+			res.ips, res.ttl, res.err = r.ask(raceCtx, doh, host)
+		}(doh)
+	}
+
+	var errs []string
+raceLoop:
+	for range servers {
+		select {
+		case win := <-ch:
+			if win.err == nil && len(win.ips) > 0 {
+				cancel()
+				r.store(host, append([]net.IP(nil), win.ips...), win.ttl)
+				op.End(nil, "resolver", resolverHost(win.doh))
+				return append([]net.IP(nil), win.ips...), nil
 			}
-			continue
+			if win.err != nil {
+				errs = append(errs, win.err.Error())
+			} else {
+				errs = append(errs, fmt.Sprintf("%s: нет адресов", host))
+			}
+		case <-raceCtx.Done():
+			errs = append(errs, raceCtx.Err().Error())
+			break raceLoop
 		}
-		r.store(host, ips, ttl)
-		op.End(nil, "resolver", resolverHost(doh))
-		return ips, nil
 	}
 	if ok && now.Sub(cached.At) < staleFor {
 		op.End(nil, "resolver", "stale-cache")

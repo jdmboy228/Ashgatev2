@@ -19,8 +19,13 @@ import (
 
 	"ashgate/internal/atomicfile"
 	"ashgate/internal/rubypass"
+	"ashgate/internal/secret"
 	"ashgate/internal/vless"
 )
+
+// MaskedSecret is the UI placeholder sentinel for redacted secret fields.
+// Validate rejects it so the sentinel can never be persisted to config.json.
+const MaskedSecret = "••••••••"
 
 // Config is the on-disk configuration.
 type Config struct {
@@ -420,6 +425,9 @@ func (c *Config) ApplyDefaults() {
 	if c.Log.Level == "" {
 		c.Log.Level = "info"
 	}
+	if c.UI.Theme == "light" {
+		c.UI.Theme = "dark"
+	}
 	if c.Proxies == nil {
 		c.Proxies = []Proxy{}
 	}
@@ -511,6 +519,9 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("proxies[%d]: duplicate name %q", i, p.Name)
 		}
 		names[p.Name] = struct{}{}
+		if hasMaskedSecret(&c.Proxies[i]) {
+			return fmt.Errorf("proxies[%d]: masked secret placeholder cannot be saved", i)
+		}
 		switch c.Proxies[i].Type {
 		case "socks5", "http", "vless":
 		default:
@@ -774,6 +785,9 @@ func Load(path string) (*Config, error) {
 			cfg.Extra[k] = append(json.RawMessage(nil), v...)
 		}
 	}
+	if err := unsealProxies(&cfg); err != nil {
+		return nil, err
+	}
 	cfg.ApplyDefaults()
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -819,6 +833,9 @@ func Save(path string, cfg *Config) error {
 	if err := cp.Validate(); err != nil {
 		return err
 	}
+	if err := sealProxies(&cp); err != nil {
+		return err
+	}
 	data, err := cp.marshal()
 	if err != nil {
 		return err
@@ -841,6 +858,79 @@ func cloneStrings(in []string) []string {
 	out := make([]string, len(in))
 	copy(out, in)
 	return out
+}
+
+// DeepCopy returns an independent copy of cfg, or nil if cfg is nil.
+func DeepCopy(cfg *Config) *Config {
+	if cfg == nil {
+		return nil
+	}
+	cp := deepCopy(cfg)
+	return &cp
+}
+
+type secretField struct {
+	name string
+	ptr  *string
+}
+
+func proxySecretFields(p *Proxy) []secretField {
+	fields := []secretField{
+		{"password", &p.Password},
+		{"localPass", &p.LocalPass},
+		{"link", &p.Link},
+	}
+	if p.VLESS != nil {
+		fields = append(fields,
+			secretField{"vless.uuid", &p.VLESS.UUID},
+			secretField{"vless.pbk", &p.VLESS.PublicKey},
+			secretField{"vless.sid", &p.VLESS.ShortID},
+		)
+	}
+	return fields
+}
+
+func hasMaskedSecret(p *Proxy) bool {
+	for _, f := range proxySecretFields(p) {
+		if *f.ptr == MaskedSecret {
+			return true
+		}
+	}
+	return p.Sub != nil && p.Sub.Sealed == MaskedSecret
+}
+
+func unsealProxies(cfg *Config) error {
+	for i := range cfg.Proxies {
+		p := &cfg.Proxies[i]
+		for _, f := range proxySecretFields(p) {
+			if *f.ptr == "" || !secret.IsSealed(*f.ptr) {
+				continue
+			}
+			plain, err := secret.Open(*f.ptr)
+			if err != nil {
+				return fmt.Errorf("proxies[%d] (%s) %s: %w", i, p.Name, f.name, err)
+			}
+			*f.ptr = string(plain)
+		}
+	}
+	return nil
+}
+
+func sealProxies(cfg *Config) error {
+	for i := range cfg.Proxies {
+		p := &cfg.Proxies[i]
+		for _, f := range proxySecretFields(p) {
+			if *f.ptr == "" {
+				continue
+			}
+			sealed, err := secret.SealMachine([]byte(*f.ptr))
+			if err != nil {
+				return fmt.Errorf("proxies[%d] (%s) %s: %w", i, p.Name, f.name, err)
+			}
+			*f.ptr = sealed
+		}
+	}
+	return nil
 }
 
 func deepCopy(cfg *Config) Config {

@@ -155,6 +155,15 @@ func (s *Session) RelayHealth(proxy string, since time.Time) engine.RelayHealth 
 	return s.eng.RelayHealth(proxy, since)
 }
 
+// SystemDNSHealth reports whether system DNS queries through the tunnel proxy
+// are succeeding or degraded.
+func (s *Session) SystemDNSHealth() engine.SystemDNSHealth {
+	if s == nil || s.eng == nil {
+		return engine.SystemDNSHealth{}
+	}
+	return s.eng.SystemDNSHealth()
+}
+
 // AutoMatches returns the processes the auto matcher currently attributes to
 // rules. Empty when the engine has no inspector.
 func (s *Session) AutoMatches() []engine.AutoMatch {

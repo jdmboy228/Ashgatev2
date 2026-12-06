@@ -13,14 +13,35 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"ashgate/internal/config"
 )
 
+// testAPIAdminSDDL locks test-api.json to Built-in Administrators (owner &
+// full control) and SYSTEM (full control) only, so non-elevated processes
+// cannot read the scoped test token.
+const testAPIAdminSDDL = "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)"
+
 func defaultTestAPIPath() (string, error) {
-	base, err := webViewBaseDir()
+	dir, err := config.ProtectedDir()
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(base, "Ashgate", "test-api.json"), nil
+	return filepath.Join(dir, "test-api.json"), nil
+}
+
+func testAPISDDL(elevated bool) (string, error) {
+	if elevated {
+		return testAPIAdminSDDL, nil
+	}
+	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", fmt.Errorf("current token user: %w", err)
+	}
+	if tu == nil || tu.User.Sid == nil {
+		return "", errors.New("current token user SID is missing")
+	}
+	return "D:P(A;;FA;;;" + tu.User.Sid.String() + ")", nil
 }
 
 func checkDirNotReparsePoint(dir string) error {
@@ -55,7 +76,7 @@ func writeAllHandle(h windows.Handle, data []byte) error {
 	return windows.FlushFileBuffers(h)
 }
 
-func applyProtectedUserDACL(h windows.Handle, path string, dacl *windows.ACL) error {
+func applyProtectedDACL(h windows.Handle, path string, owner *windows.SID, dacl *windows.ACL) error {
 	var fi windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(h, &fi); err != nil {
 		return err
@@ -63,11 +84,15 @@ func applyProtectedUserDACL(h windows.Handle, path string, dacl *windows.ACL) er
 	if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		return fmt.Errorf("refusing reparse point on test API file %q", path)
 	}
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if owner != nil {
+		info |= windows.OWNER_SECURITY_INFORMATION
+	}
 	return windows.SetSecurityInfo(
 		h,
 		windows.SE_FILE_OBJECT,
-		windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-		nil,
+		info,
+		owner,
 		nil,
 		dacl,
 		nil,
@@ -90,17 +115,21 @@ func writeTestAPIFile(path string, data []byte) error {
 		return fmt.Errorf("refusing reparse point on test API file %q", clean)
 	}
 
-	tu, err := windows.GetCurrentProcessToken().GetTokenUser()
+	elevated := windows.GetCurrentProcessToken().IsElevated()
+	sddl, err := testAPISDDL(elevated)
 	if err != nil {
-		return fmt.Errorf("current token user: %w", err)
+		return err
 	}
-	if tu == nil || tu.User.Sid == nil {
-		return errors.New("current token user SID is missing")
-	}
-	sidStr := tu.User.Sid.String()
-	sd, err := windows.SecurityDescriptorFromString("D:P(A;;FA;;;" + sidStr + ")")
+	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return fmt.Errorf("build test API security descriptor: %w", err)
+	}
+	var owner *windows.SID
+	if elevated {
+		owner, _, err = sd.Owner()
+		if err != nil {
+			return fmt.Errorf("extract test API owner: %w", err)
+		}
 	}
 	dacl, _, err := sd.DACL()
 	if err != nil {
@@ -123,9 +152,13 @@ func writeTestAPIFile(path string, data []byte) error {
 		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 		SecurityDescriptor: sd,
 	}
+	access := uint32(windows.GENERIC_WRITE | windows.READ_CONTROL | windows.WRITE_DAC | windows.FILE_READ_ATTRIBUTES)
+	if owner != nil {
+		access |= windows.WRITE_OWNER
+	}
 	hTmp, err := windows.CreateFile(
 		tmpP,
-		windows.GENERIC_WRITE|windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES,
+		access,
 		0,
 		&sa,
 		windows.CREATE_NEW,
@@ -138,7 +171,7 @@ func writeTestAPIFile(path string, data []byte) error {
 
 	writeErr := writeAllHandle(hTmp, data)
 	if writeErr == nil {
-		writeErr = applyProtectedUserDACL(hTmp, tmp, dacl)
+		writeErr = applyProtectedDACL(hTmp, tmp, owner, dacl)
 	}
 	if cerr := windows.CloseHandle(hTmp); writeErr == nil {
 		writeErr = cerr
@@ -171,9 +204,13 @@ func writeTestAPIFile(path string, data []byte) error {
 		return err
 	}
 	const share = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
+	finalAccess := uint32(windows.READ_CONTROL | windows.WRITE_DAC | windows.FILE_READ_ATTRIBUTES)
+	if owner != nil {
+		finalAccess |= windows.WRITE_OWNER
+	}
 	hFinal, err := windows.CreateFile(
 		cleanP,
-		windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES,
+		finalAccess,
 		share,
 		nil,
 		windows.OPEN_EXISTING,
@@ -184,7 +221,7 @@ func writeTestAPIFile(path string, data []byte) error {
 		return fmt.Errorf("open test API file for ACL: %w", err)
 	}
 	defer windows.CloseHandle(hFinal)
-	if err := applyProtectedUserDACL(hFinal, clean, dacl); err != nil {
+	if err := applyProtectedDACL(hFinal, clean, owner, dacl); err != nil {
 		return fmt.Errorf("set test API file DACL: %w", err)
 	}
 	return nil

@@ -261,6 +261,7 @@ type Engine struct {
 	ruResolved         *rubypass.ResolvedIPCache
 	ruRL               *logging.RateLimiter
 	downloadNoticeSeen map[pidKey]struct{}
+	sysDNS             sysDNSHealthTracker
 }
 
 // routingSummaryMeta is the latest context of one (process, rule, action)
@@ -591,6 +592,9 @@ func (e *Engine) Apply(cfg *config.Config) error {
 		!sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
 		e.ruResolved.Clear()
 	}
+	if systemDNSConfigChanged(prevSnap, snap) {
+		e.sysDNS.reset()
+	}
 	clear(e.ksNotified)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
 	e.directUDP = newAgeMap[udpKey, *directProcEntry]()
@@ -606,10 +610,19 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	for k, f := range e.udp {
 		f.mu.Lock()
 		failed := f.sess == nil && !f.failedAt.IsZero()
+		closed := f.closed
 		f.mu.Unlock()
 		if failed || !e.udpFlowMatchesLocked(f, snap) {
 			delete(e.udp, k)
 			stale = append(stale, f)
+			if f.sys && !closed && snap.dns.SystemTunnel() && snap.sysProxy != nil && f.proxy.Name == snap.sysProxy.Name {
+				e.sysDNS.expectStaleClose(sysUDPEventKey{
+					process: display(f.proc),
+					pid:     f.proc.PID,
+					dest:    f.orig.String(),
+					via:     f.proxy.Name,
+				})
+			}
 		}
 	}
 	e.mu.Unlock()
@@ -984,6 +997,7 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 				if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.isBypassDomain(name) {
 					return Result{Action: ActionPass}, true
 				}
+				e.noteSystemDNSQuery(payloadOf(pkt, h))
 			}
 			flow.touch(e.now())
 			n := int64(h.PayloadLen)
@@ -1510,6 +1524,9 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 	e.bytesUp.Add(n)
 	e.udp[key] = flow
 	e.active.Add(1)
+	if sys {
+		e.noteSystemDNSQuery(payloadOf(pkt, h))
+	}
 	e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "open", Parent: parent, RUViaProxy: ruViaProxy})
 	return Result{Action: ActionUDP, UDP: datagram(pkt, h, flow)}
 }
@@ -1662,6 +1679,7 @@ func destinationBypass(dst packet.Addr, private, dns bool) bool {
 }
 
 func (e *Engine) log(ev logbuf.Event) {
+	e.noteSystemDNSLogEvent(ev)
 	if e.logs == nil {
 		return
 	}

@@ -1,11 +1,15 @@
 package gui
 
 import (
+	"archive/zip"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -13,7 +17,9 @@ import (
 	qrcode "github.com/skip2/go-qrcode"
 
 	"ashgate/internal/config"
+	"ashgate/internal/diag"
 	"ashgate/internal/failover"
+	"ashgate/internal/logging"
 	"ashgate/internal/subs"
 	"ashgate/internal/vless"
 )
@@ -820,4 +826,220 @@ func TestProxyQRAPI(t *testing.T) {
 			t.Fatalf("expected TCP warning for active backup, got %q", resp.Warning)
 		}
 	})
+}
+
+func TestProxyQRRoundTripFromEncryptedDiskAndNoSentinelLeak(t *testing.T) {
+	logDir := initTestLogging(t)
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+
+	const (
+		socksUser = "qruser"
+		socksPass = "qr-real-password-987"
+		vlessUUID = "b7e2c1a0-4f3a-4c2b-9a11-222222222222"
+		vlessPBK  = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		vlessSID  = "cd34"
+		localPass = "local-socks-pass-456"
+	)
+	xhttpLink := "vless://" + vlessUUID + "@203.0.113.42:443?encryption=none&security=reality&type=xhttp&path=%2Fxhttp&sni=www.microsoft.com&fp=chrome&pbk=" + vlessPBK + "&sid=" + vlessSID + "#QR-Node"
+
+	initial := config.Default()
+	initial.AllowLocalTests = true
+	initial.Proxies = []config.Proxy{
+		{
+			Name:     "S5-QR",
+			Type:     "socks5",
+			Address:  "127.0.0.1:1080",
+			Username: socksUser,
+			Password: socksPass,
+		},
+		{
+			Name:      "VLESS-QR",
+			Type:      "vless",
+			Link:      xhttpLink,
+			SOCKSPort: 10808,
+			LocalUser: "locuser",
+			LocalPass: localPass,
+		},
+	}
+	if err := config.Save(cfgPath, initial); err != nil {
+		t.Fatalf("config.Save: %v", err)
+	}
+	diskRaw, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskRaw), config.MaskedSecret) {
+		t.Fatal("saved config.json contains MaskedSecret sentinel")
+	}
+	if runtime.GOOS == "windows" {
+		for _, plain := range []string{socksPass, localPass, vlessUUID, vlessPBK, vlessSID, xhttpLink} {
+			if strings.Contains(string(diskRaw), plain) {
+				t.Fatalf("saved config.json on Windows contains plaintext secret %q", plain)
+			}
+		}
+	}
+
+	loaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	c := newController(cfgPath, loaded, nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	// 1. /api/state must mask all proxy secret fields.
+	stateReq := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	stateReq.Host = "127.0.0.1:5000"
+	stateReq.Header.Set(tokenHeader, c.token)
+	stateRR := httptest.NewRecorder()
+	h.ServeHTTP(stateRR, stateReq)
+	if stateRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/state: %d", stateRR.Code)
+	}
+	for _, secret := range []string{socksPass, localPass, vlessUUID, vlessPBK, vlessSID, xhttpLink} {
+		if strings.Contains(stateRR.Body.String(), secret) {
+			t.Fatalf("/api/state leaked secret %q", secret)
+		}
+	}
+	var sv stateView
+	if err := json.Unmarshal(stateRR.Body.Bytes(), &sv); err != nil {
+		t.Fatal(err)
+	}
+	if sv.Config.Proxies[0].Password != config.MaskedSecret {
+		t.Fatalf("SOCKS5 Password = %q, want MaskedSecret", sv.Config.Proxies[0].Password)
+	}
+	vp := sv.Config.Proxies[1]
+	if vp.Link != config.MaskedSecret || vp.LocalPass != config.MaskedSecret ||
+		vp.VLESS.UUID != config.MaskedSecret || vp.VLESS.PublicKey != config.MaskedSecret || vp.VLESS.ShortID != config.MaskedSecret {
+		t.Fatalf("VLESS masked fields mismatch: %+v / %+v", vp, vp.VLESS)
+	}
+
+	// 2. testToken MUST be rejected with 403 on /api/proxy/qr.
+	testQRReq := httptest.NewRequest(http.MethodPost, "/api/proxy/qr", strings.NewReader(`{"name":"S5-QR"}`))
+	testQRReq.Host = "127.0.0.1:5000"
+	testQRReq.Header.Set(tokenHeader, c.testToken)
+	testQRReq.Header.Set("Content-Type", "application/json")
+	testQRRR := httptest.NewRecorder()
+	h.ServeHTTP(testQRRR, testQRReq)
+	if testQRRR.Code != http.StatusForbidden {
+		t.Fatalf("testToken POST /api/proxy/qr: got %d want 403", testQRRR.Code)
+	}
+
+	// 3. UI token /api/proxy/qr encodes REAL decrypted values (NOT MaskedSecret).
+	callQR := func(name string) qrResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/proxy/qr", strings.NewReader(`{"name":"`+name+`"}`))
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		req.Header.Set("Content-Type", "application/json")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("POST /api/proxy/qr(%s): %d %s", name, rr.Code, rr.Body.String())
+		}
+		var resp qrResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	wantSocksSVG, err := encodeQRDataURL("socks5://" + socksUser + ":" + socksPass + "@127.0.0.1:1080#S5-QR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	maskedSocksSVG, err := encodeQRDataURL("socks5://" + socksUser + ":" + config.MaskedSecret + "@127.0.0.1:1080#S5-QR")
+	if err != nil {
+		t.Fatal(err)
+	}
+	s5QR := callQR("S5-QR")
+	if s5QR.Image != wantSocksSVG || s5QR.Image == maskedSocksSVG {
+		t.Fatal("SOCKS5 QR did not encode real decrypted password")
+	}
+
+	wantVLESSPlan, err := buildProxyQRPlan(loaded.Proxies[1], "", "", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantVLESSSVG, err := encodeQRDataURL(wantVLESSPlan.payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maskedVLESSProxy := sv.Config.Proxies[1]
+	maskedVLESSPlan, err := buildProxyQRPlan(maskedVLESSProxy, "", "", nil, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	maskedVLESSSVG, err := encodeQRDataURL(maskedVLESSPlan.payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vlessQR := callQR("VLESS-QR")
+	if vlessQR.Image != wantVLESSSVG || vlessQR.Image == maskedVLESSSVG {
+		t.Fatal("VLESS QR did not encode real decrypted credentials")
+	}
+
+	// 4. Edit non-secret field via POST /api/config while keeping MaskedSecret placeholders,
+	// then verify config.json, config.diff, and diag.Export contain NO MaskedSecret and NO plaintext secrets.
+	nextCfg := sv.Config
+	nextCfg.Proxies[0].Address = "127.0.0.1:1081"
+	savePayload, _ := json.Marshal(map[string]any{"config": nextCfg})
+	code, respBody := postWithOp(t, c, "/api/config", string(savePayload), "qrroundtrip1")
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config with masked secrets: %d %s", code, respBody)
+	}
+
+	diskAfter, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(diskAfter), config.MaskedSecret) {
+		t.Fatal("config.json on disk contains MaskedSecret after save")
+	}
+
+	logging.Flush(5 * time.Second)
+	logBytes, err := os.ReadFile(filepath.Join(logDir, "ashgate.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(logBytes), config.MaskedSecret) {
+		t.Fatal("ashgate.jsonl contains MaskedSecret")
+	}
+	for _, secret := range []string{socksPass, localPass, vlessUUID, vlessPBK, vlessSID} {
+		if strings.Contains(string(logBytes), secret) {
+			t.Fatalf("ashgate.jsonl leaked secret %q", secret)
+		}
+	}
+
+	zipPath := filepath.Join(dir, "diag.zip")
+	if _, err := diag.Export(t.Context(), diag.ExportOptions{
+		LogDir:     logDir,
+		ConfigPath: cfgPath,
+		DestPath:   zipPath,
+	}); err != nil {
+		t.Fatalf("diag.Export: %v", err)
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer zr.Close()
+	for _, f := range zr.File {
+		rc, err := f.Open()
+		if err != nil {
+			t.Fatal(err)
+		}
+		content, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		txt := string(content)
+		if strings.Contains(txt, config.MaskedSecret) {
+			t.Fatalf("diag.Export %s contains MaskedSecret", f.Name)
+		}
+		for _, secret := range []string{socksPass, localPass, vlessUUID, vlessPBK, vlessSID} {
+			if strings.Contains(txt, secret) {
+				t.Fatalf("diag.Export %s leaked secret %q", f.Name, secret)
+			}
+		}
+	}
 }

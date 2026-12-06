@@ -183,7 +183,7 @@ type Secret struct {
 	Links []string `json:"links"`
 }
 
-// Seal encrypts the URL and links for config.json (DPAPI on Windows).
+// Seal encrypts the URL and links for config.json (user-scoped DPAPI on Windows).
 func Seal(s Secret) (string, error) {
 	raw, err := json.Marshal(s)
 	if err != nil {

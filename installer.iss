@@ -7,7 +7,7 @@
 #endif
 
 #define AppName "Ashgate"
-#define AppPublisher "jdmboy228"
+#define AppPublisher "Ashgate"
 #define AppURL "https://github.com/jdmboy228/Ashgatev2"
 #define AppExe "ashgate.exe"
 #define Src "ashgate-src"
@@ -67,6 +67,7 @@ Source: "{#Src}\dist\WinDivert64.sys"; DestDir: "{app}"; Flags: restartreplace u
 Source: "{#Src}\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#Src}\THIRD_PARTY_NOTICES.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#Src}\LICENSES\*"; DestDir: "{app}\LICENSES"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"

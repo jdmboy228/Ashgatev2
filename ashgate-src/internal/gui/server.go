@@ -102,9 +102,12 @@ type controller struct {
 	auto     bool
 	autoAt   time.Time
 	hooks    hooks
-	// token authenticates API calls. Only the WebView window knows it, so
-	// web pages and other local programs cannot drive this elevated process.
-	token string
+	// token authenticates API calls from the WebView window, so web pages and
+	// other local programs cannot drive this elevated process. testToken is a
+	// separate scoped token written to test-api.json when AllowLocalTests is
+	// enabled; it cannot reveal secrets, generate QR codes, or disable Kill Switch.
+	token     string
+	testToken string
 	// startSession starts capture; tests replace it. Nil means
 	// runtime.StartWith.
 	startSession func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error)
@@ -230,7 +233,7 @@ type controller struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// Local test discovery file (%LOCALAPPDATA%\Ashgate\test-api.json).
+	// Local test discovery file (%ProgramData%\Ashgate\test-api.json).
 	testAPIMu     sync.Mutex
 	testAPIURL    string
 	testAPIPath   string
@@ -267,11 +270,13 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 		ctx: ctx, cancel: cancel,
 		path: path, cfg: cfg, logs: logs, checks: map[string]probe.Report{},
 		bridges: vless.NewManager(), bridgeSt: map[string]vless.Status{}, hooks: h,
-		token: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
+		token: newToken(), testToken: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
 		inspector:  process.NewInspector(),
 		ksDebounce: defaultKSDebounce,
 		ruRL:       logging.NewRateLimiter(30*time.Second, 256),
 	}
+	logging.RegisterRuntimeSecret(c.token)
+	logging.RegisterRuntimeSecret(c.testToken)
 	c.syncSubsLocked(cfg, time.Now())
 	_ = c.syncBridges(c.runtimeCfg())
 	go c.subsLoop()
@@ -413,7 +418,12 @@ func (c *controller) waitLimit(fallback time.Duration) time.Duration {
 func (c *controller) Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
-			if !c.authorized(r) {
+			auth := c.authLevel(r)
+			if auth == authNone {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if auth == authTest && (r.URL.Path == "/api/proxy/secret" || r.URL.Path == "/api/proxy/qr") {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -421,19 +431,36 @@ func (c *controller) Handler() http.Handler {
 				http.Error(w, "content type", http.StatusUnsupportedMediaType)
 				return
 			}
-			c.api(w, r)
+			c.apiWithAuth(w, r, auth)
 			return
 		}
 		static().ServeHTTP(w, r)
 	})
 }
 
+type apiAuth int
+
+const (
+	authNone apiAuth = iota
+	authUI
+	authTest
+)
+
+var errForbidden = errors.New("forbidden")
+
 // authorized accepts requests addressed to the loopback listener that carry
-// the window token. The Host check stops DNS-rebinding pages; the token stops
-// cross-site requests and other local programs. Image tags cannot send
-// headers, so only the icon may carry the token as the "t" query parameter.
-// A browser request from another origin is refused even with the token.
+// a valid window or scoped local-test token.
 func (c *controller) authorized(r *http.Request) bool {
+	return c.authLevel(r) != authNone
+}
+
+// authLevel authenticates requests addressed to the loopback listener and
+// returns whether the caller presented the window token (authUI), the scoped
+// local-test token while AllowLocalTests is enabled (authTest), or neither
+// (authNone). The Host check stops DNS-rebinding pages; the Origin check stops
+// cross-site requests. Image tags cannot send headers, so only the icon may
+// carry the window token as the "t" query parameter.
+func (c *controller) authLevel(r *http.Request) apiAuth {
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
 		host = r.Host
@@ -441,16 +468,28 @@ func (c *controller) authorized(r *http.Request) bool {
 	switch strings.Trim(host, "[]") {
 	case "127.0.0.1", "::1", "localhost":
 	default:
-		return false
+		return authNone
 	}
 	if o := r.Header.Get("Origin"); o != "" && o != "http://"+r.Host {
-		return false
+		return authNone
 	}
-	got := r.Header.Get(tokenHeader)
+	headerTok := r.Header.Get(tokenHeader)
+	got := headerTok
 	if got == "" && r.Method == http.MethodGet && r.URL.Path == "/api/icon" {
 		got = r.URL.Query().Get("t")
 	}
-	return c.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(c.token)) == 1
+	if c.token != "" && subtle.ConstantTimeCompare([]byte(got), []byte(c.token)) == 1 {
+		return authUI
+	}
+	if c.testToken != "" && subtle.ConstantTimeCompare([]byte(headerTok), []byte(c.testToken)) == 1 {
+		c.mu.Lock()
+		allow := c.cfg != nil && c.cfg.AllowLocalTests
+		c.mu.Unlock()
+		if allow {
+			return authTest
+		}
+	}
+	return authNone
 }
 
 // jsonRequest tells whether a POST says its body is JSON. A form or a
@@ -461,6 +500,10 @@ func jsonRequest(r *http.Request) bool {
 }
 
 func (c *controller) api(w http.ResponseWriter, r *http.Request) {
+	c.apiWithAuth(w, r, authUI)
+}
+
+func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth apiAuth) {
 	w.Header().Set("Cache-Control", "no-store")
 	// Correlate this request with the user action that produced it. A
 	// mutating request without an id still gets one, so its Go operation can
@@ -507,14 +550,15 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 	case "/api/config":
 		c.post(w, r, func() (any, error) {
 			var body struct {
-				Config    config.Config `json:"config"`
-				Autostart *bool         `json:"autostart"`
+				Config         config.Config     `json:"config"`
+				Autostart      *bool             `json:"autostart"`
+				RenamedProxies map[string]string `json:"renamedProxies,omitempty"`
 			}
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
 			ctx, op := logging.StartOp(r.Context(), "config", "config.save", "saving config")
-			err := c.replaceCtx(ctx, &body.Config)
+			err := c.replaceConfigCtx(ctx, &body.Config, body.RenamedProxies, auth == authTest)
 			var warn *applyWarning
 			endErr := err
 			if err != nil && errors.As(err, &warn) {
@@ -547,7 +591,21 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			}
 			return parsed, nil
 		})
+	case "/api/proxy/secret":
+		if auth != authUI {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		c.revealProxySecret(w, r)
 	case "/api/proxy/qr":
+		if auth != authUI {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		c.post(w, r, func() (any, error) {
 			var body struct {
 				Name string `json:"name"`
@@ -572,7 +630,11 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 			if body.Proxy != nil {
 				// A draft from the proxy dialog: checked as typed, never
 				// stored, so the saved proxy keeps its own result.
-				p, err := draftForProbe(*body.Proxy)
+				draft := *body.Proxy
+				if auth == authUI {
+					c.restoreDraftProxySecrets(&draft, body.Name)
+				}
+				p, err := draftForProbe(draft)
 				if err != nil {
 					logging.Error(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe failed", err)
 					return nil, err
@@ -885,6 +947,12 @@ func (c *controller) api(w http.ResponseWriter, r *http.Request) {
 		c.post(w, r, func() (any, error) {
 			return c.exportLogs(r)
 		})
+	case "/api/diagnostics/compat":
+		if r.Method != http.MethodGet {
+			http.Error(w, "method", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, process.DetectCompat())
 	case "/api/debug/pprof/heap":
 		c.heapProfile(w, r)
 	case "/api/window":
@@ -957,6 +1025,10 @@ func (c *controller) post(w http.ResponseWriter, r *http.Request, fn func() (any
 	}
 	body, err := fn()
 	if err != nil {
+		if errors.Is(err, errForbidden) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		writeErr(w, err)
 		return
 	}
@@ -1221,11 +1293,12 @@ type stateView struct {
 	Goroutines int `json:"goroutines"`
 	// LogLevel, LogComponents and LogDir are the live structured-logging
 	// settings and destination; they are additive fields.
-	LogLevel      string            `json:"logLevel"`
-	LogComponents map[string]string `json:"logComponents,omitempty"`
-	LogDir        string            `json:"logDir"`
-	RUStats       engine.RUStats    `json:"ruStats"`
-	RUPreset      ruPresetView      `json:"ruPreset"`
+	LogLevel      string                  `json:"logLevel"`
+	LogComponents map[string]string       `json:"logComponents,omitempty"`
+	LogDir        string                  `json:"logDir"`
+	SystemDNS     engine.SystemDNSHealth  `json:"systemDNS"`
+	RUStats       engine.RUStats          `json:"ruStats"`
+	RUPreset      ruPresetView            `json:"ruPreset"`
 }
 
 type ruPresetView struct {
@@ -1338,7 +1411,46 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		ruStats = c.sess.RUStats()
 	}
 	ruStats = mergeRUStats(ruStats, c.ruFallback.snapshot())
+	var sysDNS engine.SystemDNSHealth
+	if c.sess != nil {
+		sysDNS = c.sess.SystemDNSHealth()
+	}
+	if sysDNS.LastError != "" {
+		sysDNS.LastError = logging.SanitizeText(sysDNS.LastError)
+	}
+	if running && cfg.DNS.SystemTunnel() {
+		sysDNS.Enabled = true
+		if p, ok := selectSystemDNSProxy(cfg); ok {
+			if sysDNS.Proxy == "" {
+				sysDNS.Proxy = p.Name
+			}
+			name := sysDNS.Proxy
+			if st, ok := c.bridgeSt[name]; ok && st.Err != "" {
+				sysDNS.Degraded = true
+				if sysDNS.LastError == "" {
+					sysDNS.LastError = logging.SanitizeText(st.Err)
+				}
+			} else if p.Sub != nil {
+				if g := c.subs[name]; g != nil {
+					if g.openErr != "" {
+						sysDNS.Degraded = true
+						if sysDNS.LastError == "" {
+							sysDNS.LastError = logging.SanitizeText(g.openErr)
+						}
+					} else if len(g.entries) == 0 {
+						sysDNS.Degraded = true
+						if sysDNS.LastError == "" {
+							sysDNS.LastError = "в подписке нет рабочих серверов"
+						}
+					}
+				}
+			}
+		}
+	}
 	v4Ranges, v6Ranges := rubypass.Stats()
+	ksSnap := c.ksSnapshot(killWanted(cfg))
+	masks := ruleMasks(cfg)
+	maskProxySecrets(cfg)
 	return stateView{
 		Version:       version.Version,
 		Build:         version.Build(),
@@ -1358,11 +1470,11 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		Config:        cfg,
 		Checks:        checks,
 		Bridges:       bridges,
-		KillSwitch:    c.ksSnapshot(killWanted(cfg)),
+		KillSwitch:    ksSnap,
 		RuleStats:     c.ruleStatsLocked(now, stats),
 		Subs:          c.subViewsLocked(),
 		Alive:         c.alive,
-		RuleMasks:     ruleMasks(cfg),
+		RuleMasks:     masks,
 		RuleMembers:   members,
 		RuleHints:     hints,
 		DirectCount:   directCount,
@@ -1374,6 +1486,7 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		LogLevel:      logLevel,
 		LogComponents: logComponents,
 		LogDir:        logging.LogDir(),
+		SystemDNS:     sysDNS,
 		RUStats:       ruStats,
 		RUPreset: ruPresetView{
 			Domains:  len(rubypass.BuiltinDomains()),
@@ -1663,19 +1776,36 @@ func (c *controller) replaceLocked(next *config.Config) error {
 	return c.replaceLockedCtx(context.Background(), next)
 }
 
+// replaceConfigCtx handles POST /api/config with optional proxy rename
+// hints for restoring masked secrets and test-token kill-switch restrictions.
+func (c *controller) replaceConfigCtx(ctx context.Context, next *config.Config, renamedProxies map[string]string, isTest bool) error {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	return c.replaceLockedFullCtx(ctx, next, renamedProxies, isTest)
+}
+
 func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) error {
+	return c.replaceLockedFullCtx(ctx, next, nil, false)
+}
+
+func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Config, renamedProxies map[string]string, isTest bool) error {
 	c.mu.Lock()
 	old := c.cfg
 	c.mu.Unlock()
+	if isTest && testTokenWeakensKillSwitch(old, next) {
+		return errForbidden
+	}
 	if next != nil && next.Extra == nil && old != nil {
 		next.Extra = old.Extra
 	}
+	keepRenamedSubs(next, old, renamedProxies)
 	keepSubs(next, old)
 	if next != nil && old != nil {
 		// The window may not redirect where the elevated process logs.
 		next.Log.File = old.Log.File
 	}
 	cp := cloneCfg(next)
+	restoreMaskedSecrets(cp, old, renamedProxies)
 	cp.ApplyDefaults()
 	if err := cp.Validate(); err != nil {
 		return errors.New(ruConfig(err))
@@ -2703,4 +2833,259 @@ func engineView(cfg *config.Config) string {
 	}
 	b, _ := json.Marshal(cp)
 	return string(b)
+}
+
+func maskProxySecrets(cfg *config.Config) {
+	if cfg == nil {
+		return
+	}
+	for i := range cfg.Proxies {
+		p := &cfg.Proxies[i]
+		if p.Password != "" {
+			p.Password = config.MaskedSecret
+		}
+		if p.LocalPass != "" {
+			p.LocalPass = config.MaskedSecret
+		}
+		if p.Link != "" {
+			p.Link = config.MaskedSecret
+		}
+		if p.VLESS != nil {
+			if p.VLESS.UUID != "" {
+				p.VLESS.UUID = config.MaskedSecret
+			}
+			if p.VLESS.PublicKey != "" {
+				p.VLESS.PublicKey = config.MaskedSecret
+			}
+			if p.VLESS.ShortID != "" {
+				p.VLESS.ShortID = config.MaskedSecret
+			}
+		}
+	}
+}
+
+func restoreProxySecretFields(dst *config.Proxy, src config.Proxy) {
+	if dst.Password == config.MaskedSecret && src.Password != "" {
+		dst.Password = src.Password
+	}
+	if dst.LocalPass == config.MaskedSecret && src.LocalPass != "" {
+		dst.LocalPass = src.LocalPass
+	}
+	if dst.Link == config.MaskedSecret && src.Link != "" {
+		dst.Link = src.Link
+	}
+	if dst.VLESS != nil && src.VLESS != nil {
+		if dst.VLESS.UUID == config.MaskedSecret && src.VLESS.UUID != "" {
+			dst.VLESS.UUID = src.VLESS.UUID
+		}
+		if dst.VLESS.PublicKey == config.MaskedSecret && src.VLESS.PublicKey != "" {
+			dst.VLESS.PublicKey = src.VLESS.PublicKey
+		}
+		if dst.VLESS.ShortID == config.MaskedSecret && src.VLESS.ShortID != "" {
+			dst.VLESS.ShortID = src.VLESS.ShortID
+		}
+	}
+}
+
+func restoreMaskedSecrets(next, old *config.Config, renamedProxies map[string]string) {
+	if next == nil || old == nil {
+		return
+	}
+	oldByName := make(map[string]config.Proxy, len(old.Proxies))
+	for _, p := range old.Proxies {
+		oldByName[p.Name] = p
+	}
+	for i := range next.Proxies {
+		p := &next.Proxies[i]
+		lookup := p.Name
+		if renamedProxies != nil {
+			if orig, has := renamedProxies[p.Name]; has && orig != "" {
+				lookup = orig
+			}
+		}
+		prev, ok := oldByName[lookup]
+		if !ok {
+			continue
+		}
+		restoreProxySecretFields(p, prev)
+	}
+}
+
+func keepRenamedSubs(next, old *config.Config, renamedProxies map[string]string) {
+	if next == nil || old == nil || len(renamedProxies) == 0 {
+		return
+	}
+	for i := range next.Proxies {
+		p := &next.Proxies[i]
+		if p.Sub == nil {
+			continue
+		}
+		if orig, ok := renamedProxies[p.Name]; ok && orig != "" {
+			if o, ok := old.ProxyByName(orig); ok && o.Sub != nil {
+				s := *o.Sub
+				p.Sub = &s
+			}
+		}
+	}
+}
+
+func (c *controller) restoreDraftProxySecrets(draft *config.Proxy, lookupName string) {
+	if draft == nil {
+		return
+	}
+	name := strings.TrimSpace(lookupName)
+	if name == "" {
+		name = draft.Name
+	}
+	if name == "" {
+		return
+	}
+	c.mu.Lock()
+	var (
+		prev config.Proxy
+		ok   bool
+	)
+	if c.cfg != nil {
+		prev, ok = c.cfg.ProxyByName(name)
+	}
+	c.mu.Unlock()
+	if !ok {
+		return
+	}
+	if draft.VLESS != nil {
+		v := *draft.VLESS
+		draft.VLESS = &v
+	}
+	restoreProxySecretFields(draft, prev)
+}
+
+func testTokenWeakensKillSwitch(old, next *config.Config) bool {
+	if old == nil || next == nil {
+		return false
+	}
+	if old.KillSwitch && !next.KillSwitch {
+		return true
+	}
+	nextEff := next.EffectiveRules()
+	nextByKey := make(map[string]config.Rule, len(nextEff))
+	for _, r := range nextEff {
+		nextByKey[ruleKey(r.Process)] = r
+	}
+	for _, r := range old.EffectiveRules() {
+		if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {
+			continue
+		}
+		nr, ok := nextByKey[ruleKey(r.Process)]
+		if !ok || !nr.IsEnabled() || nr.Action != "proxy" || !nr.RuleKillSwitch() {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *controller) revealProxySecret(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name  string `json:"name"`
+		Field string `json:"field,omitempty"`
+	}
+	if err := readJSON(r, &body); err != nil {
+		writeErr(w, err)
+		return
+	}
+	field := strings.TrimSpace(body.Field)
+	if field == "" {
+		field = "all"
+	}
+	switch field {
+	case "all", "password", "localPass", "link", "uuid", "pbk", "sid":
+	default:
+		writeErr(w, errors.New("неизвестное поле секрета"))
+		return
+	}
+	c.mu.Lock()
+	var (
+		p  config.Proxy
+		ok bool
+	)
+	if c.cfg != nil {
+		p, ok = c.cfg.ProxyByName(body.Name)
+	}
+	c.mu.Unlock()
+	if !ok {
+		writeJSON(w, http.StatusNotFound, map[string]string{"error": "прокси не найден"})
+		return
+	}
+	logging.Info(r.Context(), "ui", "ui.secret.reveal", "proxy secret revealed", "proxy", p.Name, "field", field)
+	var resp map[string]string
+	switch field {
+	case "all":
+		resp = map[string]string{
+			"name":      p.Name,
+			"password":  p.Password,
+			"localPass": p.LocalPass,
+			"link":      p.Link,
+		}
+		if p.VLESS != nil {
+			resp["uuid"] = p.VLESS.UUID
+			resp["pbk"] = p.VLESS.PublicKey
+			resp["sid"] = p.VLESS.ShortID
+		}
+	case "password":
+		resp = map[string]string{"password": p.Password}
+	case "localPass":
+		resp = map[string]string{"localPass": p.LocalPass}
+	case "link":
+		resp = map[string]string{"link": p.Link}
+	case "uuid":
+		val := ""
+		if p.VLESS != nil {
+			val = p.VLESS.UUID
+		}
+		resp = map[string]string{"uuid": val}
+	case "pbk":
+		val := ""
+		if p.VLESS != nil {
+			val = p.VLESS.PublicKey
+		}
+		resp = map[string]string{"pbk": val}
+	case "sid":
+		val := ""
+		if p.VLESS != nil {
+			val = p.VLESS.ShortID
+		}
+		resp = map[string]string{"sid": val}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+func selectSystemDNSProxy(cfg *config.Config) (config.Proxy, bool) {
+	if cfg == nil || !cfg.DNS.SystemTunnel() {
+		return config.Proxy{}, false
+	}
+	if cfg.DNS.SystemResolverProxy != "" {
+		if p, ok := cfg.ProxyByName(cfg.DNS.SystemResolverProxy); ok {
+			return p, true
+		}
+	}
+	var first *config.Proxy
+	for _, r := range cfg.EffectiveRules() {
+		if !r.IsEnabled() || r.Action != "proxy" {
+			continue
+		}
+		p, ok := cfg.ProxyByName(r.Proxy)
+		if !ok {
+			continue
+		}
+		if p.Type == "vless" {
+			return p, true
+		}
+		if first == nil {
+			cp := p
+			first = &cp
+		}
+	}
+	if first != nil {
+		return *first, true
+	}
+	return config.Proxy{}, false
 }

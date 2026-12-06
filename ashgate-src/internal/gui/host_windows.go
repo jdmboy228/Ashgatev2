@@ -212,9 +212,10 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		firewallStatus: killswitch.CheckFirewallStatus,
 		visible:        h.onScreen,
 	})
-	// From here on, the window token must never appear in a log record or a
-	// diagnostic ZIP, even if a handler formats a request by mistake.
+	// From here on, the window token and local-test token must never appear in a
+	// log record or a diagnostic ZIP, even if a handler formats a request by mistake.
 	logging.RegisterRuntimeSecret(h.ctrl.token)
+	logging.RegisterRuntimeSecret(h.ctrl.testToken)
 	applyConfiguredLogLevels(cfg)
 	if lg := logging.Default(); lg != nil {
 		perf := logging.NewPerfSampler(lg, 60*time.Second, metricsAdapter{ctrl: h.ctrl})

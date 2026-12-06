@@ -139,9 +139,24 @@ func TestSanitizeTextUUIDAndHeaders(t *testing.T) {
 		}
 	}
 
-	got = SanitizeText("blob dpapi:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA")
-	if strings.Contains(got, "AQAAANCMnd8BFdERjHoAwE") {
-		t.Errorf("DPAPI blob survived: %q", got)
+	for _, blob := range []string{
+		"dpapi:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA",
+		"dpapi-lm:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAA",
+		"plain-lm:c2VjcmV0LXZhbHVl",
+		"plain-lm:cA==",
+		"plain:c2VjcmV0LXZhbHVl",
+	} {
+		got = SanitizeText("blob " + blob)
+		payload := strings.SplitN(blob, ":", 2)[1]
+		if strings.Contains(got, payload) {
+			t.Errorf("sealed blob %q survived: %q", blob, got)
+		}
+		if !strings.Contains(got, Redacted) {
+			t.Errorf("sealed blob %q not marked: %q", blob, got)
+		}
+	}
+	if got := SanitizeText("masked •••••••• and password=••••••••"); strings.Contains(got, "••••••••") || !strings.Contains(got, Redacted) {
+		t.Errorf("MaskedSecret sentinel leaked: %q", got)
 	}
 }
 
@@ -692,5 +707,85 @@ func TestMaskServerAddrCraftedMaskHost(t *testing.T) {
 				t.Errorf("MaskServerAddr(%q) leaked %q: %q", c.in, leak, got)
 			}
 		}
+	}
+}
+
+func TestSanitizeConfigJSONSealedAndMaskedSentinel(t *testing.T) {
+	raw := []byte(`{
+		"version": 1,
+		"proxies": [
+			{
+				"name": "Socks",
+				"type": "socks5",
+				"address": "203.0.113.20:1080",
+				"password": "dpapi-lm:AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAAsecret"
+			},
+			{
+				"name": "VLESS",
+				"type": "vless",
+				"address": "203.0.113.10:443",
+				"link": "plain-lm:c2VjcmV0LWxpbms=",
+				"localPass": "••••••••",
+				"vless": {
+					"uuid": "dpapi-lm:AQAAuuidSecretPayload==",
+					"network": "xhttp",
+					"security": "reality",
+					"pbk": "plain-lm:cGJrU2VjcmV0",
+					"sid": "••••••••"
+				}
+			},
+			{
+				"name": "Sub",
+				"type": "vless",
+				"address": "",
+				"subscription": {
+					"sealed": "dpapi-lm:AQAAsubSecretPayload==",
+					"count": 2,
+					"error": "failed decoding plain-lm:c2VjcmV0LWVycm9y"
+				}
+			}
+		],
+		"extraSealed": "dpapi-lm:AQAAextraSecretPayload=="
+	}`)
+
+	outBytes, err := SanitizeConfigJSON(raw)
+	if err != nil {
+		t.Fatalf("SanitizeConfigJSON: %v", err)
+	}
+	out := string(outBytes)
+	for _, leak := range []string{
+		"AQAAANCMnd8BFdERjHoAwE",
+		"c2VjcmV0LWxpbms=",
+		"AQAAuuidSecretPayload==",
+		"cGJrU2VjcmV0",
+		"AQAAsubSecretPayload==",
+		"c2VjcmV0LWVycm9y",
+		"AQAAextraSecretPayload==",
+		"••••••••",
+	} {
+		if strings.Contains(out, leak) {
+			t.Errorf("secret/sentinel %q leaked in SanitizeConfigJSON:\n%s", leak, out)
+		}
+	}
+
+	var doc map[string]any
+	if err := json.Unmarshal(outBytes, &doc); err != nil {
+		t.Fatalf("output invalid JSON: %v", err)
+	}
+	proxies := doc["proxies"].([]any)
+	socks := proxies[0].(map[string]any)
+	if socks["password"] != Redacted {
+		t.Errorf("socks password = %v, want %s", socks["password"], Redacted)
+	}
+	vl := proxies[1].(map[string]any)
+	if vl["link"] != Redacted || vl["localPass"] != Redacted {
+		t.Errorf("vless top-level secrets = %#v", vl)
+	}
+	vp := vl["vless"].(map[string]any)
+	if vp["uuid"] != Redacted || vp["pbk"] != Redacted || vp["sid"] != Redacted {
+		t.Errorf("vless params secrets = %#v", vp)
+	}
+	if vp["network"] != "xhttp" {
+		t.Errorf("network = %v, want xhttp", vp["network"])
 	}
 }

@@ -1309,11 +1309,29 @@ def _patch_ashgate_pid(
     monkeypatch.setattr(psutil, "Process", _FakeProc)
 
 
-def test_default_test_api_path_uses_localappdata(
+def test_default_test_api_path_uses_programdata_with_localappdata_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
-    assert default_test_api_path() == tmp_path / "Ashgate" / "test-api.json"
+    prog = tmp_path / "prog"
+    local = tmp_path / "local"
+    monkeypatch.setenv("ProgramData", str(prog))
+    monkeypatch.setenv("PROGRAMDATA", str(prog))
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    # Neither exists -> defaults to %ProgramData%\Ashgate\test-api.json
+    assert default_test_api_path() == prog / "Ashgate" / "test-api.json"
+
+    # Only legacy %LOCALAPPDATA% exists -> falls back to it
+    local_file = local / "Ashgate" / "test-api.json"
+    local_file.parent.mkdir(parents=True, exist_ok=True)
+    local_file.write_text("{}", encoding="utf-8")
+    assert default_test_api_path() == local_file
+
+    # %ProgramData% exists -> prefers %ProgramData% over %LOCALAPPDATA%
+    prog_file = prog / "Ashgate" / "test-api.json"
+    prog_file.parent.mkdir(parents=True, exist_ok=True)
+    prog_file.write_text("{}", encoding="utf-8")
+    assert default_test_api_path() == prog_file
 
 
 def test_discover_via_test_api_file_success_and_client_mechanism(

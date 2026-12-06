@@ -12,9 +12,11 @@ import (
 	"time"
 
 	"ashgate/internal/config"
+	"ashgate/internal/dialer"
 	"ashgate/internal/packet"
 	"ashgate/internal/process"
 	"ashgate/internal/rules"
+	"ashgate/internal/vless"
 )
 
 func dnsQuery(id uint16, name string, qtype uint16) []byte {
@@ -523,5 +525,377 @@ func TestExcludeNameSetDoesNotMatchLocalNames(t *testing.T) {
 		if got := ex.matches(name); got != want {
 			t.Errorf("excludeNameSet.matches(%q) = %v, want %v", name, got, want)
 		}
+	}
+}
+
+type sysSwitchDial struct {
+	mu     sync.Mutex
+	target string
+	fail   error
+}
+
+func (d *sysSwitchDial) set(target string, fail error) {
+	d.mu.Lock()
+	d.target = target
+	d.fail = fail
+	d.mu.Unlock()
+}
+
+func (d *sysSwitchDial) DialTCP(ctx context.Context, _ config.Proxy, _ string, _ uint16) (net.Conn, error) {
+	d.mu.Lock()
+	target, fail := d.target, d.fail
+	d.mu.Unlock()
+	if fail != nil {
+		return nil, fail
+	}
+	var nd net.Dialer
+	return nd.DialContext(ctx, "tcp", target)
+}
+
+func (d *sysSwitchDial) DialUDP(context.Context, config.Proxy) (dialer.Session, error) {
+	d.mu.Lock()
+	fail := d.fail
+	d.mu.Unlock()
+	if fail != nil {
+		return nil, fail
+	}
+	return nil, dialer.ErrUDPUnsupported
+}
+
+type sysUDPSession struct {
+	in  chan []byte
+	err error
+}
+
+func (s *sysUDPSession) Send(_ context.Context, _ *net.UDPAddr, payload []byte) error {
+	if s.err != nil {
+		return s.err
+	}
+	// Echo query back as a DNS response with identical ID and question.
+	resp := append([]byte(nil), payload...)
+	if len(resp) >= 12 {
+		resp[2] |= 0x80
+		resp[3] |= 0x80
+	}
+	s.in <- resp
+	return nil
+}
+
+func (s *sysUDPSession) Recv(ctx context.Context) (*net.UDPAddr, []byte, error) {
+	select {
+	case msg, ok := <-s.in:
+		if !ok {
+			return nil, nil, io.EOF
+		}
+		return &net.UDPAddr{IP: net.IPv4(1, 1, 1, 1), Port: 53}, msg, nil
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
+	}
+}
+
+func (s *sysUDPSession) Close() error {
+	defer func() { _ = recover() }()
+	close(s.in)
+	return nil
+}
+
+type vlessSysUDPDial struct {
+	mu   sync.Mutex
+	fail error
+	sess *sysUDPSession
+}
+
+func (d *vlessSysUDPDial) DialTCP(context.Context, config.Proxy, string, uint16) (net.Conn, error) {
+	return nil, errors.New("unused")
+}
+
+func (d *vlessSysUDPDial) DialUDP(_ context.Context, p config.Proxy) (dialer.Session, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if p.Local == "" {
+		return nil, vless.ErrBridgeNotRunning
+	}
+	if d.fail != nil {
+		return nil, d.fail
+	}
+	s := &sysUDPSession{in: make(chan []byte, 4)}
+	d.sess = s
+	return s, nil
+}
+
+func TestSystemDNSHealthTransitionsAndRecovery(t *testing.T) {
+	dnsAddr := tcpDNS(t)
+	fd := &sysSwitchDial{fail: errors.New("dial refused")}
+	inj := &memInj{}
+	res := &mutRes{p: svchost.p}
+	e, _ := newEngine(t, testConfig(), res, fd, inj)
+	router := packet.V4(192, 168, 1, 1, 53)
+
+	h := e.SystemDNSHealth()
+	if !h.Enabled || h.Proxy != "socks" || h.Degraded || h.ConsecutiveFailures != 0 {
+		t.Fatalf("initial health = %+v", h)
+	}
+
+	// Bypass domain goes direct and must not touch SystemDNSHealth.
+	if r := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51000), router, "www.gosuslugi.ru"), Meta{}, true); r.Action != ActionPass {
+		t.Fatalf("bypass action = %v", r.Action)
+	}
+	if h := e.SystemDNSHealth(); h.ConsecutiveFailures != 0 || h.Degraded {
+		t.Fatalf("bypass affected health: %+v", h)
+	}
+
+	// Non-system routed app DNS failure must not affect SystemDNSHealth.
+	res.mu.Lock()
+	res.p = rules.Process{PID: 5, Name: "curl.exe"}
+	res.mu.Unlock()
+	rApp := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 5, 51001), packet.V4(1, 1, 1, 1, 53), "app.example.com"), Meta{}, true)
+	if rApp.Action != ActionUDP {
+		t.Fatalf("app action = %v", rApp.Action)
+	}
+	_ = e.ForwardUDP(context.Background(), *rApp.UDP)
+	if h := e.SystemDNSHealth(); h.ConsecutiveFailures != 0 || h.Degraded {
+		t.Fatalf("app DNS failure affected SystemDNSHealth: %+v", h)
+	}
+
+	// 1st system DNS failure increments counter, not yet degraded.
+	res.mu.Lock()
+	res.p = svchost.p
+	res.mu.Unlock()
+	r1 := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51002), router, "one.example.com"), Meta{}, true)
+	if r1.Action != ActionUDP {
+		t.Fatalf("r1 action = %v", r1.Action)
+	}
+	_ = e.ForwardUDP(context.Background(), *r1.UDP)
+	waitInjected(inj, 2)
+	if inj.count() < 2 || rcodeOf(t, inj.packet(1)) != 2 {
+		t.Fatalf("expected fail-closed SERVFAIL on 1st failure, count=%d", inj.count())
+	}
+	h1 := e.SystemDNSHealth()
+	if h1.ConsecutiveFailures != 1 || h1.Degraded || h1.LastError != "dial refused" || h1.LastFailureAt.IsZero() {
+		t.Fatalf("after 1st failure = %+v", h1)
+	}
+
+	// 2nd consecutive failure marks Degraded = true.
+	fd.set("", errors.New("upstream timeout"))
+	r2 := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51003), router, "two.example.com"), Meta{}, true)
+	_ = e.ForwardUDP(context.Background(), *r2.UDP)
+	waitInjected(inj, 3)
+	if inj.count() < 3 || rcodeOf(t, inj.packet(2)) != 2 {
+		t.Fatalf("expected fail-closed SERVFAIL on 2nd failure, count=%d", inj.count())
+	}
+	h2 := e.SystemDNSHealth()
+	if h2.ConsecutiveFailures != 2 || !h2.Degraded || h2.LastError != "upstream timeout" || h2.LastFailureAt.IsZero() {
+		t.Fatalf("after 2nd failure = %+v", h2)
+	}
+
+	// Recovery on success clears failures, LastError, and Degraded, and sets LastSuccessAt.
+	fd.set(dnsAddr, nil)
+	r3 := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51004), router, "three.example.com"), Meta{}, true)
+	_ = e.ForwardUDP(context.Background(), *r3.UDP)
+	waitInjected(inj, 4)
+	h3 := e.SystemDNSHealth()
+	if h3.ConsecutiveFailures != 0 || h3.Degraded || h3.LastError != "" || h3.LastSuccessAt.IsZero() {
+		t.Fatalf("after recovery = %+v", h3)
+	}
+}
+
+func TestSystemDNSHealthImmediateDegradedWhenVLESSBridgeNotRunning(t *testing.T) {
+	const vlessLink = "vless://b7e2c1a0-4f3a-4c2b-9a11-111111111111@203.0.113.10:443?encryption=none&type=tcp#a"
+	cfg := &config.Config{
+		Proxies: []config.Proxy{
+			{Name: "vps", Type: "vless", Link: vlessLink},
+		},
+		Rules: []config.Rule{
+			{Process: "curl.exe", Action: "proxy", Proxy: "vps"},
+		},
+		DNS: config.DNS{Mode: "proxy", Servers: []string{"1.1.1.1:53"}},
+	}
+	inj := &memInj{}
+	vd := &vlessSysUDPDial{}
+	e, _ := newEngine(t, cfg, svchost, vd, inj)
+	router := packet.V4(192, 168, 1, 1, 53)
+
+	r := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51010), router, "bridge.example.com"), Meta{}, true)
+	if r.Action != ActionUDP {
+		t.Fatalf("action = %v", r.Action)
+	}
+	_ = e.ForwardUDP(context.Background(), *r.UDP)
+	waitInjected(inj, 1)
+	if inj.count() != 1 || rcodeOf(t, inj.packet(0)) != 2 {
+		t.Fatalf("expected SERVFAIL when bridge not running, injected=%d", inj.count())
+	}
+
+	h := e.SystemDNSHealth()
+	if !h.Enabled || h.Proxy != "vps" || !h.Degraded || h.ConsecutiveFailures != 1 {
+		t.Fatalf("expected immediate degraded on bridge down, got %+v", h)
+	}
+	if !strings.Contains(h.LastError, vless.ErrBridgeNotRunning.Error()) {
+		t.Fatalf("LastError = %q, want bridge not running", h.LastError)
+	}
+
+	// Updating VLESS Local via Apply resets degraded state, and answering via VLESS UDP marks success.
+	cfg2 := &config.Config{
+		Proxies: []config.Proxy{
+			{Name: "vps", Type: "vless", Link: vlessLink, Local: "127.0.0.1:50000"},
+		},
+		Rules: []config.Rule{
+			{Process: "curl.exe", Action: "proxy", Proxy: "vps"},
+		},
+		DNS: config.DNS{Mode: "proxy", Servers: []string{"1.1.1.1:53"}},
+	}
+	cfg2.ApplyDefaults()
+	if err := e.Apply(cfg2); err != nil {
+		t.Fatal(err)
+	}
+	if h := e.SystemDNSHealth(); h.Degraded || h.ConsecutiveFailures != 0 || h.LastError != "" {
+		t.Fatalf("expected reset after Local update, got %+v", h)
+	}
+
+	// Simulate VLESS UDP failure then recovery via readUDP -> noteDNSAnswer.
+	vd.mu.Lock()
+	vd.fail = errors.New("vless udp unreachable")
+	vd.mu.Unlock()
+	rFail1 := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51011), router, "u1.example.com"), Meta{}, true)
+	_ = e.ForwardUDP(context.Background(), *rFail1.UDP)
+	rFail2 := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51012), router, "u2.example.com"), Meta{}, true)
+	_ = e.ForwardUDP(context.Background(), *rFail2.UDP)
+	if h := e.SystemDNSHealth(); !h.Degraded || h.ConsecutiveFailures != 2 {
+		t.Fatalf("expected degraded after 2 VLESS UDP failures, got %+v", h)
+	}
+
+	vd.mu.Lock()
+	vd.fail = nil
+	vd.mu.Unlock()
+	rOK := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51013), router, "u3.example.com"), Meta{}, true)
+	if err := e.ForwardUDP(context.Background(), *rOK.UDP); err != nil {
+		t.Fatal(err)
+	}
+	waitInjected(inj, 4)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if h := e.SystemDNSHealth(); !h.Degraded && h.ConsecutiveFailures == 0 && !h.LastSuccessAt.IsZero() {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("VLESS UDP answer did not recover SystemDNSHealth: %+v", e.SystemDNSHealth())
+}
+
+func TestSystemDNSHealthResetsOnApplyAndSanitizesSecrets(t *testing.T) {
+	cfg := testConfig()
+	cfg.Proxies[0].Username = "user1"
+	cfg.Proxies[0].Password = "super-secret-password"
+	secretErr := errors.New("auth failed with super-secret-password on vless://11111111-1111-1111-1111-111111111111@203.0.113.55:443")
+	fd := &sysSwitchDial{fail: secretErr}
+	inj := &memInj{}
+	e, _ := newEngine(t, cfg, svchost, fd, inj)
+	router := packet.V4(192, 168, 1, 1, 53)
+
+	for i := 0; i < 2; i++ {
+		r := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, uint16(51020+i)), router, "sec.example.com"), Meta{}, true)
+		_ = e.ForwardUDP(context.Background(), *r.UDP)
+	}
+	waitInjected(inj, 2)
+	h := e.SystemDNSHealth()
+	if !h.Degraded || h.ConsecutiveFailures != 2 {
+		t.Fatalf("expected degraded=true, got %+v", h)
+	}
+	if strings.Contains(h.LastError, "super-secret-password") ||
+		strings.Contains(h.LastError, "11111111-1111-1111-1111-111111111111") ||
+		strings.Contains(h.LastError, "203.0.113.55") {
+		t.Fatalf("LastError leaked secret/host: %q", h.LastError)
+	}
+
+	// Unrelated rule edit keeping the same sysProxy must preserve degraded state.
+	cfgSame := testConfig()
+	cfgSame.Proxies[0].Username = "user1"
+	cfgSame.Proxies[0].Password = "super-secret-password"
+	cfgSame.Rules = append(cfgSame.Rules, config.Rule{Process: "notepad.exe", Action: "direct"})
+	cfgSame.ApplyDefaults()
+	if err := e.Apply(cfgSame); err != nil {
+		t.Fatal(err)
+	}
+	if h := e.SystemDNSHealth(); !h.Degraded || h.ConsecutiveFailures != 2 {
+		t.Fatalf("unrelated Apply should preserve health, got %+v", h)
+	}
+
+	// Changing sysProxy resets counters and updates Proxy.
+	cfgSwap := testConfig()
+	cfgSwap.Proxies = append(cfgSwap.Proxies, config.Proxy{Name: "socks2", Type: "socks5", Address: "127.0.0.1:1081"})
+	cfgSwap.DNS.SystemResolverProxy = "socks2"
+	cfgSwap.ApplyDefaults()
+	if err := e.Apply(cfgSwap); err != nil {
+		t.Fatal(err)
+	}
+	hSwap := e.SystemDNSHealth()
+	if !hSwap.Enabled || hSwap.Proxy != "socks2" || hSwap.Degraded || hSwap.ConsecutiveFailures != 0 || hSwap.LastError != "" || !hSwap.LastFailureAt.IsZero() {
+		t.Fatalf("expected reset on sysProxy change, got %+v", hSwap)
+	}
+
+	// Trigger failure on "socks2", then switch systemResolver to "direct" -> resets and disables.
+	r := e.HandlePacket(udpDNS(t, packet.V4(10, 0, 0, 2, 51025), router, "socks2.example.com"), Meta{}, true)
+	_ = e.ForwardUDP(context.Background(), *r.UDP)
+	waitInjected(inj, 3)
+	if h := e.SystemDNSHealth(); h.ConsecutiveFailures != 1 {
+		t.Fatalf("expected 1 failure on socks2, got %+v", h)
+	}
+
+	cfgDirect := testConfig()
+	cfgDirect.DNS.SystemResolver = "direct"
+	cfgDirect.ApplyDefaults()
+	if err := e.Apply(cfgDirect); err != nil {
+		t.Fatal(err)
+	}
+	hDirect := e.SystemDNSHealth()
+	if hDirect.Enabled || hDirect.Proxy != "" || hDirect.Degraded || hDirect.ConsecutiveFailures != 0 || hDirect.LastError != "" {
+		t.Fatalf("expected disabled & reset on direct, got %+v", hDirect)
+	}
+}
+
+func TestSystemDNSHealthTCPPath(t *testing.T) {
+	dnsAddr := tcpDNS(t)
+	fd := &sysSwitchDial{fail: errors.New("tcp dial error")}
+	e, _ := newEngine(t, testConfig(), svchost, fd, nil)
+	dst := packet.V4(192, 168, 1, 1, 53)
+
+	serveOneTCP := func(port uint16) {
+		src := packet.V4(10, 0, 0, 2, port)
+		syn, _ := packet.BuildTCP(src, dst, 0x02)
+		res := e.HandlePacket(syn, Meta{}, true)
+		if res.Action != ActionModified {
+			t.Fatalf("TCP SYN went %v", res.Action)
+		}
+		e.mu.Lock()
+		flow := e.byClient[tcpKey{Src: src, Dst: dst}]
+		e.mu.Unlock()
+		if flow == nil {
+			t.Fatal("missing tcpFlow")
+		}
+		near, far := net.Pipe()
+		go func() {
+			defer far.Close()
+			q := dnsQuery(1, "tcp.example.com", 1)
+			var hdr [2]byte
+			binary.BigEndian.PutUint16(hdr[:], uint16(len(q)))
+			_, _ = far.Write(append(hdr[:], q...))
+			buf := make([]byte, 512)
+			_, _ = far.Read(buf)
+		}()
+		e.serveFlow(context.Background(), near, flow)
+	}
+
+	serveOneTCP(51030)
+	if h := e.SystemDNSHealth(); h.ConsecutiveFailures != 1 || h.Degraded {
+		t.Fatalf("after 1st TCP failure = %+v", h)
+	}
+	serveOneTCP(51031)
+	if h := e.SystemDNSHealth(); h.ConsecutiveFailures != 2 || !h.Degraded {
+		t.Fatalf("after 2nd TCP failure = %+v", h)
+	}
+
+	fd.set(dnsAddr, nil)
+	serveOneTCP(51032)
+	if h := e.SystemDNSHealth(); h.ConsecutiveFailures != 0 || h.Degraded || h.LastError != "" || h.LastSuccessAt.IsZero() {
+		t.Fatalf("after TCP recovery = %+v", h)
 	}
 }
