@@ -1466,7 +1466,7 @@ function xhttpExtraHTML(p) {
       <div style="margin-top:10px">
         <label class="lbl">Дополнительно (JSON extra)</label>
         <div class="field${modal && modal.extraError ? " bad" : ""}" id="v-extra-field"><textarea class="mono" id="v-extra-json" placeholder='{"xPaddingObfsMode": true, "headers": {...}}'>${esc(xh.rawJson || "")}</textarea></div>
-        <div class="field-err" id="v-extra-err"${modal && modal.extraError ? "" : " hidden"}>${esc((modal && modal.extraError) || "")}</div>
+        <div id="v-extra-err">${modal && modal.extraError ? `<div class="field-err">${esc(modal.extraError)}</div>` : ""}</div>
       </div>
     </details>`;
 }
@@ -2013,8 +2013,7 @@ function setExtraErrorState(msg) {
   if (field) field.classList.toggle("bad", !!msg);
   const err = document.getElementById("v-extra-err");
   if (err) {
-    err.textContent = msg || "";
-    err.hidden = !msg;
+    setHTML(err, msg ? `<div class="field-err">${esc(msg)}</div>` : "");
   }
 }
 function paintXHTTPExtra() {
