@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ag_bg">#FF0C0D10</color>
+    <color name="ag_card">#FF15171C</color>
+    <color name="ag_card_alt">#FF1C1F27</color>
+    <color name="ag_text1">#FFF4F5F7</color>
+    <color name="ag_text2">#B8FFFFFF</color>
+    <color name="ag_text3">#7AFFFFFF</color>
+    <color name="ag_hairline">#1FFFFFFF</color>
+    <color name="ag_accent">#FFF47A2C</color>
+    <color name="ag_on_accent">#FF1B1006</color>
+    <color name="ag_success">#FF5FD38D</color>
+    <color name="ag_error">#FFFF99A4</color>
+    <color name="ag_warn">#FFFFC857</color>
+    <color name="ag_skip">#FF8E95A5</color>
+    <color name="ag_warn_bg">#24FFC857</color>
+    <color name="ag_warn_border">#66FFC857</color>
+    <color name="ag_ripple">#26FFFFFF</color>
+</resources>
