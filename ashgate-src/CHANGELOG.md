@@ -2,6 +2,12 @@
 
 ## Desktop
 
+## 0.9.22
+
+- **Ротация соединений XHTTP (`xmux`) и пер-профильный паддинг (`internal/vless`):** при сборке Xray-конфига для транспорта `xhttp` автоматически подставляются умные дефолты `xmux` (`maxConcurrency: "8-16"`, `hMaxReusableSecs: "300-600"`, `cMaxReuseTimes: "256-512"`, `hMaxRequestTimes: "400-800"`) и детерминированный пер-профильный диапазон `xPaddingBytes` строго внутри `[100, 1000]` (совместимый со стоковыми серверами Xray/3x-ui, уникальный между профилями и стабильный при смене IP). Пользовательские настройки в `extra` имеют приоритет, частичный `xmux` дополняется дефолтами; не-XHTTP транспорты (`tcp`/RAW+Vision/REALITY, `ws`, `grpc`, `httpupgrade`) не затрагиваются. Ротация проходит бесшовно (make-before-break внутри `XmuxManager`) без обрыва активных потоков и без ложного failover.
+- **Безопасный allowlist `extra` и Desktop UI (`internal/vless`, `internal/gui`, `internal/gui/ui`):** усилена валидация разрешённых полей `extra` и `extra.xmux` (взаимоисключаемость `maxConnections` и `maxConcurrency`, границы диапазонов, проверка `xPaddingBytes >= 1`, `scMaxEachPostBytes >= 1`, `headers` без `Host`/CR/LF, `hKeepAlivePeriod`); серверный параметр `h2Params` явно отклоняется на клиенте с понятным пояснением. В диалоге VLESS-прокси добавлен сворачиваемый блок «Параметры XHTTP (extra)» (виден только для `xhttp`) со структурированными полями `xmux`/`xPaddingBytes` и синхронизированным редактором JSON, а изменения `extra` фиксируются в `config.diff` без раскрытия значений.
+- **Наблюдаемость и стресс-тесты (`internal/logging`, `internal/vless`, `internal/gui`, `docs/logging.md`, `tools/stress`):** добавлено событие Schema v1 `DEBUG vless.xhttp.rotate` с разделением причин `reason="rotate"` (вывод старого сокета по лимиту) и `reason="scale"` (новый сокет по `maxConcurrency`), без IP, UUID и ключей; пробы failover (`vless.WithProbe`) исключены из учёта ротаций. `tools/stress` распознаёт и подсчитывает события `vless.xhttp.rotate` без ложных аномалий.
+
 ## 0.9.21
 
 - **Бесшовный перезапуск мостов VLESS без окна простоя (`internal/vless`, `internal/dialer`, `internal/engine`, `internal/logging`, `docs/logging.md`):** `Manager.Sync` перезапускает мосты без конфликта фиксированного порта по схеме make-before-break (новый мост запускается до остановки старого, а таблица псевдонимов `superseded` мгновенно переводит новые вызовы `DialTCPContext`/`DialUDPContext` на новый адрес без ошибки `«VLESS: локальный мост не запущен»`). Для мостов с конфликтующим фиксированным `Inbound.Port` адрес сервера предварительно резолвится до остановки, а конкурентные подключения ждут завершения переключения на канале `swapping`. Добавлено событие `INFO vless.bridge.restart` с причиной и списком изменившихся несекретных полей; ошибки `ErrBridgeNotRunning` и закрытия соединений при плановой смене моста (`BridgeClosed`) больше не засчитываются в `e.relays.dead` и не вызывают ложный failover.
@@ -761,6 +767,10 @@ hit-test родителя до них не доходил. Рамка снова
 уже существующего перехвата, UDP где это возможно. Отдельный клиент не нужен.
 
 ## Android
+
+## Android 0.1.6
+
+- **Умные дефолты XHTTP (`xmux` и пер-профильный `xPaddingBytes`) и наблюдаемость ротаций (`internal/vless`, `LogEvents.kt`):** через общий с ПК пакет `internal/vless` Android-ядро автоматически применяет дефолты ротации `xmux` (`maxConcurrency: "8-16"`, `hMaxReusableSecs: "300-600"`, `cMaxReuseTimes: "256-512"`, `hMaxRequestTimes: "400-800"`), детерминированный пер-профильный `xPaddingBytes` в `[100, 1000]`, усиленную allowlist-валидацию `extra` (с отказом серверного `h2Params`) и событие `DEBUG vless.xhttp.rotate` (`reason="rotate" | "scale"`, без IP/UUID/ключей).
 
 ## Android 0.1.5
 

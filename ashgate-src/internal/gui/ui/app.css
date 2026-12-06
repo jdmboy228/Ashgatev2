@@ -684,6 +684,14 @@ table.table { min-width: 560px; }
 .vless-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; min-width: 0; }
 .vless-grid .span2 { grid-column: 1 / -1; }
 .vless-grid .field input, .vless-grid select { min-width: 0; }
+.xhttp-extra-box { margin-top: 14px; padding: 10px 12px; border-radius: 8px; background: var(--sub-h); border: 1px solid var(--stroke); }
+.xhttp-extra-box > summary { cursor: pointer; font-size: 12px; font-weight: 500; color: var(--tx2); user-select: none; list-style: none; display: flex; align-items: center; gap: 6px; }
+.xhttp-extra-box > summary::-webkit-details-marker { display: none; }
+.xhttp-extra-box > summary::before { content: "▸"; font-size: 11px; color: var(--tx3); transition: transform .15s; }
+.xhttp-extra-box[open] > summary::before { transform: rotate(90deg); }
+.xhttp-extra-box[open] > summary { color: var(--tx); margin-bottom: 10px; }
+.xhttp-extra-box .vless-grid { margin-top: 0; }
+.xhttp-extra-box textarea.mono { min-height: 92px; resize: vertical; }
 .socks-box { margin-top: 16px; padding: 12px; border-radius: 8px; background: var(--sub-h); border: 1px solid var(--stroke); }
 .socks-pub { margin-top: 10px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
 .socks-pub:empty { display: none; }

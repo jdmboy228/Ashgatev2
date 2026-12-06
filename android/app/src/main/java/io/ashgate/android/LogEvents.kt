@@ -56,6 +56,7 @@ object LogEvents {
     const val VLESS_BRIDGE_START = "vless.bridge.start"
     const val VLESS_BRIDGE_STOP = "vless.bridge.stop"
     const val VLESS_BRIDGE_FAILED = "vless.bridge.failed"
+    const val VLESS_XHTTP_ROTATE = "vless.xhttp.rotate"
     const val FAILOVER_SUSPECT = "failover.suspect"
     const val FAILOVER_CHECK_START = "failover.check.start"
     const val FAILOVER_CHECK_END = "failover.check.end"

@@ -10,7 +10,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .api_client import AshgateAPIClient
-from .logs_watcher import LogCursor, LogWatcher
+from .logs_watcher import LogCursor, LogWatcher, count_xhttp_rotations
 from .models import AnomalyFinding, LeakFinding, VisitRecord, utc_now_iso
 from .rubypass_local import RuBypassLocal
 from .sanitizer import SecretMasker, default_masker, mask_ip_partial, split_host_port
@@ -32,6 +32,8 @@ _ANOMALY_EVENT_MAP: dict[str, tuple[str, str]] = {
 _BRIDGE_LIFECYCLE_EVENTS = frozenset(
     {"vless.bridge.stop", "vless.bridge.start", "vless.bridge.restart"}
 )
+
+_EXPECTED_XHTTP_LIFECYCLE_EVENTS = frozenset({"vless.xhttp.rotate"})
 
 
 @dataclass
@@ -59,6 +61,9 @@ class WindowVerdict:
     new_legacy_count: int = 0
     ru_bypassed_count: int = 0
     dns_redirected_count: int = 0
+    xhttp_rotations: int = 0
+    xhttp_scales: int = 0
+    xhttp_rotate_total: int = 0
     deferred_leaks: list[LeakFinding] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
@@ -73,6 +78,9 @@ class WindowVerdict:
             "new_legacy_count": self.new_legacy_count,
             "ru_bypassed_count": self.ru_bypassed_count,
             "dns_redirected_count": self.dns_redirected_count,
+            "xhttp_rotations": self.xhttp_rotations,
+            "xhttp_scales": self.xhttp_scales,
+            "xhttp_rotate_total": self.xhttp_rotate_total,
             "deferred_leaks": [lk.to_dict() for lk in self.deferred_leaks],
         }
 
@@ -344,6 +352,9 @@ class LeakDetector:
         self.masker = masker or (api_client.masker if api_client else None) or default_masker
         self._bridge_ips: set[str] = set()
         self._deferred_leaks: list[LeakFinding] = []
+        self.xhttp_rotations: int = 0
+        self.xhttp_scales: int = 0
+        self.xhttp_rotate_total: int = 0
         if bridge_ips:
             for ip in bridge_ips:
                 self.add_bridge_ip(ip)
@@ -770,6 +781,11 @@ class LeakDetector:
         expected_bridge_proxies: set[str] | None = None,
     ) -> list[AnomalyFinding]:
         """Scan structured JSONL records (and optional legacy lines) for runtime anomalies."""
+        xhttp_stats = count_xhttp_rotations(records)
+        self.xhttp_rotations += xhttp_stats["xhttp_rotations"]
+        self.xhttp_scales += xhttp_stats["xhttp_scales"]
+        self.xhttp_rotate_total += xhttp_stats["xhttp_rotate_total"]
+
         anomalies: list[AnomalyFinding] = []
         anomalies.extend(
             self._analyze_bridge_and_tunnel_events(
@@ -790,6 +806,9 @@ class LeakDetector:
             err = str(rec.get("err") or "")
 
             if event in _BRIDGE_LIFECYCLE_EVENTS or event == "tunnel.connect.failed":
+                continue
+
+            if event in _EXPECTED_XHTTP_LIFECYCLE_EVENTS and level not in ("ERROR", "FATAL", "PANIC"):
                 continue
 
             if event in _ANOMALY_EVENT_MAP:
@@ -1401,6 +1420,7 @@ class LeakDetector:
                 excerpt_raw.append(raw_ln)
 
         masked_excerpt = [self.masker.mask_text(ln) for ln in excerpt_raw[:40]]
+        xhttp_stats = count_xhttp_rotations(records)
 
         return WindowVerdict(
             scenario=self.masker.mask_text(scenario),
@@ -1413,6 +1433,9 @@ class LeakDetector:
             new_legacy_count=len(raw_legacy_lines),
             ru_bypassed_count=ru_bypassed_count,
             dns_redirected_count=dns_redirected_count,
+            xhttp_rotations=xhttp_stats["xhttp_rotations"],
+            xhttp_scales=xhttp_stats["xhttp_scales"],
+            xhttp_rotate_total=xhttp_stats["xhttp_rotate_total"],
             deferred_leaks=deduped_deferred,
         )
 

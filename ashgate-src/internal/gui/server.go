@@ -1,6 +1,7 @@
 package gui
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -1899,6 +1900,9 @@ func diffProxies(old, next []config.Proxy, add func(string, ...any)) {
 		if prev.Link != cur.Link || vlessSecretsDiffer(prev.VLESS, cur.VLESS) {
 			add("прокси %q: ключи VLESS изменены", name)
 		}
+		if vlessExtraDiffer(prev.VLESS, cur.VLESS) {
+			add("прокси %q: параметры XHTTP (extra) изменены", name)
+		}
 		if subscriptionDiffers(prev, cur) {
 			add("прокси %q: подписка изменена", name)
 		}
@@ -1916,6 +1920,36 @@ func vlessSecretsDiffer(a, b *vless.Params) bool {
 	}
 	return a.UUID != b.UUID || a.PublicKey != b.PublicKey || a.ShortID != b.ShortID ||
 		a.SpiderX != b.SpiderX || a.PinnedSHA256 != b.PinnedSHA256
+}
+
+// vlessExtraDiffer reports a semantic change in VLESS XHTTP extra JSON after
+// normalizing nil/empty/whitespace/key order. Raw Extra contents are never logged.
+func vlessExtraDiffer(a, b *vless.Params) bool {
+	return !bytes.Equal(canonicalExtraBytes(a), canonicalExtraBytes(b))
+}
+
+func canonicalExtraBytes(p *vless.Params) []byte {
+	if p == nil {
+		return nil
+	}
+	raw := bytes.TrimSpace(p.Extra)
+	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
+		return nil
+	}
+	var val any
+	if err := json.Unmarshal(raw, &val); err == nil {
+		if m, ok := val.(map[string]any); ok && len(m) == 0 {
+			return nil
+		}
+		if canon, err := json.Marshal(val); err == nil {
+			return canon
+		}
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, raw); err == nil {
+		return compact.Bytes()
+	}
+	return raw
 }
 
 func subscriptionDiffers(a, b config.Proxy) bool {
@@ -2468,6 +2502,16 @@ func ruConfig(err error) string {
 	case strings.Contains(s, "type must be"):
 		return "Тип прокси: SOCKS5, HTTP или VLESS."
 	case strings.Contains(s, "Не удалось разобрать ссылку VLESS"):
+		if i := strings.Index(s, "Не удалось разобрать ссылку VLESS"); i > 0 {
+			return s[i:]
+		}
+		return s
+	case strings.Contains(s, "extra") || strings.Contains(s, "xmux") || strings.Contains(s, "xPadding") || strings.Contains(s, "h2Params"):
+		if strings.HasPrefix(s, "proxies[") {
+			if _, rest, ok := strings.Cut(s, "]: "); ok {
+				return rest
+			}
+		}
 		return s
 	case strings.Contains(s, "systemResolverProxy"):
 		return "Прокси для DNS Windows нет в списке. Выберите другой или «Авто»."

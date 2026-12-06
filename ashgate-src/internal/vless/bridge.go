@@ -151,11 +151,14 @@ type Bridge struct {
 	routing Routing
 	server  string
 	inst    *instance
+	tr      *runTracker
 	ctx     context.Context
 	cancel  context.CancelFunc
 	stop    chan struct{}
 	closed  atomic.Bool
 	once    sync.Once
+	isXHTTP bool
+	isProbe bool
 }
 
 func (b *Bridge) isClosed() bool {
@@ -183,6 +186,9 @@ func (b *Bridge) Close() {
 			b.cancel()
 		}
 		unregister(b)
+		if b.tr != nil {
+			b.tr.closeAll()
+		}
 		if b.inst != nil {
 			_ = b.inst.Close()
 		}
@@ -305,7 +311,9 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 	b := &Bridge{
 		Addr: fmt.Sprintf("127.0.0.1:%d", cc.Port), User: cc.User, Pass: cc.Pass,
 		routing: cc.Routing, server: net.JoinHostPort(cc.Server, fmt.Sprint(cc.ServerPort)),
-		inst: inst, ctx: bctx, cancel: bcancel, stop: make(chan struct{}),
+		inst: inst, tr: newRunTracker(), ctx: bctx, cancel: bcancel, stop: make(chan struct{}),
+		isXHTTP: cc.Params.Network == "xhttp",
+		isProbe: isProbeContext(ctx),
 	}
 	if cc.Published.Port != 0 {
 		b.Published = fmt.Sprintf("127.0.0.1:%d", cc.Published.Port)
@@ -563,9 +571,11 @@ func outbound(server string, port int, p Params) (map[string]any, error) {
 		if p.Mode != "" {
 			xs["mode"] = p.Mode
 		}
-		if len(p.Extra) > 0 {
-			xs["extra"] = json.RawMessage(p.Extra)
+		extra, err := effectiveXHTTPExtra(server, port, p)
+		if err != nil {
+			return nil, err
 		}
+		xs["extra"] = extra
 		stream["xhttpSettings"] = xs
 	case "ws":
 		ws := map[string]any{}

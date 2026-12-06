@@ -147,6 +147,29 @@ def _read_complete_lines(
     return lines, new_offset, cur_ino, cur_size
 
 
+def count_xhttp_rotations(records: list[dict[str, Any]]) -> dict[str, int]:
+    """Count vless.xhttp.rotate lifecycle events by reason ('rotate' / 'scale')."""
+    rotations = 0
+    scales = 0
+    total = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if str(rec.get("event") or "") != "vless.xhttp.rotate":
+            continue
+        total += 1
+        reason = str(rec.get("reason") or "").strip().lower()
+        if reason == "rotate":
+            rotations += 1
+        elif reason == "scale":
+            scales += 1
+    return {
+        "xhttp_rotations": rotations,
+        "xhttp_scales": scales,
+        "xhttp_rotate_total": total,
+    }
+
+
 def filter_records(
     records: list[dict[str, Any]],
     *,
@@ -200,6 +223,9 @@ class LogWatcher:
         )
         self._start_cursor: LogCursor | None = None
         self._cursor: LogCursor = self.cursor()
+        self.xhttp_rotations: int = 0
+        self.xhttp_scales: int = 0
+        self.xhttp_rotate_total: int = 0
 
     def cursor(self) -> LogCursor:
         j_ino, j_size = _stat_file(self.jsonl_path)
@@ -218,6 +244,9 @@ class LogWatcher:
     def mark_start(self) -> LogCursor:
         cur = self.cursor()
         self._start_cursor = cur
+        self.xhttp_rotations = 0
+        self.xhttp_scales = 0
+        self.xhttp_rotate_total = 0
         self._cursor = LogCursor(
             jsonl_path=cur.jsonl_path,
             jsonl_offset=cur.jsonl_offset,
@@ -256,7 +285,19 @@ class LogWatcher:
                 continue
             if isinstance(obj, dict):
                 records.append(obj)
+        if advance and since_cursor is None and records:
+            stats = count_xhttp_rotations(records)
+            self.xhttp_rotations += stats["xhttp_rotations"]
+            self.xhttp_scales += stats["xhttp_scales"]
+            self.xhttp_rotate_total += stats["xhttp_rotate_total"]
         return records
+
+    def read_xhttp_rotation_stats(
+        self, since_cursor: LogCursor | None = None
+    ) -> dict[str, int]:
+        """Count vless.xhttp.rotate events since start (or since_cursor) without advancing."""
+        cur = since_cursor or self._start_cursor or self._cursor
+        return count_xhttp_rotations(self.read_new_jsonl(cur, advance=False))
 
     def read_new_legacy_lines(
         self, since_cursor: LogCursor | None = None, *, advance: bool = False
@@ -307,6 +348,7 @@ class LogWatcher:
 __all__ = [
     "LogCursor",
     "LogWatcher",
+    "count_xhttp_rotations",
     "discover_log_paths",
     "filter_records",
 ]

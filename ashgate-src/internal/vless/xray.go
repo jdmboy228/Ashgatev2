@@ -79,7 +79,13 @@ type logHook struct{}
 
 // Severity_Info нужен, т.к. Xray пишет часть ошибок splithttp/REALITY на уровне Info;
 // рутинные Info-сообщения на каждое соединение отбрасываются в Handle до захвата logMu.
-func (logHook) Severity() xraylog.Severity { return xraylog.Severity_Info }
+// При активном XHTTP-соединении включается Severity_Debug для перехвата XMUX-ротаций.
+func (logHook) Severity() xraylog.Severity {
+	if xhttpActiveCount.Load() > 0 {
+		return xraylog.Severity_Debug
+	}
+	return xraylog.Severity_Info
+}
 
 func (logHook) Handle(msg xraylog.Message) {
 	if msg == nil {
@@ -93,6 +99,12 @@ func (logHook) Handle(msg xraylog.Message) {
 		observeDNS(m)
 		return
 	case *xraylog.GeneralMessage:
+		if m.Severity == xraylog.Severity_Debug {
+			if xhttpActiveCount.Load() > 0 {
+				observeXmuxDebug(msg.String())
+			}
+			return
+		}
 		s := msg.String()
 		// Если цикл чтения TUN-дескриптора в Xray завершился ошибкой, помечаем активный инстанс.
 		if strings.Contains(s, "[tun]") && strings.Contains(strings.ToLower(s), "failed to read") {
@@ -477,6 +489,9 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 		_ = inst.Close()
 		return nil, err
 	}
+	// Restore logHook after core.New's applog.Instance so starting any bridge
+	// or probe never drops XMUX Debug capture or resets Severity to Info.
+	xraylog.RegisterHandler(logHook{})
 	return inst, nil
 }
 
@@ -492,6 +507,7 @@ func Run(raw []byte) (io.Closer, error) {
 	if server != "" {
 		gateAdd(server)
 	}
+	isXHTTP := extractProxyNetwork(raw) == "xhttp"
 	ru := newRUGuard(raw)
 	inst, err := loadAndStartWithRU(raw, ru)
 	if err != nil {
@@ -502,7 +518,10 @@ func Run(raw []byte) (io.Closer, error) {
 		clearActiveTracker(tr)
 		return nil, err
 	}
-	r := &runInstance{inst: inst, tr: tr, ru: ru, server: server}
+	if isXHTTP {
+		xhttpActiveCount.Add(1)
+	}
+	r := &runInstance{inst: inst, tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
 	setActiveRun(r)
 	// Capture GeneralMessage dial/handshake failures in the in-memory ring
 	// buffer even when the config's log section is "none" (nothing ever goes
@@ -747,6 +766,7 @@ type runInstance struct {
 	tr      *runTracker
 	ru      *ruGuard
 	server  string
+	isXHTTP bool
 	tunDead atomic.Bool
 	once    sync.Once
 }
@@ -756,6 +776,9 @@ func (r *runInstance) Close() error {
 	r.once.Do(func() {
 		clearActiveRun(r)
 		clearActiveTracker(r.tr)
+		if r.isXHTTP {
+			xhttpActiveCount.Add(-1)
+		}
 		if r.server != "" {
 			gateRemove(r.server)
 		}

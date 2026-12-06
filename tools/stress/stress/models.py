@@ -188,6 +188,9 @@ class ScenarioResult(_SerializableMixin):
     errors_count: int = 0
     probe_noise_count: int = 0
     quic_fallback_used: bool = False
+    xhttp_rotations: int = 0
+    xhttp_scales: int = 0
+    xhttp_rotate_total: int = 0
     apply_ms: int | None = None
     leaks: list[LeakFinding] = field(default_factory=list)
     anomalies: list[AnomalyFinding] = field(default_factory=list)

@@ -2088,3 +2088,201 @@ func TestConfigRuleEditsDoNotRestartVLESSBridges(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigDiffTracksVLESSExtraWithoutLeaking(t *testing.T) {
+	dir := initTestLogging(t)
+	path := filepath.Join(t.TempDir(), "config.json")
+	const (
+		uuid          = "11111111-1111-1111-1111-111111111111"
+		secretHeaderK = "X-Internal-Secret-Key"
+		secretHeaderV = "secret-header-token-xyz987"
+	)
+
+	oldCfg := config.Default()
+	oldCfg.Proxies = []config.Proxy{
+		{
+			Name:    "xhttp-node",
+			Type:    "vless",
+			Address: "203.0.113.20:443",
+			VLESS: &vless.Params{
+				UUID:     uuid,
+				Network:  "xhttp",
+				Security: "none",
+				Extra:    json.RawMessage(`{"xmux":{"maxConcurrency":"8-16"},"headers":{"` + secretHeaderK + `":"` + secretHeaderV + `"}}`),
+			},
+		},
+		{
+			Name:    "empty-extra",
+			Type:    "vless",
+			Address: "203.0.113.21:443",
+			VLESS: &vless.Params{
+				UUID:     uuid,
+				Network:  "xhttp",
+				Security: "none",
+			},
+		},
+	}
+
+	// Formatting/key-order differences and nil vs empty/null must not produce diffs.
+	sameCfg := cloneCfg(oldCfg)
+	sameCfg.Proxies[0].VLESS.Extra = json.RawMessage("{\n  \"headers\": {\n    \"" + secretHeaderK + "\": \"" + secretHeaderV + "\"\n  },\n  \"xmux\": {\n    \"maxConcurrency\": \"8-16\"\n  }\n}")
+	sameCfg.Proxies[1].VLESS.Extra = json.RawMessage(`{}`)
+	if changes := configDiffChanges(oldCfg, sameCfg); len(changes) != 0 {
+		t.Fatalf("canonical equal extra produced diff: %v", changes)
+	}
+	sameCfg.Proxies[1].VLESS.Extra = json.RawMessage(`null`)
+	if changes := configDiffChanges(oldCfg, sameCfg); len(changes) != 0 {
+		t.Fatalf("nil vs null extra produced diff: %v", changes)
+	}
+
+	// Semantic change in Extra must emit a redacted diff via /api/config.
+	c := newController(path, oldCfg, nil, hooks{})
+	defer c.shutdown()
+
+	next := cloneCfg(oldCfg)
+	next.Proxies[0].VLESS.Extra = json.RawMessage(`{"xmux":{"maxConcurrency":"4-8"},"headers":{"` + secretHeaderK + `":"new-secret-999"}}`)
+	payload, err := json.Marshal(map[string]any{"config": next})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := postWithOp(t, c, "/api/config", string(payload), "xhttpdiff123")
+	if code != http.StatusOK {
+		t.Fatalf("POST /api/config: %d %s", code, resp)
+	}
+	rec := findRecord(readLogRecords(t, dir), "config.diff")
+	if rec == nil {
+		t.Fatal("missing config.diff record")
+	}
+	raw, _ := json.Marshal(rec)
+	for _, forbidden := range []string{secretHeaderK, secretHeaderV, "new-secret-999", "maxConcurrency", "4-8", "8-16"} {
+		if strings.Contains(string(raw), forbidden) {
+			t.Fatalf("sensitive extra content %q leaked into config.diff: %s", forbidden, raw)
+		}
+	}
+	wantMsg := `прокси "xhttp-node": параметры XHTTP (extra) изменены`
+	changesBytes, _ := json.Marshal(rec["changes"])
+	var changesList []string
+	if err := json.Unmarshal(changesBytes, &changesList); err != nil {
+		t.Fatalf("unmarshal changes %s: %v", changesBytes, err)
+	}
+	found := false
+	for _, ch := range changesList {
+		if ch == wantMsg {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("config.diff changes = %v, want %q", changesList, wantMsg)
+	}
+}
+
+func TestAPIConfigVLESSExtraValidationAndPreservation(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	c := newController(path, config.Default(), nil, hooks{})
+	defer c.shutdown()
+
+	const uuid = "11111111-1111-1111-1111-111111111111"
+	validCfg := config.Default()
+	validCfg.Proxies = []config.Proxy{
+		{
+			Name:    "xhttp-custom",
+			Type:    "vless",
+			Address: "203.0.113.30:443",
+			VLESS: &vless.Params{
+				UUID:     uuid,
+				Network:  "xhttp",
+				Security: "none",
+				Extra:    json.RawMessage(`{"xmux":{"maxConcurrency":"6-12","hKeepAlivePeriod":15},"xPaddingBytes":"150-300"}`),
+			},
+		},
+		{
+			Name:    "tcp-vision",
+			Type:    "vless",
+			Address: "203.0.113.31:443",
+			VLESS: &vless.Params{
+				UUID:     uuid,
+				Network:  "tcp",
+				Security: "none",
+				Flow:     "xtls-rprx-vision",
+				Extra:    json.RawMessage(`{"xmux":{"maxConcurrency":"8-16"}}`),
+			},
+		},
+	}
+
+	payload, err := json.Marshal(map[string]any{"config": validCfg})
+	if err != nil {
+		t.Fatal(err)
+	}
+	code, resp := apiPost(t, c, "/api/config", string(payload))
+	if code != http.StatusOK {
+		t.Fatalf("valid XHTTP extra rejected: %d %s", code, resp)
+	}
+
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	if len(loaded.Proxies) != 2 {
+		t.Fatalf("proxies len = %d, want 2", len(loaded.Proxies))
+	}
+	var gotExtra map[string]any
+	if err := json.Unmarshal(loaded.Proxies[0].VLESS.Extra, &gotExtra); err != nil {
+		t.Fatalf("unmarshal saved extra %q: %v", string(loaded.Proxies[0].VLESS.Extra), err)
+	}
+	if gotExtra["xPaddingBytes"] != "150-300" {
+		t.Fatalf("saved xPaddingBytes = %v, want 150-300", gotExtra["xPaddingBytes"])
+	}
+	xmux, _ := gotExtra["xmux"].(map[string]any)
+	if xmux["maxConcurrency"] != "6-12" || xmux["hKeepAlivePeriod"] != float64(15) {
+		t.Fatalf("saved xmux = %#v", xmux)
+	}
+	if len(loaded.Proxies[1].VLESS.Extra) != 0 {
+		t.Fatalf("non-XHTTP proxy kept Extra: %s", string(loaded.Proxies[1].VLESS.Extra))
+	}
+
+	// Disallowed extra keys must return HTTP 400 with a Russian error message.
+	for _, tc := range []struct {
+		name      string
+		extraJSON string
+		wantKey   string
+	}{
+		{
+			name:      "non-null downloadSettings",
+			extraJSON: `{"downloadSettings":{"address":"1.2.3.4"}}`,
+			wantKey:   "downloadSettings",
+		},
+		{
+			name:      "unknown key",
+			extraJSON: `{"unknownBadKey":true}`,
+			wantKey:   "unknownBadKey",
+		},
+		{
+			name:      "server-only h2Params",
+			extraJSON: `{"h2Params":{"keepAlive":true}}`,
+			wantKey:   "h2Params",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			badCfg := cloneCfg(validCfg)
+			badCfg.Proxies[0].VLESS.Extra = json.RawMessage(tc.extraJSON)
+			badPayload, _ := json.Marshal(map[string]any{"config": badCfg})
+			code, resp := apiPost(t, c, "/api/config", string(badPayload))
+			if code != http.StatusBadRequest {
+				t.Fatalf("expected 400 for %s, got %d: %s", tc.name, code, resp)
+			}
+			var errObj struct {
+				Error string `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(resp), &errObj); err != nil {
+				t.Fatalf("invalid error JSON %q: %v", resp, err)
+			}
+			if !strings.Contains(errObj.Error, tc.wantKey) {
+				t.Fatalf("error %q does not mention %q", errObj.Error, tc.wantKey)
+			}
+			if strings.HasPrefix(errObj.Error, "proxies[") {
+				t.Fatalf("raw proxies[i] prefix leaked to UI error: %q", errObj.Error)
+			}
+		})
+	}
+}

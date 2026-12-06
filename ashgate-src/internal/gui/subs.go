@@ -802,7 +802,7 @@ func probeServer(e subs.Entry) bool { return probeServerCtx(context.Background()
 func probeServerCtx(parent context.Context, e subs.Entry) bool {
 	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()
-	br, err := vless.Listen(ctx, e.Address, e.Params, vless.Inbound{})
+	br, err := vless.Listen(vless.WithProbe(ctx), e.Address, e.Params, vless.Inbound{})
 	if err != nil {
 		return false
 	}

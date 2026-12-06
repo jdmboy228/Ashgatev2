@@ -272,10 +272,16 @@ func TestOutboundTCPRealityVision(t *testing.T) {
 	}
 }
 
-// XHTTP + REALITY keeps its old document: no flow, xhttpSettings.
+// XHTTP + REALITY keeps its old document structure: no flow, xhttpSettings
+// with smart xmux defaults and per-profile xPaddingBytes.
 func TestOutboundXHTTPReality(t *testing.T) {
 	raw := "vless://" + sampleUUID + "@1.2.3.4:443?type=xhttp&encryption=none&security=reality&pbk=" + samplePBK +
 		"&fp=chrome&sni=example.com&sid=abcd&spx=%2F&path=%2Fxhttp&host=example.com&mode=auto&flow=xtls-rprx-vision#name"
+	parsed, err := ParseLink(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPad := DefaultXPaddingBytes("1.2.3.4", 443, parsed.Params)
 	sameJSON(t, outboundOf(t, raw), `{
 		"tag": "proxy", "protocol": "vless",
 		"settings": {"vnext": [{"address": "1.2.3.4", "port": 443,
@@ -283,7 +289,16 @@ func TestOutboundXHTTPReality(t *testing.T) {
 		"streamSettings": {"network": "xhttp", "security": "reality",
 			"realitySettings": {"serverName": "example.com", "fingerprint": "chrome",
 				"publicKey": "`+samplePBK+`", "shortId": "abcd", "spiderX": "/"},
-			"xhttpSettings": {"path": "/xhttp", "host": "example.com", "mode": "auto"}}
+			"xhttpSettings": {"path": "/xhttp", "host": "example.com", "mode": "auto",
+				"extra": {
+					"xPaddingBytes": "`+wantPad+`",
+					"xmux": {
+						"maxConcurrency": "`+DefaultXmuxMaxConcurrency+`",
+						"hMaxRequestTimes": "`+DefaultXmuxHMaxRequestTimes+`",
+						"cMaxReuseTimes": "`+DefaultXmuxCMaxReuseTimes+`",
+						"hMaxReusableSecs": "`+DefaultXmuxHMaxReusableSecs+`"
+					}
+				}}}
 	}`)
 }
 

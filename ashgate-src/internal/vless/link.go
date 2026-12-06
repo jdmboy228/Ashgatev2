@@ -234,7 +234,7 @@ func (p *Params) Normalize() error {
 	if p.Network != "xhttp" {
 		p.Extra = nil
 	} else if len(p.Extra) > 0 {
-		clean, err := sanitizeExtra(p.Extra)
+		clean, err := sanitizeExtra(p.Extra, p.Mode)
 		if err != nil {
 			return err
 		}
@@ -248,11 +248,13 @@ const (
 	maxExtraBufferedPosts = 1024
 	maxExtraPaddingBytes  = 65536
 	maxExtraPostBytes     = 10485760
+	maxExtraHeaders       = 32
+	maxPaddingTokenBytes  = 128
 )
 
 // allowedExtraKeys are the XHTTP tuning keys permitted in vless:// ?extra=.
 // downloadSettings (arbitrary StreamConfig / masterKeyLog / cert files / sockopt),
-// nested extra, and sessionIDTable/sessionIDLength (roomSize DoS) are forbidden.
+// nested extra, h2Params (server-only), and sessionIDTable/sessionIDLength (roomSize DoS) are forbidden.
 var allowedExtraKeys = map[string]bool{
 	"mode":                 true,
 	"headers":              true,
@@ -282,7 +284,15 @@ var allowedXmuxKeys = map[string]bool{
 	"hKeepAlivePeriod": true,
 }
 
-func sanitizeExtra(raw json.RawMessage) (json.RawMessage, error) {
+var xmuxRangeBounds = map[string][2]int64{
+	"maxConcurrency":   {0, 1024},
+	"maxConnections":   {0, 128},
+	"cMaxReuseTimes":   {0, 100000},
+	"hMaxRequestTimes": {0, 100000},
+	"hMaxReusableSecs": {0, 86400},
+}
+
+func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 || bytes.Equal(raw, []byte("null")) {
 		return nil, nil
@@ -297,6 +307,9 @@ func sanitizeExtra(raw json.RawMessage) (json.RawMessage, error) {
 	clean := make(map[string]json.RawMessage, len(obj))
 	for k, v := range obj {
 		v = bytes.TrimSpace(v)
+		if k == "h2Params" {
+			return nil, badLink("параметр extra.h2Params используется только на сервере Xray и не применяется на клиенте")
+		}
 		if (k == "downloadSettings" || k == "extra") && bytes.Equal(v, []byte("null")) {
 			// Real 3x-ui XHTTP exports often include "downloadSettings": null.
 			// Omit null no-ops while continuing to reject any non-null value.
@@ -305,54 +318,23 @@ func sanitizeExtra(raw json.RawMessage) (json.RawMessage, error) {
 		if !allowedExtraKeys[k] {
 			return nil, badLink("недопустимый параметр extra: " + k)
 		}
-		switch k {
-		case "mode":
-			if !bytes.Equal(v, []byte("null")) {
-				var m string
-				if err := json.Unmarshal(v, &m); err != nil {
-					return nil, badLink("неверное значение extra.mode")
-				}
-				switch m {
-				case "", "auto", "packet-up", "stream-up", "stream-one":
-				default:
-					return nil, badLink("неверное значение extra.mode")
-				}
+		if k == "xmux" {
+			if bytes.Equal(v, []byte("null")) {
+				continue
 			}
-		case "scMaxBufferedPosts":
-			if !bytes.Equal(v, []byte("null")) {
-				var n int64
-				if err := json.Unmarshal(v, &n); err != nil || n < 0 || n > maxExtraBufferedPosts {
-					return nil, badLink("неверное значение extra.scMaxBufferedPosts")
-				}
+			cleanXmux, err := sanitizeXmux(v)
+			if err != nil {
+				return nil, err
 			}
-		case "xPaddingBytes":
-			if !bytes.Equal(v, []byte("null")) {
-				lo, hi, err := parseExtraRange(v)
-				if err != nil || lo < 0 || hi < 0 || lo > maxExtraPaddingBytes || hi > maxExtraPaddingBytes {
-					return nil, badLink("неверное значение extra.xPaddingBytes")
-				}
+			if len(cleanXmux) == 0 {
+				continue
 			}
-		case "scMaxEachPostBytes":
-			if !bytes.Equal(v, []byte("null")) {
-				lo, hi, err := parseExtraRange(v)
-				if err != nil || lo < 0 || hi < 0 || lo > maxExtraPostBytes || hi > maxExtraPostBytes {
-					return nil, badLink("неверное значение extra.scMaxEachPostBytes")
-				}
-			}
-		case "xmux":
-			if !bytes.Equal(v, []byte("null")) {
-				cleanXmux, err := sanitizeXmux(v)
-				if err != nil {
-					return nil, err
-				}
-				v = cleanXmux
-			}
-		case "headers":
-			if !bytes.Equal(v, []byte("null")) {
-				var hdrs map[string]string
-				if err := json.Unmarshal(v, &hdrs); err != nil {
-					return nil, badLink("неверное значение extra.headers")
-				}
+			clean[k] = cleanXmux
+			continue
+		}
+		if !bytes.Equal(v, []byte("null")) {
+			if err := validateExtraField(k, v, mode); err != nil {
+				return nil, err
 			}
 		}
 		clean[k] = v
@@ -370,23 +352,183 @@ func sanitizeExtra(raw json.RawMessage) (json.RawMessage, error) {
 	return json.RawMessage(out), nil
 }
 
+func validateExtraField(k string, v json.RawMessage, mode string) error {
+	switch k {
+	case "mode":
+		return validateExtraEnum(k, v, "", "auto", "packet-up", "stream-up", "stream-one")
+	case "xPaddingPlacement":
+		return validateExtraEnum(k, v, "", "cookie", "header", "query", "queryInHeader")
+	case "xPaddingMethod":
+		return validateExtraEnum(k, v, "", "repeat-x", "tokenish")
+	case "xPaddingKey", "xPaddingHeader":
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil || !validPaddingToken(s) {
+			return badLink("неверное значение extra." + k)
+		}
+	case "uplinkHTTPMethod":
+		var s string
+		if err := json.Unmarshal(v, &s); err != nil {
+			return badLink("неверное значение extra.uplinkHTTPMethod")
+		}
+		switch strings.ToUpper(s) {
+		case "", "POST", "PUT", "PATCH":
+		case "GET":
+			if strings.TrimSpace(mode) != "packet-up" {
+				return badLink("extra.uplinkHTTPMethod=GET допустим только в режиме packet-up")
+			}
+		default:
+			return badLink("неверное значение extra.uplinkHTTPMethod")
+		}
+	case "xPaddingObfsMode", "noGRPCHeader", "noSSEHeader":
+		var b bool
+		if err := json.Unmarshal(v, &b); err != nil {
+			return badLink("неверное значение extra." + k)
+		}
+	case "scMaxBufferedPosts":
+		var n int64
+		if err := json.Unmarshal(v, &n); err != nil || n < 0 || n > maxExtraBufferedPosts {
+			return badLink("неверное значение extra.scMaxBufferedPosts")
+		}
+	case "xPaddingBytes":
+		if _, _, err := parseExtraRangeChecked(v, 1, maxExtraPaddingBytes); err != nil {
+			return badLink("неверное значение extra.xPaddingBytes")
+		}
+	case "scMaxEachPostBytes":
+		if _, _, err := parseExtraRangeChecked(v, 1, maxExtraPostBytes); err != nil {
+			return badLink("неверное значение extra.scMaxEachPostBytes")
+		}
+	case "scMinPostsIntervalMs":
+		if _, _, err := parseExtraRangeChecked(v, 0, 60000); err != nil {
+			return badLink("неверное значение extra.scMinPostsIntervalMs")
+		}
+	case "scStreamUpServerSecs":
+		if _, _, err := parseExtraRangeChecked(v, 0, 3600); err != nil {
+			return badLink("неверное значение extra.scStreamUpServerSecs")
+		}
+	case "headers":
+		if err := validateExtraHeaders(v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateExtraEnum(k string, v json.RawMessage, allowed ...string) error {
+	var s string
+	if err := json.Unmarshal(v, &s); err != nil {
+		return badLink("неверное значение extra." + k)
+	}
+	for _, a := range allowed {
+		if s == a {
+			return nil
+		}
+	}
+	return badLink("неверное значение extra." + k)
+}
+
+func validPaddingToken(s string) bool {
+	if len(s) > maxPaddingTokenBytes {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x21 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func validateExtraHeaders(v json.RawMessage) error {
+	var hdrs map[string]json.RawMessage
+	if err := json.Unmarshal(v, &hdrs); err != nil || hdrs == nil {
+		return badLink("неверное значение extra.headers")
+	}
+	if len(hdrs) > maxExtraHeaders {
+		return badLink("неверное значение extra.headers: слишком много заголовков")
+	}
+	for hk, hv := range hdrs {
+		if hk == "" || hasControlChars(hk) {
+			return badLink("неверное имя заголовка в extra.headers")
+		}
+		if strings.EqualFold(hk, "host") {
+			return badLink("в extra.headers нельзя переопределять заголовок Host")
+		}
+		var val string
+		if bytes.Equal(bytes.TrimSpace(hv), []byte("null")) {
+			return badLink("неверное значение заголовка в extra.headers")
+		}
+		if err := json.Unmarshal(hv, &val); err != nil || hasControlChars(val) {
+			return badLink("неверное значение заголовка в extra.headers")
+		}
+	}
+	return nil
+}
+
 func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 	var obj map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &obj); err != nil {
+	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, badLink("поле extra.xmux должно быть JSON-объектом")
 	}
 	clean := make(map[string]json.RawMessage, len(obj))
+	var maxConnUpper, maxConcUpper int64
 	for k, v := range obj {
 		if !allowedXmuxKeys[k] {
 			return nil, badLink("недопустимый параметр extra.xmux: " + k)
 		}
+		v = bytes.TrimSpace(v)
+		if bytes.Equal(v, []byte("null")) {
+			continue
+		}
+		if bounds, ok := xmuxRangeBounds[k]; ok {
+			_, hi, err := parseExtraRangeChecked(v, bounds[0], bounds[1])
+			if err != nil {
+				return nil, badLink("неверное значение extra.xmux." + k)
+			}
+			switch k {
+			case "maxConnections":
+				maxConnUpper = hi
+			case "maxConcurrency":
+				maxConcUpper = hi
+			}
+		} else if k == "hKeepAlivePeriod" {
+			var n int64
+			if err := json.Unmarshal(v, &n); err != nil || n < -1 || n > 3600 {
+				return nil, badLink("неверное значение extra.xmux.hKeepAlivePeriod")
+			}
+		}
 		clean[k] = v
+	}
+	if maxConnUpper > 0 && maxConcUpper > 0 {
+		return nil, badLink("в extra.xmux нельзя указывать maxConnections и maxConcurrency одновременно")
+	}
+	if len(clean) == 0 {
+		return nil, nil
 	}
 	out, err := json.Marshal(clean)
 	if err != nil {
 		return nil, badLink("неверное значение extra.xmux")
 	}
 	return json.RawMessage(out), nil
+}
+
+func parseExtraRangeChecked(raw json.RawMessage, minVal, maxVal int64) (int64, int64, error) {
+	lo, hi, err := parseExtraRange(raw)
+	if err != nil {
+		return 0, 0, err
+	}
+	if lo < minVal || hi < minVal || lo > maxVal || hi > maxVal {
+		return 0, 0, errors.New("range out of bounds")
+	}
+	return lo, hi, nil
 }
 
 func parseExtraRange(raw json.RawMessage) (int64, int64, error) {
@@ -416,6 +558,9 @@ func parseExtraRange(raw json.RawMessage) (int64, int64, error) {
 	b, err := strconv.ParseInt(right, 10, 64)
 	if err != nil {
 		return 0, 0, err
+	}
+	if a > b {
+		a, b = b, a
 	}
 	return a, b, nil
 }
