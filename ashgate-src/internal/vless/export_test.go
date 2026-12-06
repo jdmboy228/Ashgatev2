@@ -54,3 +54,15 @@ func (d redirectDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.De
 }
 
 func (d redirectDialer) DestIpAddress() net.IP { return d.base.DestIpAddress() }
+
+// SetXHTTPRotateHookForTest installs a callback receiving parsed vless.xhttp.rotate
+// events and returns a restore function.
+func SetXHTTPRotateHookForTest(fn func(msg string, fields map[string]any)) func() {
+	setXHTTPRotateHook(fn)
+	return func() { setXHTTPRotateHook(nil) }
+}
+
+// XHTTPActiveCountForTest returns the current active non-probe XHTTP count.
+func XHTTPActiveCountForTest() int32 {
+	return xhttpActiveCount.Load()
+}

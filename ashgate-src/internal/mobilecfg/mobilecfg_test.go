@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"ashgate/internal/rubypass"
+	"ashgate/internal/vless"
 )
 
 // Fake servers only: documentation addresses and made-up keys.
@@ -39,9 +40,19 @@ func TestFromLinkXHTTP(t *testing.T) {
 	if stream["network"] != "xhttp" || stream["security"] != "reality" {
 		t.Fatalf("stream is %v/%v", stream["network"], stream["security"])
 	}
-	wantX := map[string]any{"path": "/api", "host": "cdn.example.org", "mode": "packet-up"}
-	if got := stream["xhttpSettings"]; !reflect.DeepEqual(got, wantX) {
-		t.Fatalf("xhttpSettings = %v, want %v", got, wantX)
+	xs, ok := stream["xhttpSettings"].(map[string]any)
+	if !ok {
+		t.Fatalf("xhttpSettings missing or wrong type: %T", stream["xhttpSettings"])
+	}
+	if xs["path"] != "/api" || xs["host"] != "cdn.example.org" || xs["mode"] != "packet-up" {
+		t.Fatalf("xhttpSettings = %v", xs)
+	}
+	extra, ok := xs["extra"].(map[string]any)
+	if !ok {
+		t.Fatalf("xhttpSettings.extra missing: %v", xs)
+	}
+	if extra["xPaddingBytes"] == nil || extra["xmux"] == nil {
+		t.Fatalf("xhttpSettings.extra missing defaults: %v", extra)
 	}
 	reality := stream["realitySettings"].(map[string]any)
 	if reality["serverName"] != "www.example.org" || reality["publicKey"] != fakeKey || reality["shortId"] != "ab12" {
@@ -540,5 +551,65 @@ func TestRoutingDisallowsDirectIPv6WhenNoPhysicalIPv6(t *testing.T) {
 		} else if len(rules) != 10 {
 			t.Fatalf("%s: %d rules, want 10", name, len(rules))
 		}
+	}
+}
+
+func TestXHTTPDefaultsAndOverrides(t *testing.T) {
+	p, err := FromLink(xhttpLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origLink := p.Link
+
+	parsed, err := vless.ParseLink(p.Link)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantPad := vless.DefaultXPaddingBytes(p.Host, p.Port, parsed.Params)
+
+	d := doc(t, p)
+	if p.Link != origLink {
+		t.Fatalf("XrayJSON mutated Profile.Link: got %q, want %q", p.Link, origLink)
+	}
+	out := d["outbounds"].([]any)[0].(map[string]any)
+	xs := out["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)
+	extra := xs["extra"].(map[string]any)
+	if extra["xPaddingBytes"] != wantPad {
+		t.Fatalf("xPaddingBytes = %v, want %q", extra["xPaddingBytes"], wantPad)
+	}
+	loStr, hiStr, ok := strings.Cut(wantPad, "-")
+	if !ok || loStr == "" || hiStr == "" {
+		t.Fatalf("invalid padding range %q", wantPad)
+	}
+	var lo, hi int
+	if _, err := fmt.Sscanf(wantPad, "%d-%d", &lo, &hi); err != nil || lo < 100 || hi > 1000 || lo >= hi {
+		t.Fatalf("padding %q out of [100, 1000]", wantPad)
+	}
+	xmux := extra["xmux"].(map[string]any)
+	if xmux["maxConcurrency"] != vless.DefaultXmuxMaxConcurrency ||
+		xmux["hMaxRequestTimes"] != vless.DefaultXmuxHMaxRequestTimes ||
+		xmux["cMaxReuseTimes"] != vless.DefaultXmuxCMaxReuseTimes ||
+		xmux["hMaxReusableSecs"] != vless.DefaultXmuxHMaxReusableSecs {
+		t.Fatalf("xmux defaults = %v", xmux)
+	}
+
+	// User overrides in extra are preserved while missing keys get smart defaults.
+	customExtra := `{"xPaddingBytes":"150-300","xmux":{"maxConcurrency":"4-8","hMaxRequestTimes":250}}`
+	overrideLink := strings.Replace(xhttpLink, "#Test%20XHTTP", "&extra="+url.QueryEscape(customExtra)+"#Test%20XHTTP", 1)
+	p2, err := FromLink(overrideLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out2 := outbounds(t, p2)[0]
+	extra2 := out2["streamSettings"].(map[string]any)["xhttpSettings"].(map[string]any)["extra"].(map[string]any)
+	if extra2["xPaddingBytes"] != "150-300" {
+		t.Fatalf("overridden xPaddingBytes = %v, want 150-300", extra2["xPaddingBytes"])
+	}
+	xmux2 := extra2["xmux"].(map[string]any)
+	if xmux2["maxConcurrency"] != "4-8" || xmux2["hMaxRequestTimes"] != float64(250) {
+		t.Fatalf("overridden xmux keys lost: %v", xmux2)
+	}
+	if xmux2["cMaxReuseTimes"] != vless.DefaultXmuxCMaxReuseTimes || xmux2["hMaxReusableSecs"] != vless.DefaultXmuxHMaxReusableSecs {
+		t.Fatalf("missing xmux defaults in partial override: %v", xmux2)
 	}
 }

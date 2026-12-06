@@ -973,7 +973,7 @@ func TestEventCatalog(t *testing.T) {
 		EventTunnelSessionStart, EventTunnelSessionStop, EventTunnelConnectStart,
 		EventTunnelConnectEnd, EventTunnelConnectFailed, EventTunnelHandshakeEnd,
 		EventTunnelDisconnect, EventTunnelTimeout, EventTunnelTrafficStats,
-		EventVLESSBridgeStart, EventVLESSBridgeStop, EventVLESSBridgeRestart, EventVLESSBridgeFailed,
+		EventVLESSBridgeStart, EventVLESSBridgeStop, EventVLESSBridgeRestart, EventVLESSBridgeFailed, EventVLESSXHTTPRotate,
 		EventFailoverSuspect, EventFailoverCheckStart, EventFailoverCheckEnd,
 		EventFailoverReconnectAttempt, EventFailoverServerSwitch, EventFailoverProbeStart,
 		EventFailoverProbeEnd, EventFailoverServerReturn,

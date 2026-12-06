@@ -59,6 +59,14 @@ func register(b *Bridge) {
 	bridges[b.Addr] = b
 	delete(superseded, b.Addr)
 	bridgesMu.Unlock()
+	if b.inst != nil && b.tr != nil {
+		trackerMu.Lock()
+		instanceTrackers[b.inst] = b.tr
+		trackerMu.Unlock()
+	}
+	if b.isXHTTP && !b.isProbe {
+		xhttpActiveCount.Add(1)
+	}
 	gateAdd(b.server)
 }
 
@@ -68,6 +76,14 @@ func unregister(b *Bridge) {
 		delete(bridges, b.Addr)
 	}
 	bridgesMu.Unlock()
+	if b.inst != nil {
+		trackerMu.Lock()
+		delete(instanceTrackers, b.inst)
+		trackerMu.Unlock()
+	}
+	if b.isXHTTP && !b.isProbe {
+		xhttpActiveCount.Add(-1)
+	}
 	gateRemove(b.server)
 }
 
@@ -947,7 +963,7 @@ func (g *gate) expired(c *gatedConn) {
 type gateDialer struct{ base internet.SystemDialer }
 
 func (d gateDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destination, sockopt *internet.SocketConfig) (net.Conn, error) {
-	tr := currentTracker()
+	tr := trackerForContext(ctx)
 	if tr != nil {
 		var cancel context.CancelFunc
 		ctx, cancel = tr.wrapContext(ctx)
@@ -1007,8 +1023,9 @@ type runTracker struct {
 }
 
 var (
-	trackerMu     sync.Mutex
-	activeTracker *runTracker
+	trackerMu        sync.Mutex
+	activeTracker    *runTracker
+	instanceTrackers = map[*core.Instance]*runTracker{}
 )
 
 func newRunTracker() *runTracker {
@@ -1041,6 +1058,20 @@ func clearActiveTracker(tr *runTracker) {
 func currentTracker() *runTracker {
 	trackerMu.Lock()
 	tr := activeTracker
+	trackerMu.Unlock()
+	return tr
+}
+
+func trackerForContext(ctx context.Context) *runTracker {
+	if tr := currentTracker(); tr != nil {
+		return tr
+	}
+	inst := core.FromContext(ctx)
+	if inst == nil {
+		return nil
+	}
+	trackerMu.Lock()
+	tr := instanceTrackers[inst]
 	trackerMu.Unlock()
 	return tr
 }

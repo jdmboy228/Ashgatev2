@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -479,7 +480,52 @@ func TestVerifyAndCheckXHTTPReality(t *testing.T) {
 	probeStatus = "204 No Content"
 
 	// 8. Connected tunnel whose VLESS server stops later -> Check detects failure.
-	inst, err = vless.Run(clientDoc(net.JoinHostPort("127.0.0.1", itoa(port)), goodParams))
+	// Use a killable TCP forwarder in front of the server because Xray's in-process
+	// splithttp server.Close only closes its listener, not already-accepted HTTP/2
+	// connections that xmux maxConcurrency reuses.
+	fwdLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fwdMu sync.Mutex
+	var fwdConns []net.Conn
+	stopForwarder := func() {
+		_ = fwdLn.Close()
+		fwdMu.Lock()
+		for _, c := range fwdConns {
+			_ = c.Close()
+		}
+		fwdConns = nil
+		fwdMu.Unlock()
+	}
+	t.Cleanup(stopForwarder)
+	srvTarget := net.JoinHostPort("127.0.0.1", itoa(port))
+	go func() {
+		for {
+			down, err := fwdLn.Accept()
+			if err != nil {
+				return
+			}
+			up, err := net.Dial("tcp", srvTarget)
+			if err != nil {
+				_ = down.Close()
+				continue
+			}
+			fwdMu.Lock()
+			fwdConns = append(fwdConns, down, up)
+			fwdMu.Unlock()
+			go func() {
+				_, _ = io.Copy(up, down)
+				_ = up.Close()
+			}()
+			go func() {
+				_, _ = io.Copy(down, up)
+				_ = down.Close()
+			}()
+		}
+	}()
+
+	inst, err = vless.Run(clientDoc(fwdLn.Addr().String(), goodParams))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -487,6 +533,7 @@ func TestVerifyAndCheckXHTTPReality(t *testing.T) {
 	if err := vless.Verify(inst); err != nil {
 		t.Fatalf("Verify before stop: %v", err)
 	}
+	stopForwarder()
 	stopServer()
 	if err := vless.Check(inst); err == nil {
 		t.Fatal("Check succeeded after VLESS server stopped")

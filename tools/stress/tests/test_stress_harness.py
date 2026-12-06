@@ -3079,3 +3079,146 @@ def test_report_builder_ux_fixes_and_metrics_cpu_guard(tmp_path: Path) -> None:
     assert "{&#x27;socks5h&#x27;:" not in html_text
 
 
+def test_xhttp_rotate_events_counted_and_produce_zero_anomalies(tmp_path: Path) -> None:
+    masker = SecretMasker()
+    log_dir = tmp_path / "logs"
+    log_dir.mkdir(parents=True, exist_ok=True)
+    jsonl_path = log_dir / "ashgate.jsonl"
+    legacy_path = log_dir / "ashgate.log"
+    jsonl_path.write_text("", encoding="utf-8")
+    legacy_path.write_text("", encoding="utf-8")
+
+    watcher = LogWatcher(
+        jsonl_path=jsonl_path,
+        legacy_path=legacy_path,
+        log_dir=str(log_dir),
+    )
+    watcher.mark_start()
+    rubypass = RuBypassLocal()
+    detector = LeakDetector(
+        api_client=_FakeAPIClient(available=False, masker=masker),
+        log_watcher=watcher,
+        rubypass_local=rubypass,
+        masker=masker,
+    )
+
+    # 1. Direct scan_log_anomalies check for reason="rotate" and reason="scale"
+    rotate_records = [
+        {
+            "ts": "2026-12-06T12:00:00.100Z",
+            "level": "DEBUG",
+            "event": "vless.xhttp.rotate",
+            "proxy": "VLESS XHTTP",
+            "reason": "rotate",
+            "h2_conns": 2,
+        },
+        {
+            "ts": "2026-12-06T12:00:01.200Z",
+            "level": "DEBUG",
+            "event": "vless.xhttp.rotate",
+            "proxy": "VLESS XHTTP",
+            "reason": "rotate",
+            "h2_conns": 2,
+        },
+    ]
+    anoms_rot = detector.scan_log_anomalies("load_stress", rotate_records, [])
+    assert anoms_rot == []
+    assert detector.xhttp_rotations == 2
+    assert detector.xhttp_scales == 0
+    assert detector.xhttp_rotate_total == 2
+
+    scale_records = [
+        {
+            "ts": "2026-12-06T12:00:02.300Z",
+            "level": "DEBUG",
+            "event": "vless.xhttp.rotate",
+            "proxy": "VLESS XHTTP",
+            "reason": "scale",
+            "h2_conns": 3,
+        }
+    ]
+    anoms_scale = detector.scan_log_anomalies("load_stress", scale_records, [])
+    assert anoms_scale == []
+    assert detector.xhttp_rotations == 2
+    assert detector.xhttp_scales == 1
+    assert detector.xhttp_rotate_total == 3
+
+    # 2. Full inspect_window + LogWatcher + ReportBuilder integration check
+    before = detector.begin_window()
+    jsonl_lines = [
+        json.dumps(r) for r in (rotate_records + scale_records)
+    ]
+    jsonl_path.write_text("\n".join(jsonl_lines) + "\n", encoding="utf-8")
+
+    verdict = detector.inspect_window("load_stress", before)
+    assert verdict.anomalies == []
+    assert verdict.leaks == []
+    assert verdict.xhttp_rotations == 2
+    assert verdict.xhttp_scales == 1
+    assert verdict.xhttp_rotate_total == 3
+    verdict_dict = verdict.to_dict()
+    assert verdict_dict["xhttp_rotations"] == 2
+    assert verdict_dict["xhttp_scales"] == 1
+    assert verdict_dict["xhttp_rotate_total"] == 3
+
+    # LogWatcher incremental read & summary
+    assert watcher.read_xhttp_rotation_stats() == {
+        "xhttp_rotations": 2,
+        "xhttp_scales": 1,
+        "xhttp_rotate_total": 3,
+    }
+    parsed = watcher.read_new_jsonl(advance=True)
+    assert len(parsed) == 3
+    assert watcher.xhttp_rotations == 2
+    assert watcher.xhttp_scales == 1
+    assert watcher.xhttp_rotate_total == 3
+
+    # ReportBuilder surfaces XHTTP rotation stats in results.json & report.html
+    res = ScenarioResult(
+        name="load_stress",
+        title_ru="Нагрузка",
+        status=Status.PASS,
+        duration_sec=2.0,
+        what_done="xhttp rotation test",
+        expected="0 anomalies",
+        actual="ok",
+        xhttp_rotations=verdict.xhttp_rotations,
+        xhttp_scales=verdict.xhttp_scales,
+        xhttp_rotate_total=verdict.xhttp_rotate_total,
+    )
+    meta = RunMetadata(
+        run_id="xhttp-rot-check",
+        started_at="2026-12-06T12:00:00Z",
+        finished_at="2026-12-06T12:00:05Z",
+        duration_sec=5.0,
+        mode="run (load_stress)",
+        seed=7,
+        replay_cmd="python -m stress run --only load_stress --seed 7",
+        scenarios_requested=["load_stress"],
+        ashgate_version="0.9.25",
+        ashgate_build="test",
+        capabilities={},
+        verdict="УТЕЧЕК НЕТ",
+        total_leaks=0,
+        exit_code=0,
+    )
+    paths = ReportBuilder(tmp_path / "reports", masker).build_report(
+        meta=meta,
+        results=[res],
+        perf_samples=[],
+        action_log=[],
+        log_watcher=watcher,
+        run_dir_name="xhttp-rot-check",
+    )
+    results_json = json.loads(paths["results_json"].read_text(encoding="utf-8"))
+    assert results_json["xhttp_rotation_stats"] == {
+        "xhttp_rotations": 2,
+        "xhttp_scales": 1,
+        "xhttp_rotate_total": 3,
+    }
+    html_text = paths["html"].read_text(encoding="utf-8")
+    assert "XHTTP-ротации (vless.xhttp.rotate): всего 3 (rotate=2, scale=1)" in html_text
+    assert "XHTTP rotate: 3 (rotate=2, scale=1)" in html_text
+
+
+

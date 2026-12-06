@@ -1,5 +1,5 @@
 {
-  "version": "0.9.21",
+  "version": "0.9.22",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Бесшовный перезапуск локальных мостов VLESS без окна простоя (make-before-break для приватных мостов, предрезолв и ожидание переключения для фиксированных портов, событие vless.bridge.restart, защита от ложного failover при смене моста) и DNS-кэш ruResolvedIPs с защитой от конфликтов общих CDN (событие routing.ru_ip_conflict) для RU-доменов вне RIPE RU CIDR."
+  "release_notes": "Умные дефолты xmux для XHTTP (ротация H2-соединений без обрыва активных потоков: maxConcurrency 8-16, hMaxReusableSecs 300-600, cMaxReuseTimes 256-512, hMaxRequestTimes 400-800), уникальный пер-профильный паддинг xPaddingBytes в пределах 100-1000 с сохранением совместимости со стоковыми серверами, безопасный allowlist и редактор параметров XHTTP (extra) в UI, а также событие DEBUG vless.xhttp.rotate с разделением причин rotate и scale."
 }

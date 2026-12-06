@@ -49,8 +49,32 @@ def _fmt_bytes_ru(value: int | None) -> str:
 
 
 _SUMMARY_SKIP_METRIC_KEYS = frozenset(
-    {"conn_snapshots_sample", "growth_summary", "errors_sample", "echo_checks"}
+    {
+        "conn_snapshots_sample",
+        "growth_summary",
+        "errors_sample",
+        "echo_checks",
+        "xhttp_rotations",
+        "xhttp_scales",
+        "xhttp_rotate_total",
+    }
 )
+
+
+def _scenario_xhttp_stats(result: ScenarioResult) -> tuple[int, int, int]:
+    rot = int(getattr(result, "xhttp_rotations", 0) or 0)
+    scl = int(getattr(result, "xhttp_scales", 0) or 0)
+    tot = int(getattr(result, "xhttp_rotate_total", 0) or 0)
+    metrics = result.metrics if isinstance(result.metrics, dict) else {}
+    if not rot and metrics.get("xhttp_rotations"):
+        rot = int(metrics.get("xhttp_rotations") or 0)
+    if not scl and metrics.get("xhttp_scales"):
+        scl = int(metrics.get("xhttp_scales") or 0)
+    if not tot and metrics.get("xhttp_rotate_total"):
+        tot = int(metrics.get("xhttp_rotate_total") or 0)
+    if tot == 0 and (rot > 0 or scl > 0):
+        tot = rot + scl
+    return rot, scl, tot
 
 
 def _fmt_metric_value(val: Any) -> str:
@@ -232,6 +256,7 @@ class ReportBuilder:
         meta: RunMetadata,
         results: list[ScenarioResult],
         total_protected_delta: int,
+        xhttp_stats: dict[str, int] | None = None,
     ) -> str:
         verdict_cls, verdict_title = self._verdict_banner(meta, results)
         if meta.policy_rollback_ok is True:
@@ -276,6 +301,14 @@ class ReportBuilder:
 
         prot_str = f"{total_protected_delta:+d}" if total_protected_delta else "0"
         caps_html = self._render_capabilities_summary(meta.capabilities)
+        xhttp_html = ""
+        if xhttp_stats and int(xhttp_stats.get("xhttp_rotate_total") or 0) > 0:
+            xhttp_html = (
+                '<p class="muted small" style="margin: 6px 0 0;">'
+                f"XHTTP-ротации (vless.xhttp.rotate): всего {int(xhttp_stats['xhttp_rotate_total'])} "
+                f"(rotate={int(xhttp_stats.get('xhttp_rotations') or 0)}, "
+                f"scale={int(xhttp_stats.get('xhttp_scales') or 0)})</p>"
+            )
 
         return f"""
 <section class="card">
@@ -328,6 +361,7 @@ class ReportBuilder:
     <pre class="log" style="margin-top: 6px; padding: 8px 12px;">{self._h(meta.replay_cmd)}</pre>
   </div>
   {caps_html}
+  {xhttp_html}
 </section>
 """.strip()
 
@@ -356,6 +390,9 @@ class ReportBuilder:
             parts.append(f"шум проб={result.probe_noise_count}")
         if getattr(result, "quic_fallback_used", False):
             parts.append("QUIC=fallback")
+        x_rot, x_scl, x_tot = _scenario_xhttp_stats(result)
+        if x_tot > 0:
+            parts.append(f"xhttp_rotate={x_tot} (rotate={x_rot}, scale={x_scl})")
         shown = 0
         for k, v in result.metrics.items():
             if k in _SUMMARY_SKIP_METRIC_KEYS or k in ("probe_noise_count", "quic_fallback_used"):
@@ -622,6 +659,11 @@ class ReportBuilder:
                 pills.append(f'<span class="pill skip">Шум проб: {noise_n}</span>')
             if getattr(r, "quic_fallback_used", False):
                 pills.append('<span class="pill warn">QUIC: fallback (без aioquic)</span>')
+            x_rot, x_scl, x_tot = _scenario_xhttp_stats(r)
+            if x_tot > 0:
+                pills.append(
+                    f'<span class="pill skip">XHTTP rotate: {x_tot} (rotate={x_rot}, scale={x_scl})</span>'
+                )
             if r.p50_ms is not None or r.p95_ms is not None or r.p99_ms is not None:
                 pills.append(
                     f'<span class="pill skip">p50/p95/p99: {self._h(_fmt_ms(r.p50_ms))}/'
@@ -630,7 +672,13 @@ class ReportBuilder:
             if r.apply_ms is not None:
                 pills.append(f'<span class="pill skip">apply_ms: {r.apply_ms} мс</span>')
             for mk, mv in r.metrics.items():
-                if mk in ("probe_noise_count", "quic_fallback_used"):
+                if mk in (
+                    "probe_noise_count",
+                    "quic_fallback_used",
+                    "xhttp_rotations",
+                    "xhttp_scales",
+                    "xhttp_rotate_total",
+                ):
                     continue
                 if mv is None or mv == "" or mv == []:
                     continue
@@ -761,10 +809,13 @@ class ReportBuilder:
         anomalies: list[AnomalyFinding],
         perf_samples: list[PerfSample],
         visits: list[tuple[str, VisitRecord]],
+        xhttp_stats: dict[str, int] | None = None,
     ) -> str:
         total_protected_delta = sum(r.protected_delta for r in results)
         sections = [
-            self._render_header_card(meta, results, total_protected_delta),
+            self._render_header_card(
+                meta, results, total_protected_delta, xhttp_stats=xhttp_stats
+            ),
             self._render_incomplete_alert(meta),
             self._render_scenarios_table(results),
             self._render_leaks_section(leaks, meta=meta),
@@ -814,6 +865,19 @@ class ReportBuilder:
         all_anomalies = self._collect_anomalies(results, fuzz_anomalies)
         all_visits = [(r.title_ru or r.name, v) for r in results for v in r.visits]
 
+        agg_rot = sum(_scenario_xhttp_stats(r)[0] for r in results)
+        agg_scl = sum(_scenario_xhttp_stats(r)[1] for r in results)
+        agg_tot = sum(_scenario_xhttp_stats(r)[2] for r in results)
+        xhttp_stats = {
+            "xhttp_rotations": agg_rot,
+            "xhttp_scales": agg_scl,
+            "xhttp_rotate_total": agg_tot,
+        }
+        if log_watcher is not None:
+            lw_stats = log_watcher.read_xhttp_rotation_stats()
+            if lw_stats["xhttp_rotate_total"] >= xhttp_stats["xhttp_rotate_total"]:
+                xhttp_stats = lw_stats
+
         html_path = out_dir / "report.html"
         html_content = self._render_html(
             meta=meta,
@@ -822,6 +886,7 @@ class ReportBuilder:
             anomalies=all_anomalies,
             perf_samples=perf_samples,
             visits=all_visits,
+            xhttp_stats=xhttp_stats,
         )
         html_path.write_text(html_content, encoding="utf-8")
 
@@ -853,6 +918,7 @@ class ReportBuilder:
             "anomalies": [an.to_dict() for an in all_anomalies],
             "perf_samples": [ps.to_dict() for ps in perf_samples],
             "visits": [v.to_dict() for _, v in all_visits],
+            "xhttp_rotation_stats": xhttp_stats,
         }
         json_text = self.masker.mask_json(payload, indent=2) + "\n"
         json_path.write_text(json_text, encoding="utf-8")

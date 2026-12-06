@@ -1442,7 +1442,33 @@ function vlessFields(p) {
         ${vinput("v-host", "Host", v.host)}
         ${vinput("v-svc", "serviceName", v.serviceName)}
         ${vinput("v-mode", "Режим", v.mode)}
-      </div>`;
+      </div>
+      <div id="xhttp-extra-wrap">${xhttpExtraHTML(p)}</div>`;
+}
+function xhttpExtraHTML(p) {
+  const v = (p && p.vless) || {};
+  if ((v.network || "tcp") !== "xhttp") return "";
+  const xh = ensureXHTTPDraft();
+  const st = xh.structured || {};
+  const open = !!(modal && (modal.extraOpen || modal.extraError));
+  return `<details class="xhttp-extra-box"${open ? " open" : ""}>
+      <summary>Параметры XHTTP (extra)</summary>
+      <div class="vless-grid">
+        ${vinput("v-xmux-maxConcurrency", "Параллельных потоков (maxConcurrency)", st.maxConcurrency, false, "8-16 (авто)")}
+        ${vinput("v-xmux-maxConnections", "Макс. соединений (maxConnections)", st.maxConnections, false, "пусто (авто maxConcurrency)")}
+        ${vinput("v-xmux-cMaxReuseTimes", "Переиспользований (cMaxReuseTimes)", st.cMaxReuseTimes, false, "256-512 (авто)")}
+        ${vinput("v-xmux-hMaxRequestTimes", "Запросов на сокет (hMaxRequestTimes)", st.hMaxRequestTimes, false, "400-800 (авто)")}
+        ${vinput("v-xmux-hMaxReusableSecs", "Время жизни, сек (hMaxReusableSecs)", st.hMaxReusableSecs, false, "300-600 (авто)")}
+        ${vinput("v-xmux-hKeepAlivePeriod", "Keepalive, сек (hKeepAlivePeriod)", st.hKeepAlivePeriod, false, "0 (авто Xray)")}
+        ${vinput("v-xpadding", "Паддинг (xPaddingBytes)", st.xPaddingBytes, true, "авто 100-1000 для профиля")}
+      </div>
+      <div class="help">Если оставить поля пустыми, используются безопасные автонастройки: паддинг для каждого профиля в диапазоне 100–1000 (совместим со стоковыми серверами). Диапазоны вне 100–1000 или xPaddingObfsMode требуют такой же настройки на сервере; h2Params задаётся только на сервере и клиентом не используется.</div>
+      <div style="margin-top:10px">
+        <label class="lbl">Дополнительно (JSON extra)</label>
+        <div class="field${modal && modal.extraError ? " bad" : ""}" id="v-extra-field"><textarea class="mono" id="v-extra-json" placeholder='{"xPaddingObfsMode": true, "headers": {...}}'>${esc(xh.rawJson || "")}</textarea></div>
+        <div id="v-extra-err">${modal && modal.extraError ? `<div class="field-err">${esc(modal.extraError)}</div>` : ""}</div>
+      </div>
+    </details>`;
 }
 function vlessLocal(p) {
   const port = modal.socksText !== undefined ? modal.socksText : p.socksPort ? String(p.socksPort) : "";
@@ -1578,8 +1604,8 @@ async function copyText(text, shown) {
   }
   showToast("Скопировано: " + (shown || text));
 }
-function vinput(id, label, value, span) {
-  return `<div class="${span ? "span2" : ""}"><label class="lbl">${label}</label><div class="field"><input class="mono" id="${id}" value="${esc(value || "")}"></div></div>`;
+function vinput(id, label, value, span, placeholder) {
+  return `<div class="${span ? "span2" : ""}"><label class="lbl">${label}</label><div class="field"><input class="mono" id="${id}" value="${esc(value || "")}"${placeholder ? ` placeholder="${esc(placeholder)}"` : ""}></div></div>`;
 }
 function vselect(id, label, value, options) {
   const opts = options.slice();
@@ -1855,7 +1881,8 @@ function openAttachNew(target, procName) {
 function openProxy(index) {
   const src = index >= 0 ? cfg().proxies[index] : { name: "", type: "socks5", address: "", username: "", password: "" };
   const draft = JSON.parse(JSON.stringify(src));
-  modal = { kind: "proxy", index, draft, showPass: false, report: null, parsedLink: draft.link || "", parseError: "", socksText: undefined };
+  modal = { kind: "proxy", index, draft, showPass: false, report: null, parsedLink: draft.link || "", parseError: "", extraError: "", extraOpen: false, socksText: undefined };
+  syncXHTTPDraftFromVLESS(modal);
   renderModal();
 }
 // VLESS_INPUTS maps the VLESS fields of the proxy dialog to draft.vless.
@@ -1863,18 +1890,200 @@ const VLESS_INPUTS = {
   "v-uuid": "uuid", "v-net": "network", "v-sec": "security", "v-sni": "sni", "v-fp": "fp", "v-pbk": "pbk",
   "v-sid": "sid", "v-flow": "flow", "v-path": "path", "v-host": "host", "v-svc": "serviceName", "v-mode": "mode",
 };
+const XMUX_KEYS = [
+  "maxConcurrency", "maxConnections", "cMaxReuseTimes", "hMaxRequestTimes", "hMaxReusableSecs", "hKeepAlivePeriod",
+];
+const XMUX_INPUTS = {
+  "v-xmux-maxConcurrency": "maxConcurrency",
+  "v-xmux-maxConnections": "maxConnections",
+  "v-xmux-cMaxReuseTimes": "cMaxReuseTimes",
+  "v-xmux-hMaxRequestTimes": "hMaxRequestTimes",
+  "v-xmux-hMaxReusableSecs": "hMaxReusableSecs",
+  "v-xmux-hKeepAlivePeriod": "hKeepAlivePeriod",
+};
 const PROXY_INPUTS = {
   "p-name": "name", "p-addr": "address", "p-link": "link", "p-suburl": "subUrl", "p-user": "username",
   "p-pass": "password", "p-luser": "localUser", "p-lpass": "localPass",
 };
+function emptyXHTTPStructured() {
+  return {
+    maxConcurrency: "",
+    maxConnections: "",
+    cMaxReuseTimes: "",
+    hMaxRequestTimes: "",
+    hMaxReusableSecs: "",
+    hKeepAlivePeriod: "",
+    xPaddingBytes: "",
+  };
+}
+function splitXHTTPExtra(rawExtra) {
+  const structured = emptyXHTTPStructured();
+  let obj = rawExtra;
+  if (typeof obj === "string") {
+    const s = obj.trim();
+    if (!s) return { structured, rawJson: "" };
+    try { obj = JSON.parse(s); } catch (e) { return { structured, rawJson: s }; }
+  }
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+    return { structured, rawJson: "" };
+  }
+  if (obj.xPaddingBytes !== undefined && obj.xPaddingBytes !== null) {
+    structured.xPaddingBytes = String(obj.xPaddingBytes);
+  }
+  if (obj.xmux && typeof obj.xmux === "object" && !Array.isArray(obj.xmux)) {
+    for (const k of XMUX_KEYS) {
+      if (obj.xmux[k] !== undefined && obj.xmux[k] !== null) {
+        structured[k] = String(obj.xmux[k]);
+      }
+    }
+  }
+  return {
+    structured,
+    rawJson: Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "",
+  };
+}
+function buildXHTTPExtra(structured, rawJson) {
+  const raw = String(rawJson || "").trim();
+  let base = {};
+  if (raw) {
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (e) {
+      return { error: "Параметры XHTTP (JSON): неверный синтаксис JSON" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { error: "Параметры XHTTP (JSON): ожидается JSON-объект {…}" };
+    }
+    base = JSON.parse(JSON.stringify(parsed));
+  }
+  const st = structured || {};
+  const pad = String(st.xPaddingBytes || "").trim();
+  if (pad !== "") base.xPaddingBytes = pad;
+  else delete base.xPaddingBytes;
+
+  const hasRawNonObjectXmux = base.xmux !== undefined && (typeof base.xmux !== "object" || base.xmux === null || Array.isArray(base.xmux));
+  const hasAnyStructuredXmux = XMUX_KEYS.some((k) => String(st[k] || "").trim() !== "");
+  if (!hasRawNonObjectXmux || hasAnyStructuredXmux) {
+    const xmux = (base.xmux && typeof base.xmux === "object" && !Array.isArray(base.xmux))
+      ? Object.assign({}, base.xmux)
+      : {};
+    for (const k of XMUX_KEYS) {
+      const val = String(st[k] || "").trim();
+      if (val === "") {
+        delete xmux[k];
+      } else if (k === "hKeepAlivePeriod" && /^-?\d+$/.test(val)) {
+        xmux[k] = parseInt(val, 10);
+      } else {
+        xmux[k] = val;
+      }
+    }
+    if (Object.keys(xmux).length > 0) base.xmux = xmux;
+    else delete base.xmux;
+  }
+
+  if (Object.keys(base).length === 0) {
+    return { extra: undefined, canonicalJson: "" };
+  }
+  return { extra: base, canonicalJson: JSON.stringify(base, null, 2) };
+}
+function syncXHTTPDraftFromVLESS(m) {
+  if (!m || !m.draft) return;
+  const rawExtra = m.draft.vless && m.draft.vless.extra;
+  const split = splitXHTTPExtra(rawExtra);
+  m.xhttpDraft = { structured: split.structured, rawJson: split.rawJson, rawDirty: false };
+  m.extraError = "";
+}
+function ensureXHTTPDraft() {
+  if (!modal) return { structured: emptyXHTTPStructured(), rawJson: "", rawDirty: false };
+  if (!modal.xhttpDraft) syncXHTTPDraftFromVLESS(modal);
+  return modal.xhttpDraft;
+}
+function syncStructuredInputsDOM(st) {
+  for (const [id, key] of Object.entries(XMUX_INPUTS)) {
+    const inp = document.getElementById(id);
+    if (inp) inp.value = (st && st[key]) || "";
+  }
+  const pad = document.getElementById("v-xpadding");
+  if (pad) pad.value = (st && st.xPaddingBytes) || "";
+}
+function setExtraErrorState(msg) {
+  if (modal) modal.extraError = msg || "";
+  const field = document.getElementById("v-extra-field");
+  if (field) field.classList.toggle("bad", !!msg);
+  const err = document.getElementById("v-extra-err");
+  if (err) {
+    setHTML(err, msg ? `<div class="field-err">${esc(msg)}</div>` : "");
+  }
+}
+function paintXHTTPExtra() {
+  if (!modal || modal.kind !== "proxy") return;
+  setHTML(document.getElementById("xhttp-extra-wrap"), xhttpExtraHTML(modal.draft));
+}
 // proxyInput keeps the draft in step with every keystroke, as typed, so a
 // redraw after a check or a parse never brings back older text. Values are
 // trimmed when they are used (readProxyDraft).
-function proxyInput(el) {
+function proxyInput(el, validateJson) {
   if (!modal || modal.kind !== "proxy" || !el.id) return;
   const d = modal.draft;
   if (PROXY_INPUTS[el.id]) d[PROXY_INPUTS[el.id]] = el.value;
-  else if (VLESS_INPUTS[el.id]) { d.vless = d.vless || {}; d.vless[VLESS_INPUTS[el.id]] = el.value; }
+  else if (VLESS_INPUTS[el.id]) {
+    const key = VLESS_INPUTS[el.id];
+    const prev = d.vless && d.vless[key];
+    d.vless = d.vless || {};
+    d.vless[key] = el.value;
+    if (el.id === "v-net" && prev !== el.value) paintXHTTPExtra();
+  }
+  else if (XMUX_INPUTS[el.id] || el.id === "v-xpadding") {
+    const xh = ensureXHTTPDraft();
+    const key = el.id === "v-xpadding" ? "xPaddingBytes" : XMUX_INPUTS[el.id];
+    xh.structured[key] = el.value;
+    const res = buildXHTTPExtra(xh.structured, xh.rawJson);
+    if (res.error) {
+      setExtraErrorState(res.error);
+    } else {
+      xh.rawJson = res.canonicalJson;
+      xh.rawDirty = false;
+      const ta = document.getElementById("v-extra-json");
+      if (ta) ta.value = res.canonicalJson;
+      d.vless = d.vless || {};
+      if (res.extra) d.vless.extra = res.extra;
+      else delete d.vless.extra;
+      setExtraErrorState("");
+    }
+  }
+  else if (el.id === "v-extra-json") {
+    const xh = ensureXHTTPDraft();
+    xh.rawJson = el.value;
+    const raw = el.value.trim();
+    if (!raw) {
+      xh.structured = emptyXHTTPStructured();
+      xh.rawDirty = false;
+      syncStructuredInputsDOM(xh.structured);
+      if (d.vless) delete d.vless.extra;
+      setExtraErrorState("");
+    } else {
+      let parsed;
+      let errMsg = "";
+      try { parsed = JSON.parse(raw); } catch (e) { errMsg = "Параметры XHTTP (JSON): неверный синтаксис JSON"; }
+      if (!errMsg && (!parsed || typeof parsed !== "object" || Array.isArray(parsed))) {
+        errMsg = "Параметры XHTTP (JSON): ожидается JSON-объект {…}";
+      }
+      if (errMsg) {
+        xh.rawDirty = true;
+        if (validateJson) setExtraErrorState(errMsg);
+      } else {
+        const split = splitXHTTPExtra(parsed);
+        xh.structured = split.structured;
+        xh.rawDirty = false;
+        syncStructuredInputsDOM(xh.structured);
+        d.vless = d.vless || {};
+        if (Object.keys(parsed).length) d.vless.extra = parsed;
+        else delete d.vless.extra;
+        setExtraErrorState("");
+      }
+    }
+  }
   else if (el.id === "p-socks") { modal.socksText = el.value; d.socksPort = portValue(el.value); }
   else return;
   paintSocksPreview();
@@ -1926,6 +2135,32 @@ function readVLESSFields() {
   take("v-host", "host");
   take("v-svc", "serviceName");
   take("v-mode", "mode");
+
+  const det = document.querySelector(".xhttp-extra-box");
+  if (det) modal.extraOpen = det.open;
+
+  if ((v.network || "tcp") !== "xhttp") {
+    delete v.extra;
+    modal.extraError = "";
+  } else if (document.getElementById("v-extra-json")) {
+    const xh = ensureXHTTPDraft();
+    xh.rawJson = document.getElementById("v-extra-json").value;
+    for (const [id, key] of Object.entries(XMUX_INPUTS)) {
+      const inp = document.getElementById(id);
+      if (inp) xh.structured[key] = inp.value;
+    }
+    const padEl = document.getElementById("v-xpadding");
+    if (padEl) xh.structured.xPaddingBytes = padEl.value;
+    const res = buildXHTTPExtra(xh.structured, xh.rawJson);
+    if (res.error) {
+      modal.extraError = res.error;
+      modal.extraOpen = true;
+    } else {
+      modal.extraError = "";
+      if (res.extra) v.extra = res.extra;
+      else delete v.extra;
+    }
+  }
   modal.draft.vless = v;
 }
 function applyParsed(m, parsed) {
@@ -1933,6 +2168,7 @@ function applyParsed(m, parsed) {
   draft.address = parsed.address || draft.address;
   draft.vless = parsed.vless || {};
   if (!String(draft.name || "").trim() && parsed.name) draft.name = uniqueProxyName(parsed.name, m.index);
+  syncXHTTPDraftFromVLESS(m);
 }
 // ensureVLESS parses the link of dialog m when it changed since the last
 // parse. m is the dialog that asked; it may be closed by the time it ends.
@@ -2065,11 +2301,12 @@ function defaultProxyName(p) {
 }
 async function commitProxy() {
   const m = modal;
-  readProxyDraft();
   m.nameError = "";
   m.addrError = "";
   m.subError = "";
   m.portError = "";
+  m.extraError = "";
+  readProxyDraft();
   const p = m.draft;
   if (p.type === "sub" && !p.subscription) return commitSub(m);
   delete p.subUrl;
@@ -2081,6 +2318,7 @@ async function commitProxy() {
       return;
     }
     if (modal !== m) return; // cancelled while the link was parsed
+    if (m.extraError) { m.extraOpen = true; renderModal(); return; }
     if (p.socksPort < 0 || p.socksPort > 65535) { m.portError = "Локальный SOCKS5-порт: число от 1 до 65535 или пусто"; renderModal(); return; }
     delete p.username;
     delete p.password;
@@ -2142,6 +2380,10 @@ async function commitProxy() {
     if (/^Имя прокси/i.test(msg)) m.nameError = msg;
     else if (/^Адрес прокси/i.test(msg) && m.draft.type !== "vless") m.addrError = msg;
     else if (/порт/i.test(msg)) m.portError = /занят|совпадает/i.test(msg) ? "Порт занят. " + msg : msg;
+    else if (/extra|xmux|xPadding|h2Params/i.test(msg)) {
+      m.extraError = msg.replace(/^(?:proxies\[\d+\]:\s*)?(?:Не удалось разобрать ссылку VLESS:\s*)?/i, "").trim() || msg;
+      m.extraOpen = true;
+    }
     else if (/разобрать ссылку/i.test(msg)) m.parseError = linkFail(msg);
     else showToast(msg);
     renderModal();
@@ -2574,8 +2816,10 @@ function onClick(e) {
     return;
   }
   if (id === "probe-draft") {
-    readProxyDraft();
     const m = modal;
+    m.extraError = "";
+    readProxyDraft();
+    if (m.extraError) { m.extraOpen = true; renderModal(); return; }
     if (DEMO) { m.report = { ok: true, udp: m.draft.type !== "http", label: "42 мс" }; renderModal(); return; }
     if (m.checking) return;
     const run = () => {
@@ -2820,7 +3064,7 @@ function bootChrome() {
   // Text and select settings save when the user finishes editing, not on
   // every keystroke: a half-typed DNS address used to pop an error.
   document.body.addEventListener("change", (e) => {
-    if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target); ruFillDialogWarning(); ruDialogTyped(); return; }
+    if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target, true); ruFillDialogWarning(); ruDialogTyped(); return; }
     if (e.target.id === "log-level") { setLogLevel(e.target.value); return; }
     if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains" || e.target.id === "ru-exclude")) {
       const setting = e.target.id;
@@ -2835,6 +3079,14 @@ function bootChrome() {
       queueSettings();
     }
   });
+  document.body.addEventListener("focusout", (e) => {
+    if (e.target && e.target.id === "v-extra-json" && e.target.closest("#modal")) proxyInput(e.target, true);
+  });
+  document.addEventListener("toggle", (e) => {
+    if (modal && modal.kind === "proxy" && e.target && e.target.classList && e.target.classList.contains("xhttp-extra-box")) {
+      modal.extraOpen = e.target.open;
+    }
+  }, true);
   // A file or link dropped on the window would open in it, as a page from
   // elsewhere.
   const external = (e) => e.dataTransfer && Array.from(e.dataTransfer.types || []).some((t) => t === "Files" || t === "text/uri-list" || t === "text/html");

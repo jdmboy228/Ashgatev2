@@ -89,6 +89,7 @@ const (
 	EventVLESSBridgeStop          = "vless.bridge.stop"
 	EventVLESSBridgeRestart       = "vless.bridge.restart"
 	EventVLESSBridgeFailed        = "vless.bridge.failed"
+	EventVLESSXHTTPRotate         = "vless.xhttp.rotate"
 	EventFailoverSuspect          = "failover.suspect"
 	EventFailoverCheckStart       = "failover.check.start"
 	EventFailoverCheckEnd         = "failover.check.end"
@@ -222,6 +223,7 @@ var Catalog = []EventDef{
 	{EventVLESSBridgeStop, "vless", slog.LevelInfo, "VLESS bridge stopped"},
 	{EventVLESSBridgeRestart, "vless", slog.LevelInfo, "VLESS bridge restarting due to configuration change"},
 	{EventVLESSBridgeFailed, "vless", slog.LevelError, "VLESS bridge failure"},
+	{EventVLESSXHTTPRotate, "vless", slog.LevelDebug, "XHTTP transport connection rotated or scaled"},
 	{EventFailoverSuspect, "failover", slog.LevelWarn, "server suspected unhealthy"},
 	{EventFailoverCheckStart, "failover", slog.LevelDebug, "failover check started (INFO after a suspicion)"},
 	{EventFailoverCheckEnd, "failover", slog.LevelDebug, "failover check finished (INFO after a suspicion)"},

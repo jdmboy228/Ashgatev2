@@ -382,6 +382,7 @@ Ashgate, multicast, пропущенные адреса), получает ре�
 | `vless.bridge.stop` | `vless` | INFO | Локальный мост VLESS остановлен. | `proxy`, `uptime_ms` |
 | `vless.bridge.restart` | `vless` | INFO | Локальный мост VLESS перезапущен из-за изменения его параметров. | `proxy`, `reason`, `changed_fields`, `mode`, `duration_ms`, `result` |
 | `vless.bridge.failed` | `vless` | ERROR | Сбой локального моста VLESS. | `proxy`, `err`, `err_chain` |
+| `vless.xhttp.rotate` | `vless` | DEBUG | Ротация или масштабирование соединения XHTTP-транспорта (XMUX). Поля строго не содержат IP, UUID, SNI, path и ключей. | `reason` (`rotate` \| `scale`), `trigger` (`closed` \| `reuse_limit` \| `request_limit` \| `max_age` \| `limit`, опционально), `running` (int), `pool_size` (int) |
 | `failover.suspect` | `failover` | WARN | Сервер заподозрен в неработоспособности. | `proxy`, `reason` |
 | `failover.check.start` | `failover` | DEBUG/INFO | Начата проверка через туннель. | `proxy`, `server`, `trigger` |
 | `failover.check.end` | `failover` | DEBUG/INFO | Проверка завершена. | `proxy`, `result`, `duration_ms`, `trigger` |
