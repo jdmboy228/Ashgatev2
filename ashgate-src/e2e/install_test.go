@@ -80,7 +80,13 @@ func TestInstall(t *testing.T) {
 
 	t.Run("Files", func(t *testing.T) {
 		for _, f := range []string{"ashgate.exe", "WinDivert.dll", "WinDivert64.sys", "README.md", "LICENSE",
-			"THIRD_PARTY_NOTICES.md", "unins000.exe", "unins000.dat"} {
+			"THIRD_PARTY_NOTICES.md",
+			`LICENSES\WinDivert-LGPL-3.0.txt`,
+			`LICENSES\Xray-core-MPL-2.0.txt`,
+			`LICENSES\WebView2Loader-LICENSE.txt`,
+			`LICENSES\Inter-OFL-1.1.txt`,
+			`LICENSES\JetBrainsMono-OFL-1.1.txt`,
+			"unins000.exe", "unins000.dat"} {
 			if !exists(filepath.Join(env.InstallDir, f)) {
 				t.Errorf("%s not installed", f)
 			}

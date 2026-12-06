@@ -35,13 +35,14 @@ const helpText = `Ashgate — прозрачный прокси для отде�
 Использование:
   ashgate [--autostart] [-config файл]
   ashgate gui [--autostart] [-config файл]
-  ashgate run [-config файл]      запустить движок без окна
+  ashgate run [-config файл]      запустить движок без окна (только статические прокси,
+                                  без Kill Switch)
   ashgate check [-config файл]    проверить конфигурацию
   ashgate service install [-config файл]
   ashgate service uninstall
   ashgate service start
   ashgate service stop
-  ashgate quit                    закрыть запущенное окно, как «Выход» (для update.bat)
+  ashgate quit                    закрыть запущенное окно, как «Выход» (для установщика и скриптов)
   ashgate cleanup [-config файл]  перед удалением: закрыть окно, снять правила
                                   kill switch и задачу автозапуска
   ashgate logs export [-out файл.zip] [-config файл] [-dir каталог]
@@ -59,7 +60,8 @@ const helpText = `Ashgate — прозрачный прокси для отде�
 (или %AppData%\Ashgate\config.json, если ProgramData недоступен).
 --autostart открывает окно и сразу включает перехват. Его ставит задача
 планировщика «Запускать с Windows». Запуск перехвата и окна требует прав
-администратора. Команда run остаётся для ручного запуска без окна.
+администратора. Команды run и service поддерживают только статические прокси
+без Kill Switch (подписки 3x-ui и Kill Switch требуют режима окна).
 
 Команды logs работают из обычного терминала: права администратора не нужны.
 `
@@ -287,6 +289,10 @@ func cmdRun(args []string) int {
 		fmt.Fprintln(os.Stderr, err)
 		return 1
 	}
+	if err := runtime.CheckHeadlessSupport(cfg); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return 1
+	}
 	// The human-readable ashgate.log and the structured logs run side by side
 	// during the transition; both must work.
 	cleanup := initLogging(cfg)
@@ -388,6 +394,10 @@ func cmdService(args []string) int {
 	var runErr error
 	switch args[0] {
 	case "install":
+		if err := runtime.CheckHeadlessSupport(cfg); err != nil {
+			runErr = err
+			break
+		}
 		exe, err := os.Executable()
 		if err != nil {
 			runErr = err
@@ -397,6 +407,10 @@ func cmdService(args []string) int {
 	case "uninstall":
 		runErr = service.Uninstall()
 	case "start":
+		if err := runtime.CheckHeadlessSupport(cfg); err != nil {
+			runErr = err
+			break
+		}
 		runErr = service.Start()
 	case "stop":
 		runErr = service.Stop()

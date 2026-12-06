@@ -34,12 +34,15 @@ exit /b 1
 #>
 
 # ---------------------------------------------------------------------------
-# Ashgate update: pull the code, build it, replace the installed ashgate.exe
-# and start it again. Double-click update.bat in the root of the clone.
+# Ashgate update (developer script): pull the code, build it, replace the
+# installed ashgate.exe and start it again. Double-click update.bat in the
+# tools\ folder of the clone. End users update from GitHub Releases instead
+# (Setup.exe or the .zip), not with this script.
 #
-#   update.bat                 update the copy that runs now (or the autostart
-#                              task, the service, or ashgate-src\dist)
-#   update.bat "C:\Apps\Ashgate"   update the copy in that folder
+#   tools\update.bat                 update the copy that runs now (or the
+#                                    autostart task, the service, or
+#                                    ashgate-src\dist)
+#   tools\update.bat "C:\Apps\Ashgate"   update the copy in that folder
 #
 # The running window is closed the way «Выход» does it (ashgate quit), so
 # capture stops cleanly and comes back on after the update. A failed build
@@ -85,9 +88,11 @@ function Fail($t) {
 Write-Host "Ashgate · обновление" -ForegroundColor White
 
 $here = Split-Path -Parent $env:ASHGATE_UPDATE_SELF
+$parent = Split-Path -Parent $here
 if (Test-Path (Join-Path $here 'ashgate-src\go.mod')) { $src = Join-Path $here 'ashgate-src' }
+elseif (Test-Path (Join-Path $parent 'ashgate-src\go.mod')) { $src = Join-Path $parent 'ashgate-src' }
 elseif (Test-Path (Join-Path $here 'go.mod')) { $src = $here }
-else { Fail "рядом с update.bat нет папки ashgate-src. Положите update.bat в корень клона Ashgate." }
+else { Fail "не найдена папка ashgate-src. Положите tools\update.bat в папку tools клона Ashgate." }
 
 # ---------- 1. tools ----------
 Step 1 "Проверяю Go и Git"
@@ -98,7 +103,7 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
   }
 }
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-  Fail "не найден Go. Установите его с https://go.dev/dl/ (файл .msi для Windows) и запустите update.bat снова."
+  Fail "не найден Go. Установите его с https://go.dev/dl/ (файл .msi для Windows) и запустите tools\update.bat снова."
 }
 Info ((& go version) -join ' ')
 if (-not (Get-Command git -ErrorAction SilentlyContinue)) {

@@ -1,7 +1,6 @@
 package vless
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -58,8 +57,78 @@ type Manager struct {
 
 type running struct {
 	fp     string
-	ep     Endpoint
+	meta   endpointMeta
 	bridge *Bridge
+}
+
+// endpointMeta stores only non-secret fields plus SHA-256 hashes of secret
+// fields so Manager never retains plaintext UUID, PublicKey, ShortID or
+// Inbound.Pass in RAM after a bridge has started.
+type endpointMeta struct {
+	Address         string
+	Network         string
+	Security        string
+	ParamsRestHash  [32]byte
+	InboundPort     int
+	InboundAuthHash [32]byte
+	Routing         Routing
+}
+
+func metaOf(ep Endpoint) endpointMeta {
+	return endpointMeta{
+		Address:         ep.Address,
+		Network:         ep.Params.Network,
+		Security:        ep.Params.Security,
+		ParamsRestHash:  paramsRestHash(ep.Params),
+		InboundPort:     ep.Inbound.Port,
+		InboundAuthHash: inboundAuthHash(ep.Inbound),
+		Routing: Routing{
+			Direct:           append([]string(nil), ep.Routing.Direct...),
+			ExcludeDomains:   append([]string(nil), ep.Routing.ExcludeDomains...),
+			ExcludeIPs:       append([]string(nil), ep.Routing.ExcludeIPs...),
+			RUProtection:     ep.Routing.RUProtection,
+			ProtectPublished: ep.Routing.ProtectPublished,
+			DNS:              append([]string(nil), ep.Routing.DNS...),
+			Raw:              ep.Routing.Raw,
+		},
+	}
+}
+
+func paramsRestHash(p Params) [32]byte {
+	raw, _ := json.Marshal(struct {
+		UUID          string          `json:"u"`
+		Encryption    string          `json:"e"`
+		Flow          string          `json:"f"`
+		SNI           string          `json:"sni"`
+		Fingerprint   string          `json:"fp"`
+		PublicKey     string          `json:"pbk"`
+		ShortID       string          `json:"sid"`
+		SpiderX       string          `json:"spx"`
+		Path          string          `json:"path"`
+		Host          string          `json:"host"`
+		ServiceName   string          `json:"svc"`
+		Mode          string          `json:"mode"`
+		Authority     string          `json:"auth"`
+		ALPN          string          `json:"alpn"`
+		HeaderType    string          `json:"ht"`
+		AllowInsecure bool            `json:"ai"`
+		PinnedSHA256  string          `json:"pcs"`
+		Extra         json.RawMessage `json:"extra"`
+	}{
+		p.UUID, p.Encryption, p.Flow, p.SNI, p.Fingerprint, p.PublicKey,
+		p.ShortID, p.SpiderX, p.Path, p.Host, p.ServiceName, p.Mode,
+		p.Authority, p.ALPN, p.HeaderType, p.AllowInsecure, p.PinnedSHA256, p.Extra,
+	})
+	sum := sha256.Sum256(raw)
+	clear(raw)
+	return sum
+}
+
+func inboundAuthHash(in Inbound) [32]byte {
+	raw, _ := json.Marshal([2]string{in.User, in.Pass})
+	sum := sha256.Sum256(raw)
+	clear(raw)
+	return sum
 }
 
 // NewManager returns an empty manager.
@@ -127,7 +196,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 		if cur.fp == want[name] {
 			continue
 		}
-		for _, port := range publishedPorts(cur.ep.Inbound) {
+		for _, port := range publishedPorts(Inbound{Port: cur.meta.InboundPort}) {
 			if wantedPorts[port] {
 				breakBeforeMake[name] = cur
 				break
@@ -171,7 +240,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 	if len(breakBeforeMake) > 0 {
 		swapDone := make(map[string]func(), len(breakBeforeMake))
 		oldAddrs := make(map[string]string, len(breakBeforeMake))
-		oldEps := make(map[string]Endpoint, len(breakBeforeMake))
+		oldMeta := make(map[string]endpointMeta, len(breakBeforeMake))
 		defer func() {
 			for _, done := range swapDone {
 				if done != nil {
@@ -182,7 +251,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 		for name, cur := range breakBeforeMake {
 			swapDone[name] = beginSwap(cur.bridge.Addr)
 			oldAddrs[name] = cur.bridge.Addr
-			oldEps[name] = cur.ep
+			oldMeta[name] = cur.meta
 			logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
 				"proxy", name, "reason", "changed")
 			cur.bridge.Close()
@@ -224,7 +293,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 				done()
 				delete(swapDone, item.Name)
 			}
-			changedFields := diffEndpoint(oldEps[item.Name], item)
+			changedFields := diffEndpoint(oldMeta[item.Name], item)
 			reason := strings.Join(changedFields, ",")
 			if reason == "" {
 				reason = "changed"
@@ -233,7 +302,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 				append(attrs, "result", "ok")...)
 			logging.Info(ctx, "vless", logging.EventVLESSBridgeRestart, "VLESS bridge restarting",
 				append(attrs, "result", "ok", "mode", "break_before_make", "reason", reason, "changed_fields", changedFields)...)
-			next[item.Name] = &running{fp: want[item.Name], ep: item, bridge: br}
+			next[item.Name] = &running{fp: want[item.Name], meta: metaOf(item), bridge: br}
 			status[item.Name] = statusOf(br)
 		}
 	}
@@ -279,7 +348,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 		}
 		if had {
 			markSuperseded(cur.bridge.Addr, br.Addr)
-			changedFields := diffEndpoint(cur.ep, item)
+			changedFields := diffEndpoint(cur.meta, item)
 			reason := strings.Join(changedFields, ",")
 			if reason == "" {
 				reason = "changed"
@@ -288,7 +357,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 				append(attrs, "result", "ok")...)
 			logging.Info(ctx, "vless", logging.EventVLESSBridgeRestart, "VLESS bridge restarting",
 				append(attrs, "result", "ok", "mode", "make_before_break", "reason", reason, "changed_fields", changedFields)...)
-			next[item.Name] = &running{fp: fp, ep: item, bridge: br}
+			next[item.Name] = &running{fp: fp, meta: metaOf(item), bridge: br}
 			status[item.Name] = statusOf(br)
 			logging.Info(ctx, "vless", logging.EventVLESSBridgeStop, "VLESS bridge stopped",
 				"proxy", item.Name, "reason", "replaced")
@@ -298,7 +367,7 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 		}
 		logging.Info(ctx, "vless", logging.EventVLESSBridgeStart, "VLESS bridge started",
 			append(attrs, "result", "ok")...)
-		next[item.Name] = &running{fp: fp, ep: item, bridge: br}
+		next[item.Name] = &running{fp: fp, meta: metaOf(item), bridge: br}
 		status[item.Name] = statusOf(br)
 	}
 	m.by = next
@@ -347,6 +416,7 @@ func fingerprint(item Endpoint) string {
 		Routing Routing `json:"routing"`
 	}{item.Address, item.Params, item.Inbound, item.Routing})
 	sum := sha256.Sum256(raw)
+	clear(raw)
 	return hex.EncodeToString(sum[:])
 }
 
@@ -362,25 +432,24 @@ func publishedPorts(in Inbound) []int {
 
 // diffEndpoint lists the non-secret field names that changed between two
 // Endpoint definitions of the same proxy.
-func diffEndpoint(old, next Endpoint) []string {
+func diffEndpoint(old endpointMeta, next Endpoint) []string {
 	var fields []string
 	if old.Address != next.Address {
 		fields = append(fields, "address")
 	}
-	op, np := old.Params, next.Params
-	if op.Network != np.Network {
+	if old.Network != next.Params.Network {
 		fields = append(fields, "vless.network")
 	}
-	if op.Security != np.Security {
+	if old.Security != next.Params.Security {
 		fields = append(fields, "vless.security")
 	}
-	if paramsRestDiffer(op, np) {
+	if old.ParamsRestHash != paramsRestHash(next.Params) {
 		fields = append(fields, "vless.params")
 	}
-	if old.Inbound.Port != next.Inbound.Port {
+	if old.InboundPort != next.Inbound.Port {
 		fields = append(fields, "inbound.port")
 	}
-	if old.Inbound.User != next.Inbound.User || old.Inbound.Pass != next.Inbound.Pass {
+	if old.InboundAuthHash != inboundAuthHash(next.Inbound) {
 		fields = append(fields, "inbound.auth")
 	}
 	if !slices.Equal(old.Routing.Direct, next.Routing.Direct) {
@@ -405,25 +474,4 @@ func diffEndpoint(old, next Endpoint) []string {
 		fields = append(fields, "routing.raw")
 	}
 	return fields
-}
-
-func paramsRestDiffer(a, b Params) bool {
-	return a.UUID != b.UUID ||
-		a.Encryption != b.Encryption ||
-		a.Flow != b.Flow ||
-		a.SNI != b.SNI ||
-		a.Fingerprint != b.Fingerprint ||
-		a.PublicKey != b.PublicKey ||
-		a.ShortID != b.ShortID ||
-		a.SpiderX != b.SpiderX ||
-		a.Path != b.Path ||
-		a.Host != b.Host ||
-		a.ServiceName != b.ServiceName ||
-		a.Mode != b.Mode ||
-		a.Authority != b.Authority ||
-		a.ALPN != b.ALPN ||
-		a.HeaderType != b.HeaderType ||
-		a.AllowInsecure != b.AllowInsecure ||
-		a.PinnedSHA256 != b.PinnedSHA256 ||
-		!bytes.Equal(a.Extra, b.Extra)
 }

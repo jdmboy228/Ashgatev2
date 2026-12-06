@@ -37,6 +37,7 @@ func verifyTestAPIFileACL(t *testing.T, path string) {
 	if err != nil {
 		t.Fatalf("GetTokenUser: %v", err)
 	}
+	elevated := windows.GetCurrentProcessToken().IsElevated()
 	sd, err := windows.GetNamedSecurityInfo(
 		path,
 		windows.SE_FILE_OBJECT,
@@ -60,20 +61,70 @@ func verifyTestAPIFileACL(t *testing.T, path string) {
 	if err != nil || dacl == nil {
 		t.Fatalf("sd.DACL: dacl=%v err=%v", dacl, err)
 	}
-	if dacl.AceCount != 1 {
-		t.Fatalf("AceCount = %d, want 1 (sddl=%s)", dacl.AceCount, sd.String())
+	const (
+		accessAllowedAceType = 0
+		fileAllAccess        = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff
+	)
+	sddl := sd.String()
+	if elevated {
+		if dacl.AceCount != 2 {
+			t.Fatalf("AceCount = %d, want 2 (sddl=%s)", dacl.AceCount, sddl)
+		}
+		if !strings.HasPrefix(sddl, "O:BA") {
+			t.Fatalf("elevated SDDL %q must be owned by BA", sddl)
+		}
+		sySID, err := windows.CreateWellKnownSid(windows.WinLocalSystemSid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		baSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotSY, gotBA bool
+		for i := uint16(0); i < dacl.AceCount; i++ {
+			var acePtr unsafe.Pointer
+			r1, _, callErr := procGetAce.Call(uintptr(unsafe.Pointer(dacl)), uintptr(i), uintptr(unsafe.Pointer(&acePtr)))
+			if r1 == 0 {
+				t.Fatalf("GetAce(%d) failed: %v", i, callErr)
+			}
+			ace := (*winAccessAllowedAce)(acePtr)
+			if ace.Header.AceType != accessAllowedAceType {
+				t.Fatalf("ACE[%d] type = %d, want %d", i, ace.Header.AceType, accessAllowedAceType)
+			}
+			if ace.Mask != fileAllAccess {
+				t.Fatalf("ACE[%d] mask = 0x%x, want 0x%x", i, ace.Mask, fileAllAccess)
+			}
+			aceSID := (*windows.SID)(unsafe.Pointer(&ace.SidStart))
+			switch {
+			case aceSID.Equals(sySID):
+				gotSY = true
+			case aceSID.Equals(baSID):
+				gotBA = true
+			default:
+				t.Fatalf("unexpected ACE SID %s in elevated DACL (%s)", aceSID.String(), sddl)
+			}
+		}
+		if !gotSY || !gotBA {
+			t.Fatalf("elevated DACL missing SY or BA (gotSY=%v gotBA=%v, sddl=%s)", gotSY, gotBA, sddl)
+		}
+		for _, forbidden := range []string{";WD)", ";BU)", ";AU)", ";IU)"} {
+			if strings.Contains(sddl, forbidden) {
+				t.Fatalf("SDDL %q grants forbidden principal %s", sddl, forbidden)
+			}
+		}
+		return
 	}
 
+	if dacl.AceCount != 1 {
+		t.Fatalf("AceCount = %d, want 1 (sddl=%s)", dacl.AceCount, sddl)
+	}
 	var acePtr unsafe.Pointer
 	r1, _, callErr := procGetAce.Call(uintptr(unsafe.Pointer(dacl)), 0, uintptr(unsafe.Pointer(&acePtr)))
 	if r1 == 0 {
 		t.Fatalf("GetAce failed: %v", callErr)
 	}
 	ace := (*winAccessAllowedAce)(acePtr)
-	const (
-		accessAllowedAceType = 0
-		fileAllAccess        = windows.STANDARD_RIGHTS_REQUIRED | windows.SYNCHRONIZE | 0x1ff
-	)
 	if ace.Header.AceType != accessAllowedAceType {
 		t.Fatalf("ACE type = %d, want %d", ace.Header.AceType, accessAllowedAceType)
 	}
@@ -85,11 +136,39 @@ func verifyTestAPIFileACL(t *testing.T, path string) {
 		t.Fatalf("ACE SID = %s, want current user SID %s", aceSID.String(), tu.User.Sid.String())
 	}
 
-	sddl := sd.String()
 	for _, forbidden := range []string{";WD)", ";BU)", ";AU)", ";IU)", ";SY)", ";BA)"} {
 		if strings.Contains(sddl, forbidden) {
 			t.Fatalf("SDDL %q grants forbidden principal %s", sddl, forbidden)
 		}
+	}
+}
+
+func TestTestAPIAdminSDDL(t *testing.T) {
+	sddl, err := testAPISDDL(true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sddl != "O:BAD:PAI(A;;FA;;;SY)(A;;FA;;;BA)" {
+		t.Fatalf("testAPISDDL(true) = %q", sddl)
+	}
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString: %v", err)
+	}
+	owner, _, err := sd.Owner()
+	if err != nil || owner == nil {
+		t.Fatalf("sd.Owner: %v", err)
+	}
+	baSID, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !owner.Equals(baSID) {
+		t.Fatalf("owner = %s, want BA (%s)", owner.String(), baSID.String())
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil || dacl == nil || dacl.AceCount != 2 {
+		t.Fatalf("DACL unexpected: dacl=%v err=%v", dacl, err)
 	}
 }
 

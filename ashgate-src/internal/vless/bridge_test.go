@@ -771,3 +771,39 @@ func TestManagerSelectiveRestartAndZeroDowntimeSwap(t *testing.T) {
 			sawMakeBeforeBreakAddr, sawBreakBeforeMakeAddr, sawNetwork, sawPort)
 	}
 }
+
+func TestEndpointMetaDetectsSecretChangesWithoutStoringPlaintext(t *testing.T) {
+	ep1 := Endpoint{
+		Name:    "v1",
+		Address: "203.0.113.10:443",
+		Params: Params{
+			UUID:      sampleUUID,
+			Network:   "xhttp",
+			Security:  "reality",
+			SNI:       "example.com",
+			PublicKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+			ShortID:   "deadbeefcafebabe",
+		},
+		Inbound: Inbound{Port: 10808, User: "u1", Pass: "secret-pass-1"},
+	}
+	meta := metaOf(ep1)
+	raw, _ := json.Marshal(meta)
+	for _, secret := range []string{sampleUUID, "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8", "deadbeefcafebabe", "secret-pass-1"} {
+		if strings.Contains(string(raw), secret) {
+			t.Fatalf("endpointMeta retained plaintext secret %q: %s", secret, raw)
+		}
+	}
+	if got := diffEndpoint(meta, ep1); len(got) != 0 {
+		t.Fatalf("identical endpoint reported changes: %v", got)
+	}
+	ep2 := ep1
+	ep2.Params.ShortID = "0011223344556677"
+	if got := diffEndpoint(meta, ep2); !reflect.DeepEqual(got, []string{"vless.params"}) {
+		t.Fatalf("ShortID change diff = %v, want [vless.params]", got)
+	}
+	ep3 := ep1
+	ep3.Inbound.Pass = "secret-pass-2"
+	if got := diffEndpoint(meta, ep3); !reflect.DeepEqual(got, []string{"inbound.auth"}) {
+		t.Fatalf("Inbound.Pass change diff = %v, want [inbound.auth]", got)
+	}
+}

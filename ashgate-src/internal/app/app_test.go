@@ -76,6 +76,43 @@ func TestCheckCommand(t *testing.T) {
 	}
 }
 
+func TestRunRejectsUnsupportedHeadlessConfigs(t *testing.T) {
+	t.Run("subscription", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ashgate.json")
+		cfg := config.Default()
+		cfg.Proxies = []config.Proxy{
+			{Name: "sub", Type: "vless", Sub: &config.Subscription{Sealed: "opaque", Count: 1}},
+		}
+		if err := config.Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if code := cmdRun([]string{"-config", path}); code != 1 {
+			t.Fatalf("cmdRun exit code = %d, want 1", code)
+		}
+	})
+
+	t.Run("kill switch", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "ashgate.json")
+		cfg := config.Default()
+		cfg.KillSwitch = true
+		if err := config.Save(path, cfg); err != nil {
+			t.Fatal(err)
+		}
+		if code := cmdRun([]string{"-config", path}); code != 1 {
+			t.Fatalf("cmdRun exit code = %d, want 1", code)
+		}
+	})
+}
+
+func TestHelpTextNotesHeadlessLimits(t *testing.T) {
+	if strings.Contains(helpText, "update.bat") {
+		t.Error("helpText should not mention update.bat")
+	}
+	if !strings.Contains(helpText, "Kill Switch") || !strings.Contains(helpText, "3x-ui") {
+		t.Error("helpText should explain run/service limitations for 3x-ui and Kill Switch")
+	}
+}
+
 // writeStructuredLogs creates a small ashgate.jsonl in dir.
 func writeStructuredLogs(t *testing.T, dir string) {
 	t.Helper()

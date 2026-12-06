@@ -85,7 +85,7 @@ func (c *controller) syncTestAPILocked(ctx context.Context, reason string) {
 	c.mu.Unlock()
 
 	apiURL := c.testAPIURL
-	// Avoid touching the user's default %LOCALAPPDATA%\Ashgate\test-api.json
+	// Avoid touching the user's default %ProgramData%\Ashgate\test-api.json
 	// when no HTTP listener or test path override was attached (for example, in
 	// unrelated controller unit tests).
 	if apiURL == "" && !c.testAPIActive && c.testAPIPath == "" {
@@ -98,7 +98,7 @@ func (c *controller) syncTestAPILocked(ctx context.Context, reason string) {
 	}
 
 	if allow && !closed && apiURL != "" {
-		data, err := encodeTestAPIInfo(apiURL, c.token, time.Now())
+		data, err := encodeTestAPIInfo(apiURL, c.testToken, time.Now())
 		if err != nil {
 			logging.Error(ctx, "app", logging.EventTestAPIEnabled, "local test API encode failed", err, "path", path)
 			return

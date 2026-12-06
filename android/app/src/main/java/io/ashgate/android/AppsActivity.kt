@@ -6,10 +6,13 @@ import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.graphics.drawable.Drawable
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.LruCache
 import android.view.View
 import android.view.ViewGroup
 import android.widget.BaseAdapter
+import android.widget.EditText
 import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
@@ -22,6 +25,12 @@ import kotlin.concurrent.thread
 class AppsActivity : Activity() {
     /** null до загрузки списка, чтобы ранний onPause() не принял начальные приложения за изменение. */
     private var before: Set<String>? = null
+
+    /** The text in the search box; kept until the list is loaded. */
+    private var query = ""
+
+    /** null до загрузки списка: поиск, набранный раньше, применится при его создании. */
+    private var adapter: Adapter? = null
 
     private class App(val pkg: String, val label: String, val info: ResolveInfo)
 
@@ -67,6 +76,19 @@ class AppsActivity : Activity() {
         findViewById<TextView>(R.id.sub).apply { setText(R.string.apps_sub); typeface = Fonts.medium(context) }
         Fonts.set(Fonts.medium(this), findViewById(R.id.note))
         val list = findViewById<ListView>(R.id.list)
+        val empty = findViewById<TextView>(R.id.search_empty)
+        // Поиск не берёт фокус при открытии экрана: его держит корневой layout
+        // (focusableInTouchMode в apps.xml), поэтому клавиатура не открывается сама.
+        findViewById<EditText>(R.id.search).addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                query = s?.toString().orEmpty()
+                val current = adapter ?: return
+                current.setQuery(query)
+                empty.visibility = if (query.isNotBlank() && current.getCount() == 0) View.VISIBLE else View.GONE
+            }
+        })
         // Открытие Store (если холодный старт) и чтение списка приложений выполняем в фоне.
         thread {
             if (!Store.usable(this)) {
@@ -110,12 +132,15 @@ class AppsActivity : Activity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 before = initial
-                val adapter = Adapter(apps, chosen)
-                list.adapter = adapter
+                val rows = Adapter(apps, chosen)
+                rows.setQuery(query)
+                adapter = rows
+                list.adapter = rows
+                empty.visibility = if (query.isNotBlank() && rows.getCount() == 0) View.VISIBLE else View.GONE
                 list.alpha = 0f
                 list.animate().alpha(1f).setDuration(200).start()
                 list.setOnItemClickListener { _, row, position, _ ->
-                    val app = adapter.getItem(position) as? App ?: return@setOnItemClickListener
+                    val app = rows.getItem(position) as? App ?: return@setOnItemClickListener
                     chosen.retainAll(installedPkgs)
                     if (!chosen.remove(app.pkg)) chosen.add(app.pkg)
                     val isOn = app.pkg in chosen
@@ -138,7 +163,7 @@ class AppsActivity : Activity() {
                         opId = AppLog.newId(),
                     )
                     Store.saveApps(this, chosen.toSet())
-                    adapter.notifyDataSetChanged()
+                    rows.notifyDataSetChanged()
                     pop(row.findViewById(R.id.check))
                 }
             }
@@ -227,19 +252,36 @@ class AppsActivity : Activity() {
     /**
      * Picked apps, then the caption «ОСТАЛЬНЫЕ · N», then the rest. The order
      * and the caption are fixed when the screen opens, as the order was before.
+     * While a search query is set, only matching apps are shown, without the caption.
      */
-    private inner class Adapter(private val apps: List<App>, private val chosen: Set<String>) : BaseAdapter() {
+    private inner class Adapter(
+        private val apps: List<App>,
+        private val chosen: Set<String>,
+    ) : BaseAdapter() {
         private val picked = apps.count { it.pkg in chosen }
 
-        /** Where the caption goes, or -1 when nothing was picked or everything was. */
-        private val caption = if (picked == 0 || picked == apps.size) -1 else picked
+        /** Where the caption goes in the full list, or -1 when nothing was picked or everything was. */
+        private val fullCaption = if (picked == 0 || picked == apps.size) -1 else picked
 
-        override fun getCount() = apps.size + if (caption >= 0) 1 else 0
+        /** The rows on screen: the whole list, or its matches. */
+        private var shown: List<App> = apps
+
+        /** Where the caption goes among [shown], or -1 for a search. */
+        private var caption = fullCaption
+
+        /** Shows only the apps matching [query]; a blank query shows all with the caption. */
+        fun setQuery(query: String) {
+            shown = AppSearchFilter.filter(apps, query, { it.label }, { it.pkg })
+            caption = if (query.isBlank()) fullCaption else -1
+            notifyDataSetChanged()
+        }
+
+        override fun getCount() = shown.size + if (caption >= 0) 1 else 0
 
         override fun getItem(position: Int): Any? = when {
             position == caption -> null
-            caption in 0 until position -> apps[position - 1]
-            else -> apps[position]
+            caption in 0 until position -> shown[position - 1]
+            else -> shown[position]
         }
 
         override fun getItemId(position: Int) = position.toLong()
@@ -256,7 +298,7 @@ class AppsActivity : Activity() {
             if (position == caption) {
                 val v = (convertView ?: layoutInflater.inflate(R.layout.group_caption, parent, false)) as TextView
                 v.typeface = Fonts.monoSemibold(this@AppsActivity)
-                v.text = getString(R.string.apps_rest, apps.size - picked)
+                v.text = getString(R.string.apps_rest, shown.size - picked)
                 return v
             }
             val v = convertView ?: layoutInflater.inflate(R.layout.app_row, parent, false)

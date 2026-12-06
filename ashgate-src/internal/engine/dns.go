@@ -9,6 +9,7 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"ashgate/internal/config"
@@ -18,6 +19,7 @@ import (
 	"ashgate/internal/packet"
 	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
+	"ashgate/internal/vless"
 )
 
 // System DNS. The Windows DNS client (svchost.exe) resolves for every
@@ -414,11 +416,14 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 		logging.Warn(ctx, "dns", logging.EventDNSQueryFailed, "DNS query failed",
 			"err", err, "proto", "UDP", "dest", flow.orig.String(),
 			"proxy", flow.proxy.Name, "process", display(flow.proc), "process_pid", flow.proc.PID)
-		e.failDNS(flow, payload)
+		e.failDNSWithError(flow, payload, err)
 		return err
 	}
 	if ctx.Err() != nil {
 		return ctx.Err()
+	}
+	if flow.sys {
+		e.noteSystemDNSSuccess(flow.proxy)
 	}
 	n := int64(len(resp))
 	flow.down.Add(n)
@@ -481,12 +486,370 @@ func (e *Engine) dnsTCP(ctx context.Context, p config.Proxy, server packet.Addr,
 // failDNS answers a DNS query that could not go through the proxy with
 // SERVFAIL. Nothing is sent directly instead.
 func (e *Engine) failDNS(flow *udpFlow, query []byte) {
-	if flow.orig.Port != 53 {
+	e.failDNSWithError(flow, query, nil)
+}
+
+func (e *Engine) failDNSWithError(flow *udpFlow, query []byte, err error) {
+	if flow != nil && flow.sys {
+		pending := e.sysDNS.takePendingUDPError(flow.proxy.Name)
+		if err == nil {
+			err = pending
+		}
+		e.noteSystemDNSFailure(flow.proxy, err)
+	}
+	if flow != nil && flow.orig.Port == 53 {
+		if resp := servfail(query); resp != nil {
+			_ = e.injectUDP(flow, resp)
+		}
+	}
+}
+
+// SystemDNSHealth reports whether system DNS queries (systemResolver == "tunnel")
+// are succeeding or failing through the configured tunnel proxy.
+type SystemDNSHealth struct {
+	Enabled             bool      `json:"enabled"`             // systemResolver == "tunnel"
+	Proxy               string    `json:"proxy,omitempty"`     // resolved sysProxy name
+	Degraded            bool      `json:"degraded"`            // true when tunnel system DNS is failing
+	ConsecutiveFailures int       `json:"consecutiveFailures"`
+	LastError           string    `json:"lastError,omitempty"`
+	LastFailureAt       time.Time `json:"lastFailureAt,omitempty"`
+	LastSuccessAt       time.Time `json:"lastSuccessAt,omitempty"`
+}
+
+const (
+	systemDNSDegradedThreshold = 2
+	maxSystemDNSErrorLen       = 200
+	maxPendingSysDNSQueries    = 256
+	maxErroredSysUDPEvents     = 256
+)
+
+type sysDNSQueryKey struct {
+	id    uint16
+	qname string
+}
+
+type sysUDPEventKey struct {
+	process string
+	pid     uint32
+	dest    string
+	via     string
+}
+
+type sysDNSHealthTracker struct {
+	mu                  sync.Mutex
+	degraded            bool
+	consecutiveFailures int
+	lastError           string
+	lastFailureAt       time.Time
+	lastSuccessAt       time.Time
+	pendingUDPErr       map[string]string
+	erroredUDP          map[sysUDPEventKey]int
+	staleCloseUDP       map[sysUDPEventKey]int
+	pendingQueries      map[sysDNSQueryKey]struct{}
+}
+
+func (t *sysDNSHealthTracker) reset() {
+	t.mu.Lock()
+	t.degraded = false
+	t.consecutiveFailures = 0
+	t.lastError = ""
+	t.lastFailureAt = time.Time{}
+	t.lastSuccessAt = time.Time{}
+	clear(t.pendingUDPErr)
+	clear(t.erroredUDP)
+	clear(t.staleCloseUDP)
+	clear(t.pendingQueries)
+	t.mu.Unlock()
+}
+
+func (t *sysDNSHealthTracker) expectStaleClose(key sysUDPEventKey) {
+	t.mu.Lock()
+	if t.staleCloseUDP == nil {
+		t.staleCloseUDP = make(map[sysUDPEventKey]int, 16)
+	} else if _, ok := t.staleCloseUDP[key]; !ok && len(t.staleCloseUDP) >= maxErroredSysUDPEvents {
+		clear(t.staleCloseUDP)
+	}
+	t.staleCloseUDP[key]++
+	t.mu.Unlock()
+}
+
+func (t *sysDNSHealthTracker) consumeStaleClose(key sysUDPEventKey) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.staleCloseUDP[key]
+	if n <= 0 {
+		return false
+	}
+	if n == 1 {
+		delete(t.staleCloseUDP, key)
+	} else {
+		t.staleCloseUDP[key] = n - 1
+	}
+	return true
+}
+
+func (t *sysDNSHealthTracker) recordUDPError(key sysUDPEventKey, msg string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pendingUDPErr == nil {
+		t.pendingUDPErr = make(map[string]string, 4)
+	}
+	if msg != "" {
+		t.pendingUDPErr[key.via] = msg
+	}
+	if t.erroredUDP == nil {
+		t.erroredUDP = make(map[sysUDPEventKey]int, 16)
+	} else if _, ok := t.erroredUDP[key]; !ok && len(t.erroredUDP) >= maxErroredSysUDPEvents {
+		clear(t.erroredUDP)
+	}
+	t.erroredUDP[key]++
+}
+
+func (t *sysDNSHealthTracker) takePendingUDPError(proxy string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if len(t.pendingUDPErr) == 0 {
+		return nil
+	}
+	msg := t.pendingUDPErr[proxy]
+	delete(t.pendingUDPErr, proxy)
+	if msg == "" {
+		return nil
+	}
+	return errors.New(msg)
+}
+
+func (t *sysDNSHealthTracker) consumeUDPError(key sysUDPEventKey) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	n := t.erroredUDP[key]
+	if n <= 0 {
+		return false
+	}
+	if n == 1 {
+		delete(t.erroredUDP, key)
+	} else {
+		t.erroredUDP[key] = n - 1
+	}
+	return true
+}
+
+func (t *sysDNSHealthTracker) clearUDPError(key sysUDPEventKey) {
+	t.mu.Lock()
+	delete(t.erroredUDP, key)
+	t.mu.Unlock()
+}
+
+func (t *sysDNSHealthTracker) noteQuery(id uint16, qname string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.pendingQueries == nil {
+		t.pendingQueries = make(map[sysDNSQueryKey]struct{}, 32)
+	} else if len(t.pendingQueries) >= maxPendingSysDNSQueries {
+		clear(t.pendingQueries)
+	}
+	t.pendingQueries[sysDNSQueryKey{id: id, qname: qname}] = struct{}{}
+}
+
+func (t *sysDNSHealthTracker) consumePendingQuery(id uint16, qname string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k := sysDNSQueryKey{id: id, qname: qname}
+	if _, ok := t.pendingQueries[k]; !ok {
+		return false
+	}
+	delete(t.pendingQueries, k)
+	return true
+}
+
+// SystemDNSHealth returns a thread-safe snapshot of whether system DNS
+// queries through the tunnel proxy are succeeding or degraded.
+func (e *Engine) SystemDNSHealth() SystemDNSHealth {
+	if e == nil {
+		return SystemDNSHealth{}
+	}
+	snap := e.snap.Load()
+	if snap == nil || !snap.dns.SystemTunnel() {
+		return SystemDNSHealth{}
+	}
+	proxyName := ""
+	if snap.sysProxy != nil {
+		proxyName = snap.sysProxy.Name
+	}
+	e.sysDNS.mu.Lock()
+	defer e.sysDNS.mu.Unlock()
+	return SystemDNSHealth{
+		Enabled:             true,
+		Proxy:               proxyName,
+		Degraded:            e.sysDNS.degraded,
+		ConsecutiveFailures: e.sysDNS.consecutiveFailures,
+		LastError:           e.sysDNS.lastError,
+		LastFailureAt:       e.sysDNS.lastFailureAt,
+		LastSuccessAt:       e.sysDNS.lastSuccessAt,
+	}
+}
+
+func (e *Engine) noteSystemDNSQuery(query []byte) {
+	if e == nil || len(query) < 12 {
 		return
 	}
-	if resp := servfail(query); resp != nil {
-		_ = e.injectUDP(flow, resp)
+	qname, _, _, ok := question(query)
+	if !ok {
+		return
 	}
+	qname = strings.TrimSuffix(strings.ToLower(qname), ".")
+	if qname == "" {
+		return
+	}
+	id := binary.BigEndian.Uint16(query[:2])
+	e.sysDNS.noteQuery(id, qname)
+}
+
+func (e *Engine) noteSystemDNSFailure(p config.Proxy, err error) {
+	if e == nil || e.logClosed.Load() {
+		return
+	}
+	snap := e.snap.Load()
+	if snap == nil || !snap.dns.SystemTunnel() || snap.sysProxy == nil {
+		return
+	}
+	if snap.sysProxy.Name != p.Name || !sameProxyTransport(*snap.sysProxy, p) {
+		return
+	}
+	bridgeDown := (p.Type == "vless" && p.Local == "") ||
+		errors.Is(err, vless.ErrBridgeNotRunning) ||
+		(err != nil && strings.Contains(err.Error(), vless.ErrBridgeNotRunning.Error()))
+	if err == nil && bridgeDown {
+		err = vless.ErrBridgeNotRunning
+	}
+	now := e.now()
+	e.sysDNS.mu.Lock()
+	e.sysDNS.consecutiveFailures++
+	if msg := sanitizeSystemDNSError(p, err); msg != "" {
+		e.sysDNS.lastError = msg
+	} else if e.sysDNS.lastError == "" {
+		e.sysDNS.lastError = "system DNS proxy failed"
+	}
+	e.sysDNS.lastFailureAt = now
+	if e.sysDNS.consecutiveFailures >= systemDNSDegradedThreshold || bridgeDown {
+		e.sysDNS.degraded = true
+	}
+	e.sysDNS.mu.Unlock()
+}
+
+func (e *Engine) noteSystemDNSSuccess(p config.Proxy) {
+	if e == nil || e.logClosed.Load() {
+		return
+	}
+	snap := e.snap.Load()
+	if snap == nil || !snap.dns.SystemTunnel() || snap.sysProxy == nil {
+		return
+	}
+	if snap.sysProxy.Name != p.Name || !sameProxyTransport(*snap.sysProxy, p) {
+		return
+	}
+	now := e.now()
+	e.sysDNS.mu.Lock()
+	e.sysDNS.consecutiveFailures = 0
+	e.sysDNS.lastError = ""
+	e.sysDNS.lastSuccessAt = now
+	e.sysDNS.degraded = false
+	e.sysDNS.mu.Unlock()
+}
+
+func (e *Engine) noteSystemDNSLogEvent(ev logbuf.Event) {
+	if e == nil || e.logClosed.Load() {
+		return
+	}
+	if (ev.Status != "error" && ev.Status != "closed") || !strings.HasSuffix(ev.Dest, ":53") {
+		return
+	}
+	if !isSystemDNSProcessEvent(ev.Process, ev.PID) {
+		return
+	}
+	snap := e.snap.Load()
+	if snap == nil || !snap.dns.SystemTunnel() || snap.sysProxy == nil || ev.Via != snap.sysProxy.Name {
+		return
+	}
+	p := *snap.sysProxy
+	switch ev.Proto {
+	case "UDP":
+		key := sysUDPEventKey{process: ev.Process, pid: ev.PID, dest: ev.Dest, via: ev.Via}
+		switch ev.Status {
+		case "error":
+			e.sysDNS.recordUDPError(key, ev.Error)
+		case "closed":
+			if e.sysDNS.consumeStaleClose(key) {
+				e.sysDNS.consumeUDPError(key)
+				return
+			}
+			if ev.BytesDown > 0 {
+				e.sysDNS.clearUDPError(key)
+				return
+			}
+			if e.sysDNS.consumeUDPError(key) {
+				return
+			}
+			if ev.BytesUp > 0 {
+				e.noteSystemDNSFailure(p, errors.New("system DNS UDP closed without response"))
+			}
+		}
+	case "TCP":
+		switch ev.Status {
+		case "error":
+			e.noteSystemDNSFailure(p, errors.New(ev.Error))
+		case "closed":
+			if ev.BytesDown > 0 {
+				e.noteSystemDNSSuccess(p)
+			} else if ev.BytesUp > 0 {
+				e.noteSystemDNSFailure(p, errors.New("system DNS TCP closed without response"))
+			}
+		}
+	}
+}
+
+func isSystemDNSProcessEvent(procName string, pid uint32) bool {
+	if procName == "" || pid == 4 || rules.IsSystemDNS(procName) {
+		return true
+	}
+	return pid != 0 && procName == "PID "+strconv.FormatUint(uint64(pid), 10)
+}
+
+func sanitizeSystemDNSError(p config.Proxy, err error) string {
+	if err == nil {
+		return ""
+	}
+	msg := strings.TrimSpace(err.Error())
+	if msg == "" {
+		return ""
+	}
+	msg = strings.NewReplacer("\r", " ", "\n", " ").Replace(msg)
+	msg = logging.MaskKnownSecrets(msg, []string{p.Username, p.Password, p.LocalAuthUser, p.LocalAuthPass, p.Link})
+	msg = logging.SanitizeText(msg)
+	msg = logging.MaskHostsInText(msg)
+	if runes := []rune(msg); len(runes) > maxSystemDNSErrorLen {
+		msg = string(runes[:maxSystemDNSErrorLen-1]) + "…"
+	}
+	return msg
+}
+
+func systemDNSConfigChanged(prev, next *snapshot) bool {
+	if prev == nil {
+		return false
+	}
+	if next == nil || !next.dns.SystemTunnel() {
+		return true
+	}
+	if prev.dns.SystemTunnel() != next.dns.SystemTunnel() {
+		return true
+	}
+	if prev.sysProxy == nil && next.sysProxy == nil {
+		return false
+	}
+	if prev.sysProxy == nil || next.sysProxy == nil {
+		return true
+	}
+	return prev.sysProxy.Name != next.sysProxy.Name || !sameProxyTransport(*prev.sysProxy, *next.sysProxy)
 }
 
 func parseDNSServer(s string) (packet.Addr, bool) {
@@ -561,10 +924,18 @@ func (e *Engine) pickForeignDNS(snap *snapshot) (packet.Addr, bool) {
 //     (for example wbbasket.net on 185.53.*.*) bypass direct unless the same IP
 //     also resolves for a non-RU domain (shared CDN edge conflict).
 func (e *Engine) noteDNSAnswer(msg []byte) {
+	snap := e.snap.Load()
+	if snap != nil && snap.dns.SystemTunnel() && snap.sysProxy != nil && len(msg) >= 12 && msg[2]&0x80 != 0 && binary.BigEndian.Uint16(msg[4:6]) > 0 {
+		if qname, _, ok := readDNSName(msg, 12); ok {
+			id := binary.BigEndian.Uint16(msg[:2])
+			if e.sysDNS.consumePendingQuery(id, strings.TrimSuffix(strings.ToLower(qname), ".")) {
+				e.noteSystemDNSSuccess(*snap.sysProxy)
+			}
+		}
+	}
 	if len(msg) < 12 || msg[2]&0x80 == 0 || msg[3]&0x0f != 0 {
 		return
 	}
-	snap := e.snap.Load()
 	if snap == nil {
 		return
 	}

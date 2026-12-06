@@ -4,6 +4,7 @@ import android.Manifest
 import android.animation.ObjectAnimator
 import android.animation.ValueAnimator
 import android.app.Activity
+import android.app.AlertDialog
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.GradientDrawable
@@ -13,7 +14,10 @@ import android.os.Bundle
 import android.view.View
 import android.view.animation.AccelerateDecelerateInterpolator
 import android.widget.TextView
+import android.widget.Toast
 import io.ashgate.android.TunnelService.State
+import io.ashgate.mobile.Mobile
+import org.json.JSONObject
 import java.util.Locale
 import kotlin.concurrent.thread
 
@@ -133,6 +137,146 @@ class MainActivity : Activity() {
                 mapOf("button" to "row_logs", "page" to "main"),
             )
             startActivity(Intent(this, LogsActivity::class.java))
+        }
+        if (savedInstanceState == null) {
+            handleVlessIntent(intent)
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleVlessIntent(intent)
+    }
+
+    private fun handleVlessIntent(intent: Intent?) {
+        val rawLink = VlessIntent.extractLink(intent?.action, intent?.dataString) ?: return
+        intent?.data = null
+        val host = VlessIntent.displayHost(rawLink)
+        AppLog.i(
+            LogComponent.UI,
+            LogEvents.LOG_MESSAGE,
+            "vless intent received",
+            mapOf("server" to LogSanitizer.maskServerAddr(host)),
+        )
+        thread {
+            val parsed = try {
+                JSONObject(Mobile.parseLink(rawLink))
+            } catch (e: Exception) {
+                val message = LogSanitizer.sanitizeText(
+                    e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.qr_invalid),
+                )
+                AppLog.w(
+                    LogComponent.UI,
+                    LogEvents.LOG_MESSAGE,
+                    "vless intent parse failed",
+                    mapOf("server" to LogSanitizer.maskServerAddr(host)),
+                    throwable = e,
+                )
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showVlessImportError(message)
+                }
+                return@thread
+            }
+            val name = parsed.optString("name").ifBlank { host }
+            val displayHost = host.ifBlank {
+                val h = parsed.optString("host")
+                val port = parsed.optInt("port", 0)
+                if (h.isNotEmpty() && port > 0) "$h:$port" else h
+            }
+            runOnUiThread {
+                if (isFinishing || isDestroyed) return@runOnUiThread
+                showVlessImportConfirm(rawLink, name, displayHost)
+            }
+        }
+    }
+
+    private fun showVlessImportConfirm(rawLink: String, name: String, host: String) {
+        AppLog.i(
+            LogComponent.UI,
+            LogEvents.UI_DIALOG_OPEN,
+            "dialog opened",
+            mapOf("dialog" to "vless_import", "server" to LogSanitizer.maskServerAddr(host)),
+        )
+        AlertDialog.Builder(this)
+            .setTitle(R.string.vless_import_title)
+            .setMessage(getString(R.string.vless_import_message, name, host))
+            .setNegativeButton(R.string.cancel) { _, _ ->
+                AppLog.i(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "dialog cancelled",
+                    mapOf("dialog" to "vless_import"),
+                    result = "cancelled",
+                )
+            }
+            .setPositiveButton(R.string.vless_import_confirm) { _, _ ->
+                AppLog.i(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "dialog confirmed",
+                    mapOf("dialog" to "vless_import"),
+                    result = "confirmed",
+                )
+                importVlessLink(rawLink)
+            }
+            .setOnCancelListener {
+                AppLog.d(
+                    LogComponent.UI,
+                    LogEvents.UI_DIALOG_CLOSE,
+                    "dialog cancelled",
+                    mapOf("dialog" to "vless_import", "trigger" to "touch_outside_or_back"),
+                    result = "cancelled",
+                )
+            }
+            .show()
+    }
+
+    private fun showVlessImportError(message: String) {
+        AlertDialog.Builder(this)
+            .setTitle(R.string.vless_import_error_title)
+            .setMessage(message)
+            .setPositiveButton(android.R.string.ok, null)
+            .show()
+    }
+
+    private fun importVlessLink(rawLink: String) {
+        val op = AppLog.startOp(LogComponent.UI, "ui.profile.import", "vless intent import")
+        thread {
+            try {
+                if (!Store.usable(this)) {
+                    val msg = getString(R.string.store_unavailable)
+                    op.end(result = "error")
+                    runOnUiThread {
+                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        notice = msg
+                        showState(animate = false)
+                        showVlessImportError(msg)
+                    }
+                    return@thread
+                }
+                val res = ProfileImporter.importQr(this, rawLink, parentOp = op)
+                op.end(fields = mapOf("count" to res.count))
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (notice == getString(R.string.need_profile) && Store.selected(this) != null) {
+                        notice = null
+                    }
+                    showRows()
+                    showState(animate = false)
+                    Toast.makeText(this, getString(R.string.vless_import_done, res.firstName), Toast.LENGTH_SHORT).show()
+                }
+            } catch (e: Exception) {
+                op.end(throwable = e)
+                val msg = LogSanitizer.sanitizeText(
+                    e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.qr_invalid),
+                )
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    showVlessImportError(msg)
+                }
+            }
         }
     }
 

@@ -34,10 +34,17 @@
 
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="vless" />
             </intent-filter>
         </activity>
         <activity
@@ -63,7 +70,8 @@
         <activity
             android:name=".AppsActivity"
             android:exported="false"
-            android:label="@string/apps" />
+            android:label="@string/apps"
+            android:windowSoftInputMode="stateHidden" />
         <activity
             android:name=".LogsActivity"
             android:exported="false"

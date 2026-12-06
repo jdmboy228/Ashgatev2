@@ -3,11 +3,15 @@ package subs
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
+
+	"ashgate/internal/secret"
 )
 
 // Fake values only.
@@ -162,9 +166,29 @@ func TestMaskAndSeal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wantPrefix := "plain:"
+	if runtime.GOOS == "windows" {
+		wantPrefix = "dpapi:"
+	}
+	if !strings.HasPrefix(sealed, wantPrefix) {
+		t.Fatalf("subs.Seal prefix = %q, want %q", sealed, wantPrefix)
+	}
 	got, err := Open(sealed)
 	if err != nil || got.URL != s.URL || len(got.Links) != 1 || got.Links[0] != s.Links[0] {
 		t.Fatalf("%+v %v", got, err)
+	}
+	// Machine-scoped sealed subscriptions (dpapi-lm: / plain-lm:) must also open.
+	rawJSON, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machineSealed, err := secret.SealMachine(rawJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	machineGot, err := Open(machineSealed)
+	if err != nil || machineGot.URL != s.URL || len(machineGot.Links) != 1 || machineGot.Links[0] != s.Links[0] {
+		t.Fatalf("machine Open: %+v %v", machineGot, err)
 	}
 	if e := Entries(got.Links); len(e) != 1 || e[0].Label() != "raw1 · RAW" {
 		t.Fatalf("%+v", e)

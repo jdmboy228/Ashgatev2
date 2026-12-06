@@ -354,7 +354,7 @@ var (
 	reAuthHeader   = regexp.MustCompile(`(?i)(authorization\s*:\s*)(?:(?:bearer|basic|digest|negotiate)\s+)?[^\s,;]+`)
 	reCookieHeader = regexp.MustCompile(`(?i)((?:set-)?cookie\s*:\s*)[^\r\n"'<]+`)
 	reTokenHeader  = regexp.MustCompile(`(?i)(x-ashgate-token\s*:\s*)[^\s"',;]+`)
-	reDPAPIBlob    = regexp.MustCompile(`(?i)\bdpapi:[a-z0-9+/=_\-]{8,}`)
+	reDPAPIBlob    = regexp.MustCompile(`(?i)\b(?:(dpapi(?:-lm)?|plain-lm):[a-z0-9+/=_\-]{4,}|(plain):[a-z0-9+/=_\-]{8,})`)
 
 	// key=value and `"key":"value"` pairs. Quoted values are handled before
 	// unquoted ones so JSON keeps its quotes.
@@ -390,10 +390,11 @@ func SanitizeText(s string) string {
 	s = reAuthHeader.ReplaceAllString(s, "${1}"+Redacted)
 	s = reCookieHeader.ReplaceAllString(s, "${1}"+Redacted)
 	s = reTokenHeader.ReplaceAllString(s, "${1}"+Redacted)
-	s = reDPAPIBlob.ReplaceAllString(s, "dpapi:"+Redacted)
+	s = reDPAPIBlob.ReplaceAllString(s, "${1}${2}:"+Redacted)
 	s = reKVQuotedDouble.ReplaceAllString(s, "${1}${2}"+`"[REDACTED]"`)
 	s = reKVQuotedSingle.ReplaceAllString(s, "${1}${2}'[REDACTED]'")
 	s = reKVPlain.ReplaceAllString(s, "${1}${2}"+Redacted)
+	s = strings.ReplaceAll(s, "••••••••", Redacted)
 	s = reUUID.ReplaceAllString(s, RedactedUUID)
 	s = reHex32.ReplaceAllStringFunc(s, func(m string) string {
 		// A bare 32-digit decimal is a number, not a dashless UUID.

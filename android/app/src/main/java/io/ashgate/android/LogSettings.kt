@@ -1,6 +1,7 @@
 package io.ashgate.android
 
 import android.content.Context
+import android.content.pm.ApplicationInfo
 
 /** Persisted minimum log level, shared by [AppLog] and the settings screen. */
 object LogSettings {
@@ -8,11 +9,17 @@ object LogSettings {
     private const val KEY_LEVEL = "level"
 
     /**
-     * The default level while the app is in beta: [LogLevel.DEBUG] in every
-     * build type, so a downloaded log carries the full detail a bug report
-     * needs. The user can still raise the level in the logs screen.
+     * The default level of a build: [LogLevel.DEBUG] while the app is
+     * debuggable (a downloaded log then carries the full detail a bug report
+     * needs), [LogLevel.INFO] in a release build, so debug records are off
+     * unless the user asks for them in the logs screen.
      */
-    fun defaultLevel(ctx: Context): LogLevel = LogLevel.DEBUG
+    fun defaultLevel(ctx: Context): LogLevel =
+        defaultLevelForDebuggable((ctx.applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0)
+
+    /** The default level for a build with or without the debuggable flag; pure, for tests. */
+    internal fun defaultLevelForDebuggable(debuggable: Boolean): LogLevel =
+        if (debuggable) LogLevel.DEBUG else LogLevel.INFO
 
     /** The stored level, or [defaultLevel] when the user never chose one. */
     fun getLevel(ctx: Context): LogLevel {

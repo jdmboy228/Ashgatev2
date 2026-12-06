@@ -45,4 +45,11 @@
     <string name="battery_hint_title">Android может остановить туннель</string>
     <string name="battery_hint_text">Разрешите Ashgate работать в фоне, иначе система может отключить туннель. Нажмите, чтобы открыть настройки.</string>
     <string name="battery_hint_open">Настройки</string>
+    <string name="apps_search_hint">Поиск по названию или пакету</string>
+    <string name="apps_search_empty">Ничего не найдено</string>
+    <string name="vless_import_title">Импортировать профиль VLESS?</string>
+    <string name="vless_import_message">Профиль «%1$s»\nСервер: %2$s</string>
+    <string name="vless_import_confirm">Импортировать</string>
+    <string name="vless_import_done">Профиль импортирован: %s</string>
+    <string name="vless_import_error_title">Не удалось открыть ссылку</string>
 </resources>

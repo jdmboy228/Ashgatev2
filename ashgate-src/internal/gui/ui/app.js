@@ -1,4 +1,5 @@
 const DEMO = new URLSearchParams(location.search).get("demo") === "1";
+const MASKED_SECRET = "••••••••";
 // The window host injects this before the page loads; every API call must carry it.
 const TOKEN = window.__ashgateToken || "";
 // uiLog/uiBeginOp wrap logbridge.js so a missing bridge (an older cached page)
@@ -329,6 +330,26 @@ function paintRUBanners() {
   if (ruProtectionOn() && (Number(st.protectedCount) || 0) > 0) parts.push(ruShieldPill(Number(st.protectedCount)));
   setHTML(host, parts.join(""));
 }
+function sysDNSBannerHTML() {
+  if (!state || !state.running || !state.systemDNS || !state.systemDNS.enabled || !state.systemDNS.degraded) return "";
+  const proxyName = state.systemDNS.proxy ? " (" + state.systemDNS.proxy + ")" : "";
+  const errDetail = state.systemDNS.lastError ? `<p class="miss">${esc(state.systemDNS.lastError)}</p>` : "";
+  return `<div class="ks-banner warn sysdns-warn">${icon("alert", 18)}<div class="txt"><strong>Туннель для DNS Windows${esc(proxyName)} недоступен</strong><p>Туннель для системного DNS${esc(proxyName)} сейчас не работает, поэтому системные DNS-запросы (кроме исключений) приостановлены во избежание утечки DNS. Приложения с правилами прокси продолжают работать под защитой.</p>${errDetail}<div class="ru-acts"><button class="btn sm" type="button" data-act="goto-proxies">${icon("server", 14)}Открыть Прокси</button><button class="btn pri sm" type="button" data-act="sysdns-direct">${icon("globe", 14)}DNS Windows напрямую</button></div></div></div>`;
+}
+function ensureSysDNSBanner() {
+  if (page === "tray") return;
+  const host = document.getElementById("page");
+  if (!host) return;
+  let el = document.getElementById("sysdns-banner");
+  if (!el) {
+    const head = host.querySelector(".head");
+    if (!head) return;
+    el = document.createElement("div");
+    el.id = "sysdns-banner";
+    head.insertAdjacentElement("afterend", el);
+  }
+  setHTML(el, sysDNSBannerHTML());
+}
 // ensureRUBanners keeps the Apps tab's banner host just under its header. The
 // page markup is rebuilt on a tab switch, so the host is recreated as needed;
 // its content is repainted every poll.
@@ -338,11 +359,11 @@ function ensureRUBanners() {
   if (!host) return;
   let el = document.getElementById("ru-banners");
   if (!el) {
-    const head = host.querySelector(".head");
-    if (!head) return;
+    const anchor = document.getElementById("sysdns-banner") || host.querySelector(".head");
+    if (!anchor) return;
     el = document.createElement("div");
     el.id = "ru-banners";
-    head.insertAdjacentElement("afterend", el);
+    anchor.insertAdjacentElement("afterend", el);
   }
   paintRUBanners();
 }
@@ -454,6 +475,7 @@ function demoState() {
     ],
     generation: 8,
     killSwitch: { on: true, blocked: [], missing: [] },
+    systemDNS: { enabled: true, proxy: "aeza", degraded: false, consecutiveFailures: 0 },
     ruPreset: { domains: 12480, v4Ranges: 3410, v6Ranges: 920 },
     ruStats: {
       protectedCount: 128,
@@ -560,18 +582,111 @@ function settingsHTML() {
     row("doc", "Подробный журнал", "Уровень debug вместо info в ashgate.log", toggle("verbose", c.log && c.log.level === "debug", "Подробный журнал")),
     row("sliders", "Уровень диагностики", "Применяется сразу, без перезапуска. DEBUG пишет больше всего", logLevelSelect()),
     row("folder", "Экспорт логов", "Соберёт журналы и настройки в ZIP-файл для поддержки", `<button class="btn sm" type="button" data-act="export-logs">Экспорт логов</button>`),
-    row("sliders", "Разрешить локальные тесты", "Записывает %LOCALAPPDATA%\\Ashgate\\test-api.json с адресом и токеном для локальных автотестов (доступ только текущему пользователю; удаляется при выключении и выходе)", toggle("local-tests", !!c.allowLocalTests, "Разрешить локальные тесты")),
+    row("sliders", "Разрешить локальные тесты", "Записывает %ProgramData%\\Ashgate\\test-api.json с адресом и ограниченным токеном для локальных автотестов (доступ только Администраторам и SYSTEM; без доступа к секретам и отключению Kill Switch; удаляется при выключении и выходе)", toggle("local-tests", !!c.allowLocalTests, "Разрешить локальные тесты")),
   ])}
+  <div id="compat-group">${compatGroupHTML()}</div>
   ${group("О программе", [aboutRow(), updateRow()])}`;
 }
-// aboutRow shows which exe is running. After "git pull" only a rebuilt exe
-// changes; compare the commit with the newest one on GitHub.
+let compatState = { loading: false, loaded: false, data: null, err: "" };
+function formatCompatItem(it) {
+  if (!it) return "";
+  const label = it.label || it.name || "";
+  if (it.source === "service") return `${label} (служба ${it.name})`;
+  if (it.pid) return `${label} (${it.name}, PID ${it.pid})`;
+  return it.name && it.name !== label ? `${label} (${it.name})` : label;
+}
+function compatRows() {
+  const d = compatState.data;
+  const conflicts = (d && Array.isArray(d.conflicts) && d.conflicts) || [];
+  const antiCheats = (d && Array.isArray(d.antiCheats) && d.antiCheats) || [];
+  const hvci = d ? d.hvciEnabled : undefined;
+
+  let conflictDesc = "Конфликтующих сетевых программ не обнаружено (проверяются v2rayN, sing-box, AmneziaVPN, AdGuard, Clash, Proxifier и другие утилиты).";
+  let conflictWarn = false;
+  let conflictBadge = badge("конфликтов не найдено", "ok");
+  if (compatState.loading && !compatState.loaded) {
+    conflictDesc = "Проверяю запущенные программы и службы…";
+    conflictBadge = badge("проверка…", "neu", true);
+  } else if (compatState.err) {
+    conflictDesc = "Не удалось выполнить проверку: " + compatState.err;
+    conflictWarn = true;
+    conflictBadge = badge("ошибка", "err");
+  } else if (conflicts.length > 0) {
+    conflictDesc = "Обнаружены программы, которые также перехватывают трафик или работают как локальный прокси: " +
+      conflicts.map(formatCompatItem).join(", ") +
+      ". Одновременная работа с Ashgate может приводить к конфликтам перехвата или обрывам соединений.";
+    conflictWarn = true;
+    conflictBadge = badge(`${conflicts.length} обнаружено`, "warn");
+  }
+  const recheckBtn = `<button class="btn sm" type="button" data-act="compat-refresh"${compatState.loading ? " disabled" : ""}>${icon("refresh")}${compatState.loading ? "Проверка…" : "Проверить снова"}</button>`;
+
+  let acDesc = "Ashgate — сетевая утилита для маршрутизации трафика по приложениям с использованием драйвера ядра WinDivert64.sys. Он может конфликтовать с античитами уровня ядра (Riot Vanguard, Easy Anti-Cheat, BattlEye). Перед запуском игр с такими античитами останавливайте перехват.";
+  if (antiCheats.length > 0) {
+    acDesc += " Обнаружены: " + antiCheats.map(formatCompatItem).join(", ") + ".";
+  }
+  const acBadge = antiCheats.length > 0
+    ? badge(`${antiCheats.length} обнаружено`, "warn")
+    : badge("не обнаружены", "neu", false);
+
+  const hvciDesc = "При включённой «Целостности памяти» (HVCI) или списке уязвимых драйверов Windows загрузка WinDivert может завершаться ошибкой 1275 или 577 (проверка подписи драйвера). При этих ошибках проверьте параметры Безопасности Windows или используйте совместимую подпись WinDivert (варианты B/C).";
+  const hvciBadge = hvci === true
+    ? badge("Включена", "warn")
+    : hvci === false
+      ? badge("Выключена", "ok")
+      : badge("Неизвестно", "neu", false);
+
+  return [
+    row("shield", "Конфликтующие сетевые программы", conflictDesc, `${conflictBadge}${recheckBtn}`, conflictWarn),
+    row("info", "Античиты уровня ядра", acDesc, acBadge, antiCheats.length > 0),
+    row("sliders", "Целостность памяти (HVCI) и ошибки драйвера 1275 / 577", hvciDesc, hvciBadge, hvci === true),
+  ];
+}
+function compatGroupHTML() {
+  return group("Совместимость", compatRows());
+}
+function paintCompat() {
+  if (page !== "settings") return;
+  const host = document.getElementById("page");
+  const el = document.getElementById("compat-group");
+  if (el) {
+    setHTML(el, compatGroupHTML());
+    if (host) host._html = host.innerHTML;
+    return;
+  }
+  fillSettings();
+}
+function loadCompat(force) {
+  if (DEMO) {
+    compatState = { loading: false, loaded: true, data: { conflicts: [], antiCheats: [], hvciEnabled: false }, err: "" };
+    paintCompat();
+    return;
+  }
+  if (compatState.loading || (!force && compatState.loaded)) return;
+  compatState.loading = true;
+  compatState.err = "";
+  paintCompat();
+  getJSON("/api/diagnostics/compat").then((res) => {
+    compatState = {
+      loading: false,
+      loaded: true,
+      data: res || { conflicts: [], antiCheats: [] },
+      err: "",
+    };
+  }).catch((err) => {
+    compatState = {
+      loading: false,
+      loaded: true,
+      data: null,
+      err: (err && err.message) || "Не удалось выполнить проверку",
+    };
+  }).finally(() => {
+    paintCompat();
+  });
+}
 function aboutRow() {
   const b = state.build || { version: state.version };
   const text = buildText(b);
-  const desc = b.commit
-    ? "Коммит должен совпадать с последним в репозитории. Иначе обновите Ashgate: update.bat в клоне репозитория соберёт и поставит свежий exe"
-    : "Exe собран без git, поэтому коммит неизвестен. Соберите его из клона репозитория, чтобы видеть коммит";
+  const desc = "Текущая сборка Ashgate. Проверить выход новой версии на GitHub Releases можно в строке «Обновления» ниже.";
   return row("info", "Версия", desc, `<span class="mono">${esc(text)}</span><button class="iconbtn" type="button" data-act="copy-text" data-text="${esc(text)}" title="Копировать" aria-label="Копировать">${icon("copy", 14)}</button>`);
 }
 // Update check. The server reads version.json on GitHub and opens the
@@ -1080,14 +1195,15 @@ function render() {
     host.innerHTML = html;
     host._html = html;
     host.dataset.page = page;
-    // The autostart task is read again when Settings opens, not on a timer.
-    if (page === "settings") askAuto = true;
+    // The autostart task and compatibility check run when Settings opens, not on a timer.
+    if (page === "settings") { askAuto = true; loadCompat(false); }
     built = page;
   }
   // The page behind an open dialog stays current. The dialog itself is
   // drawn when it opens or closes, never by a poll: that used to drop what
   // was typed. Only its live SOCKS status is updated in place.
   fillPage();
+  ensureSysDNSBanner();
   ensureRUBanners();
   if (document.getElementById("modal").drawnFor !== modal) renderModal();
   else paintSocksPreview();
@@ -1411,32 +1527,61 @@ function refreshSub(name) {
   post("/api/subscription/refresh", { name }).then(() => { showToast("Подписка обновлена"); return refresh(); })
     .catch((err) => { showToast(err.message); return refresh(); });
 }
+function secretActionsHTML(field, val, opts) {
+  opts = opts || {};
+  const isMasked = !!(modal && modal.index >= 0 && val === MASKED_SECRET);
+  const busy = !!(modal && modal.revealing && modal.revealing[field]);
+  const btns = [];
+  if (isMasked && !opts.noReveal) {
+    btns.push(`<button class="link secret-act" type="button" data-act="reveal-secret" data-field="${field}"${busy ? " disabled" : ""}>${busy ? "…" : "Показать"}</button>`);
+  }
+  if (val) {
+    btns.push(`<button class="link secret-act" type="button" data-act="copy-secret" data-field="${field}"${busy ? " disabled" : ""}>Копировать</button>`);
+  }
+  return btns.length ? `<span class="lbl-acts">${btns.join("")}</span>` : "";
+}
 function socksFields(p) {
+  const passActs = secretActionsHTML("password", p.password || "", { noReveal: true });
+  const showBtn = p.password === MASKED_SECRET && !(modal && modal.revealed && modal.revealed.password)
+    ? `<button class="link secret-act" type="button" data-act="reveal-secret" data-field="password">Показать</button>`
+    : "";
+  const copyBtn = p.password
+    ? `<button class="link secret-act" type="button" data-act="copy-secret" data-field="password">Копировать</button>`
+    : "";
+  const acts = (showBtn || copyBtn) ? `<span class="lbl-acts">${showBtn}${copyBtn}</span>` : "";
   return `<div style="height:14px"></div><label class="lbl">Адрес</label><div class="field${modal.addrError ? " bad" : ""}"><input class="mono" id="p-addr" value="${esc(p.address || "")}" placeholder="127.0.0.1:1080"></div>
       ${modal.addrError ? `<div class="field-err">${esc(modal.addrError)}</div>` : `<div class="help">хост:порт, например 127.0.0.1:1080</div>`}
       <div class="grid" style="margin-top:14px">
         <div><label class="lbl">Логин</label><div class="field"><input id="p-user" value="${esc(p.username || "")}" placeholder="необязательно"></div></div>
-        <div style="position:relative"><label class="lbl">Пароль</label><div class="field"><input id="p-pass" type="${modal.showPass ? "text" : "password"}" value="${esc(p.password || "")}"></div>
+        <div style="position:relative"><div class="lbl-row"><label class="lbl" for="p-pass">Пароль</label>${acts || passActs}</div><div class="field"><input id="p-pass" type="${modal.showPass ? "text" : "password"}" value="${esc(p.password || "")}"></div>
         <button class="eye" type="button" data-act="eye" aria-label="Показать пароль">${icon("eye")}</button></div>
       </div>`;
 }
 function vlessFields(p) {
   const v = p.vless || {};
+  const linkMasked = !!(modal && modal.index >= 0 && p.link === MASKED_SECRET);
+  const linkBusy = !!(modal && modal.revealing && modal.revealing.link);
+  const linkRevealBtn = linkMasked
+    ? `<button class="btn sm" type="button" data-act="reveal-secret" data-field="link"${linkBusy ? " disabled" : ""}>${icon("eye", 14)}${linkBusy ? "Загрузка…" : "Показать"}</button>`
+    : "";
+  const linkCopyBtn = p.link
+    ? `<button class="btn sm" type="button" data-act="copy-secret" data-field="link"${linkBusy ? " disabled" : ""}>${icon("copy", 14)}Копировать</button>`
+    : "";
   return `<div style="height:14px"></div><label class="lbl">Вставить ссылку</label>
       <div class="field${modal.parseError ? " bad" : ""}"><textarea class="mono" id="p-link" placeholder="vless://…">${esc(p.link || "")}</textarea></div>
       <div class="help">Ссылка vless:// из 3x-ui или v2rayN. Имя берётся из фрагмента после #, если поле «Имя» пустое.</div>
-      <div class="checkline" style="margin-top:8px"><button class="btn sm" type="button" data-act="parse-link">Разобрать</button></div>
+      <div class="checkline" style="margin-top:8px"><button class="btn sm" type="button" data-act="parse-link">Разобрать</button>${linkRevealBtn}${linkCopyBtn}</div>
       ${modal.parseError ? `<div class="field-err">${esc(modal.parseError)}</div>` : ""}
       ${vlessLocal(p)}
       <div class="vless-grid">
         ${vinput("p-addr", "Адрес", p.address, true)}
-        ${vinput("v-uuid", "UUID", v.uuid, true)}
+        ${vinputSecret("v-uuid", "UUID", v.uuid, true, "uuid")}
         ${vselect("v-net", "Транспорт", v.network || "tcp", ["tcp", "xhttp", "ws", "grpc", "httpupgrade"])}
         ${vselect("v-sec", "Безопасность", v.security || "reality", ["reality", "tls", "none"])}
         ${vinput("v-sni", "SNI", v.sni)}
         ${vinput("v-fp", "Fingerprint", v.fp)}
-        ${vinput("v-pbk", "Публичный ключ", v.pbk, true)}
-        ${vinput("v-sid", "Short ID", v.sid)}
+        ${vinputSecret("v-pbk", "Публичный ключ", v.pbk, true, "pbk")}
+        ${vinputSecret("v-sid", "Short ID", v.sid, false, "sid")}
         ${vinput("v-flow", "Flow", v.flow)}
         ${vinput("v-path", "Path", v.path)}
         ${vinput("v-host", "Host", v.host)}
@@ -1472,6 +1617,7 @@ function xhttpExtraHTML(p) {
 }
 function vlessLocal(p) {
   const port = modal.socksText !== undefined ? modal.socksText : p.socksPort ? String(p.socksPort) : "";
+  const lpassActs = secretActionsHTML("localPass", p.localPass || "");
   return `<div class="socks-box">
       <label class="lbl">Локальный SOCKS5-порт</label>
       <div class="field${modal.portError ? " bad" : ""}"><input class="mono" id="p-socks" inputmode="numeric" placeholder="10808" value="${esc(port)}"></div>
@@ -1479,7 +1625,8 @@ function vlessLocal(p) {
       <div class="help">Пусто — только для правил Ashgate: случайный порт и случайный логин при каждом запуске. Число, например 10808 — SOCKS5 на 127.0.0.1 для Dolphin и других программ, всегда с логином: если поля пусты, Ashgate придумает его при сохранении. Следующий порт — HTTP с тем же логином. Только 127.0.0.1, в локальную сеть не открывается; UDP через SOCKS5 выключен.</div>
       <div class="grid" style="margin-top:10px">
         <div><label class="lbl">Логин SOCKS5</label><div class="field"><input id="p-luser" value="${esc(p.localUser || "")}" placeholder="необязательно"></div></div>
-        <div><label class="lbl">Пароль</label><div class="field"><input id="p-lpass" type="password" value="${esc(p.localPass || "")}" placeholder="необязательно"></div></div>
+        <div style="position:relative"><div class="lbl-row"><label class="lbl" for="p-lpass">Пароль</label>${lpassActs}</div><div class="field"><input id="p-lpass" type="${modal.showLocalPass ? "text" : "password"}" value="${esc(p.localPass || "")}" placeholder="необязательно"></div>
+        <button class="eye" type="button" data-act="eye-lpass" aria-label="Показать пароль SOCKS5">${icon("eye")}</button></div>
       </div>
       ${socksPreviewHTML(p)}
     </div>`;
@@ -1507,7 +1654,7 @@ function socksPreviewInner(p) {
   const user = p.localUser || live.user || "";
   const pass = p.localUser ? p.localPass || "" : live.pass || "";
   const masked = pass ? "••••••••" : "";
-  const loginRow = user ? `<div class="row"><span class="addr">${esc(user)} / ${masked || "—"}</span><button class="btn sm" type="button" data-act="copy-text" data-text="${esc(user + ":" + pass + "@" + socks)}" data-shown="${esc(user + ":" + masked + "@" + socks)}">Копировать</button><span class="sub">логин / пароль</span></div>` : "";
+  const loginRow = user ? `<div class="row"><span class="addr">${esc(user)} / ${masked || "—"}</span><button class="btn sm" type="button" data-act="copy-socks-login">Копировать</button><span class="sub">логин / пароль</span></div>` : "";
   const httpRow = http ? `<div class="row"><span class="addr">${esc(http)}</span><button class="btn sm" type="button" data-act="copy-text" data-text="${esc(http)}">Копировать</button><span class="sub">HTTP</span></div>` : "";
   return `<div class="row"><span class="addr">${esc(socks)}</span><button class="btn sm" type="button" data-act="copy-text" data-text="${esc(socks)}">Копировать</button><span class="sockline"><i class="${mark}"></i><span class="sub">${esc(text)}</span></span></div>
       ${httpRow}
@@ -1606,6 +1753,10 @@ async function copyText(text, shown) {
 }
 function vinput(id, label, value, span, placeholder) {
   return `<div class="${span ? "span2" : ""}"><label class="lbl">${label}</label><div class="field"><input class="mono" id="${id}" value="${esc(value || "")}"${placeholder ? ` placeholder="${esc(placeholder)}"` : ""}></div></div>`;
+}
+function vinputSecret(id, label, value, span, field) {
+  const acts = secretActionsHTML(field, value || "");
+  return `<div class="${span ? "span2" : ""}"><div class="lbl-row"><label class="lbl" for="${id}">${label}</label>${acts}</div><div class="field"><input class="mono" id="${id}" value="${esc(value || "")}"></div></div>`;
 }
 function vselect(id, label, value, options) {
   const opts = options.slice();
@@ -1792,6 +1943,7 @@ async function saveNow(extra) {
     }
     const body = { config: JSON.parse(JSON.stringify(cfg())) };
     if ("autostart" in extra) body.autostart = extra.autostart;
+    if (extra.renamedProxies) body.renamedProxies = extra.renamedProxies;
     res = await post("/api/config", body);
   } finally {
     cfgSaving--;
@@ -1881,9 +2033,175 @@ function openAttachNew(target, procName) {
 function openProxy(index) {
   const src = index >= 0 ? cfg().proxies[index] : { name: "", type: "socks5", address: "", username: "", password: "" };
   const draft = JSON.parse(JSON.stringify(src));
-  modal = { kind: "proxy", index, draft, showPass: false, report: null, parsedLink: draft.link || "", parseError: "", extraError: "", extraOpen: false, socksText: undefined };
+  modal = {
+    kind: "proxy",
+    index,
+    origName: index >= 0 ? (src.name || "") : "",
+    draft,
+    showPass: false,
+    showLocalPass: false,
+    revealed: {},
+    revealing: {},
+    report: null,
+    parsedLink: draft.link || "",
+    parseError: "",
+    extraError: "",
+    extraOpen: false,
+    socksText: undefined,
+  };
   syncXHTTPDraftFromVLESS(modal);
   renderModal();
+}
+function modalDraftSecretValue(m, field) {
+  const d = (m && m.draft) || {};
+  const v = d.vless || {};
+  switch (field) {
+    case "password": return d.password || "";
+    case "localPass": return d.localPass || "";
+    case "link": return d.link || "";
+    case "uuid": return v.uuid || "";
+    case "pbk": return v.pbk || "";
+    case "sid": return v.sid || "";
+    default: return "";
+  }
+}
+function applyRevealedSecret(m, field, res) {
+  if (!m || !m.draft || !res) return;
+  const d = m.draft;
+  if ((field === "password" || field === "all") && res.password !== undefined) {
+    d.password = res.password;
+    m.revealed.password = true;
+  }
+  if ((field === "localPass" || field === "all") && res.localPass !== undefined) {
+    d.localPass = res.localPass;
+    m.revealed.localPass = true;
+  }
+  if ((field === "link" || field === "all") && res.link !== undefined) {
+    d.link = res.link;
+    m.parsedLink = res.link;
+    m.revealed.link = true;
+  }
+  if (res.uuid !== undefined) {
+    d.vless = d.vless || {};
+    d.vless.uuid = res.uuid;
+    m.revealed.uuid = true;
+  }
+  if (res.pbk !== undefined) {
+    d.vless = d.vless || {};
+    d.vless.pbk = res.pbk;
+    m.revealed.pbk = true;
+  }
+  if (res.sid !== undefined) {
+    d.vless = d.vless || {};
+    d.vless.sid = res.sid;
+    m.revealed.sid = true;
+  }
+}
+async function fetchProxySecret(m, field) {
+  if (DEMO) {
+    const d = m.draft || {};
+    const v = d.vless || {};
+    if (field === "all") {
+      return {
+        name: m.origName,
+        password: d.password || "",
+        localPass: d.localPass || "",
+        link: d.link || "",
+        uuid: v.uuid || "",
+        pbk: v.pbk || "",
+        sid: v.sid || "",
+      };
+    }
+    return { [field]: modalDraftSecretValue(m, field) };
+  }
+  return post("/api/proxy/secret", { name: m.origName, field });
+}
+const SECRET_COPY_LABELS = {
+  password: "пароль",
+  localPass: "пароль SOCKS5",
+  link: "ссылка vless://",
+  uuid: "UUID",
+  pbk: "публичный ключ",
+  sid: "Short ID",
+};
+async function revealSecretForModal(field, opts) {
+  const m = modal;
+  if (!m || m.kind !== "proxy" || m.index < 0 || !m.origName) return;
+  readProxyDraft();
+  if (modalDraftSecretValue(m, field) !== MASKED_SECRET || m.revealed[field]) {
+    if (opts && opts.showPass) m.showPass = true;
+    if (opts && opts.showLocalPass) m.showLocalPass = true;
+    renderModal();
+    return;
+  }
+  m.revealing[field] = true;
+  renderModal();
+  try {
+    const res = await fetchProxySecret(m, field);
+    if (modal !== m) return;
+    applyRevealedSecret(m, field, res);
+    if (opts && opts.showPass) m.showPass = true;
+    if (opts && opts.showLocalPass) m.showLocalPass = true;
+  } catch (err) {
+    showToast((err && err.message) || "Не удалось получить секрет");
+  } finally {
+    if (modal === m) {
+      delete m.revealing[field];
+      renderModal();
+    }
+  }
+}
+async function copySecretForModal(field) {
+  const m = modal;
+  if (!m || m.kind !== "proxy") return;
+  readProxyDraft();
+  let val = modalDraftSecretValue(m, field);
+  if (m.index >= 0 && m.origName && val === MASKED_SECRET && !m.revealed[field]) {
+    m.revealing[field] = true;
+    renderModal();
+    try {
+      const res = await fetchProxySecret(m, field);
+      if (modal !== m) return;
+      applyRevealedSecret(m, field, res);
+      val = modalDraftSecretValue(m, field);
+    } catch (err) {
+      showToast((err && err.message) || "Не удалось получить секрет");
+      return;
+    } finally {
+      if (modal === m) {
+        delete m.revealing[field];
+        renderModal();
+      }
+    }
+  }
+  if (!val || val === MASKED_SECRET) return;
+  await copyText(val, SECRET_COPY_LABELS[field] || "••••••••");
+}
+async function copySocksLoginForModal() {
+  const m = modal;
+  if (!m || m.kind !== "proxy") return;
+  readProxyDraft();
+  const p = m.draft || {};
+  const port = Number(p.socksPort) || 0;
+  if (!port || port < 1 || port > 65535) return;
+  const socks = "127.0.0.1:" + port;
+  const live = (state && state.bridges && state.bridges[p.name]) || {};
+  const user = p.localUser || live.user || "";
+  if (!user) return;
+  let pass = p.localUser ? p.localPass || "" : live.pass || "";
+  if (p.localUser && pass === MASKED_SECRET && m.index >= 0 && m.origName && !m.revealed.localPass) {
+    try {
+      const res = await fetchProxySecret(m, "localPass");
+      if (modal !== m) return;
+      applyRevealedSecret(m, "localPass", res);
+      pass = p.localPass || "";
+    } catch (err) {
+      showToast((err && err.message) || "Не удалось получить пароль");
+      return;
+    }
+  }
+  const masked = pass ? "••••••••" : "";
+  await copyText(user + ":" + pass + "@" + socks, user + ":" + masked + "@" + socks);
 }
 // VLESS_INPUTS maps the VLESS fields of the proxy dialog to draft.vless.
 const VLESS_INPUTS = {
@@ -2366,7 +2684,10 @@ async function commitProxy() {
   render();
   // A save that applied with a warning (a busy port) is still saved: the
   // dialog stays closed and saveConfig shows the warning.
-  saveConfig().then(() => {
+  const saveExtra = (oldName && oldName !== p.name)
+    ? { renamedProxies: { [p.name]: oldName } }
+    : undefined;
+  saveConfig(saveExtra).then(() => {
     const fresh = cfg().proxies || [];
     const idx = fresh.findIndex((x) => x.name === p.name);
     sel.proxy = idx >= 0 ? idx : (m.index < 0 ? fresh.length - 1 : Math.min(m.index, fresh.length - 1));
@@ -2626,6 +2947,28 @@ function onClick(e) {
     render();
     return;
   }
+  if (id === "goto-proxies") {
+    apClosePopover();
+    closeMenu();
+    page = "proxies";
+    built = "";
+    render();
+    return;
+  }
+  if (id === "sysdns-direct") {
+    const prev = (cfg().dns && cfg().dns.systemResolver) || "tunnel";
+    cfg().dns = cfg().dns || {};
+    cfg().dns.systemResolver = "direct";
+    uiLog("ui.setting.change", "setting sys direct", { target: "dns.systemResolver", old: prev, new: "direct", meta: { setting: "dns.systemResolver" } });
+    if (DEMO) {
+      if (state.systemDNS) { state.systemDNS.enabled = false; state.systemDNS.degraded = false; }
+      render();
+      return;
+    }
+    saveConfig().catch((err) => showToast(err.message));
+    return;
+  }
+  if (id === "compat-refresh") { loadCompat(true); return; }
   if (id === "update-check") { checkUpdate(); return; }
   if (id === "export-logs") { exportLogs(); return; }
   if (id === "update-open") {
@@ -2786,7 +3129,29 @@ function onClick(e) {
     return;
   }
   if (id === "cancel") { apStopCompTimer(); modal = null; renderModal(); return; }
-  if (id === "eye") { modal.showPass = !modal.showPass; readProxyDraft(); renderModal(); return; }
+  if (id === "eye") {
+    readProxyDraft();
+    if (!modal.showPass && modal.index >= 0 && modal.draft.password === MASKED_SECRET && !modal.revealed.password) {
+      revealSecretForModal("password", { showPass: true });
+      return;
+    }
+    modal.showPass = !modal.showPass;
+    renderModal();
+    return;
+  }
+  if (id === "eye-lpass") {
+    readProxyDraft();
+    if (!modal.showLocalPass && modal.index >= 0 && modal.draft.localPass === MASKED_SECRET && !modal.revealed.localPass) {
+      revealSecretForModal("localPass", { showLocalPass: true });
+      return;
+    }
+    modal.showLocalPass = !modal.showLocalPass;
+    renderModal();
+    return;
+  }
+  if (id === "reveal-secret") { revealSecretForModal(act.dataset.field || ""); return; }
+  if (id === "copy-secret") { copySecretForModal(act.dataset.field || ""); return; }
+  if (id === "copy-socks-login") { copySocksLoginForModal(); return; }
   if (id === "ptype") {
     // A saved subscription stays one: its only type button does nothing.
     if (modal.draft.subscription) return;
@@ -2827,7 +3192,10 @@ function onClick(e) {
       m.checking = true;
       m.report = null;
       renderModal();
-      post("/api/probe", { proxy: proxyPayload(m.draft) }).then((rep) => {
+      const body = m.index >= 0 && m.origName
+        ? { name: m.origName, proxy: proxyPayload(m.draft) }
+        : { proxy: proxyPayload(m.draft) };
+      post("/api/probe", body).then((rep) => {
         if (modal !== m) return;
         m.checking = false;
         m.report = rep;

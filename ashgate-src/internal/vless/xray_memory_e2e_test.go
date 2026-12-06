@@ -57,7 +57,7 @@ func memTestFreePort(t *testing.T) int {
 	return port
 }
 
-func memTestTLSDecoy(t *testing.T) string {
+func memTestTLSDecoy(t *testing.T) (string, func()) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -97,6 +97,13 @@ func memTestTLSDecoy(t *testing.T) string {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = ln.Close() })
+	// REALITY's server launches 3 background DetectPostHandshakeRecordsLens probes
+	// (ALPN 0, 1, 2) against the decoy when started. If a real client connects
+	// before those probes finish, reality.Server sleeps 5s in a loop and can race
+	// with the decoy deadline. Track the 3 probe handshakes so tests wait for them.
+	var probesDone atomic.Int64
+	probesReady := make(chan struct{})
+	var readyOnce sync.Once
 	go func() {
 		for {
 			c, err := ln.Accept()
@@ -105,12 +112,23 @@ func memTestTLSDecoy(t *testing.T) string {
 			}
 			go func() {
 				defer c.Close()
-				_ = c.SetDeadline(time.Now().Add(5 * time.Second))
+				_ = c.SetDeadline(time.Now().Add(15 * time.Second))
 				_, _ = io.Copy(io.Discard, c)
+				if probesDone.Add(1) >= 3 {
+					readyOnce.Do(func() { close(probesReady) })
+				}
 			}()
 		}
 	}()
-	return ln.Addr().String()
+	waitProbes := func() {
+		select {
+		case <-probesReady:
+			// Give DetectPostHandshakeRecordsLens defer a moment to store the result.
+			time.Sleep(25 * time.Millisecond)
+		case <-time.After(3 * time.Second):
+		}
+	}
+	return ln.Addr().String(), waitProbes
 }
 
 func startMemTestXHTTPServer(t *testing.T, port int, decoy string) func() {
@@ -309,10 +327,11 @@ func buildMemTestClientJSON(t *testing.T, srvPort int, doh1, doh2 string, parall
 // (such as rapid rules_changed + profile_switch restarts on Android) do not
 // leak goroutines or handshake gate entries.
 func TestRunRestartNoGoroutineLeak(t *testing.T) {
-	decoy := memTestTLSDecoy(t)
+	decoy, waitProbes := memTestTLSDecoy(t)
 	srvPort := memTestFreePort(t)
 	stopSrv := startMemTestXHTTPServer(t, srvPort, decoy)
 	t.Cleanup(stopSrv)
+	waitProbes()
 
 	tcpAddr := startMemTestTCPServer(t, 0, 1024)
 	tcpHost, tcpPortStr, _ := net.SplitHostPort(tcpAddr)
@@ -376,10 +395,11 @@ func TestBurstDNSAndTCPBounded(t *testing.T) {
 	prevLimit := debug.SetMemoryLimit(80 << 20)
 	defer debug.SetMemoryLimit(prevLimit)
 
-	decoy := memTestTLSDecoy(t)
+	decoy, waitProbes := memTestTLSDecoy(t)
 	srvPort := memTestFreePort(t)
 	stopSrv := startMemTestXHTTPServer(t, srvPort, decoy)
 	t.Cleanup(stopSrv)
+	waitProbes()
 
 	doh1Addr, doh1Hits := startMemTestH2CDoHServer(t, 20*time.Millisecond)
 	doh2Addr, doh2Hits := startMemTestH2CDoHServer(t, 20*time.Millisecond)
@@ -430,28 +450,44 @@ func TestBurstDNSAndTCPBounded(t *testing.T) {
 
 	const tcpN = 80
 	var tcpOK atomic.Int64
+	var firstErrMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		firstErrMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+		}
+		firstErrMu.Unlock()
+	}
 	for i := 0; i < tcpN; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			conn, err := dialInstance(ctx, r.inst, "tun", tcpHost, uint16(tcpPortInt))
 			if err != nil {
+				recordErr(fmt.Errorf("dial: %w", err))
 				return
 			}
 			defer conn.Close()
 			_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 			if _, err := conn.Write([]byte("GET / HTTP/1.1\r\nHost: example.com\r\n\r\n")); err != nil {
+				recordErr(fmt.Errorf("write: %w", err))
 				return
 			}
 			if _, err := io.Copy(io.Discard, conn); err == nil {
 				tcpOK.Add(1)
+			} else {
+				recordErr(fmt.Errorf("copy: %w", err))
 			}
 		}()
 	}
 
 	wg.Wait()
 	if got := tcpOK.Load(); got != tcpN {
-		t.Fatalf("tcpOK = %d, want %d", got, tcpN)
+		t.Fatalf("tcpOK = %d, want %d (firstErr=%v)", got, tcpN, firstErr)
 	}
 	if doh1Hits.Load() != dnsN || doh2Hits.Load() != 0 {
 		t.Fatalf("serial DoH hits = (%d, %d), want (%d, 0)", doh1Hits.Load(), doh2Hits.Load(), dnsN)

@@ -435,7 +435,13 @@ table.table { min-width: 560px; }
 .hint { display: flex; gap: 8px; align-items: flex-start; margin: 0; color: var(--tx3); font-size: 12px; line-height: 16px; }
 .hint svg { flex: none; margin-top: 0; }
 
-/* ---- Защита РФ: banners, protected counter, rule-dialog warning ---- */
+/* ---- Защита РФ & System DNS: banners, protected counter, rule-dialog warning ---- */
+#sysdns-banner:empty { display: none; }
+#sysdns-banner:not(:empty) { margin-top: 16px; }
+#sysdns-banner:not(:empty) + #ru-banners { margin-top: 8px; }
+#sysdns-banner:not(:empty) + #ap-body { margin-top: 16px; }
+#sysdns-banner:not(:empty) + #proxy-table { margin-top: 16px; }
+.sysdns-warn { align-items: flex-start; }
 #ru-banners { display: flex; flex-direction: column; gap: 8px; margin-top: 16px; }
 #ru-banners:empty { display: none; }
 #ru-banners:not(:empty) + #ap-body { margin-top: 16px; }
@@ -701,6 +707,10 @@ table.table { min-width: 560px; }
 .checkline { display: flex; align-items: center; gap: 10px; margin-top: 16px; min-height: 28px; }
 .eye { position: absolute; right: 4px; top: 30px; width: 28px; height: 24px; border: 0; background: none; color: var(--tx2); border-radius: 8px; display: grid; place-items: center; }
 .eye:hover { background: var(--sub-h); }
+.lbl-row { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 6px; min-width: 0; }
+.lbl-row .lbl { margin-bottom: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lbl-acts { display: inline-flex; align-items: center; gap: 8px; flex: none; }
+.link.secret-act { font-size: 12px; line-height: 16px; }
 .proc-line { display: flex; gap: 8px; align-items: center; min-width: 0; }
 .proc-line .field { flex: 1 1 auto; min-width: 0; }
 .proc-line .btn { flex: none; }

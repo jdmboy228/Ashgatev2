@@ -352,11 +352,28 @@ def _cdp_eval(ws_url: str, expression: str, timeout: float = 5.0) -> Any:
 
 
 def default_test_api_path() -> Path:
-    """Return the default path to Ashgate's local test API discovery file."""
+    """Return the default path to Ashgate's local test API discovery file.
+
+    Checks %ProgramData%\\Ashgate\\test-api.json first (Ashgate >=0.9.20,
+    Administrator/SYSTEM ACL only), with fallback to %LOCALAPPDATA%\\Ashgate\\test-api.json.
+    """
+    prog_data = os.environ.get("ProgramData") or os.environ.get("PROGRAMDATA") or r"C:\ProgramData"
+    prog_path = Path(prog_data) / "Ashgate" / "test-api.json"
+    try:
+        if prog_path.is_file():
+            return prog_path
+    except OSError:
+        pass
     local_app = os.environ.get("LOCALAPPDATA")
     if not local_app:
         local_app = str(Path.home() / "AppData" / "Local")
-    return Path(local_app) / "Ashgate" / "test-api.json"
+    local_path = Path(local_app) / "Ashgate" / "test-api.json"
+    try:
+        if local_path.is_file():
+            return local_path
+    except OSError:
+        pass
+    return prog_path
 
 
 def discover_via_test_api_file(

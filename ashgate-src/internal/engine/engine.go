@@ -3,8 +3,8 @@
 package engine
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,11 +243,11 @@ type Engine struct {
 	// decisions still says where the traffic went. logMu guards it; the map is
 	// bounded like the rate limiter (see noteRoutingMeta).
 	routingMeta map[string]routingSummaryMeta
-	// appliedCfg is the JSON form of the config whose Apply was logged, so a
-	// repeated Apply of the same routing configuration reports once. The window
-	// starts the engine and then applies the session config again; the log must
-	// not show the same apply twice. e.mu guards it.
-	appliedCfg []byte
+	// appliedCfgHash is the SHA-256 of the JSON form of the config whose Apply
+	// was logged, so a repeated Apply of the same routing configuration reports
+	// once without retaining plaintext proxy secrets in RAM. e.mu guards it.
+	appliedCfgHash [32]byte
+	appliedCfgSet  bool
 
 	// ksTargetCb is notified when a process matches a proxy rule with
 	// KillSwitch enabled; ksNotified deduplicates by lower-case path under e.mu.
@@ -261,6 +261,7 @@ type Engine struct {
 	ruResolved         *rubypass.ResolvedIPCache
 	ruRL               *logging.RateLimiter
 	downloadNoticeSeen map[pidKey]struct{}
+	sysDNS             sysDNSHealthTracker
 }
 
 // routingSummaryMeta is the latest context of one (process, rule, action)
@@ -569,17 +570,27 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	// configurations marshal to equal bytes. Only the log is skipped; the
 	// config is still applied.
 	loggingOn := logging.Default() != nil
-	var sig []byte
+	var sigHash [32]byte
 	var sigErr error
 	if loggingOn {
+		var sig []byte
 		sig, sigErr = json.Marshal(cfg)
+		if sigErr == nil {
+			sigHash = sha256.Sum256(sig)
+		}
+		clear(sig)
 	}
 	e.mu.Lock()
 	// Under e.mu: the packet path reads the limiter fields without a lock.
 	e.startLogging()
-	changed := loggingOn && (sigErr != nil || !bytes.Equal(e.appliedCfg, sig))
+	changed := loggingOn && (sigErr != nil || !e.appliedCfgSet || e.appliedCfgHash != sigHash)
 	if loggingOn {
-		e.appliedCfg = sig
+		if sigErr == nil {
+			e.appliedCfgHash = sigHash
+			e.appliedCfgSet = true
+		} else {
+			e.appliedCfgSet = false
+		}
 	}
 	prevSnap := e.snap.Load()
 	e.snap.Store(snap)
@@ -590,6 +601,9 @@ func (e *Engine) Apply(cfg *config.Config) error {
 		!sameExcludeNames(prevSnap.ruBypassNames, snap.ruBypassNames) ||
 		!sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
 		e.ruResolved.Clear()
+	}
+	if systemDNSConfigChanged(prevSnap, snap) {
+		e.sysDNS.reset()
 	}
 	clear(e.ksNotified)
 	e.directTCP = newAgeMap[tcpKey, *directProcEntry]()
@@ -606,10 +620,19 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	for k, f := range e.udp {
 		f.mu.Lock()
 		failed := f.sess == nil && !f.failedAt.IsZero()
+		closed := f.closed
 		f.mu.Unlock()
 		if failed || !e.udpFlowMatchesLocked(f, snap) {
 			delete(e.udp, k)
 			stale = append(stale, f)
+			if f.sys && !closed && snap.dns.SystemTunnel() && snap.sysProxy != nil && f.proxy.Name == snap.sysProxy.Name {
+				e.sysDNS.expectStaleClose(sysUDPEventKey{
+					process: display(f.proc),
+					pid:     f.proc.PID,
+					dest:    f.orig.String(),
+					via:     f.proxy.Name,
+				})
+			}
 		}
 	}
 	e.mu.Unlock()
@@ -754,6 +777,15 @@ func compile(cfg *config.Config) (*snapshot, error) {
 	}
 	proxies := make(map[string]config.Proxy, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
+		if p.Type == "vless" {
+			// The engine only dials the local VLESS bridge (Local/LocalAuth*);
+			// drop upstream VLESS secrets and share links from the live snapshot.
+			p.Link = ""
+			p.VLESS = nil
+			p.LocalUser = ""
+			p.LocalPass = ""
+			p.Sub = nil
+		}
 		proxies[p.Name] = p
 	}
 	strict := false
@@ -984,6 +1016,7 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 				if name, _, _, ok := question(payloadOf(pkt, h)); ok && snap.isBypassDomain(name) {
 					return Result{Action: ActionPass}, true
 				}
+				e.noteSystemDNSQuery(payloadOf(pkt, h))
 			}
 			flow.touch(e.now())
 			n := int64(h.PayloadLen)
@@ -1510,6 +1543,9 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 	e.bytesUp.Add(n)
 	e.udp[key] = flow
 	e.active.Add(1)
+	if sys {
+		e.noteSystemDNSQuery(payloadOf(pkt, h))
+	}
 	e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "open", Parent: parent, RUViaProxy: ruViaProxy})
 	return Result{Action: ActionUDP, UDP: datagram(pkt, h, flow)}
 }
@@ -1662,6 +1698,7 @@ func destinationBypass(dst packet.Addr, private, dns bool) bool {
 }
 
 func (e *Engine) log(ev logbuf.Event) {
+	e.noteSystemDNSLogEvent(ev)
 	if e.logs == nil {
 		return
 	}

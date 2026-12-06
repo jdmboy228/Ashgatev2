@@ -1,8 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- Apps screen, «Тишина» (specs/apps.md). -->
+<!-- focusableInTouchMode on the root keeps the search field from taking focus
+     (and opening the keyboard) when the screen opens. -->
 <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:focusable="true"
+    android:focusableInTouchMode="true"
     android:fitsSystemWindows="true"
     android:orientation="vertical">
 
@@ -13,7 +17,48 @@
         style="@style/ScreenSub"
         android:text="@string/apps_note" />
 
-    <ListView
-        android:id="@+id/list"
-        style="@style/ScreenList" />
+    <EditText
+        android:id="@+id/search"
+        android:layout_width="match_parent"
+        android:layout_height="48dp"
+        android:layout_marginStart="@dimen/ag_screen_h"
+        android:layout_marginEnd="@dimen/ag_screen_h"
+        android:layout_marginBottom="@dimen/ag_head_gap"
+        android:background="@color/ag_hairline"
+        android:gravity="center_vertical"
+        android:hint="@string/apps_search_hint"
+        android:imeOptions="actionSearch"
+        android:importantForAutofill="no"
+        android:includeFontPadding="false"
+        android:inputType="text"
+        android:paddingStart="16dp"
+        android:paddingEnd="16dp"
+        android:singleLine="true"
+        android:textColor="@color/ag_text1"
+        android:textColorHint="@color/ag_text3"
+        android:textSize="@dimen/ag_ts_body" />
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+        <ListView
+            android:id="@+id/list"
+            style="@style/ScreenList"
+            android:layout_height="match_parent" />
+
+        <TextView
+            android:id="@+id/search_empty"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:includeFontPadding="false"
+            android:paddingStart="@dimen/ag_screen_h"
+            android:paddingTop="8dp"
+            android:paddingEnd="@dimen/ag_screen_h"
+            android:text="@string/apps_search_empty"
+            android:textColor="@color/ag_text2"
+            android:textSize="@dimen/ag_ts_body"
+            android:visibility="gone" />
+    </FrameLayout>
 </LinearLayout>

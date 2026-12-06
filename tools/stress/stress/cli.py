@@ -198,7 +198,7 @@ def _add_common_connection_args(parser: argparse.ArgumentParser) -> None:
         "--test-api-file",
         type=str,
         default=None,
-        help="Путь к test-api.json (по умолчанию %%LOCALAPPDATA%%\\Ashgate\\test-api.json)",
+        help="Путь к test-api.json (по умолчанию %%ProgramData%%\\Ashgate\\test-api.json, резерв %%LOCALAPPDATA%%\\Ashgate\\test-api.json)",
     )
     parser.add_argument(
         "--cdp-port",

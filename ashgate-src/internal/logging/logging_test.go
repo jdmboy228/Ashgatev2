@@ -632,6 +632,31 @@ func TestWriteCrashAndRecover(t *testing.T) {
 		}
 		return false
 	})
+	// WriteCrash writes crash-*.jsonl before calling directWrite on ashgate.jsonl
+	// and errors.jsonl, so wait until the panicking goroutine finishes both
+	// synchronous writes before asserting their contents.
+	mainPath := filepath.Join(dir, mainLogName)
+	errPath := filepath.Join(dir, errorLogName)
+	hasEvent := func(path, want string) bool {
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return false
+		}
+		for _, line := range bytes.Split(data, []byte("\n")) {
+			line = bytes.TrimSpace(line)
+			if len(line) == 0 {
+				continue
+			}
+			var m map[string]any
+			if json.Unmarshal(line, &m) == nil && m["event"] == want {
+				return true
+			}
+		}
+		return false
+	}
+	waitFor(t, 3*time.Second, func() bool {
+		return hasEvent(mainPath, EventRuntimePanic) && hasEvent(errPath, EventRuntimePanic)
+	})
 	Flush(5 * time.Second)
 
 	crash := readJSONL(t, crashPath)
@@ -652,11 +677,11 @@ func TestWriteCrashAndRecover(t *testing.T) {
 		t.Fatalf("stack missing: %.100q", str(t, m, "stack"))
 	}
 
-	main := readJSONL(t, filepath.Join(dir, mainLogName))
+	main := readJSONL(t, mainPath)
 	if got := len(findByEvent(main, EventRuntimePanic)); got != 1 {
 		t.Fatalf("main log has %d runtime.panic records", got)
 	}
-	errs := readJSONL(t, filepath.Join(dir, errorLogName))
+	errs := readJSONL(t, errPath)
 	if got := len(findByEvent(errs, EventRuntimePanic)); got != 1 {
 		t.Fatalf("errors.jsonl has %d runtime.panic records", got)
 	}

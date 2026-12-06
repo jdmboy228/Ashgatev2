@@ -2286,3 +2286,313 @@ func TestAPIConfigVLESSExtraValidationAndPreservation(t *testing.T) {
 		})
 	}
 }
+
+func TestStateMasksSecretsAndConfigRestoresWithRename(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.json")
+	const (
+		oldUUID = "11111111-1111-1111-1111-111111111111"
+		oldPBK  = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		oldSID  = "ab12"
+		newUUID = "22222222-2222-2222-2222-222222222222"
+	)
+	oldLink := "vless://" + oldUUID + "@203.0.113.10:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&pbk=" + oldPBK + "&sid=" + oldSID + "#Old"
+	newLink := "vless://" + newUUID + "@203.0.113.20:443?encryption=none&security=none&type=tcp#New"
+
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{
+			Name:     "S5",
+			Type:     "socks5",
+			Address:  "127.0.0.1:1080",
+			Username: "u1",
+			Password: "p1",
+		},
+		{
+			Name:     "S5NoPass",
+			Type:     "socks5",
+			Address:  "127.0.0.1:1081",
+			Username: "u2",
+		},
+		{
+			Name:      "VL",
+			Type:      "vless",
+			Address:   "203.0.113.10:443",
+			Link:      oldLink,
+			SOCKSPort: 10808,
+			LocalUser: "lu",
+			LocalPass: "lp",
+			VLESS: &vless.Params{
+				UUID:      oldUUID,
+				Network:   "xhttp",
+				Security:  "reality",
+				SNI:       "www.microsoft.com",
+				PublicKey: oldPBK,
+				ShortID:   oldSID,
+			},
+		},
+	}
+
+	c := newController(path, cfg, nil, hooks{})
+	defer c.shutdown()
+
+	sv := c.snapshot()
+	if sv.Config.Proxies[0].Password != config.MaskedSecret {
+		t.Fatalf("S5 Password = %q, want MaskedSecret", sv.Config.Proxies[0].Password)
+	}
+	if sv.Config.Proxies[1].Password != "" {
+		t.Fatalf("S5NoPass Password = %q, want empty", sv.Config.Proxies[1].Password)
+	}
+	vView := sv.Config.Proxies[2]
+	if vView.Link != config.MaskedSecret || vView.LocalPass != config.MaskedSecret ||
+		vView.VLESS.UUID != config.MaskedSecret || vView.VLESS.PublicKey != config.MaskedSecret || vView.VLESS.ShortID != config.MaskedSecret {
+		t.Fatalf("VL masked fields wrong: %+v / %+v", vView, vView.VLESS)
+	}
+
+	// Rename VL -> VL-Renamed, edit address and extra, keep masked secrets.
+	next := cloneCfg(sv.Config)
+	next.Proxies[2].Name = "VL-Renamed"
+	next.Proxies[2].Address = "203.0.113.11:443"
+	next.Proxies[2].VLESS.Extra = json.RawMessage(`{"xPaddingBytes":"100-200"}`)
+	payload, _ := json.Marshal(map[string]any{
+		"config":         next,
+		"renamedProxies": map[string]string{"VL-Renamed": "VL"},
+	})
+	code, resp := apiPost(t, c, "/api/config", string(payload))
+	if code != http.StatusOK {
+		t.Fatalf("rename + masked secrets save failed: %d %s", code, resp)
+	}
+
+	loaded, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotVL, ok := loaded.ProxyByName("VL-Renamed")
+	if !ok {
+		t.Fatal("VL-Renamed not saved")
+	}
+	if gotVL.Address != "203.0.113.11:443" || gotVL.LocalPass != "lp" || gotVL.Link != oldLink ||
+		gotVL.VLESS.UUID != oldUUID || gotVL.VLESS.PublicKey != oldPBK || gotVL.VLESS.ShortID != oldSID {
+		t.Fatalf("VL-Renamed restored secrets wrong: %+v / %+v", gotVL, gotVL.VLESS)
+	}
+
+	// Paste a brand-new Link and clear VLESS struct -> new values win.
+	next2 := cloneCfg(c.snapshot().Config)
+	next2.Proxies[2].Address = ""
+	next2.Proxies[2].Link = newLink
+	next2.Proxies[2].VLESS = nil
+	payload2, _ := json.Marshal(map[string]any{"config": next2})
+	code, resp = apiPost(t, c, "/api/config", string(payload2))
+	if code != http.StatusOK {
+		t.Fatalf("new link save failed: %d %s", code, resp)
+	}
+	loaded2, err := config.Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotVL2, _ := loaded2.ProxyByName("VL-Renamed")
+	if gotVL2.Link != newLink || gotVL2.VLESS.UUID != newUUID || gotVL2.Address != "203.0.113.20:443" {
+		t.Fatalf("new link did not replace old VLESS: %+v / %+v", gotVL2, gotVL2.VLESS)
+	}
+
+	// MaskedSecret on a proxy with no matching old secret MUST be rejected.
+	bad := cloneCfg(c.snapshot().Config)
+	bad.Proxies = append(bad.Proxies, config.Proxy{
+		Name:     "Bogus",
+		Type:     "socks5",
+		Address:  "127.0.0.1:9999",
+		Username: "u",
+		Password: config.MaskedSecret,
+	})
+	badPayload, _ := json.Marshal(map[string]any{"config": bad})
+	code, resp = apiPost(t, c, "/api/config", string(badPayload))
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unmatched MaskedSecret, got %d (%s)", code, resp)
+	}
+	// Also reject MaskedSecret on a previously empty field.
+	badEmpty := cloneCfg(c.snapshot().Config)
+	badEmpty.Proxies[1].Password = config.MaskedSecret
+	badEmptyPayload, _ := json.Marshal(map[string]any{"config": badEmpty})
+	code, resp = apiPost(t, c, "/api/config", string(badEmptyPayload))
+	if code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for MaskedSecret on previously empty field, got %d (%s)", code, resp)
+	}
+}
+
+func TestProxySecretRevealEndpoint(t *testing.T) {
+	logDir := initTestLogging(t)
+	const (
+		s5Pass    = "s5-reveal-pass"
+		localPass = "local-reveal-pass"
+		vUUID     = "33333333-3333-3333-3333-333333333333"
+		vPBK      = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+		vSID      = "ef56"
+	)
+	vLink := "vless://" + vUUID + "@203.0.113.50:443?encryption=none&security=reality&type=xhttp&sni=www.microsoft.com&pbk=" + vPBK + "&sid=" + vSID + "#Reveal"
+
+	cfg := config.Default()
+	cfg.AllowLocalTests = true
+	cfg.Proxies = []config.Proxy{
+		{Name: "S5", Type: "socks5", Address: "127.0.0.1:1080", Username: "u", Password: s5Pass},
+		{
+			Name: "VL", Type: "vless", Link: vLink, SOCKSPort: 10808, LocalUser: "lu", LocalPass: localPass,
+			VLESS: &vless.Params{UUID: vUUID, Network: "xhttp", Security: "reality", SNI: "www.microsoft.com", PublicKey: vPBK, ShortID: vSID},
+		},
+	}
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	call := func(method, tok, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, "/api/proxy/secret", strings.NewReader(body))
+		req.Host = "127.0.0.1:5000"
+		if tok != "" {
+			req.Header.Set(tokenHeader, tok)
+		}
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	if rr := call(http.MethodPost, "", `{"name":"S5"}`); rr.Code != http.StatusForbidden {
+		t.Fatalf("authNone: got %d want 403", rr.Code)
+	}
+	if rr := call(http.MethodPost, c.testToken, `{"name":"S5"}`); rr.Code != http.StatusForbidden {
+		t.Fatalf("authTest: got %d want 403", rr.Code)
+	}
+	if rr := call(http.MethodGet, c.token, ""); rr.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET: got %d want 405", rr.Code)
+	}
+	if rr := call(http.MethodPost, c.token, `{"name":"Missing"}`); rr.Code != http.StatusNotFound {
+		t.Fatalf("missing proxy: got %d want 404", rr.Code)
+	}
+	if rr := call(http.MethodPost, c.token, `{"name":"S5","field":"bogus"}`); rr.Code != http.StatusBadRequest {
+		t.Fatalf("bad field: got %d want 400", rr.Code)
+	}
+
+	// Reveal single field.
+	rr := call(http.MethodPost, c.token, `{"name":"S5","field":"password"}`)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("S5 password reveal: %d %s", rr.Code, rr.Body.String())
+	}
+	if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+	var got map[string]string
+	if err := json.Unmarshal(rr.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["password"] != s5Pass {
+		t.Fatalf("password = %q, want %q", got["password"], s5Pass)
+	}
+
+	// Reveal all fields (empty field defaults to "all").
+	rrAll := call(http.MethodPost, c.token, `{"name":"VL"}`)
+	if rrAll.Code != http.StatusOK {
+		t.Fatalf("VL all reveal: %d %s", rrAll.Code, rrAll.Body.String())
+	}
+	var gotAll map[string]string
+	if err := json.Unmarshal(rrAll.Body.Bytes(), &gotAll); err != nil {
+		t.Fatal(err)
+	}
+	if gotAll["localPass"] != localPass || gotAll["link"] != vLink || gotAll["uuid"] != vUUID || gotAll["pbk"] != vPBK || gotAll["sid"] != vSID {
+		t.Fatalf("VL all mismatch: %+v", gotAll)
+	}
+
+	// Verify audit event logged at INFO and secret values NEVER logged.
+	recs := readLogRecords(t, logDir)
+	var auditRec map[string]any
+	for _, r := range recs {
+		if r["event"] == "ui.secret.reveal" {
+			auditRec = r
+			break
+		}
+	}
+	if auditRec == nil {
+		t.Fatal("missing ui.secret.reveal audit record")
+	}
+	if auditRec["level"] != "INFO" || auditRec["component"] != "ui" {
+		t.Fatalf("unexpected audit metadata: %+v", auditRec)
+	}
+	logBytes, err := os.ReadFile(filepath.Join(logDir, "ashgate.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{s5Pass, localPass, vUUID, vPBK, vSID, vLink} {
+		if strings.Contains(string(logBytes), secret) {
+			t.Fatalf("ashgate.jsonl leaked revealed secret %q", secret)
+		}
+	}
+}
+
+func TestStateSystemDNSAndCompatEndpoint(t *testing.T) {
+	cfg := config.Default()
+	cfg.DNS.SystemResolver = "tunnel"
+	cfg.Proxies = []config.Proxy{
+		{Name: "v1", Type: "vless", Link: "vless://11111111-1111-1111-1111-111111111111@127.0.0.1:443?encryption=none&type=tcp#v1"},
+	}
+	on := true
+	cfg.Rules = []config.Rule{
+		{Enabled: &on, Process: "app.exe", Action: "proxy", Proxy: "v1"},
+	}
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+
+	// Simulate a running session whose bridge has an error.
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() {
+		stopOnce.Do(func() { close(sessDone) })
+	}, sessDone)
+	c.startSession = func(_ context.Context, _ *config.Config, _ *logbuf.Buffer, _ *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	c.applySession = func(_ *rt.Session, _ *config.Config) error { return nil }
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	c.mu.Lock()
+	c.bridgeSt["v1"] = vless.Status{Err: "connect failed password=supersecret"}
+	c.mu.Unlock()
+
+	sv := c.snapshot()
+	if !sv.SystemDNS.Enabled || !sv.SystemDNS.Degraded || sv.SystemDNS.Proxy != "v1" {
+		t.Fatalf("SystemDNS = %+v, want Enabled=true Degraded=true Proxy=v1", sv.SystemDNS)
+	}
+	if strings.Contains(sv.SystemDNS.LastError, "supersecret") {
+		t.Fatalf("SystemDNS.LastError leaked secret: %q", sv.SystemDNS.LastError)
+	}
+
+	// Verify /api/diagnostics/compat.
+	req := httptest.NewRequest(http.MethodGet, "/api/diagnostics/compat", nil)
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/diagnostics/compat: %d %s", rr.Code, rr.Body.String())
+	}
+	var compat process.CompatReport
+	if err := json.Unmarshal(rr.Body.Bytes(), &compat); err != nil {
+		t.Fatalf("unmarshal compat: %v", err)
+	}
+
+	// Verify /app.js UI text constraints.
+	jsRR := httptest.NewRecorder()
+	c.Handler().ServeHTTP(jsRR, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	js := jsRR.Body.String()
+	for _, want := range []string{"Совместимость", "DNS Windows напрямую", "Показать", "Копировать", "GitHub Releases"} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("/app.js missing %q", want)
+		}
+	}
+	for _, forbidden := range []string{"update.bat", "обход блокировок"} {
+		if strings.Contains(strings.ToLower(js), forbidden) {
+			t.Fatalf("/app.js contains forbidden phrase %q", forbidden)
+		}
+	}
+}

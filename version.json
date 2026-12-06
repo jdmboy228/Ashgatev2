@@ -1,5 +1,5 @@
 {
-  "version": "0.9.22",
+  "version": "0.9.23",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Умные дефолты xmux для XHTTP (ротация H2-соединений без обрыва активных потоков: maxConcurrency 8-16, hMaxReusableSecs 300-600, cMaxReuseTimes 256-512, hMaxRequestTimes 400-800), уникальный пер-профильный паддинг xPaddingBytes в пределах 100-1000 с сохранением совместимости со стоковыми серверами, безопасный allowlist и редактор параметров XHTTP (extra) в UI, а также событие DEBUG vless.xhttp.rotate с разделением причин rotate и scale."
+  "release_notes": "Шифрование секретов config.json через DPAPI (LocalMachine + ACL %ProgramData%\\Ashgate) с прозрачной миграцией, маскирование секретов в /api/state и показ по запросу, усиление test-api.json (ACL для администраторов и ограниченный токен), параллельный DoH bootstrap, баннер состояния системного DNS, экран совместимости (античиты, HVCI 1275/577, конфликтующие программы), проверка неподдерживаемых сценариев ashgate run/service, полные тексты лицензий LICENSES/ и AppPublisher «Ashgate»."
 }
