@@ -3,8 +3,8 @@
 package engine
 
 import (
-	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -243,11 +243,11 @@ type Engine struct {
 	// decisions still says where the traffic went. logMu guards it; the map is
 	// bounded like the rate limiter (see noteRoutingMeta).
 	routingMeta map[string]routingSummaryMeta
-	// appliedCfg is the JSON form of the config whose Apply was logged, so a
-	// repeated Apply of the same routing configuration reports once. The window
-	// starts the engine and then applies the session config again; the log must
-	// not show the same apply twice. e.mu guards it.
-	appliedCfg []byte
+	// appliedCfgHash is the SHA-256 of the JSON form of the config whose Apply
+	// was logged, so a repeated Apply of the same routing configuration reports
+	// once without retaining plaintext proxy secrets in RAM. e.mu guards it.
+	appliedCfgHash [32]byte
+	appliedCfgSet  bool
 
 	// ksTargetCb is notified when a process matches a proxy rule with
 	// KillSwitch enabled; ksNotified deduplicates by lower-case path under e.mu.
@@ -570,17 +570,27 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	// configurations marshal to equal bytes. Only the log is skipped; the
 	// config is still applied.
 	loggingOn := logging.Default() != nil
-	var sig []byte
+	var sigHash [32]byte
 	var sigErr error
 	if loggingOn {
+		var sig []byte
 		sig, sigErr = json.Marshal(cfg)
+		if sigErr == nil {
+			sigHash = sha256.Sum256(sig)
+		}
+		clear(sig)
 	}
 	e.mu.Lock()
 	// Under e.mu: the packet path reads the limiter fields without a lock.
 	e.startLogging()
-	changed := loggingOn && (sigErr != nil || !bytes.Equal(e.appliedCfg, sig))
+	changed := loggingOn && (sigErr != nil || !e.appliedCfgSet || e.appliedCfgHash != sigHash)
 	if loggingOn {
-		e.appliedCfg = sig
+		if sigErr == nil {
+			e.appliedCfgHash = sigHash
+			e.appliedCfgSet = true
+		} else {
+			e.appliedCfgSet = false
+		}
 	}
 	prevSnap := e.snap.Load()
 	e.snap.Store(snap)
@@ -767,6 +777,15 @@ func compile(cfg *config.Config) (*snapshot, error) {
 	}
 	proxies := make(map[string]config.Proxy, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
+		if p.Type == "vless" {
+			// The engine only dials the local VLESS bridge (Local/LocalAuth*);
+			// drop upstream VLESS secrets and share links from the live snapshot.
+			p.Link = ""
+			p.VLESS = nil
+			p.LocalUser = ""
+			p.LocalPass = ""
+			p.Sub = nil
+		}
 		proxies[p.Name] = p
 	}
 	strict := false

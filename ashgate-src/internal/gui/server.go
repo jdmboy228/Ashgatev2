@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
@@ -2486,20 +2487,7 @@ func cloneCfg(cfg *config.Config) *config.Config {
 	if cfg == nil {
 		return config.Default()
 	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		cp := *cfg
-		cp.Extra = config.CloneExtra(cfg.Extra)
-		return &cp
-	}
-	var out config.Config
-	if err := json.Unmarshal(raw, &out); err != nil {
-		cp := *cfg
-		cp.Extra = config.CloneExtra(cfg.Extra)
-		return &cp
-	}
-	out.Extra = config.CloneExtra(cfg.Extra)
-	return &out
+	return config.DeepCopy(cfg)
 }
 
 func eventViews(logs *logbuf.Buffer) []eventView {
@@ -2824,7 +2812,7 @@ var iconPNG = process.ExeIconPNG
 
 // engineView is the config without window-only settings, for telling
 // whether a save changes anything the engine uses.
-func engineView(cfg *config.Config) string {
+func engineView(cfg *config.Config) [32]byte {
 	cp := cloneCfg(cfg)
 	cp.UI = config.UI{}
 	cp.AllowLocalTests = false
@@ -2832,7 +2820,9 @@ func engineView(cfg *config.Config) string {
 		cp.Groups[i].Collapsed = false
 	}
 	b, _ := json.Marshal(cp)
-	return string(b)
+	sum := sha256.Sum256(b)
+	clear(b)
+	return sum
 }
 
 func maskProxySecrets(cfg *config.Config) {

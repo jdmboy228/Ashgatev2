@@ -304,6 +304,7 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 		return nil, err
 	}
 	inst, err := loadAndStartWithObserver(raw, newRUObserver(cc))
+	clear(raw)
 	if err != nil {
 		return nil, err
 	}

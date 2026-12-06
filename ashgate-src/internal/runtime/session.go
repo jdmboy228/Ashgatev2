@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -476,19 +475,12 @@ func cloneConfig(cfg *config.Config) (*config.Config, error) {
 	if cfg == nil {
 		return nil, errors.New("пустая конфигурация")
 	}
-	raw, err := json.Marshal(cfg)
-	if err != nil {
-		return nil, err
-	}
-	var out config.Config
-	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, err
-	}
+	out := config.DeepCopy(cfg)
 	out.ApplyDefaults()
 	if err := out.Validate(); err != nil {
 		return nil, err
 	}
-	return &out, nil
+	return out, nil
 }
 
 func copyWiredProxyLocals(dst, src *config.Config) {

@@ -17,6 +17,7 @@ import (
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
 	"ashgate/internal/testkit"
+	"ashgate/internal/vless"
 )
 
 type fixedRes struct {
@@ -931,5 +932,53 @@ func TestLatePacketsOfClosedFlowAreDropped(t *testing.T) {
 	syn2, _ := packet.BuildTCP(app, dst, 0x02)
 	if r := e.HandlePacket(syn2, Meta{}, true); r.Action != ActionModified {
 		t.Fatalf("new SYN on a reused port went %v", r.Action)
+	}
+}
+
+func TestCompileStripsVLESSSecretsFromSnapshot(t *testing.T) {
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{
+			Name:          "v1",
+			Type:          "vless",
+			Address:       "203.0.113.10:443",
+			Link:          "vless://11111111-2222-4333-8444-555555555555@203.0.113.10:443?security=reality&pbk=AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8&sid=deadbeefcafebabe",
+			LocalUser:     "pubu",
+			LocalPass:     "pub-secret-pass",
+			Local:         "127.0.0.1:45123",
+			LocalAuthUser: "privu",
+			LocalAuthPass: "privp",
+			VLESS: &vless.Params{
+				UUID:      "11111111-2222-4333-8444-555555555555",
+				Network:   "xhttp",
+				Security:  "reality",
+				SNI:       "example.com",
+				PublicKey: "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8",
+				ShortID:   "deadbeefcafebabe",
+			},
+			Sub: &config.Subscription{Sealed: "dpapi:fake", Count: 1},
+		},
+		{
+			Name:     "s1",
+			Type:     "socks5",
+			Address:  "203.0.113.20:1080",
+			Username: "u",
+			Password: "socks-password",
+		},
+	}
+	snap, err := compile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v := snap.proxies["v1"]
+	if v.Link != "" || v.VLESS != nil || v.LocalUser != "" || v.LocalPass != "" || v.Sub != nil {
+		t.Fatalf("engine snapshot retained VLESS secrets: %+v", v)
+	}
+	if v.Local != "127.0.0.1:45123" || v.LocalAuthUser != "privu" || v.LocalAuthPass != "privp" || v.Address != "203.0.113.10:443" {
+		t.Fatalf("engine snapshot dropped required VLESS bridge fields: %+v", v)
+	}
+	s := snap.proxies["s1"]
+	if s.Password != "socks-password" {
+		t.Fatalf("engine snapshot dropped SOCKS5 password")
 	}
 }
