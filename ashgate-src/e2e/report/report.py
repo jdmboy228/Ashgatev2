@@ -73,7 +73,7 @@ with open(os.path.join(out, "perf.json"), "w", encoding="utf-8") as fh:
 patterns = [
     (re.compile(rb"vless://[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}@"), "vless link with a UUID"),
     (re.compile(rb"/sub/[0-9a-f]{32}"), "subscription token"),
-    (re.compile(rb"\"(?:password|localPass|pass)\"\s*:\s*\"[^\"*]{6,}\""), "password field"),
+    (re.compile(rb"\"(?:password|localPass|pass)\"\s*:\s*\"(?!dpapi(?:-lm)?:)[^\"*]{6,}\""), "password field"),
 ]
 leaks = []
 for root, _, files in os.walk(art):

@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"unicode/utf16"
@@ -196,8 +197,11 @@ var textExt = map[string]bool{
 	".html": true, ".csv": true, ".1": true, ".2": true, ".ini": true, ".iss": true,
 }
 
+var reDPAPISealed = regexp.MustCompile(`dpapi(?:-lm)?:[A-Za-z0-9+/=]+`)
+
 // MaskTree copies src to dst and replaces every registered value in text
-// files with ***. Binary files are copied unchanged.
+// files with ***, and masks DPAPI-sealed blobs as dpapi-lm:***. Binary files
+// are copied unchanged.
 func (s *Secrets) MaskTree(src, dst string) error {
 	items := s.All()
 	return filepath.WalkDir(src, func(path string, d fs.DirEntry, err error) error {
@@ -222,6 +226,12 @@ func (s *Secrets) MaskTree(src, dst string) error {
 					b = bytes.ReplaceAll(b, v, []byte("***"))
 				}
 			}
+			b = reDPAPISealed.ReplaceAllFunc(b, func(m []byte) []byte {
+				if bytes.HasPrefix(m, []byte("dpapi-lm:")) {
+					return []byte("dpapi-lm:***")
+				}
+				return []byte("dpapi:***")
+			})
 		}
 		return os.WriteFile(to, b, 0o644)
 	})
