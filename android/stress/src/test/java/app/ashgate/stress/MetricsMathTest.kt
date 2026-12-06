@@ -2,10 +2,12 @@ package app.ashgate.stress
 
 import app.ashgate.stress.checks.Endpoints
 import app.ashgate.stress.net.MetricsMath
+import app.ashgate.stress.security.ReportSanitizer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.util.concurrent.ConcurrentHashMap
 
 class MetricsMathTest {
 
@@ -69,5 +71,30 @@ class MetricsMathTest {
         val nonce = Endpoints.randomNonce(12)
         assertEquals(12, nonce.length)
         assertTrue(nonce.all { it in 'a'..'z' || it in '0'..'9' })
+    }
+
+    @Test
+    fun lookupAsnInMemoryHandlesConcurrentHashMapSentinelWithoutNpe() {
+        val cache = ConcurrentHashMap<String, String?>()
+        cache["198.51.100.10"] = ""
+        cache["198.51.100.11"] = "AS13335"
+
+        assertNull(Endpoints.lookupAsnInMemory("198.51.100.10", cache))
+        assertEquals("AS13335", Endpoints.lookupAsnInMemory("198.51.100.11", cache))
+    }
+
+    @Test
+    fun symbolicDnsAndDotLabelsContainNoRawIps() {
+        for (srv in Endpoints.RAW_DNS_SERVERS) {
+            val label = Endpoints.dnsTargetLabel(srv)
+            assertTrue("Raw IP in label $label", ReportSanitizer.containsRawIpOrSecret(label).isEmpty())
+        }
+        for (url in Endpoints.FOREIGN_DOH_URLS + Endpoints.YANDEX_DOH_URLS) {
+            val label = Endpoints.dohTargetLabel(url)
+            assertTrue("Raw IP in DoH label $label", ReportSanitizer.containsRawIpOrSecret(label).isEmpty())
+        }
+        for (dot in Endpoints.FOREIGN_DOT_TARGETS + Endpoints.YANDEX_DOT_TARGETS) {
+            assertTrue("Raw IP in DoT label ${dot.label}", ReportSanitizer.containsRawIpOrSecret(dot.label).isEmpty())
+        }
     }
 }

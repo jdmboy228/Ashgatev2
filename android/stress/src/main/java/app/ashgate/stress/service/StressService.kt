@@ -140,7 +140,7 @@ class StressService : Service() {
                 ACTION_FULL -> runFullFlow(ctrl, customDnsDomain, windowDurationSec, strictKillSwitch)
             }
         } catch (t: Throwable) {
-            appendLog("E", TAG, "Сбой выполнения: ${t.message ?: t::class.java.simpleName}")
+            appendLog("E", TAG, "Сбой выполнения: ${formatThrowableBrief(t)}")
         } finally {
             releaseWakeLock()
             val finalPhase = if (cancelRequested.get()) "Остановлено пользователем" else "Завершено"
@@ -205,7 +205,7 @@ class StressService : Service() {
     ) {
         val snap = baselineStore.loadSnapshot()
         val salt = baselineStore.salt()
-        val asnCache = java.util.concurrent.ConcurrentHashMap<String, String?>()
+        val asnCache = java.util.Collections.synchronizedMap(HashMap<String, String?>())
         val resultsMap = linkedMapOf<CheckId, CheckResult>()
 
         val netStart = networkMonitor.snapshot()
@@ -230,12 +230,20 @@ class StressService : Service() {
         }
 
         // Check 2: Tunnel IP & IPv6
+        var tunnelV4Hash: String? = null
         if (!ctrl.isCancelled()) {
             ctrl.onPhase("2/7 Выходной IP и IPv6...")
             setRunningRow(CheckId.TUNNEL_IP, resultsMap)
             val net = networkMonitor.snapshot()
-            val out2 = TunnelIpCheck.run(snap, salt, net, asnCache, ctrl)
-            resultsMap[CheckId.TUNNEL_IP] = out2.result
+            val tStart = System.currentTimeMillis()
+            val res2 = try {
+                val out2 = TunnelIpCheck.run(snap, salt, net, asnCache, ctrl)
+                tunnelV4Hash = out2.tunnelV4Hash
+                out2.result
+            } catch (e: Exception) {
+                failedCheckResult(CheckId.TUNNEL_IP, e, tStart)
+            }
+            resultsMap[CheckId.TUNNEL_IP] = res2
             publishProgress(resultsMap, runMode, net, snap, null, null)
 
             // Check 3: DNS Leaks
@@ -243,7 +251,12 @@ class StressService : Service() {
                 ctrl.onPhase("3/7 Проверка утечек DNS...")
                 setRunningRow(CheckId.DNS_LEAK, resultsMap)
                 val net3 = networkMonitor.snapshot()
-                val res3 = DnsLeakCheck.run(snap, salt, net3, customDnsDomain, asnCache, ctrl)
+                val t3 = System.currentTimeMillis()
+                val res3 = try {
+                    DnsLeakCheck.run(snap, salt, net3, customDnsDomain, asnCache, ctrl)
+                } catch (e: Exception) {
+                    failedCheckResult(CheckId.DNS_LEAK, e, t3)
+                }
                 resultsMap[CheckId.DNS_LEAK] = res3
                 publishProgress(resultsMap, runMode, net3, snap, null, null)
             }
@@ -253,7 +266,12 @@ class StressService : Service() {
                 ctrl.onPhase("4/7 РФ-трафик и общий CDN...")
                 setRunningRow(CheckId.RU_ROUTING, resultsMap)
                 val net4 = networkMonitor.snapshot()
-                val res4 = RuRoutingCheck.run(snap, salt, out2.tunnelV4Hash, asnCache, ctrl)
+                val t4 = System.currentTimeMillis()
+                val res4 = try {
+                    RuRoutingCheck.run(snap, salt, tunnelV4Hash, asnCache, ctrl)
+                } catch (e: Exception) {
+                    failedCheckResult(CheckId.RU_ROUTING, e, t4)
+                }
                 resultsMap[CheckId.RU_ROUTING] = res4
                 publishProgress(resultsMap, runMode, net4, snap, null, null)
             }
@@ -263,7 +281,12 @@ class StressService : Service() {
                 ctrl.onPhase("5/7 UDP / WebRTC / QUIC...")
                 setRunningRow(CheckId.UDP_WEBRTC, resultsMap)
                 val net5 = networkMonitor.snapshot()
-                val res5 = UdpWebRtcCheck.run(snap, salt, net5, asnCache, ctrl)
+                val t5 = System.currentTimeMillis()
+                val res5 = try {
+                    UdpWebRtcCheck.run(snap, salt, net5, asnCache, ctrl)
+                } catch (e: Exception) {
+                    failedCheckResult(CheckId.UDP_WEBRTC, e, t5)
+                }
                 resultsMap[CheckId.UDP_WEBRTC] = res5
                 publishProgress(resultsMap, runMode, net5, snap, null, null)
             }
@@ -276,34 +299,46 @@ class StressService : Service() {
             if (!ctrl.isCancelled()) {
                 ctrl.onPhase("6/7 Окна утечек (${windowDurationSec} с)...")
                 setRunningRow(CheckId.LEAK_WINDOWS, resultsMap)
-                val out6 = LeakWindowRunner.run(
-                    baseline = snap,
-                    salt = salt,
-                    networkMonitor = networkMonitor,
-                    customDnsEchoDomain = customDnsDomain,
-                    windowDurationSec = windowDurationSec,
-                    strictKillSwitch = strictKillSwitch,
-                    asnCache = asnCache,
-                    ctrl = ctrl
-                )
-                resultsMap[CheckId.LEAK_WINDOWS] = out6.result
-                winSummary = out6.summary
+                val t6 = System.currentTimeMillis()
+                val res6 = try {
+                    val out6 = LeakWindowRunner.run(
+                        baseline = snap,
+                        salt = salt,
+                        networkMonitor = networkMonitor,
+                        customDnsEchoDomain = customDnsDomain,
+                        windowDurationSec = windowDurationSec,
+                        strictKillSwitch = strictKillSwitch,
+                        asnCache = asnCache,
+                        ctrl = ctrl
+                    )
+                    winSummary = out6.summary
+                    out6.result
+                } catch (e: Exception) {
+                    failedCheckResult(CheckId.LEAK_WINDOWS, e, t6)
+                }
+                resultsMap[CheckId.LEAK_WINDOWS] = res6
                 publishProgress(resultsMap, runMode, networkMonitor.snapshot(), snap, winSummary, null)
             }
 
             if (!ctrl.isCancelled()) {
                 ctrl.onPhase("7/7 Нагрузочный стресс-тест...")
                 setRunningRow(CheckId.LOAD_STRESS, resultsMap)
-                val out7 = LoadStressRunner.run(
-                    context = this,
-                    baseline = snap,
-                    salt = salt,
-                    networkMonitor = networkMonitor,
-                    asnCache = asnCache,
-                    ctrl = ctrl
-                )
-                resultsMap[CheckId.LOAD_STRESS] = out7.result
-                loadMetrics = out7.metrics
+                val t7 = System.currentTimeMillis()
+                val res7 = try {
+                    val out7 = LoadStressRunner.run(
+                        context = this,
+                        baseline = snap,
+                        salt = salt,
+                        networkMonitor = networkMonitor,
+                        asnCache = asnCache,
+                        ctrl = ctrl
+                    )
+                    loadMetrics = out7.metrics
+                    out7.result
+                } catch (e: Exception) {
+                    failedCheckResult(CheckId.LOAD_STRESS, e, t7)
+                }
+                resultsMap[CheckId.LOAD_STRESS] = res7
                 publishProgress(resultsMap, runMode, networkMonitor.snapshot(), snap, winSummary, loadMetrics)
             }
         } else {
@@ -394,13 +429,37 @@ class StressService : Service() {
         )
     }
 
+    private fun failedCheckResult(id: CheckId, err: Throwable, startedAtMs: Long): CheckResult {
+        val brief = formatThrowableBrief(err)
+        appendLog("E", TAG, "Ошибка в проверке ${id.titleRu}: $brief")
+        return CheckResult(
+            id = id,
+            status = CheckStatus.FAIL,
+            headline = "Внутренняя ошибка проверки",
+            explanation = brief,
+            subChecks = listOf(CheckDetail("Исключение", CheckStatus.FAIL, brief)),
+            startedAtMs = startedAtMs,
+            finishedAtMs = System.currentTimeMillis()
+        )
+    }
+
+    private fun formatThrowableBrief(t: Throwable): String {
+        val appFrame = t.stackTrace.firstOrNull { it.className.startsWith("app.ashgate.stress.") }
+        val loc = appFrame?.let {
+            val file = it.fileName ?: it.className.substringAfterLast('.')
+            " at $file:${it.lineNumber}"
+        }.orEmpty()
+        val msg = t.message?.takeIf { it.isNotBlank() }?.let { ": $it" }.orEmpty()
+        return "${t::class.java.simpleName}$msg$loc"
+    }
+
     @Suppress("DEPRECATION")
     private fun readAppVersion(): String {
         return try {
             val info = packageManager.getPackageInfo(packageName, 0)
-            info.versionName ?: "0.1.0"
+            info.versionName ?: "0.1.1"
         } catch (_: Exception) {
-            "0.1.0"
+            "0.1.1"
         }
     }
 

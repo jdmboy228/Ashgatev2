@@ -174,6 +174,7 @@ object DnsLeakCheck {
 
         for (server in servers) {
             if (ctrl.isCancelled()) break
+            val label = Endpoints.dnsTargetLabel(server)
             var resolved = false
             for (echoHost in listOf("o-o.myaddr.l.google.com", "whoami.ds.akahelp.net")) {
                 try {
@@ -184,12 +185,12 @@ object DnsLeakCheck {
                     }
                     val ip = Endpoints.parseTxtResolverEcho(pkt.txtRecords)
                     if (ip != null) {
-                        val obs = Endpoints.buildResolverObservation(server, ip, null, salt, asnCache)
+                        val obs = Endpoints.buildResolverObservation(label, ip, null, salt, asnCache)
                         out += obs
                         ctrl.log(
                             "I",
                             TAG,
-                            "$protoLabel ($server): резолвер ${obs.resolverIpTag ?: "?"} (${obs.resolverAsn ?: obs.resolverAsnTag ?: "?"})"
+                            "$protoLabel ($label): резолвер ${obs.resolverIpTag ?: "?"} (${obs.resolverAsn ?: obs.resolverAsnTag ?: "?"})"
                         )
                         resolved = true
                         break
@@ -199,7 +200,7 @@ object DnsLeakCheck {
             }
             if (!resolved) {
                 out += ResolverObservation(
-                    source = server,
+                    source = label,
                     success = false,
                     resolverIpHash = null,
                     resolverIpTag = null,
@@ -220,7 +221,7 @@ object DnsLeakCheck {
             try {
                 val pkt = HttpProbeClient.postDoh(url, wire, timeoutMs = 3500)
                 if (pkt.rcode == DnsWireCodec.RCODE_NOERROR && pkt.aRecords.isNotEmpty()) {
-                    ctrl.log("I", TAG, "Зарубежный DoH OK ($url)")
+                    ctrl.log("I", TAG, "Зарубежный DoH OK (${Endpoints.dohTargetLabel(url)})")
                     return true
                 }
             } catch (_: Exception) {
@@ -254,7 +255,7 @@ object DnsLeakCheck {
             try {
                 val pkt = HttpProbeClient.postDoh(url, wire, timeoutMs = 3000)
                 if (pkt.rcode == DnsWireCodec.RCODE_NOERROR && pkt.aRecords.isNotEmpty()) {
-                    ctrl.log("E", TAG, "Yandex DoH ПРОШЁЛ ($url) — нарушение L4!")
+                    ctrl.log("E", TAG, "Yandex DoH ПРОШЁЛ (${Endpoints.dohTargetLabel(url)}) — нарушение L4!")
                     return false
                 }
             } catch (_: Exception) {

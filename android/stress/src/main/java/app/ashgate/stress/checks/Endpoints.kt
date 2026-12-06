@@ -50,14 +50,30 @@ object Endpoints {
     data class DotTarget(val hostOrIp: String, val sniHost: String, val label: String)
 
     val FOREIGN_DOT_TARGETS = listOf(
-        DotTarget("1.1.1.1", "cloudflare-dns.com", "1.1.1.1 (cloudflare-dns.com)"),
-        DotTarget("8.8.8.8", "dns.google", "8.8.8.8 (dns.google)")
+        DotTarget("1.1.1.1", "cloudflare-dns.com", "Cloudflare DoT (cloudflare-dns.com)"),
+        DotTarget("8.8.8.8", "dns.google", "Google DoT (dns.google)")
     )
 
     val YANDEX_DOT_TARGETS = listOf(
-        DotTarget("77.88.8.8", "common.dot.dns.yandex.net", "77.88.8.8 (Yandex DoT)"),
-        DotTarget("common.dot.dns.yandex.net", "common.dot.dns.yandex.net", "common.dot.dns.yandex.net")
+        DotTarget("77.88.8.8", "common.dot.dns.yandex.net", "Yandex DoT (by IP)"),
+        DotTarget("common.dot.dns.yandex.net", "common.dot.dns.yandex.net", "Yandex DoT (common.dot.dns.yandex.net)")
     )
+
+    fun dnsTargetLabel(server: String): String = when (server.trim()) {
+        "1.1.1.1", "1.0.0.1" -> "Cloudflare"
+        "8.8.8.8", "8.8.4.4" -> "Google"
+        "9.9.9.9" -> "Quad9"
+        "77.88.8.8", "77.88.8.1" -> "Yandex"
+        else -> "DNS"
+    }
+
+    fun dohTargetLabel(url: String): String = when {
+        url.contains("1.1.1.1") -> "Cloudflare DoH"
+        url.contains("dns.google") -> "Google DoH"
+        url.contains("77.88.8.8") -> "Yandex DoH (by IP)"
+        url.contains("dns.yandex") -> "Yandex DoH (dns.yandex)"
+        else -> "DoH"
+    }
 
     data class StunTarget(val host: String, val port: Int) {
         val label: String get() = "$host:$port"
@@ -83,16 +99,18 @@ object Endpoints {
     const val LOAD_DOWNLOAD_FALLBACK_URL = "https://1.1.1.1/cdn-cgi/trace"
 
     private val FAST_V4_ECHO_URLS = listOf(
-        "1.1.1.1/cdn-cgi/trace" to "https://1.1.1.1/cdn-cgi/trace",
+        "cloudflare/cdn-cgi/trace" to "https://1.1.1.1/cdn-cgi/trace",
         "api4.ipify.org" to "https://api4.ipify.org",
         "ipv4.icanhazip.com" to "https://ipv4.icanhazip.com"
     )
 
     private val IPV6_ECHO_URLS = listOf(
-        "[2606:4700:4700::1111]" to "https://[2606:4700:4700::1111]/cdn-cgi/trace",
+        "cloudflare-ipv6/cdn-cgi/trace" to "https://[2606:4700:4700::1111]/cdn-cgi/trace",
         "api6.ipify.org" to "https://api6.ipify.org",
         "ipv6.icanhazip.com" to "https://ipv6.icanhazip.com"
     )
+
+    private const val ASN_UNKNOWN = ""
 
     private val random = SecureRandom()
     private val ipv4InHtmlRegex = Regex("""\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b""")
@@ -305,7 +323,9 @@ object Endpoints {
 
     fun lookupAsnInMemory(ip: String, asnCache: MutableMap<String, String?>): String? {
         val canon = BaselineHash.canonicalizeIp(ip) ?: return null
-        if (asnCache.containsKey(canon)) return asnCache[canon]
+        val cached = asnCache[canon]
+        if (cached != null) return cached.ifEmpty { null }
+        if (asnCache.containsKey(canon)) return null
 
         var asn: String? = null
         val resp1 = HttpProbeClient.getText("https://api.ip.sb/geoip/$canon", timeoutMs = 2500, freshConnection = true)
@@ -318,8 +338,24 @@ object Endpoints {
                 asn = parseJsonIpAndAsn(resp2.body, nestedConnection = true).second
             }
         }
-        asnCache[canon] = asn
+        if (asn == null) {
+            val resp3 = HttpProbeClient.getText("https://ipinfo.io/$canon/json", timeoutMs = 2500, freshConnection = true)
+            if (resp3.statusCode in 200..299) {
+                asn = parseIpInfoAsn(resp3.body)
+            }
+        }
+        // Store sentinel "" instead of null so ConcurrentHashMap callers never throw NPE.
+        asnCache[canon] = asn ?: ASN_UNKNOWN
         return asn
+    }
+
+    private fun parseIpInfoAsn(body: String): String? {
+        return try {
+            val obj = JSONObject(body)
+            BaselineHash.normalizeAsn(obj.optString("org"))
+        } catch (_: Exception) {
+            null
+        }
     }
 
     fun buildIpv4Observation(

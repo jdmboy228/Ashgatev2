@@ -307,7 +307,7 @@ object LoadStressRunner {
                         val echoIp = Endpoints.parseTxtResolverEcho(pkt.txtRecords)
                         if (echoIp != null) {
                             val h = BaselineHash.hashDnsIp(salt, echoIp)
-                            val asn = asnCache[echoIp]?.let { BaselineHash.hashAsn(salt, it) }
+                            val asn = asnCache[echoIp]?.takeIf { it.isNotEmpty() }?.let { BaselineHash.hashAsn(salt, it) }
                             if (baseline.matchesAnyIspDns(h, asn)) {
                                 recordLeak(
                                     "SENTINEL-DNS",
