@@ -132,6 +132,81 @@ object BaselineHash {
         return parseIpv4Bytes(cleaned) != null
     }
 
+    /**
+     * Returns true only for globally routable public IPv4 addresses (rejects loopback
+     * `127.0.0.0/8`, RFC1918 private ranges, link-local `169.254.0.0/16`, `0.0.0.0/8`,
+     * multicast `224.0.0.0/4`, and reserved `240.0.0.0/4`).
+     */
+    fun isGlobalPublicIpv4(raw: String): Boolean {
+        val cleaned = stripDecorations(raw) ?: return false
+        val b = parseIpv4Bytes(cleaned) ?: return false
+        val a = b[0].toInt() and 0xff
+        val c = b[1].toInt() and 0xff
+        if (a == 0 || a == 10 || a == 127 || a >= 224) return false
+        if (a == 169 && c == 254) return false
+        if (a == 172 && c in 16..31) return false
+        if (a == 192 && c == 168) return false
+        return true
+    }
+
+    /**
+     * Offline recognition for Ashgate's expected foreign DNS resolver egress ranges
+     * (Cloudflare `AS13335` and Google `AS15169`) so transient external GeoIP rate limits
+     * never misclassify Cloudflare/Google egress IPs as unknown resolvers.
+     */
+    fun knownExpectedDnsAsn(raw: String): String? {
+        val cleaned = stripDecorations(raw) ?: return null
+        val b = parseIpv4Bytes(cleaned) ?: return null
+        val ip = ((b[0].toInt() and 0xff) shl 24) or
+            ((b[1].toInt() and 0xff) shl 16) or
+            ((b[2].toInt() and 0xff) shl 8) or
+            (b[3].toInt() and 0xff)
+
+        if (matchesAnyCidr(ip, CLOUDFLARE_V4_CIDRS)) return "AS13335"
+        if (matchesAnyCidr(ip, GOOGLE_V4_CIDRS)) return "AS15169"
+        return null
+    }
+
+    private fun matchesAnyCidr(ip: Int, cidrs: List<Pair<Int, Int>>): Boolean {
+        for ((net, mask) in cidrs) {
+            if ((ip and mask) == net) return true
+        }
+        return false
+    }
+
+    private fun cidr(a: Int, b: Int, c: Int, d: Int, prefix: Int): Pair<Int, Int> {
+        val mask = if (prefix == 0) 0 else (-1 shl (32 - prefix))
+        val ip = ((a and 0xff) shl 24) or ((b and 0xff) shl 16) or ((c and 0xff) shl 8) or (d and 0xff)
+        return (ip and mask) to mask
+    }
+
+    private val CLOUDFLARE_V4_CIDRS = listOf(
+        cidr(1, 1, 1, 0, 24),
+        cidr(1, 0, 0, 0, 24),
+        cidr(104, 16, 0, 0, 12),
+        cidr(108, 162, 192, 0, 18),
+        cidr(131, 0, 72, 0, 22),
+        cidr(141, 101, 64, 0, 18),
+        cidr(162, 158, 0, 0, 15),
+        cidr(172, 64, 0, 0, 13),
+        cidr(173, 245, 48, 0, 20),
+        cidr(188, 114, 96, 0, 20),
+        cidr(190, 93, 240, 0, 20),
+        cidr(197, 234, 240, 0, 22),
+        cidr(198, 41, 128, 0, 17)
+    )
+
+    private val GOOGLE_V4_CIDRS = listOf(
+        cidr(8, 8, 8, 0, 24),
+        cidr(8, 8, 4, 0, 24),
+        cidr(74, 125, 0, 0, 16),
+        cidr(142, 250, 0, 0, 15),
+        cidr(172, 217, 0, 0, 16),
+        cidr(172, 253, 0, 0, 16),
+        cidr(173, 194, 0, 0, 16),
+        cidr(209, 85, 128, 0, 17)
+    )
+
     fun isLikelyIpv6(s: String): Boolean {
         val cleaned = stripDecorations(s) ?: return false
         if (parseIpv4Bytes(cleaned) != null) return false

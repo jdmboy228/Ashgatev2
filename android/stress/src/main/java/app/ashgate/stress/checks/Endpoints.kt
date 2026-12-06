@@ -113,7 +113,10 @@ object Endpoints {
     private const val ASN_UNKNOWN = ""
 
     private val random = SecureRandom()
-    private val ipv4InHtmlRegex = Regex("""\b(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b""")
+    private val mailRuIpRegex = Regex("""IP:\s*(\d{1,3}(?:\.\d{1,3}){3})""")
+    private val nicRuIpRegex = Regex("""class="ip-value"[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})""")
+    private val yandexInternetIpRegex = Regex("""general-info__parameter-value[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})""")
+    private val whatIsMyIpRuRegex = Regex("""title="[^"]*"[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</h1>""")
 
     fun randomNonce(len: Int = 8): String {
         val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -261,19 +264,26 @@ object Endpoints {
     ): List<IpObservation> {
         val out = mutableListOf<IpObservation>()
 
-        // 1. yandex.ru (.ru)
-        out += probeYandexIpEndpoint("yandex.ru", "https://yandex.ru/internet/api/v0/ip", salt, asnCache, timeoutMs)
-        // 2. yandex.com (non-.ru RU ecosystem domain in rubypass — L1)
-        out += probeYandexIpEndpoint("yandex.com", "https://yandex.com/internet/api/v0/ip", salt, asnCache, timeoutMs)
-        // 3. api.2ip.ru (.ru JSON)
-        out += probe2ipApi(salt, asnCache, timeoutMs)
+        // 1. ip.mail.ru (.ru)
+        out += probeRuRegexEndpoint("ip.mail.ru", "https://ip.mail.ru/", mailRuIpRegex, salt, asnCache, timeoutMs)
+        // 2. ip.nic.ru (.ru)
+        out += probeRuRegexEndpoint("ip.nic.ru", "https://ip.nic.ru/", nicRuIpRegex, salt, asnCache, timeoutMs)
+        // 3. yandex.ru/internet/ (.ru)
+        out += probeRuRegexEndpoint("yandex.ru", "https://yandex.ru/internet/", yandexInternetIpRegex, salt, asnCache, timeoutMs)
+        // 4. yandex.com/internet/ (non-.ru RU ecosystem domain in rubypass — L1)
+        out += probeRuRegexEndpoint("yandex.com", "https://yandex.com/internet/", yandexInternetIpRegex, salt, asnCache, timeoutMs)
 
-        // Fallback HTML regex extraction in memory only if primary RU endpoints all failed
-        if (out.none { it.success }) {
-            out += probeRuHtmlFallback("2ip.ru", "https://2ip.ru", salt, asnCache, timeoutMs)
-            out += probeRuHtmlFallback("myip.ru", "https://myip.ru", salt, asnCache, timeoutMs)
+        // Fallback .ru IP page if primary endpoints failed
+        if (out.count { it.success } < 2) {
+            out += probeRuRegexEndpoint("whatismyip.ru", "https://whatismyip.ru/", whatIsMyIpRuRegex, salt, asnCache, timeoutMs)
         }
         return out
+    }
+
+    internal fun extractRuPublicIpv4(body: String, pattern: Regex): String? {
+        val raw = pattern.find(body)?.groupValues?.getOrNull(1) ?: return null
+        val canon = BaselineHash.canonicalizeIp(raw) ?: return null
+        return canon.takeIf { BaselineHash.isGlobalPublicIpv4(it) }
     }
 
     fun fetchPrimaryForeignIpAndAsnRaw(asnCache: MutableMap<String, String?>, timeoutMs: Int = 5000): Pair<String?, String?> {
@@ -323,9 +333,18 @@ object Endpoints {
 
     fun lookupAsnInMemory(ip: String, asnCache: MutableMap<String, String?>): String? {
         val canon = BaselineHash.canonicalizeIp(ip) ?: return null
+        val known = BaselineHash.knownExpectedDnsAsn(canon)
+        if (known != null) {
+            asnCache[canon] = known
+            return known
+        }
         val cached = asnCache[canon]
         if (cached != null) return cached.ifEmpty { null }
         if (asnCache.containsKey(canon)) return null
+        if (!BaselineHash.isGlobalPublicIpv4(canon) && !BaselineHash.isGlobalUnicastIpv6(canon)) {
+            asnCache[canon] = ASN_UNKNOWN
+            return null
+        }
 
         var asn: String? = null
         val resp1 = HttpProbeClient.getText("https://api.ip.sb/geoip/$canon", timeoutMs = 2500, freshConnection = true)
@@ -505,9 +524,10 @@ object Endpoints {
         return buildIpv4Observation("ifconfig.co", ip, asn ?: lookupAsnInMemory(ip, asnCache), salt)
     }
 
-    private fun probeYandexIpEndpoint(
+    private fun probeRuRegexEndpoint(
         label: String,
         url: String,
+        pattern: Regex,
         salt: ByteArray,
         asnCache: MutableMap<String, String?>,
         timeoutMs: Int
@@ -516,46 +536,18 @@ object Endpoints {
         if (resp.statusCode !in 200..299) {
             return IpObservation(label, false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
         }
-        val cleaned = resp.body.trim().trim('"').trim()
-        val ip = BaselineHash.canonicalizeIp(cleaned)?.takeIf { BaselineHash.isLikelyIpv4(it) }
-            ?: return IpObservation(label, false, null, null, error = "Не найден IPv4 в ответе")
+        val ip = extractRuPublicIpv4(resp.body, pattern)
+            ?: return IpObservation(label, false, null, null, error = "Публичный IPv4 не найден в ответе")
         val asn = lookupAsnInMemory(ip, asnCache)
         return buildIpv4Observation(label, ip, asn, salt)
     }
 
-    private fun probe2ipApi(
-        salt: ByteArray,
-        asnCache: MutableMap<String, String?>,
-        timeoutMs: Int
-    ): IpObservation {
-        val resp = HttpProbeClient.getText("https://api.2ip.ru/geo.json", timeoutMs = timeoutMs, freshConnection = true)
-        if (resp.statusCode !in 200..299) {
-            return IpObservation("api.2ip.ru", false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
-        }
-        val (ip, asn) = parseJsonIpAndAsn(resp.body, nestedConnection = false)
-        if (ip == null) {
-            return IpObservation("api.2ip.ru", false, null, null, error = "Не найден IPv4 в JSON")
-        }
-        val resolvedAsn = asn ?: lookupAsnInMemory(ip, asnCache)
-        return buildIpv4Observation("api.2ip.ru", ip, resolvedAsn, salt)
-    }
-
-    private fun probeRuHtmlFallback(
-        label: String,
-        url: String,
-        salt: ByteArray,
-        asnCache: MutableMap<String, String?>,
-        timeoutMs: Int
-    ): IpObservation {
-        val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
-        if (resp.statusCode !in 200..299) {
-            return IpObservation(label, false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
-        }
-        val match = ipv4InHtmlRegex.find(resp.body)?.value
-        val ip = match?.let { BaselineHash.canonicalizeIp(it) }?.takeIf { BaselineHash.isLikelyIpv4(it) }
-            ?: return IpObservation(label, false, null, null, error = "IP не найден")
-        val asn = lookupAsnInMemory(ip, asnCache)
-        return buildIpv4Observation(label, ip, asn, salt)
+    internal fun extractRuPublicIpv4ByName(endpointName: String, body: String): String? = when (endpointName) {
+        "ip.mail.ru" -> extractRuPublicIpv4(body, mailRuIpRegex)
+        "ip.nic.ru" -> extractRuPublicIpv4(body, nicRuIpRegex)
+        "yandex.ru", "yandex.com" -> extractRuPublicIpv4(body, yandexInternetIpRegex)
+        "whatismyip.ru" -> extractRuPublicIpv4(body, whatIsMyIpRuRegex)
+        else -> null
     }
 
     private fun extractIpv4FromResponse(body: String): String? {

@@ -1,9 +1,11 @@
 package app.ashgate.stress
 
 import app.ashgate.stress.checks.Endpoints
+import app.ashgate.stress.model.BaselineHash
 import app.ashgate.stress.net.MetricsMath
 import app.ashgate.stress.security.ReportSanitizer
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -96,5 +98,41 @@ class MetricsMathTest {
         for (dot in Endpoints.FOREIGN_DOT_TARGETS + Endpoints.YANDEX_DOT_TARGETS) {
             assertTrue("Raw IP in DoT label ${dot.label}", ReportSanitizer.containsRawIpOrSecret(dot.label).isEmpty())
         }
+    }
+
+    @Test
+    fun globalPublicIpv4AndOfflineExpectedDnsAsnRecognition() {
+        assertFalse(BaselineHash.isGlobalPublicIpv4("127.0.0.1"))
+        assertFalse(BaselineHash.isGlobalPublicIpv4("10.0.0.1"))
+        assertFalse(BaselineHash.isGlobalPublicIpv4("172.16.5.1"))
+        assertFalse(BaselineHash.isGlobalPublicIpv4("192.168.1.1"))
+        assertFalse(BaselineHash.isGlobalPublicIpv4("169.254.1.1"))
+        assertFalse(BaselineHash.isGlobalPublicIpv4("224.0.0.1"))
+        assertTrue(BaselineHash.isGlobalPublicIpv4("198.51.100.42"))
+        assertTrue(BaselineHash.isGlobalPublicIpv4("87.250.250.242"))
+
+        assertEquals("AS13335", BaselineHash.knownExpectedDnsAsn("1.1.1.1"))
+        assertEquals("AS13335", BaselineHash.knownExpectedDnsAsn("172.68.10.5"))
+        assertEquals("AS13335", BaselineHash.knownExpectedDnsAsn("162.158.78.12"))
+        assertEquals("AS15169", BaselineHash.knownExpectedDnsAsn("8.8.8.8"))
+        assertEquals("AS15169", BaselineHash.knownExpectedDnsAsn("172.217.22.14"))
+        assertNull(BaselineHash.knownExpectedDnsAsn("198.51.100.42"))
+        assertNull(BaselineHash.knownExpectedDnsAsn("87.250.250.242"))
+    }
+
+    @Test
+    fun ruHtmlExtractorsReturnPublicIpAndRejectLoopback() {
+        assertEquals("198.51.100.42", Endpoints.extractRuPublicIpv4ByName("ip.mail.ru", "<p>IP: 198.51.100.42</p>"))
+        assertEquals("198.51.100.42", Endpoints.extractRuPublicIpv4ByName("ip.nic.ru", """<p class="ip-value"> 198.51.100.42 </p>"""))
+        assertEquals(
+            "198.51.100.42",
+            Endpoints.extractRuPublicIpv4ByName("yandex.ru", """<div class="general-info__parameter-value">198.51.100.42</div>""")
+        )
+        assertEquals(
+            "198.51.100.42",
+            Endpoints.extractRuPublicIpv4ByName("whatismyip.ru", """<h1 title="Нажмите">198.51.100.42</h1>""")
+        )
+        assertNull(Endpoints.extractRuPublicIpv4ByName("ip.mail.ru", "<p>IP: 127.0.0.1</p>"))
+        assertNull(Endpoints.extractRuPublicIpv4ByName("yandex.ru", """<div class="general-info__parameter-value">127.0.0.1</div>"""))
     }
 }
