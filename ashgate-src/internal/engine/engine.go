@@ -262,6 +262,23 @@ type Engine struct {
 	ruRL               *logging.RateLimiter
 	downloadNoticeSeen map[pidKey]struct{}
 	sysDNS             sysDNSHealthTracker
+
+	// pendingDecision and pendingProc buffer structured-log emission until
+	// HandlePacket releases e.mu, keeping mutex hold time minimal.
+	pendingDecision pendingDecisionLog
+	pendingProc     rules.Process
+	hasPendingProc  bool
+}
+
+type pendingDecisionLog struct {
+	set     bool
+	proto   uint8
+	dst     packet.Addr
+	proc    rules.Process
+	dec     rules.Decision
+	ruleKey string
+	action  string
+	reason  string
 }
 
 // routingSummaryMeta is the latest context of one (process, rule, action)
@@ -274,7 +291,7 @@ type routingSummaryMeta struct {
 	ruleKey    string
 	action     string
 	proxy      string
-	dest       string
+	dst        packet.Addr
 }
 
 type fragKey struct {
@@ -877,13 +894,34 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 
 	var ksFn func(string)
 	var ksPath string
+	var pdec pendingDecisionLog
+	var pproc rules.Process
+	var hasPProc bool
 	e.mu.Lock()
 	res, done := e.fastPath(pkt, &h)
 	if !done {
 		res, ksFn, ksPath = e.decide(pkt, &h, meta, proc, found, final || again)
 	}
 	e.firstFragmentLocked(&h, res.Action)
+	if e.pendingDecision.set {
+		pdec = e.pendingDecision
+		e.pendingDecision = pendingDecisionLog{}
+	}
+	if e.hasPendingProc {
+		pproc = e.pendingProc
+		e.pendingProc = rules.Process{}
+		e.hasPendingProc = false
+		hasPProc = true
+	}
 	e.mu.Unlock()
+	if hasPProc {
+		logging.Debug(context.Background(), "process", logging.EventProcessDiscover,
+			"process discovered",
+			"process", display(pproc), "path", pproc.Path, "process_pid", pproc.PID, "ppid", pproc.PPID)
+	}
+	if pdec.set {
+		e.emitDecisionLog(pdec)
+	}
 	if ksFn != nil {
 		ksFn(ksPath)
 	}
@@ -1801,12 +1839,16 @@ func (e *Engine) emitRoutingSummary(key string, count int64, firstSeen, lastSeen
 	if !ok {
 		meta = metaFromDecisionKey(key)
 	}
+	destStr := ""
+	if !meta.dst.IsZero() {
+		destStr = meta.dst.String()
+	}
 	logging.Info(context.Background(), "routing", logging.EventRoutingDecisionSummary,
 		"suppressed routing decisions",
 		"process", meta.process, "process_pid", meta.processPID,
 		"proto", meta.proto,
 		"rule", meta.ruleKey, "action", meta.action,
-		"proxy", meta.proxy, "dest", meta.dest,
+		"proxy", meta.proxy, "dest", destStr,
 		"count", count,
 		"first_seen", firstSeen.UTC().Format(time.RFC3339Nano),
 		"last_seen", lastSeen.UTC().Format(time.RFC3339Nano))
@@ -1873,7 +1915,7 @@ func (e *Engine) logConfigApply(cfg *config.Config) {
 }
 
 // logProcessDiscovered announces a process instance once. The caller holds
-// e.mu; the set is bounded like the resolver's caches.
+// e.mu; emission is deferred until HandlePacket unlocks e.mu.
 func (e *Engine) logProcessDiscovered(proc rules.Process) {
 	if logging.Default() == nil || proc.PID == 0 {
 		return
@@ -1889,44 +1931,70 @@ func (e *Engine) logProcessDiscovered(proc rules.Process) {
 		clear(e.processSeen)
 	}
 	e.processSeen[k] = struct{}{}
-	logging.Debug(context.Background(), "process", logging.EventProcessDiscover,
-		"process discovered",
-		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID)
+	e.pendingProc = proc
+	e.hasPendingProc = true
 }
 
-// logDecision records the first routing decision for a (process, rule, action)
-// tuple and the rule match behind it. Later identical decisions are counted
-// and appear in the periodic summary instead. The caller holds e.mu.
+// logDecision queues the routing decision for emission after HandlePacket
+// releases e.mu. The caller holds e.mu.
 func (e *Engine) logDecision(h *packet.Header, proc rules.Process, snap *snapshot, dec rules.Decision, action, reason string) {
 	if logging.Default() == nil || snap == nil {
 		return
-	}
-	if e.routingRL == nil {
-		e.routingRL = logging.NewRateLimiter(logRateWindow, logRateKeys)
 	}
 	ruleKey := ""
 	if dec.RuleIndex >= 0 && dec.RuleIndex < len(snap.ruleKeys) {
 		ruleKey = snap.ruleKeys[dec.RuleIndex]
 	}
-	kind := matchKindName(dec.MatchKind)
-	key := decisionKey(proc, ruleKey, action)
+	e.pendingDecision = pendingDecisionLog{
+		set:     true,
+		proto:   h.Proto,
+		dst:     h.Dst,
+		proc:    proc,
+		dec:     dec,
+		ruleKey: ruleKey,
+		action:  action,
+		reason:  reason,
+	}
+}
+
+// emitDecisionLog records the first routing decision for a (process, rule, action)
+// tuple and the rule match behind it, outside e.mu. Later identical decisions
+// are counted and appear in the periodic summary instead.
+func (e *Engine) emitDecisionLog(d pendingDecisionLog) {
+	if logging.Default() == nil {
+		return
+	}
+	e.logMu.Lock()
+	rl := e.routingRL
+	if rl == nil {
+		rl = logging.NewRateLimiter(logRateWindow, logRateKeys)
+		e.routingRL = rl
+	}
+	e.logMu.Unlock()
+
+	proc := d.proc
+	procName := display(proc)
+	proto := protoName(d.proto)
+	kind := matchKindName(d.dec.MatchKind)
+	key := decisionKey(procName, proc.PID, proc.Started, d.ruleKey, d.action)
 	// Record the context before the limiter decides: a suppressed repeat must
 	// still update the destination the summary will report.
 	e.noteRoutingMeta(key, routingSummaryMeta{
-		process: display(proc), processPID: proc.PID,
-		proto:   protoName(h.Proto),
-		ruleKey: ruleKey, action: action,
-		proxy: dec.Proxy, dest: h.Dst.String(),
+		process: procName, processPID: proc.PID,
+		proto:   proto,
+		ruleKey: d.ruleKey, action: d.action,
+		proxy: d.dec.Proxy, dst: d.dst,
 	})
-	if !e.routingRL.Record(key) {
+	if !rl.Record(key) {
 		return
 	}
 	ctx := context.Background()
+	destStr := d.dst.String()
 	logging.Debug(ctx, "routing", logging.EventRoutingDecision, "routing decision",
-		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
-		"proto", protoName(h.Proto), "dest", h.Dst.String(),
-		"action", action, "proxy", dec.Proxy, "rule_key", ruleKey,
-		"match_kind", kind, "reason", reason, "parent", dec.Parent)
+		"process", procName, "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
+		"proto", proto, "dest", destStr,
+		"action", d.action, "proxy", d.dec.Proxy, "rule_key", d.ruleKey,
+		"match_kind", kind, "reason", d.reason, "parent", d.dec.Parent)
 	if kind == "none" {
 		return
 	}
@@ -1940,9 +2008,9 @@ func (e *Engine) logDecision(h *packet.Header, proc rules.Process, snap *snapsho
 		event = logging.EventRoutingRuleAutoMatch
 	}
 	logging.Debug(ctx, "routing", event, "routing rule matched",
-		"process", display(proc), "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
-		"action", action, "proxy", dec.Proxy, "rule_key", ruleKey,
-		"match_kind", kind, "reason", reason, "parent", dec.Parent)
+		"process", procName, "path", proc.Path, "process_pid", proc.PID, "ppid", proc.PPID,
+		"action", d.action, "proxy", d.dec.Proxy, "rule_key", d.ruleKey,
+		"match_kind", kind, "reason", d.reason, "parent", d.dec.Parent)
 }
 
 // matchKindName maps rules.MatchKind to the schema's match_kind values. A
@@ -1965,17 +2033,17 @@ func matchKindName(kind string) string {
 
 // decisionKey identifies the (process, rule, action) tuple a decision belongs
 // to, so the limiter suppresses only exact repeats.
-func decisionKey(proc rules.Process, ruleKey, action string) string {
-	var b strings.Builder
-	b.Grow(len(proc.Path) + len(ruleKey) + 48)
-	b.WriteString(display(proc))
-	b.WriteByte('|')
-	b.WriteString(strconv.FormatUint(uint64(proc.PID), 10))
-	b.WriteByte('|')
-	b.WriteString(strconv.FormatInt(proc.Started, 10))
-	b.WriteByte('|')
-	b.WriteString(ruleKey)
-	b.WriteByte('|')
-	b.WriteString(action)
-	return b.String()
+func decisionKey(procName string, pid uint32, started int64, ruleKey, action string) string {
+	var stack [128]byte
+	b := stack[:0]
+	b = append(b, procName...)
+	b = append(b, '|')
+	b = strconv.AppendUint(b, uint64(pid), 10)
+	b = append(b, '|')
+	b = strconv.AppendInt(b, started, 10)
+	b = append(b, '|')
+	b = append(b, ruleKey...)
+	b = append(b, '|')
+	b = append(b, action...)
+	return string(b)
 }

@@ -27,6 +27,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"ashgate/internal/config"
@@ -218,6 +219,11 @@ type controller struct {
 	doneOnce     sync.Once
 	// loopDone is closed when subsLoop has returned.
 	loopDone chan struct{}
+	subWake  chan struct{}
+	ksWake   chan struct{}
+	subTicks atomic.Int64
+	ksTicks  atomic.Int64
+	cfgGen   uint64
 	// fo is for tests of the failover loop; see foHooks.
 	fo foHooks
 
@@ -274,6 +280,8 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 		path: path, cfg: cfg, logs: logs, checks: map[string]probe.Report{},
 		bridges: vless.NewManager(), bridgeSt: map[string]vless.Status{}, hooks: h,
 		token: newToken(), testToken: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
+		subWake:    make(chan struct{}, 1),
+		ksWake:     make(chan struct{}, 1),
 		inspector:  process.NewInspector(),
 		ksDebounce: defaultKSDebounce,
 		ruRL:       logging.NewRateLimiter(30*time.Second, 256),
@@ -1580,9 +1588,11 @@ func (c *controller) start() error {
 		return nil
 	}
 	cfg := c.materializeLocked(cloneCfg(c.cfg))
+	startGen := c.cfgGen
 	logs := c.logs
 	c.mu.Unlock()
 	startSession := c.startSession
+	customStart := startSession != nil
 	if startSession == nil {
 		startSession = rt.StartWith
 	}
@@ -1600,23 +1610,33 @@ func (c *controller) start() error {
 	c.applyMu.Lock()
 	c.mu.Lock()
 	closedNow := c.closed
+	cfgChanged := c.cfgGen != startGen
 	c.mu.Unlock()
 	if closedNow {
 		c.applyMu.Unlock()
 		stopUnpublished(sess)
 		return errors.New("Ashgate завершает работу")
 	}
-	rcfg := c.runtimeCfg()
-	wired, _ := c.syncBridgesWired(rcfg)
 	var applyErr error
-	if sess.Running() {
-		if c.applySession != nil {
-			applyErr = c.applySession(sess, wired)
-		} else if c.bridges != nil {
-			applyErr = sess.ApplyWired(wired)
-		} else {
-			applyErr = sess.Apply(rcfg)
+	if customStart || c.applySession != nil || cfgChanged || c.bridges == nil {
+		rcfg := c.runtimeCfg()
+		wired, _ := c.syncBridgesWired(rcfg)
+		if sess.Running() {
+			if c.applySession != nil {
+				applyErr = c.applySession(sess, wired)
+			} else if c.bridges != nil {
+				applyErr = sess.ApplyWired(wired)
+			} else {
+				applyErr = sess.Apply(rcfg)
+			}
 		}
+	} else {
+		// rt.StartWith already synced c.bridges and applied cfg to the new
+		// engine; only refresh controller's cached bridge status map.
+		st := c.bridges.Snapshot()
+		c.mu.Lock()
+		c.bridgeSt = st
+		c.mu.Unlock()
 	}
 	if applyErr != nil && !errors.Is(applyErr, rt.ErrNoEngine) {
 		c.mu.Lock()
@@ -1642,6 +1662,8 @@ func (c *controller) start() error {
 	// reentrant, and holding it here froze the window on Start (0.7.1).
 	c.mu.Unlock()
 	c.applyMu.Unlock()
+	c.wakeSubs()
+	c.wakeKS()
 	sess.SetOnKillSwitchTarget(c.noteKillTarget)
 	// Capture is up, so the firewall block can be lifted. Wait for it (and
 	// for the guard), like stop does: until then proxied apps are still
@@ -1682,6 +1704,8 @@ func (c *controller) start() error {
 			c.stopKillFlushLocked()
 		}
 		c.mu.Unlock()
+		c.wakeSubs()
+		c.wakeKS()
 	}()
 	return nil
 }
@@ -1837,6 +1861,7 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	}
 	c.mu.Lock()
 	c.cfg = cp
+	c.cfgGen++
 	c.hintsCache = nil
 	c.hintsAt = time.Time{}
 	c.hintsGen++

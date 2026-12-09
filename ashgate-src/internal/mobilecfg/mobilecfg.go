@@ -356,12 +356,23 @@ func XrayJSONWithAddress(p Profile, resolvedIP string) ([]byte, error) {
 // для быстрого fallback без таймаутов freedom, тогда как зарубежный IPv6
 // продолжает идти через TagProxy.
 func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]byte, error) {
+	return xrayJSON(p, resolvedIP, allowDirectIPv6, true)
+}
+
+// XrayJSONCompact строит компактный JSON-документ Xray для vless.RunCompact:
+// для VLESS и SOCKS5 не сериализует 10 856 RU CIDR в JSON (их проверяет
+// ruGuard через rubypass.ContainsAddr без пересборки IPMatcher). Для HTTP-прокси
+// RU CIDR сохраняются в JSON, т.к. правило блокировки UDP стоит после них.
+func XrayJSONCompact(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]byte, error) {
+	return xrayJSON(p, resolvedIP, allowDirectIPv6, p.Kind == KindHTTP)
+}
+
+func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, includeRUCIDRs bool) ([]byte, error) {
 	proxy, err := proxyOutbound(p, resolvedIP)
 	if err != nil {
 		return nil, err
 	}
 	direct := DirectDomains()
-	v4CIDRs, v6CIDRs := ruCIDRs()
 	tun := map[string]any{
 		"tag":      TagTun,
 		"protocol": "tun",
@@ -411,14 +422,19 @@ func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]
 	}
 	rules = append(rules,
 		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "domain": direct, "outboundTag": TagDirect},
-		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": v4CIDRs, "outboundTag": TagDirect},
 	)
-	v6Outbound := TagDirect
-	if !allowDirectIPv6 {
-		v6Outbound = TagBlock
+	if includeRUCIDRs {
+		v4CIDRs, v6CIDRs := ruCIDRs()
+		v6Outbound := TagDirect
+		if !allowDirectIPv6 {
+			v6Outbound = TagBlock
+		}
+		rules = append(rules,
+			map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": v4CIDRs, "outboundTag": TagDirect},
+			map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": v6CIDRs, "outboundTag": v6Outbound},
+		)
 	}
 	rules = append(rules,
-		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": v6CIDRs, "outboundTag": v6Outbound},
 		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "ip": LANRanges, "outboundTag": TagDirect},
 	)
 	if p.Kind == KindHTTP {
@@ -532,11 +548,28 @@ func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 	}
 }
 
-// Mask hides the profile's secrets (UUID, keys, password) and the server's
-// address in a message, in case an Xray error quotes them: the message is
-// shown on screen and ends up in screenshots. Values under 4 characters
-// could match ordinary words and are left alone.
-func (p Profile) Mask(msg string) string {
+// Masker caches the pre-parsed secret list of one Profile so log masking does
+// not re-parse the VLESS URL and extra JSON on every log line.
+type Masker struct {
+	replacer *strings.Replacer
+}
+
+// Mask replaces every profile secret (>= 4 bytes, longest first) in msg with "***".
+func (m *Masker) Mask(msg string) string {
+	if m == nil || m.replacer == nil || msg == "" {
+		return msg
+	}
+	return m.replacer.Replace(msg)
+}
+
+var (
+	lastMaskerMu sync.RWMutex
+	lastMaskProf Profile
+	lastMasker   *Masker
+)
+
+// NewMasker extracts and sorts the profile's secrets once into a reusable Masker.
+func (p Profile) NewMasker() *Masker {
 	secrets := []string{p.Pass, p.User, p.Host, p.Link}
 	if u, err := url.Parse(strings.TrimSpace(p.Link)); err == nil {
 		q := u.Query()
@@ -566,12 +599,45 @@ func (p Profile) Mask(msg string) string {
 	}
 	// Longest first, so a shorter value never cuts a longer one in half.
 	sort.Slice(secrets, func(i, j int) bool { return len(secrets[i]) > len(secrets[j]) })
+	seen := make(map[string]struct{}, len(secrets))
+	pairs := make([]string, 0, len(secrets)*2)
 	for _, s := range secrets {
-		if len(s) >= 4 {
-			msg = strings.ReplaceAll(msg, s, "***")
+		if len(s) < 4 {
+			continue
 		}
+		if _, dup := seen[s]; dup {
+			continue
+		}
+		seen[s] = struct{}{}
+		pairs = append(pairs, s, "***")
 	}
-	return msg
+	if len(pairs) == 0 {
+		return &Masker{}
+	}
+	return &Masker{replacer: strings.NewReplacer(pairs...)}
+}
+
+// Mask hides the profile's secrets (UUID, keys, password) and the server's
+// address in a message, in case an Xray error quotes them: the message is
+// shown on screen and ends up in screenshots. Values under 4 characters
+// could match ordinary words and are left alone.
+func (p Profile) Mask(msg string) string {
+	if msg == "" {
+		return ""
+	}
+	lastMaskerMu.RLock()
+	if lastMasker != nil && lastMaskProf == p {
+		m := lastMasker
+		lastMaskerMu.RUnlock()
+		return m.Mask(msg)
+	}
+	lastMaskerMu.RUnlock()
+	m := p.NewMasker()
+	lastMaskerMu.Lock()
+	lastMaskProf = p
+	lastMasker = m
+	lastMaskerMu.Unlock()
+	return m.Mask(msg)
 }
 
 func collectExtraStrings(node any, out *[]string) {

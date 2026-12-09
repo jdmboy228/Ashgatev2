@@ -1,5 +1,6 @@
 package io.ashgate.android
 
+import java.io.BufferedOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
@@ -26,6 +27,7 @@ class RotatingLogStore(
 ) {
     private companion object {
         const val READ_CHUNK_BYTES = 8 * 1024
+        const val WRITE_BUFFER_BYTES = 16 * 1024
         const val NEWLINE: Byte = 10
         const val CARRIAGE_RETURN: Byte = 13
     }
@@ -34,6 +36,13 @@ class RotatingLogStore(
     private class RotationInfo(val file: String, val sizeBytes: Long, val archive: String)
 
     private val lock = Any()
+    private var activeOut: BufferedOutputStream? = null
+    private var activeBytes: Long = 0L
+
+    /** Number of times the active log file was opened; inspected by unit tests. */
+    @Volatile
+    internal var streamOpenCount: Int = 0
+        private set
 
     init {
         require(maxFileBytes > 0) { "maxFileBytes must be positive" }
@@ -41,27 +50,37 @@ class RotatingLogStore(
     }
 
     /**
-     * Appends one record line (a newline is added) and flushes it. When the
-     * write rotates the file, [onRotate] is called after the lock is released,
-     * so a callback that appends a record cannot deadlock the store.
+     * Appends one record line (a newline is added). When [flush] is true
+     * (the default for direct callers and crash paths), the buffered stream is
+     * flushed immediately; batched callers such as [AppLog]'s writer loop pass
+     * `flush = false` and call [flush] once the queue drains. When the write
+     * rotates the file, [onRotate] is called after the lock is released, so a
+     * callback that appends a record cannot deadlock the store.
      */
-    fun appendLine(line: String) {
+    fun appendLine(line: String, flush: Boolean = true) {
         var rotated: RotationInfo? = null
         synchronized(lock) {
             if (!dir.isDirectory) dir.mkdirs()
             val bytes = (line + "\n").toByteArray(Charsets.UTF_8)
             val active = activeFile()
-            if (active.isFile && active.length() > 0 && active.length() + bytes.size > maxFileBytes) {
+            val currentSize = if (activeOut != null) {
+                activeBytes
+            } else if (active.isFile) {
+                active.length()
+            } else {
+                0L
+            }
+            if (currentSize > 0 && currentSize + bytes.size > maxFileBytes) {
                 rotated = rotateLocked()
             }
             try {
-                FileOutputStream(activeFile(), true).use { out ->
-                    out.write(bytes)
-                    out.flush()
-                }
+                val out = ensureOpenLocked()
+                out.write(bytes)
+                activeBytes += bytes.size
+                if (flush) out.flush()
             } catch (_: IOException) {
-                // Logging must never break the caller: a full or missing disk
-                // only costs the record.
+                // Close any broken handle so the next append reopens cleanly.
+                closeStreamLocked()
             }
         }
         val info = rotated ?: return
@@ -72,11 +91,60 @@ class RotatingLogStore(
         }
     }
 
+    /** Flushes buffered bytes to the active log file. */
+    fun flush() {
+        synchronized(lock) {
+            flushLocked()
+        }
+    }
+
+    /** Flushes and closes the active log file stream. */
+    fun close() {
+        synchronized(lock) {
+            closeStreamLocked()
+        }
+    }
+
+    private fun ensureOpenLocked(): BufferedOutputStream {
+        activeOut?.let { return it }
+        val active = activeFile()
+        activeBytes = if (active.isFile) active.length() else 0L
+        val out = BufferedOutputStream(FileOutputStream(active, true), WRITE_BUFFER_BYTES)
+        activeOut = out
+        streamOpenCount++
+        return out
+    }
+
+    private fun flushLocked() {
+        try {
+            activeOut?.flush()
+        } catch (_: IOException) {
+            closeStreamLocked()
+        }
+    }
+
+    private fun closeStreamLocked() {
+        val out = activeOut ?: return
+        activeOut = null
+        try {
+            out.flush()
+        } catch (_: IOException) {
+        }
+        try {
+            out.close()
+        } catch (_: IOException) {
+        }
+    }
+
     /** Existing log files, oldest (highest archive index) first. */
-    fun listFilesOldestFirst(): List<File> = synchronized(lock) { listFilesOldestFirstLocked() }
+    fun listFilesOldestFirst(): List<File> = synchronized(lock) {
+        flushLocked()
+        listFilesOldestFirstLocked()
+    }
 
     /** Existing log files, newest (active file) first. */
     fun listFilesNewestFirst(): List<File> = synchronized(lock) {
+        flushLocked()
         listFilesOldestFirstLocked().reversed()
     }
 
@@ -92,6 +160,7 @@ class RotatingLogStore(
     ): List<LogRecord> {
         if (maxLines <= 0) return emptyList()
         synchronized(lock) {
+            flushLocked()
             val result = ArrayList<LogRecord>(minOf(maxLines, 128))
             val files = listFilesOldestFirstLocked().reversed()
             for (file in files) {
@@ -114,6 +183,8 @@ class RotatingLogStore(
     /** Deletes every log file owned by this store. */
     fun clear() {
         synchronized(lock) {
+            closeStreamLocked()
+            activeBytes = 0L
             for (file in ownedFilesLocked()) {
                 file.delete()
             }
@@ -122,6 +193,7 @@ class RotatingLogStore(
 
     /** Total size of the log files in bytes. */
     fun totalSizeBytes(): Long = synchronized(lock) {
+        flushLocked()
         var total = 0L
         for (file in ownedFilesLocked()) {
             total += file.length()
@@ -160,6 +232,8 @@ class RotatingLogStore(
     }
 
     private fun rotateLocked(): RotationInfo? {
+        closeStreamLocked()
+        activeBytes = 0L
         val active = activeFile()
         val size = if (active.isFile) active.length() else 0L
         if (maxFiles <= 1) {

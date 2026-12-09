@@ -2,6 +2,17 @@
 
 ## Desktop
 
+## 0.9.25
+
+Оптимизация производительности, памяти и энергопотребления по результатам бенчмарков (N17–N22):
+
+- **Убран JSON-круговорот 10 856 RU CIDR при старте мостов VLESS (`internal/vless`):** вместо сериализации 10 856 подсетей в JSON и пересборки `IPMatcher` в Xray на каждом старте/перезапуске моста проверка RU IP выполняется в `ruGuard` через `rubypass.ContainsAddr` с сохранением всех правил `ProtectPublished`, `ExcludeDomains`, `ExcludeIPs` и событий `OnRUTraffic` (старт моста с RU-защитой ускорен в ~20 раз, аллокации памяти снижены в ~72 раза).
+- **Быстрый запуск и переключение мостов (`internal/vless`, `internal/probe`, `internal/gui`):** для внутренних подключений Ashgate убран неиспользуемый loopback SOCKS5-слушатель `tagAshgate` (`freePort`/`waitPort`), переведены `probe.CheckTarget`, `tunnelClient` и `checkTunnelReason` на in-process `vless.DialTCPContext`, распараллелены DoH-подготовка и запуск нескольких мостов в `Manager.Sync` (с сериализацией глобальной инициализации `core.New` через `xrayInitMu`), устранён повторный `Engine.Apply` при старте сессии без изменений конфига.
+- **Оптимизация логирования и горячего пути решений (`internal/logging`, `internal/engine`, `internal/packet`):** `SanitizeText` использует lock-free снимок runtime-секретов и быстрые проверки перед RE2 (до ~239× быстрее и 0 аллокаций на чистых строках); `jsonSafe` избегает лишнего `json.Marshal` для базовых типов, кешируется `sourceFromPC`, пулится буфер `marshalLine`; логирование решений маршрутизации и `process.discover` вынесено из-под `engine.mu`, `routingSummaryMeta` хранит `packet.Addr` без преждевременного форматирования, ускорен `packet.Addr.String()`.
+- **Потоковая диагностика логов (`internal/diag`):** `GenerateSummary` и не-цепочечный `Query` читают JSONL потоково через типизированный заголовок без удержания всех записей и карты сырых строк в RAM (пиковая куча на 5 МБ логах снижена с ~39.5 МБ до ~3.5 МБ, время ~3–4× быстрее).
+- **Устранение холостых фоновых пробуждений (`internal/runtime`, `internal/logging`, `internal/gui`):** тикеры `capture.consume` (15 мс), `logging.asyncWriter` (250 мс), `subsLoop` (250 мс) и `ksLoop` (15 с) переведены на пробуждение по требованию и не будят процессор в простое.
+- **Устранение утечки callback-слотов Windows, буферы IP Helper и счётчик RU-обхода (`internal/netmon`, `internal/process`, `internal/engine`):** `netmon` регистрирует ровно два общих `windows.NewCallback` через `sync.Once` с маршрутизацией по `CallerContext` (покрыто тестом на 100 циклов `Start`/`Stop`); `process.loadTables` переиспользует буферы IP Helper через `sync.Pool` (~6.4× меньше аллокаций); `engine/tcp.go` больше не засчитывает пользовательские не-российские `DirectDomains` в `RUStats.ProtectedCount` / `RUBypassed`.
+
 ## 0.9.24
 
 Критические исправления безопасности и гонок (P0) по итогам полного аудита:
@@ -789,6 +800,15 @@ hit-test родителя до них не доходил. Рамка снова
 уже существующего перехвата, UDP где это возможно. Отдельный клиент не нужен.
 
 ## Android
+
+## Android 0.1.9
+
+Оптимизация производительности, памяти и расхода батареи (N17–N20):
+
+- **Быстрый запуск Xray без JSON-сериализации 10 856 RU CIDR (`internal/mobilecfg`, `internal/vless`, `mobile`):** для VLESS и SOCKS5 используется компактная конфигурация `XrayJSONCompact` + `vless.RunCompact`, где RU CIDR проверяются напрямую в `ruGuard` через `rubypass.ContainsAddr` с соблюдением `allowDirectIPv6` и порта 853 (старт ядра ускорен в ~7 раз, аллокации снижены с ~15.3 МБ до ~800 КБ).
+- **Кэширование маскировщика секретов профиля и буферизация записи логов (`internal/mobilecfg`, `mobile`, `RotatingLogStore.kt`, `AppLog.kt`):** добавлен `Profile.NewMasker()` с кэшированием `strings.Replacer` (~42× быстрее при логировании); `RotatingLogStore` держит открытый `BufferedOutputStream` вместо переоткрытия `FileOutputStream` на каждую строку с пакетным `flush()` при опустошении очереди `AppLog`.
+- **Потоковое построение `summary.md` (`LogSummary.kt`):** однопроходный `SummaryAccumulator` заменил загрузку всех записей в `ArrayList<LogRecord>`, удерживая расход памяти O(1) на больших архивах логов.
+- **Ноль фоновых пробуждений ANR watchdog (`AnrWatchdogGate.kt`, `AshgateApp.kt`):** поток `ashgate-anr-watchdog` засыпает через `Object.wait()` при уходе приложения в фон вместо периодического `Thread.sleep(2000)` 24/7.
 
 ## Android 0.1.8
 

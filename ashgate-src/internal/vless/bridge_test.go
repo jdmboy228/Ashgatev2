@@ -21,6 +21,8 @@ import (
 
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
+	xoutbound "github.com/xtls/xray-core/features/outbound"
+	"github.com/xtls/xray-core/transport"
 )
 
 // TestBuildXrayConfigBufferSize pins the per-connection pipe size to Xray's
@@ -805,5 +807,81 @@ func TestEndpointMetaDetectsSecretChangesWithoutStoringPlaintext(t *testing.T) {
 	ep3.Inbound.Pass = "secret-pass-2"
 	if got := diffEndpoint(meta, ep3); !reflect.DeepEqual(got, []string{"inbound.auth"}) {
 		t.Fatalf("Inbound.Pass change diff = %v, want [inbound.auth]", got)
+	}
+}
+
+type stubOutboundHandler struct {
+	xoutbound.Handler
+	tag string
+}
+
+func (s *stubOutboundHandler) Tag() string                               { return s.tag }
+func (s *stubOutboundHandler) Dispatch(context.Context, *transport.Link) {}
+func (s *stubOutboundHandler) Start() error                              { return nil }
+func (s *stubOutboundHandler) Close() error                              { return nil }
+func (s *stubOutboundHandler) Type() any                                 { return xoutbound.Handler(s) }
+
+func TestRUGuardCompactAndDesktop(t *testing.T) {
+	directH := &stubOutboundHandler{tag: tagDirect}
+	blockH := &stubOutboundHandler{tag: tagBlock}
+
+	makeCtx := func(inbound, ip string, port uint16, domain string) (context.Context, *session.Outbound) {
+		target := xnet.Destination{Network: xnet.Network_TCP, Address: xnet.ParseAddress(ip), Port: xnet.Port(port)}
+		ob := &session.Outbound{OriginalTarget: target, Target: target, Tag: tagProxy}
+		if domain != "" {
+			ob.RouteTarget = xnet.Destination{Network: xnet.Network_TCP, Address: xnet.DomainAddress(domain), Port: xnet.Port(port)}
+		}
+		ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: inbound})
+		ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{ob})
+		return ctx, ob
+	}
+
+	// Desktop guard: protects ashgate (and published when ProtectPublished=true),
+	// respects ExcludeIPs and ExcludeDomains.
+	dg := newDesktopRUGuard(ClientConfig{
+		Routing: Routing{
+			RUProtection:     true,
+			ProtectPublished: false,
+			ExcludeIPs:       []string{"95.163.1.1"},
+			ExcludeDomains:   []string{"excluded.ru"},
+		},
+	})
+	if h, _ := dg.prepareDispatch(func() (context.Context, xoutbound.Handler, xoutbound.Handler) {
+		ctx, _ := makeCtx(tagAshgate, "87.250.250.242", 443, "")
+		return ctx, directH, blockH
+	}()); h != directH {
+		t.Fatalf("desktop RU IP on ashgate -> %v, want directH", h)
+	}
+	ctxExIP, _ := makeCtx(tagAshgate, "95.163.1.1", 443, "")
+	if h, _ := dg.prepareDispatch(ctxExIP, directH, blockH); h != nil {
+		t.Fatalf("desktop excluded RU IP -> %v, want nil (proxy)", h)
+	}
+	ctxExDom, _ := makeCtx(tagAshgate, "87.250.250.242", 443, "sub.excluded.ru")
+	if h, _ := dg.prepareDispatch(ctxExDom, directH, blockH); h != nil {
+		t.Fatalf("desktop excluded domain -> %v, want nil (proxy)", h)
+	}
+	ctxPub, _ := makeCtx(tagPublished, "87.250.250.242", 443, "")
+	if h, _ := dg.prepareDispatch(ctxPub, directH, blockH); h != nil {
+		t.Fatalf("desktop unprotected published RU IP -> %v, want nil (proxy)", h)
+	}
+	ctxForeign, _ := makeCtx(tagAshgate, "1.1.1.1", 443, "")
+	if h, _ := dg.prepareDispatch(ctxForeign, directH, blockH); h != nil {
+		t.Fatalf("desktop foreign IP -> %v, want nil (proxy)", h)
+	}
+
+	// Mobile compact guard: reroutes RU IPv4 to direct, RU IPv6 to block when
+	// allowDirectIPv6=false, keeps foreign IP and DoT port 853 on proxy.
+	mg := &ruGuard{matchRUCIDRs: true, allowDirectIPv6: false}
+	ctxM4, obM4 := makeCtx("tun", "87.250.250.242", 443, "")
+	if h, _ := mg.prepareDispatch(ctxM4, directH, blockH); h != directH || obM4.Tag != tagDirect {
+		t.Fatalf("mobile compact RU IPv4 -> h=%v tag=%q, want direct", h, obM4.Tag)
+	}
+	ctxM6, obM6 := makeCtx("tun", "2a02:6b8::1", 443, "")
+	if h, _ := mg.prepareDispatch(ctxM6, directH, blockH); h != blockH || obM6.Tag != tagBlock {
+		t.Fatalf("mobile compact RU IPv6 (v6 off) -> h=%v tag=%q, want block", h, obM6.Tag)
+	}
+	ctxDoT, _ := makeCtx("tun", "87.250.250.242", 853, "")
+	if h, _ := mg.prepareDispatch(ctxDoT, directH, blockH); h != nil {
+		t.Fatalf("mobile compact port 853 -> %v, want nil (proxy)", h)
 	}
 }

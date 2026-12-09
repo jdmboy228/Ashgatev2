@@ -47,18 +47,71 @@ const (
 	defaultGuardMaxPerWindow = 5
 )
 
+func (c *controller) wakeKS() {
+	if c == nil || c.ksWake == nil {
+		return
+	}
+	select {
+	case c.ksWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *controller) ksNeedsPoll() bool {
+	c.ksMu.Lock()
+	clean := c.ksClean
+	c.ksMu.Unlock()
+	c.mu.Lock()
+	cfg := c.cfg
+	ksErr := c.ksErr
+	fwWarn := c.ksFirewallWarn
+	c.mu.Unlock()
+	if cfg != nil && killWanted(cfg) {
+		return true
+	}
+	return !clean || ksErr != "" || fwWarn != ""
+}
+
 // ksLoop keeps the firewall rules in step with the config and with the
-// processes that start while capture is stopped.
+// processes that start while capture is stopped. When Kill Switch is disabled
+// and firewall rules are clean, it sleeps on ksWake without periodic wakeups.
 func (c *controller) ksLoop() {
 	defer logging.Recover(context.Background(), "gui.ks-loop")
 	_ = c.syncKill()
-	t := time.NewTicker(ksEvery)
-	defer t.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
+		if !c.ksNeedsPoll() {
+			select {
+			case <-c.done:
+				return
+			case <-c.ksWake:
+				_ = c.syncKill()
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(ksEvery)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(ksEvery)
+		}
 		select {
 		case <-c.done:
 			return
-		case <-t.C:
+		case <-c.ksWake:
+			_ = c.syncKill()
+		case <-timer.C:
+			c.ksTicks.Add(1)
 			_ = c.syncKill()
 		}
 	}
@@ -962,6 +1015,7 @@ func (c *controller) kickKill() {
 	if c.hooks.firewall == nil {
 		return
 	}
+	c.wakeKS()
 	c.mu.Lock()
 	c.ksPending = true
 	start := !c.ksRunning

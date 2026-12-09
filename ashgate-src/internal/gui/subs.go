@@ -269,6 +269,7 @@ func (c *controller) syncSubsLocked(cfg *config.Config, now time.Time) {
 			delete(c.subs, name)
 		}
 	}
+	c.wakeSubs()
 }
 
 // materializeLocked fills each subscription proxy of cfg (a copy) with its
@@ -340,18 +341,86 @@ func (c *controller) subLog(name, status, msg string) {
 	}
 }
 
+func (c *controller) wakeSubs() {
+	if c == nil || c.subWake == nil {
+		return
+	}
+	select {
+	case c.subWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *controller) nextSubWait(now time.Time) (time.Duration, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.subs) == 0 {
+		return 0, false
+	}
+	sess := c.tunnel()
+	if sess != nil && sess.Running() {
+		return subTick, true
+	}
+	var earliest time.Time
+	for _, g := range c.subs {
+		if g.url == "" || c.subFetching {
+			continue
+		}
+		if earliest.IsZero() || g.nextFetch.Before(earliest) {
+			earliest = g.nextFetch
+		}
+	}
+	if earliest.IsZero() {
+		return 0, false
+	}
+	wait := earliest.Sub(now)
+	if wait < 0 {
+		wait = 0
+	}
+	return wait, true
+}
+
 // subsLoop runs updates, and watches the traffic through the active
-// servers for the checks and probes it calls for.
+// servers for the checks and probes it calls for. When there are no
+// subscriptions (or capture is stopped and no fetch is due), it sleeps on
+// subWake without periodic wakeups.
 func (c *controller) subsLoop() {
 	defer close(c.loopDone)
 	defer logging.Recover(c.baseCtx(), "subs.loop")
-	t := time.NewTicker(subTick)
-	defer t.Stop()
+	var timer *time.Timer
+	defer func() {
+		if timer != nil {
+			timer.Stop()
+		}
+	}()
 	for {
+		delay, active := c.nextSubWait(time.Now())
+		if !active {
+			select {
+			case <-c.done:
+				return
+			case <-c.subWake:
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(delay)
+		} else {
+			if !timer.Stop() {
+				select {
+				case <-timer.C:
+				default:
+				}
+			}
+			timer.Reset(delay)
+		}
 		select {
 		case <-c.done:
 			return
-		case <-t.C:
+		case <-c.subWake:
+			continue
+		case <-timer.C:
+			c.subTicks.Add(1)
 			c.subsTick(time.Now())
 		}
 	}
@@ -531,8 +600,9 @@ func directClient() *http.Client {
 	return &http.Client{Transport: &http.Transport{Proxy: nil, ForceAttemptHTTP2: true, DisableKeepAlives: true, DialContext: bootstrap.Dial}}
 }
 
-// tunnelClient sends requests through a bridge's private inbound. Host
-// names travel to the VLESS server, so nothing is resolved locally.
+// tunnelClient sends requests through a bridge in-process (or via SOCKS5
+// when tests supply a standalone SOCKS5 listener). Host names travel to the
+// VLESS server, so nothing is resolved locally.
 func tunnelClient(st vless.Status) *http.Client {
 	via := config.Proxy{Address: st.SOCKS, Username: st.User, Password: st.Pass}
 	return &http.Client{Transport: &http.Transport{
@@ -545,7 +615,11 @@ func tunnelClient(st vless.Status) *http.Client {
 				return nil, err
 			}
 			port, _ := strconv.Atoi(portStr)
-			return socks5.Dial(ctx, via, host, uint16(port))
+			conn, err := vless.DialTCPContext(ctx, st.SOCKS, host, uint16(port))
+			if errors.Is(err, vless.ErrBridgeNotRunning) {
+				return socks5.Dial(ctx, via, host, uint16(port))
+			}
+			return conn, err
 		},
 	}}
 }
@@ -596,6 +670,7 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 	g.gen++
 	g.nextFetch = nextUpdate(now)
 	c.cfg = cfg
+	c.cfgGen++
 	var applyGen uint64
 	if reconnect {
 		g.applyGen++
@@ -603,6 +678,7 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 		g.applying = true
 	}
 	c.mu.Unlock()
+	c.wakeSubs()
 	c.subLog(name, "info", "Подписка обновлена: серверов "+strconv.Itoa(len(ordered)))
 	logging.Info(c.baseCtx(), "subs", logging.EventSubsUpdateApplied, "subscription update applied",
 		"proxy", name, "servers_count", len(ordered), "switched", reconnect)
@@ -642,8 +718,10 @@ func (c *controller) subFailed(name string, err error, now time.Time) {
 	if config.Save(c.path, cfg) == nil {
 		c.mu.Lock()
 		c.cfg = cfg
+		c.cfgGen++
 		c.mu.Unlock()
 	}
+	c.wakeSubs()
 	c.subLog(name, "error", "Подписка не обновилась: "+err.Error()+". Остаётся прежний список")
 }
 
@@ -735,6 +813,7 @@ func (c *controller) healthCheck(name, trigger string) {
 		g.applyGen++
 		applyGen = g.applyGen
 		g.applying = true
+		c.cfgGen++
 	}
 	c.mu.Unlock()
 	if switched {
@@ -885,6 +964,7 @@ func (c *controller) probePrimary(name string) {
 		g.applyGen++
 		applyGen = g.applyGen
 		g.applying = true
+		c.cfgGen++
 	}
 	c.mu.Unlock()
 	if back {
@@ -1002,7 +1082,10 @@ func checkTunnelReason(ctx context.Context, addr, user, pass string) (failover.R
 		}
 		return failover.Failed, checkErrReason(err)
 	}
-	conn, err := socks5.Dial(ctx, config.Proxy{Address: addr, Username: user, Password: pass}, healthHost, healthPort)
+	conn, err := vless.DialTCPContext(ctx, addr, healthHost, healthPort)
+	if errors.Is(err, vless.ErrBridgeNotRunning) {
+		conn, err = socks5.Dial(ctx, config.Proxy{Address: addr, Username: user, Password: pass}, healthHost, healthPort)
+	}
 	if err != nil {
 		return bad(err)
 	}

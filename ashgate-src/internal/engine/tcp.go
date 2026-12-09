@@ -13,6 +13,7 @@ import (
 	"ashgate/internal/logbuf"
 	"ashgate/internal/logging"
 	"ashgate/internal/packet"
+	"ashgate/internal/rubypass"
 	"ashgate/internal/rules"
 	"ashgate/internal/vless"
 )
@@ -195,9 +196,11 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 	var ruBypassed bool
 	if d, ok := upstream.(interface{ Direct() bool }); ok && d.Direct() {
 		if snap := e.snap.Load(); snap != nil && snap.ruProtection {
-			e.ruStats.noteProtected()
-			ruBypassed = true
-			e.logRUBypassed(procName, dest, domain, "vless_direct")
+			if (domain != "" && rubypass.IsRussianDomain(domain)) || isRussianAddr(flow.orig) {
+				e.ruStats.noteProtected()
+				ruBypassed = true
+				e.logRUBypassed(procName, dest, domain, "vless_direct")
+			}
 		}
 	}
 	e.log(logbuf.Event{

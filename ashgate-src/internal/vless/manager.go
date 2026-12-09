@@ -213,11 +213,15 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 
 	// Phase B: pre-resolve break-before-make endpoints (DoH / validation) while
 	// the old bridges are still up and serving traffic.
-	prepped := make(map[string]prepResult, len(breakBeforeMake))
+	var bbmItems []Endpoint
 	for _, item := range unique {
-		if breakBeforeMake[item.Name] == nil {
-			continue
+		if breakBeforeMake[item.Name] != nil {
+			bbmItems = append(bbmItems, item)
 		}
+	}
+	prepped := make(map[string]prepResult, len(bbmItems))
+	if len(bbmItems) == 1 {
+		item := bbmItems[0]
 		rt := item.Routing
 		if rt.ProxyName == "" {
 			rt.ProxyName = item.Name
@@ -228,6 +232,29 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 			err = maskSecrets(err, item.Params)
 		}
 		prepped[item.Name] = prepResult{cc: cc, generated: gen, err: err, start: start}
+	} else if len(bbmItems) > 1 {
+		bbmResults := make([]prepResult, len(bbmItems))
+		var wg sync.WaitGroup
+		for i, item := range bbmItems {
+			wg.Add(1)
+			go func(idx int, ep Endpoint) {
+				defer wg.Done()
+				rt := ep.Routing
+				if rt.ProxyName == "" {
+					rt.ProxyName = ep.Name
+				}
+				start := time.Now()
+				cc, gen, err := prepareListen(m.ctx, ep.Address, ep.Params, ep.Inbound, rt)
+				if err != nil {
+					err = maskSecrets(err, ep.Params)
+				}
+				bbmResults[idx] = prepResult{cc: cc, generated: gen, err: err, start: start}
+			}(i, item)
+		}
+		wg.Wait()
+		for i, item := range bbmItems {
+			prepped[item.Name] = bbmResults[i]
+		}
 	}
 
 	next := make(map[string]*running, len(unique))
@@ -308,7 +335,19 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 	}
 
 	// Phase D: keep unchanged bridges, make-before-break restart remaining
-	// changed bridges, and start newly added bridges.
+	// changed bridges, and start newly added bridges (concurrently when >1).
+	type startJob struct {
+		item Endpoint
+		fp   string
+		cur  *running
+		had  bool
+	}
+	type startRes struct {
+		br    *Bridge
+		err   error
+		start time.Time
+	}
+	var jobs []startJob
 	for _, item := range unique {
 		if _, handled := status[item.Name]; handled {
 			continue
@@ -320,12 +359,34 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 			status[item.Name] = statusOf(cur.bridge)
 			continue
 		}
+		jobs = append(jobs, startJob{item: item, fp: fp, cur: cur, had: had})
+	}
+	results := make([]startRes, len(jobs))
+	runJob := func(idx int, job startJob) {
 		start := time.Now()
-		rt := item.Routing
+		rt := job.item.Routing
 		if rt.ProxyName == "" {
-			rt.ProxyName = item.Name
+			rt.ProxyName = job.item.Name
 		}
-		br, err := ListenWith(m.ctx, item.Address, item.Params, item.Inbound, rt)
+		br, err := ListenWith(m.ctx, job.item.Address, job.item.Params, job.item.Inbound, rt)
+		results[idx] = startRes{br: br, err: err, start: start}
+	}
+	if len(jobs) == 1 {
+		runJob(0, jobs[0])
+	} else if len(jobs) > 1 {
+		var wg sync.WaitGroup
+		for i, job := range jobs {
+			wg.Add(1)
+			go func(idx int, j startJob) {
+				defer wg.Done()
+				runJob(idx, j)
+			}(i, job)
+		}
+		wg.Wait()
+	}
+	for i, job := range jobs {
+		item, fp, cur, had := job.item, job.fp, job.cur, job.had
+		br, err, start := results[i].br, results[i].err, results[i].start
 		attrs := []any{
 			"proxy", item.Name,
 			"server", logging.MaskServerAddr(item.Address),
@@ -375,6 +436,21 @@ func (m *Manager) Sync(ctx context.Context, items []Endpoint) (map[string]Status
 		return status, errors.Join(errs...)
 	}
 	return status, nil
+}
+
+// Snapshot returns the current status of every running bridge without
+// synchronizing or restarting anything.
+func (m *Manager) Snapshot() map[string]Status {
+	if m == nil {
+		return map[string]Status{}
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make(map[string]Status, len(m.by))
+	for name, cur := range m.by {
+		out[name] = statusOf(cur.bridge)
+	}
+	return out
 }
 
 // Close stops every bridge.

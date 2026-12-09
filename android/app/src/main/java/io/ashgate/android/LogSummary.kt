@@ -68,14 +68,20 @@ object LogSummary {
         "heap_alloc_bytes",
     )
 
+    private const val LAST_ERRORS_LIMIT = 20
+    private const val LAST_CRASHES_LIMIT = 10
+    private const val SLOWEST_LIMIT = 10
+
     /**
      * Reads every file in [filesOldestFirst] (chronological order) and renders
-     * the summary. A blank line is skipped; a line that is not a Schema v1
-     * record counts as corrupt; a vanished or rotating file keeps whatever was
-     * read so far instead of failing the export.
+     * the summary in a single streaming pass so even 25 MB of rotated logs keep
+     * heap usage O(1) instead of retaining every parsed [LogRecord] in RAM. A
+     * blank line is skipped; a line that is not a Schema v1 record counts as
+     * corrupt; a vanished or rotating file keeps whatever was read so far
+     * instead of failing the export.
      */
     fun generate(filesOldestFirst: List<File>, meta: SummaryMeta): SummaryResult {
-        val records = ArrayList<LogRecord>(256)
+        val acc = SummaryAccumulator()
         var filesAnalyzed = 0
         var corruptLines = 0
         for (file in filesOldestFirst) {
@@ -87,14 +93,14 @@ object LogSummary {
                         val line = reader.readLine() ?: break
                         if (line.isBlank()) continue
                         val record = LogFormatter.parseJsonLine(line)
-                        if (record == null) corruptLines++ else records.add(record)
+                        if (record == null) corruptLines++ else acc.add(record)
                     }
                 }
             } catch (_: IOException) {
                 // The store may rotate or delete a file while it is read.
             }
         }
-        return generateFromRecords(records, meta, filesAnalyzed, corruptLines)
+        return acc.finish(meta, filesAnalyzed, corruptLines)
     }
 
     /**
@@ -107,32 +113,154 @@ object LogSummary {
         filesAnalyzed: Int = 0,
         corruptLines: Int = 0,
     ): SummaryResult {
-        val stats = SummaryStats(
-            totalRecords = records.size,
-            filesAnalyzed = filesAnalyzed,
-            corruptLines = corruptLines,
-            firstTs = records.firstOrNull()?.ts?.takeIf { it.isNotEmpty() },
-            lastTs = records.lastOrNull()?.ts?.takeIf { it.isNotEmpty() },
-            errorCount = records.count { it.level == LogLevel.ERROR },
-            warnCount = records.count { it.level == LogLevel.WARN },
-        )
-        return SummaryResult(buildSummary(records, meta, stats), stats)
+        val acc = SummaryAccumulator()
+        for (record in records) {
+            acc.add(record)
+        }
+        return acc.finish(meta, filesAnalyzed, corruptLines)
     }
 
-    // -----------------------------------------------------------------------
-    // Document
-    // -----------------------------------------------------------------------
+    private class SummaryAccumulator {
+        private var totalRecords = 0
+        private var firstTs: String? = null
+        private var lastTs: String? = null
+        private var errorCount = 0
+        private var warnCount = 0
 
-    private fun buildSummary(records: List<LogRecord>, meta: SummaryMeta, stats: SummaryStats): String {
-        val out = StringBuilder(4096)
-        writeHeader(out, meta, stats)
-        writeEventTable(out, records)
-        writeLastErrors(out, records, 20)
-        writeFailoverTable(out, records)
-        writePanics(out, records)
-        writeSlowest(out, records, 10)
-        writeAnomalies(out, records)
-        return out.toString()
+        private val eventRows = LinkedHashMap<String, EventCount>()
+        private val lastErrors = ArrayDeque<LogRecord>(LAST_ERRORS_LIMIT + 1)
+        private val failoverRows = LinkedHashMap<String, FailoverCount>()
+        private val seenFailures = HashSet<String>()
+        private val lastCrashes = ArrayDeque<LogRecord>(LAST_CRASHES_LIMIT + 1)
+        private val slowest = ArrayList<Pair<Int, LogRecord>>(SLOWEST_LIMIT + 1)
+        private val anomalyKinds = listOf(
+            LogEvents.WATCHDOG_GOROUTINE_STALLED,
+            LogEvents.LOG_BUFFER_DROPPED,
+            LogEvents.SYS_MEMORY_LOW,
+            LogEvents.SYS_MEMORY_TRIM,
+        )
+        private val anomalyRows = LinkedHashMap<String, AnomalyCount>(anomalyKinds.size).apply {
+            for (kind in anomalyKinds) put(kind, AnomalyCount())
+        }
+
+        fun add(record: LogRecord) {
+            val seq = totalRecords++
+            if (seq == 0) {
+                firstTs = record.ts.takeIf { it.isNotEmpty() }
+            }
+            lastTs = record.ts.takeIf { it.isNotEmpty() }
+
+            // 1. Errors and warnings by event + last N errors.
+            val isError = record.level == LogLevel.ERROR
+            val isWarn = record.level == LogLevel.WARN
+            if (isError) {
+                errorCount++
+                if (lastErrors.size >= LAST_ERRORS_LIMIT) lastErrors.removeFirst()
+                lastErrors.addLast(record)
+            } else if (isWarn) {
+                warnCount++
+            }
+            if (isError || isWarn) {
+                val key = record.event + "\u0000" + record.component
+                val row = eventRows.getOrPut(key) { EventCount(record.event, record.component) }
+                if (isError) row.errors++ else row.warns++
+            }
+
+            // 2. Failover and reconnects by server.
+            val failedByCheck = record.event == LogEvents.FAILOVER_CHECK_END &&
+                (record.result ?: "").lowercase(Locale.ROOT) in FAILOVER_FAILURE_RESULTS
+            val failed = record.event == LogEvents.TUNNEL_CONNECT_FAILED || failedByCheck
+            val attempt = record.event == LogEvents.FAILOVER_RECONNECT_ATTEMPT
+            val switched = record.event == LogEvents.FAILOVER_SERVER_SWITCH
+            val returned = record.event == LogEvents.FAILOVER_SERVER_RETURN
+            val scheduled = attempt &&
+                (stringField(record, "phase") ?: "").lowercase(Locale.ROOT) == "scheduled"
+            if (!scheduled && (failed || attempt || switched || returned)) {
+                val uniqueFailure = failed && seenFailures.add(failureKey(record))
+                if (uniqueFailure || attempt || switched || returned) {
+                    val row = failoverRow(failoverRows, record)
+                    if (uniqueFailure) row.failures++
+                    if (attempt) row.attempts++
+                    if (switched) row.switches++
+                    if (returned) row.returns++
+                }
+            }
+
+            // 3. Panics and abnormal exits (bounded tail of 10).
+            if (record.event == LogEvents.RUNTIME_PANIC ||
+                (
+                    record.event == LogEvents.APP_EXIT_PREVIOUS &&
+                        isBadExitReason(stringField(record, "reason") ?: stringField(record, "exit_reason"))
+                    )
+            ) {
+                if (lastCrashes.size >= LAST_CRASHES_LIMIT) lastCrashes.removeFirst()
+                lastCrashes.addLast(record)
+            }
+
+            // 4. Slowest operations (bounded top 10, stable tie-break by seq).
+            val dur = record.durationMs
+            if (dur != null) {
+                if (slowest.size < SLOWEST_LIMIT) {
+                    slowest.add(seq to record)
+                } else {
+                    var worstIdx = 0
+                    for (i in 1 until slowest.size) {
+                        if (slowestBeats(slowest[worstIdx], slowest[i])) {
+                            worstIdx = i
+                        }
+                    }
+                    val cand = seq to record
+                    if (slowestBeats(cand, slowest[worstIdx])) {
+                        slowest[worstIdx] = cand
+                    }
+                }
+            }
+
+            // 5. Performance and buffer anomalies.
+            val anom = anomalyRows[record.event]
+            if (anom != null &&
+                !(record.event == LogEvents.SYS_MEMORY_TRIM && record.level.priority < LogLevel.WARN.priority)
+            ) {
+                anom.count++
+                anom.latest = record
+            }
+        }
+
+        private fun slowestBeats(a: Pair<Int, LogRecord>, b: Pair<Int, LogRecord>): Boolean {
+            val da = a.second.durationMs ?: 0L
+            val db = b.second.durationMs ?: 0L
+            if (da != db) return da > db
+            return a.first < b.first
+        }
+
+        fun finish(meta: SummaryMeta, filesAnalyzed: Int, corruptLines: Int): SummaryResult {
+            val stats = SummaryStats(
+                totalRecords = totalRecords,
+                filesAnalyzed = filesAnalyzed,
+                corruptLines = corruptLines,
+                firstTs = firstTs,
+                lastTs = lastTs,
+                errorCount = errorCount,
+                warnCount = warnCount,
+            )
+            val out = StringBuilder(4096)
+            writeHeader(out, meta, stats)
+            writeEventTable(out, eventRows)
+            writeLastErrors(out, lastErrors, LAST_ERRORS_LIMIT)
+            writeFailoverTable(out, failoverRows)
+            writePanics(out, lastCrashes)
+            slowest.sortWith { a, b ->
+                val da = a.second.durationMs ?: 0L
+                val db = b.second.durationMs ?: 0L
+                when {
+                    da != db -> db.compareTo(da)
+                    else -> a.first.compareTo(b.first)
+                }
+            }
+            writeSlowest(out, slowest.map { it.second }, SLOWEST_LIMIT)
+            writeAnomalies(out, anomalyKinds, anomalyRows)
+            return SummaryResult(out.toString(), stats)
+        }
     }
 
     private fun writeHeader(out: StringBuilder, meta: SummaryMeta, stats: SummaryStats) {
@@ -179,17 +307,8 @@ object LogSummary {
         val total: Int get() = errors + warns
     }
 
-    private fun writeEventTable(out: StringBuilder, records: List<LogRecord>) {
+    private fun writeEventTable(out: StringBuilder, rows: Map<String, EventCount>) {
         out.append("## Errors and warnings by event\n\n")
-        val rows = LinkedHashMap<String, EventCount>()
-        for (record in records) {
-            val isError = record.level == LogLevel.ERROR
-            val isWarn = record.level == LogLevel.WARN
-            if (!isError && !isWarn) continue
-            val key = record.event + "\u0000" + record.component
-            val row = rows.getOrPut(key) { EventCount(record.event, record.component) }
-            if (isError) row.errors++ else row.warns++
-        }
         if (rows.isEmpty()) {
             out.append("No warnings or errors were recorded.\n\n")
             return
@@ -212,14 +331,12 @@ object LogSummary {
         out.append('\n')
     }
 
-    private fun writeLastErrors(out: StringBuilder, records: List<LogRecord>, limit: Int) {
+    private fun writeLastErrors(out: StringBuilder, tail: Collection<LogRecord>, limit: Int) {
         out.append("## Last ").append(limit).append(" errors\n\n")
-        val errors = records.filter { it.level == LogLevel.ERROR }
-        if (errors.isEmpty()) {
+        if (tail.isEmpty()) {
             out.append("No errors were recorded.\n\n")
             return
         }
-        val tail = if (errors.size > limit) errors.subList(errors.size - limit, errors.size) else errors
         out.append("| TS | Event | Component | op_id | conn_id | err_code | Error |\n")
         out.append("| --- | --- | --- | --- | --- | --- | --- |\n")
         for (record in tail) {
@@ -248,36 +365,8 @@ object LogSummary {
         val total: Int get() = switches + attempts + failures + returns
     }
 
-    private fun writeFailoverTable(out: StringBuilder, records: List<LogRecord>) {
+    private fun writeFailoverTable(out: StringBuilder, rows: Map<String, FailoverCount>) {
         out.append("## Failover and reconnects by server\n\n")
-        val rows = LinkedHashMap<String, FailoverCount>()
-        // A failed health check and a connect failure of the same session are
-        // one fact, not two: count a failure once per conn_id. Records without
-        // one (old logs) keep their own event|op_id|ts identity.
-        val seenFailures = HashSet<String>()
-        for (record in records) {
-            val failedByCheck = record.event == LogEvents.FAILOVER_CHECK_END &&
-                (record.result ?: "").lowercase(Locale.ROOT) in FAILOVER_FAILURE_RESULTS
-            val failed = record.event == LogEvents.TUNNEL_CONNECT_FAILED || failedByCheck
-            val attempt = record.event == LogEvents.FAILOVER_RECONNECT_ATTEMPT
-            val switched = record.event == LogEvents.FAILOVER_SERVER_SWITCH
-            val returned = record.event == LogEvents.FAILOVER_SERVER_RETURN
-            // phase=scheduled is the plan; only the executed attempt is a
-            // reconnect. A record without phase is an old, executed one.
-            val scheduled = attempt &&
-                (stringField(record, "phase") ?: "").lowercase(Locale.ROOT) == "scheduled"
-            if (scheduled) continue
-            if (!failed && !attempt && !switched && !returned) continue
-            val uniqueFailure = failed && seenFailures.add(failureKey(record))
-            // A duplicate failure with a different or absent server must not
-            // create a zero-count row: skip it unless it adds another counter.
-            if (!uniqueFailure && !attempt && !switched && !returned) continue
-            val row = failoverRow(rows, record)
-            if (uniqueFailure) row.failures++
-            if (attempt) row.attempts++
-            if (switched) row.switches++
-            if (returned) row.returns++
-        }
         if (rows.isEmpty()) {
             out.append("No failover activity was recorded.\n\n")
             return
@@ -314,23 +403,12 @@ object LogSummary {
     // Panics and abnormal exits
     // -----------------------------------------------------------------------
 
-    private fun writePanics(out: StringBuilder, records: List<LogRecord>) {
+    private fun writePanics(out: StringBuilder, tail: Collection<LogRecord>) {
         out.append("## Panics and crashes\n\n")
-        val crashes = ArrayList<LogRecord>()
-        for (record in records) {
-            if (record.event == LogEvents.RUNTIME_PANIC) {
-                crashes.add(record)
-            } else if (record.event == LogEvents.APP_EXIT_PREVIOUS &&
-                isBadExitReason(stringField(record, "reason") ?: stringField(record, "exit_reason"))
-            ) {
-                crashes.add(record)
-            }
-        }
-        if (crashes.isEmpty()) {
+        if (tail.isEmpty()) {
             out.append("No panics or abnormal exits were recorded.\n\n")
             return
         }
-        val tail = if (crashes.size > 10) crashes.subList(crashes.size - 10, crashes.size) else crashes
         out.append("| TS | Event | Thread | Detail |\n")
         out.append("| --- | --- | --- | --- |\n")
         for (record in tail) {
@@ -353,14 +431,12 @@ object LogSummary {
     // Slowest operations
     // -----------------------------------------------------------------------
 
-    private fun writeSlowest(out: StringBuilder, records: List<LogRecord>, limit: Int) {
+    private fun writeSlowest(out: StringBuilder, top: List<LogRecord>, limit: Int) {
         out.append("## Slowest operations (top ").append(limit).append(")\n\n")
-        val timed = records.filter { it.durationMs != null }.sortedByDescending { it.durationMs ?: 0L }
-        if (timed.isEmpty()) {
+        if (top.isEmpty()) {
             out.append("No timed operations were recorded.\n\n")
             return
         }
-        val top = if (timed.size > limit) timed.subList(0, limit) else timed
         out.append("| Duration, ms | Event | Component | Result | op_id | conn_id | Message |\n")
         out.append("| ---: | --- | --- | --- | --- | --- | --- |\n")
         for (record in top) {
@@ -385,28 +461,12 @@ object LogSummary {
         var latest: LogRecord? = null
     }
 
-    private fun writeAnomalies(out: StringBuilder, records: List<LogRecord>) {
+    private fun writeAnomalies(
+        out: StringBuilder,
+        kinds: List<String>,
+        rows: Map<String, AnomalyCount>,
+    ) {
         out.append("## Performance and buffer anomalies\n\n")
-        val kinds = listOf(
-            LogEvents.WATCHDOG_GOROUTINE_STALLED,
-            LogEvents.LOG_BUFFER_DROPPED,
-            LogEvents.SYS_MEMORY_LOW,
-            LogEvents.SYS_MEMORY_TRIM,
-        )
-        val rows = LinkedHashMap<String, AnomalyCount>(kinds.size)
-        for (kind in kinds) rows[kind] = AnomalyCount()
-        for (record in records) {
-            val row = rows[record.event] ?: continue
-            // A routine trim (hidden UI, background) is normal Android
-            // lifecycle, logged at INFO; only WARN and above is an anomaly.
-            if (record.event == LogEvents.SYS_MEMORY_TRIM &&
-                record.level.priority < LogLevel.WARN.priority
-            ) {
-                continue
-            }
-            row.count++
-            row.latest = record
-        }
         var total = 0
         for (row in rows.values) total += row.count
         if (total == 0) {

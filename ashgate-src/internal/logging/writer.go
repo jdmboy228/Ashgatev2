@@ -238,6 +238,7 @@ type asyncWriter struct {
 	written       atomic.Int64
 	writtenErrors atomic.Int64
 	rotations     atomic.Int64
+	flushTicks    atomic.Int64
 
 	onRotate  func(path string, size int64, archive string)
 	onDropped func(count int64)
@@ -327,8 +328,35 @@ func (w *asyncWriter) run() {
 			fmt.Fprintf(os.Stderr, "ashgate: panic in logging.writer: %v\n", r)
 		}
 	}()
-	ticker := time.NewTicker(w.flushInterval)
-	defer ticker.Stop()
+	var flushTimer *time.Timer
+	var flushCh <-chan time.Time
+	defer func() {
+		if flushTimer != nil {
+			flushTimer.Stop()
+		}
+	}()
+	armFlush := func() {
+		if flushCh != nil {
+			return
+		}
+		if flushTimer == nil {
+			flushTimer = time.NewTimer(w.flushInterval)
+		} else {
+			flushTimer.Reset(w.flushInterval)
+		}
+		flushCh = flushTimer.C
+	}
+	disarmFlush := func() {
+		if flushTimer != nil {
+			if !flushTimer.Stop() && flushCh != nil {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+		}
+		flushCh = nil
+	}
 	for {
 		select {
 		case <-w.done:
@@ -336,14 +364,22 @@ func (w *asyncWriter) run() {
 			return
 		case ch := <-w.flushc:
 			w.drainAll()
+			disarmFlush()
 			close(ch)
 		case rec := <-w.prio:
 			w.writeRec(rec)
+			armFlush()
 		case rec := <-w.queue:
 			w.writeRec(rec)
-		case <-ticker.C:
+			armFlush()
+		case <-flushCh:
+			flushCh = nil
+			w.flushTicks.Add(1)
 			w.flushFiles()
 			w.reportDropped()
+			if w.dropped.Load() > 0 {
+				armFlush()
+			}
 		}
 	}
 }

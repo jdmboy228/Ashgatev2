@@ -76,8 +76,7 @@ func CheckTarget(ctx context.Context, p config.Proxy, host string, port uint16) 
 			return failed(vless.Explain(err))
 		}
 		defer br.Close()
-		via := config.Proxy{Type: "socks5", Address: br.Addr, Username: br.User, Password: br.Pass}
-		conn, err := socks5.Dial(ctx, via, host, port)
+		conn, err := vless.DialTCPContext(ctx, br.Addr, host, port)
 		if err != nil {
 			return failed(vless.Explain(err))
 		}
