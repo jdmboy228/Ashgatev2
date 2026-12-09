@@ -375,8 +375,8 @@ func (w *asyncWriter) run() {
 		case <-flushCh:
 			flushCh = nil
 			w.flushTicks.Add(1)
-			w.flushFiles()
 			w.reportDropped()
+			w.flushFiles()
 			if w.dropped.Load() > 0 {
 				armFlush()
 			}

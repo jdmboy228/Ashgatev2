@@ -388,14 +388,27 @@ func (c *controller) subsLoop() {
 	defer close(c.loopDone)
 	defer logging.Recover(c.baseCtx(), "subs.loop")
 	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
+	stopTimer := func() {
+		if timer == nil {
+			return
 		}
-	}()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	defer stopTimer()
 	for {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 		delay, active := c.nextSubWait(time.Now())
 		if !active {
+			stopTimer()
 			select {
 			case <-c.done:
 				return
@@ -406,12 +419,7 @@ func (c *controller) subsLoop() {
 		if timer == nil {
 			timer = time.NewTimer(delay)
 		} else {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			stopTimer()
 			timer.Reset(delay)
 		}
 		select {

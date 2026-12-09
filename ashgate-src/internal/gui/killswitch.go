@@ -79,37 +79,46 @@ func (c *controller) ksLoop() {
 	defer logging.Recover(context.Background(), "gui.ks-loop")
 	_ = c.syncKill()
 	var timer *time.Timer
-	defer func() {
-		if timer != nil {
-			timer.Stop()
+	stopTimer := func() {
+		if timer == nil {
+			return
 		}
-	}()
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	defer stopTimer()
 	for {
+		select {
+		case <-c.done:
+			return
+		default:
+		}
 		if !c.ksNeedsPoll() {
+			stopTimer()
 			select {
 			case <-c.done:
 				return
 			case <-c.ksWake:
-				_ = c.syncKill()
 				continue
 			}
 		}
 		if timer == nil {
 			timer = time.NewTimer(ksEvery)
 		} else {
-			if !timer.Stop() {
-				select {
-				case <-timer.C:
-				default:
-				}
-			}
+			stopTimer()
 			timer.Reset(ksEvery)
 		}
 		select {
 		case <-c.done:
 			return
 		case <-c.ksWake:
-			_ = c.syncKill()
+			// Wake only re-evaluates ksNeedsPoll/timer: callers (kickKill,
+			// start, stop) already run syncKill synchronously or via kickKill.
+			continue
 		case <-timer.C:
 			c.ksTicks.Add(1)
 			_ = c.syncKill()
@@ -1036,6 +1045,7 @@ func (c *controller) kickKill() {
 			c.ksPending = false
 			c.mu.Unlock()
 			_ = c.syncKill()
+			c.wakeKS()
 		}
 	}()
 }
