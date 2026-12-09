@@ -2596,3 +2596,129 @@ func TestStateSystemDNSAndCompatEndpoint(t *testing.T) {
 		}
 	}
 }
+
+func TestStateHidesBridgePassAndSubscriptionSealed(t *testing.T) {
+	const (
+		bridgePass = "live-auto-bridge-pass-987"
+		sealedBlob = "dpapi:RAWSEALEDSUBSCRIPTIONBLOB987"
+	)
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{
+			Name:      "VL",
+			Type:      "vless",
+			Link:      "vless://11111111-1111-1111-1111-111111111111@203.0.113.10:443?encryption=none&type=tcp#VL",
+			SOCKSPort: 10808,
+		},
+		{
+			Name: "Sub1",
+			Type: "vless",
+			Sub: &config.Subscription{
+				Host:   "https://panel.example.com",
+				Sealed: sealedBlob,
+			},
+		},
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+	c.mu.Lock()
+	c.bridgeSt["VL"] = vless.Status{
+		Up:        true,
+		Published: "127.0.0.1:10808",
+		PubUser:   "ashgate",
+		PubPass:   bridgePass,
+	}
+	c.mu.Unlock()
+
+	// 1. GET /api/state must never return plaintext bridge PubPass or Subscription.Sealed.
+	req := httptest.NewRequest(http.MethodGet, "/api/state", nil)
+	req.Host = "127.0.0.1:5000"
+	req.Header.Set(tokenHeader, c.token)
+	rr := httptest.NewRecorder()
+	c.Handler().ServeHTTP(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/state: %d %s", rr.Code, rr.Body.String())
+	}
+	body := rr.Body.String()
+	if strings.Contains(body, bridgePass) {
+		t.Fatal("GET /api/state leaked plaintext Bridges[].pass")
+	}
+	if strings.Contains(body, sealedBlob) {
+		t.Fatal("GET /api/state leaked Subscription.Sealed DPAPI blob")
+	}
+
+	var sv stateView
+	if err := json.Unmarshal(rr.Body.Bytes(), &sv); err != nil {
+		t.Fatalf("unmarshal state: %v", err)
+	}
+	if sv.Bridges["VL"].PubPass != config.MaskedSecret {
+		t.Fatalf("Bridges[VL].PubPass = %q, want %q", sv.Bridges["VL"].PubPass, config.MaskedSecret)
+	}
+	if sv.Config.Proxies[1].Sub == nil || sv.Config.Proxies[1].Sub.Sealed != "" {
+		t.Fatalf("Sub.Sealed = %+v, want empty in /api/state", sv.Config.Proxies[1].Sub)
+	}
+
+	// 2. UI reveal endpoint returns the live auto-generated bridge password when LocalPass is empty.
+	revReq := httptest.NewRequest(http.MethodPost, "/api/proxy/secret", strings.NewReader(`{"name":"VL","field":"localPass"}`))
+	revReq.Host = "127.0.0.1:5000"
+	revReq.Header.Set(tokenHeader, c.token)
+	revReq.Header.Set("Content-Type", "application/json")
+	revRR := httptest.NewRecorder()
+	c.Handler().ServeHTTP(revRR, revReq)
+	if revRR.Code != http.StatusOK {
+		t.Fatalf("POST /api/proxy/secret: %d %s", revRR.Code, revRR.Body.String())
+	}
+	var rev map[string]string
+	if err := json.Unmarshal(revRR.Body.Bytes(), &rev); err != nil {
+		t.Fatal(err)
+	}
+	if rev["localPass"] != bridgePass {
+		t.Fatalf("revealed localPass = %q, want %q", rev["localPass"], bridgePass)
+	}
+
+	// 3. Saving the masked config returned by /api/state preserves Subscription.Sealed.
+	savePayload, _ := json.Marshal(map[string]any{"config": sv.Config})
+	if code, resp := apiPost(t, c, "/api/config", string(savePayload)); code != http.StatusOK {
+		t.Fatalf("round-trip POST /api/config: %d %s", code, resp)
+	}
+	c.mu.Lock()
+	gotSealed := c.cfg.Proxies[1].Sub.Sealed
+	c.mu.Unlock()
+	if gotSealed != sealedBlob {
+		t.Fatalf("Sub.Sealed after round-trip save = %q, want %q", gotSealed, sealedBlob)
+	}
+}
+
+func TestLogsExportRejectsUNCAndUnsafePaths(t *testing.T) {
+	initTestLogging(t)
+	old := ExportLogsFunc
+	defer func() { ExportLogsFunc = old }()
+
+	called := false
+	ExportLogsFunc = func(_ context.Context, _, destPath string) (string, error) {
+		called = true
+		return destPath, nil
+	}
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{})
+	defer c.shutdown()
+
+	badPaths := []string{
+		`\\attacker.example\share\diag.zip`,
+		`//attacker.example/share/diag.zip`,
+		`\\?\UNC\attacker.example\share\diag.zip`,
+		`\\.\pipe\ashgate`,
+		`..\escape.zip`,
+		`relative\diag.zip`,
+		filepath.Join(t.TempDir(), "not-a-zip.exe"),
+	}
+	for _, p := range badPaths {
+		body, _ := json.Marshal(map[string]any{"path": p, "reveal": false})
+		code, resp := apiPost(t, c, "/api/logs/export", string(body))
+		if code == http.StatusOK {
+			t.Fatalf("POST /api/logs/export accepted unsafe path %q: %d %s", p, code, resp)
+		}
+		if called {
+			t.Fatalf("ExportLogsFunc was invoked for unsafe path %q", p)
+		}
+	}
+}

@@ -19,8 +19,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	rpprof "runtime/pprof"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -424,7 +426,7 @@ func (c *controller) Handler() http.Handler {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
-			if auth == authTest && (r.URL.Path == "/api/proxy/secret" || r.URL.Path == "/api/proxy/qr") {
+			if auth == authTest && !testTokenAllowed(r.Method, r.URL.Path) {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
 			}
@@ -558,6 +560,9 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
 			}
+			if auth == authTest && (body.Autostart != nil || len(body.RenamedProxies) > 0) {
+				return nil, errForbidden
+			}
 			ctx, op := logging.StartOp(r.Context(), "config", "config.save", "saving config")
 			err := c.replaceConfigCtx(ctx, &body.Config, body.RenamedProxies, auth == authTest)
 			var warn *applyWarning
@@ -593,20 +598,12 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			return parsed, nil
 		})
 	case "/api/proxy/secret":
-		if auth != authUI {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
 		if r.Method != http.MethodPost {
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
 		c.revealProxySecret(w, r)
 	case "/api/proxy/qr":
-		if auth != authUI {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
 		c.post(w, r, func() (any, error) {
 			var body struct {
 				Name string `json:"name"`
@@ -1224,8 +1221,20 @@ func (c *controller) exportLogs(r *http.Request) (any, error) {
 	}
 	if dest == "" {
 		dest = filepath.Join(filepath.Dir(logging.LogDir()), "exports", defaultName)
-	} else if st, err := os.Stat(dest); err == nil && st.IsDir() {
-		dest = filepath.Join(dest, defaultName)
+	} else {
+		clean, err := validateExportPath(dest)
+		if err != nil {
+			op.End(err)
+			return nil, err
+		}
+		dest = clean
+		if st, err := os.Stat(dest); err == nil && st.IsDir() {
+			dest = filepath.Join(dest, defaultName)
+		} else if !strings.EqualFold(filepath.Ext(dest), ".zip") {
+			err := errors.New("файл экспорта должен иметь расширение .zip")
+			op.End(err)
+			return nil, err
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		op.End(err)
@@ -1398,6 +1407,9 @@ func (c *controller) snapshotSince(since uint64) stateView {
 	}
 	bridges := map[string]vless.Status{}
 	for k, v := range c.bridgeSt {
+		if v.PubPass != "" {
+			v.PubPass = config.MaskedSecret
+		}
 		bridges[k] = v
 	}
 	g := gen(c.logs)
@@ -1793,9 +1805,6 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	c.mu.Lock()
 	old := c.cfg
 	c.mu.Unlock()
-	if isTest && testTokenWeakensKillSwitch(old, next) {
-		return errForbidden
-	}
 	if next != nil && next.Extra == nil && old != nil {
 		next.Extra = old.Extra
 	}
@@ -1808,6 +1817,9 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	cp := cloneCfg(next)
 	restoreMaskedSecrets(cp, old, renamedProxies)
 	cp.ApplyDefaults()
+	if isTest && testTokenWeakensProtection(old, cp) {
+		return errForbidden
+	}
 	if err := cp.Validate(); err != nil {
 		return errors.New(ruConfig(err))
 	}
@@ -2851,6 +2863,11 @@ func maskProxySecrets(cfg *config.Config) {
 				p.VLESS.ShortID = config.MaskedSecret
 			}
 		}
+		if p.Sub != nil {
+			s := *p.Sub
+			s.Sealed = ""
+			p.Sub = &s
+		}
 	}
 }
 
@@ -2949,6 +2966,98 @@ func (c *controller) restoreDraftProxySecrets(draft *config.Proxy, lookupName st
 	restoreProxySecretFields(draft, prev)
 }
 
+// testTokenAllowed defines the strict allow-list of endpoints reachable with
+// the scoped local test token from test-api.json.
+func testTokenAllowed(method, path string) bool {
+	switch path {
+	case "/api/state", "/api/ru/classify", "/api/diagnostics/compat", "/api/direct":
+		return method == http.MethodGet
+	case "/api/start", "/api/config":
+		return method == http.MethodPost
+	default:
+		return false
+	}
+}
+
+// validateExportPath rejects UNC/network paths, device paths, relative paths,
+// ".." traversal and symlinks before any filesystem call from the elevated
+// process.
+func validateExportPath(raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if strings.HasPrefix(raw, `\\`) || strings.HasPrefix(raw, `//`) {
+		return "", errors.New("экспорт в сетевые и системные пути запрещён")
+	}
+	for _, seg := range strings.FieldsFunc(raw, func(r rune) bool { return r == '\\' || r == '/' }) {
+		if seg == ".." {
+			return "", errors.New("недопустимый путь экспорта")
+		}
+	}
+	if runtime.GOOS == "windows" {
+		if len(raw) < 3 || !((raw[0] >= 'A' && raw[0] <= 'Z') || (raw[0] >= 'a' && raw[0] <= 'z')) || raw[1] != ':' || (raw[2] != '\\' && raw[2] != '/') {
+			return "", errors.New("укажите локальный путь на диске")
+		}
+	} else if !filepath.IsAbs(raw) {
+		return "", errors.New("укажите абсолютный путь")
+	}
+	clean := filepath.Clean(raw)
+	if !filepath.IsAbs(clean) || strings.HasPrefix(clean, `\\`) {
+		return "", errors.New("недопустимый путь экспорта")
+	}
+	for cur := clean; ; {
+		if fi, err := os.Lstat(cur); err == nil {
+			if fi.Mode()&os.ModeSymlink != 0 {
+				return "", errors.New("экспорт по символической ссылке запрещён")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return clean, nil
+}
+
+func testTokenWeakensProtection(old, next *config.Config) bool {
+	if old == nil || next == nil {
+		return false
+	}
+	if testTokenWeakensKillSwitch(old, next) {
+		return true
+	}
+	oldNorm := cloneCfg(old)
+	oldNorm.ApplyDefaults()
+	if oldNorm.RUProtectionEnabled() && !next.RUProtectionEnabled() {
+		return true
+	}
+	if oldNorm.RUProtectPublishedEnabled() && !next.RUProtectPublishedEnabled() {
+		return true
+	}
+	if oldNorm.DNS.SystemTunnel() && !next.DNS.SystemTunnel() {
+		return true
+	}
+	if oldNorm.DNS.Mode != next.DNS.Mode || oldNorm.DNS.SystemResolverProxy != next.DNS.SystemResolverProxy || !slices.Equal(oldNorm.DNS.Servers, next.DNS.Servers) {
+		return true
+	}
+	if !slices.Equal(oldNorm.DirectDomains, next.DirectDomains) {
+		return true
+	}
+	if !slices.Equal(oldNorm.RUBypassExclude, next.RUBypassExclude) {
+		return true
+	}
+	if !reflect.DeepEqual(oldNorm.Proxies, next.Proxies) {
+		return true
+	}
+	if oldNorm.AllowLocalTests != next.AllowLocalTests {
+		return true
+	}
+	return false
+}
+
 func testTokenWeakensKillSwitch(old, next *config.Config) bool {
 	if old == nil || next == nil {
 		return false
@@ -2994,16 +3103,24 @@ func (c *controller) revealProxySecret(w http.ResponseWriter, r *http.Request) {
 	}
 	c.mu.Lock()
 	var (
-		p  config.Proxy
-		ok bool
+		p          config.Proxy
+		bridgePass string
+		ok         bool
 	)
 	if c.cfg != nil {
 		p, ok = c.cfg.ProxyByName(body.Name)
+		if ok {
+			bridgePass = c.bridgeSt[p.Name].PubPass
+		}
 	}
 	c.mu.Unlock()
 	if !ok {
 		writeJSON(w, http.StatusNotFound, map[string]string{"error": "прокси не найден"})
 		return
+	}
+	localPass := p.LocalPass
+	if localPass == "" {
+		localPass = bridgePass
 	}
 	logging.Info(r.Context(), "ui", "ui.secret.reveal", "proxy secret revealed", "proxy", p.Name, "field", field)
 	var resp map[string]string
@@ -3012,7 +3129,7 @@ func (c *controller) revealProxySecret(w http.ResponseWriter, r *http.Request) {
 		resp = map[string]string{
 			"name":      p.Name,
 			"password":  p.Password,
-			"localPass": p.LocalPass,
+			"localPass": localPass,
 			"link":      p.Link,
 		}
 		if p.VLESS != nil {
@@ -3023,7 +3140,7 @@ func (c *controller) revealProxySecret(w http.ResponseWriter, r *http.Request) {
 	case "password":
 		resp = map[string]string{"password": p.Password}
 	case "localPass":
-		resp = map[string]string{"localPass": p.LocalPass}
+		resp = map[string]string{"localPass": localPass}
 	case "link":
 		resp = map[string]string{"link": p.Link}
 	case "uuid":

@@ -1258,6 +1258,9 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			if ruByCIDR || ruByResolved {
 				excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))
 				if snap.ruProtection && !excluded {
+					if isRUEncryptedDNS(h, dstAddr) {
+						return e.blockRUEncryptedDNS(h, proc, snap, dec, p.Name, parent), ksFn, ksPath
+					}
 					e.ruStats.noteProtected()
 					reason := "ru_ip"
 					decReason := "ru protection: ip bypass"

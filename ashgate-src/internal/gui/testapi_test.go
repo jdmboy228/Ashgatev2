@@ -390,3 +390,103 @@ func TestTestTokenScopedPermissionsAndKillSwitchProtection(t *testing.T) {
 		t.Fatalf("proxy password corrupted after testToken save: %q", gotPass)
 	}
 }
+
+func TestTestTokenAllowListAndProtectionHardening(t *testing.T) {
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.AllowLocalTests = true
+	on := true
+	cfg.RUProtection = &on
+	cfg.RUProtectPublished = &on
+	cfg.DNS.SystemResolver = "tunnel"
+	cfg.Proxies = []config.Proxy{
+		{
+			Name:     "s5",
+			Type:     "socks5",
+			Address:  "127.0.0.1:1080",
+			Username: "alice",
+			Password: "super-secret-socks-pass",
+		},
+	}
+	cfg.Rules = []config.Rule{
+		{Enabled: &on, Process: "protected.exe", Action: "proxy", Proxy: "s5"},
+	}
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+	h := c.Handler()
+
+	doReq := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.testToken)
+		if method == http.MethodPost {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Disallowed endpoints MUST return 403 for authTest.
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{http.MethodPost, "/api/stop", `{}`},
+		{http.MethodPost, "/api/logs/export", `{"path":"C:\\Temp\\x.zip","reveal":false}`},
+		{http.MethodPost, "/api/window", `{"op":"quit"}`},
+		{http.MethodPost, "/api/reveal", `{}`},
+		{http.MethodPost, "/api/browse", `{}`},
+		{http.MethodPost, "/api/subscription", `{"name":"s","url":"https://example.com/sub"}`},
+		{http.MethodPost, "/api/subscription/refresh", `{"name":"s"}`},
+		{http.MethodPost, "/api/log/level", `{"level":"error"}`},
+		{http.MethodPost, "/api/update/open", `{}`},
+		{http.MethodGet, "/api/debug/pprof/heap", ""},
+	} {
+		if rr := doReq(tc.method, tc.path, tc.body); rr.Code != http.StatusForbidden {
+			t.Fatalf("authTest %s %s: got %d want 403", tc.method, tc.path, rr.Code)
+		}
+	}
+
+	// Allowed read-only endpoints still succeed.
+	for _, path := range []string{"/api/state", "/api/ru/classify?domain=yandex.ru", "/api/diagnostics/compat", "/api/direct"} {
+		if rr := doReq(http.MethodGet, path, ""); rr.Code != http.StatusOK {
+			t.Fatalf("authTest GET %s: got %d want 200", path, rr.Code)
+		}
+	}
+
+	// authTest MUST get 403 when trying to weaken RU protection, DNS, proxies,
+	// directDomains, ruBypassExclude, or set autostart via POST /api/config.
+	off := false
+	for _, mutate := range []struct {
+		name string
+		fn   func(*config.Config)
+	}{
+		{"disable ruProtection", func(x *config.Config) { x.RUProtection = &off }},
+		{"disable ruProtectPublished", func(x *config.Config) { x.RUProtectPublished = &off }},
+		{"systemResolver direct", func(x *config.Config) { x.DNS.SystemResolver = "direct" }},
+		{"dns mode direct", func(x *config.Config) { x.DNS.Mode = "direct" }},
+		{"poison directDomains", func(x *config.Config) { x.DirectDomains = append(x.DirectDomains, "evil.example") }},
+		{"modify ruBypassExclude", func(x *config.Config) { x.RUBypassExclude = []string{"yandex.ru"} }},
+		{"edit proxy address", func(x *config.Config) { x.Proxies[0].Address = "198.51.100.1:1080" }},
+		{"add proxy", func(x *config.Config) {
+			x.Proxies = append(x.Proxies, config.Proxy{Name: "p2", Type: "http", Address: "127.0.0.1:8080"})
+		}},
+	} {
+		cand := cloneCfg(c.cfg)
+		mutate.fn(cand)
+		maskProxySecrets(cand)
+		b, _ := json.Marshal(map[string]any{"config": cand})
+		if rr := doReq(http.MethodPost, "/api/config", string(b)); rr.Code != http.StatusForbidden {
+			t.Fatalf("authTest POST /api/config (%s): got %d want 403 (%s)", mutate.name, rr.Code, rr.Body.String())
+		}
+	}
+
+	// authTest MUST get 403 when passing autostart flag in POST /api/config.
+	cand := cloneCfg(c.cfg)
+	maskProxySecrets(cand)
+	b, _ := json.Marshal(map[string]any{"config": cand, "autostart": true})
+	if rr := doReq(http.MethodPost, "/api/config", string(b)); rr.Code != http.StatusForbidden {
+		t.Fatalf("authTest POST /api/config with autostart: got %d want 403", rr.Code)
+	}
+}

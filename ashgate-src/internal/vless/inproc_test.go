@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/xtls/xray-core/common/buf"
 	xraylog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -773,5 +774,52 @@ func TestBridgeCloseInterruptsBlockedXHTTPRead(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("Read stayed blocked on blackholed XHTTP bridge after Bridge.Close")
+	}
+}
+
+// TestTCPConnReadCloseRace verifies that concurrent Read (draining buffered
+// MultiBuffer chunks from c.left) and Close (releasing c.left back to Xray's
+// buffer pool) do not data-race or double-release buffers.
+func TestTCPConnReadCloseRace(t *testing.T) {
+	payload := make([]byte, 4096)
+	for i := range payload {
+		payload[i] = byte(i)
+	}
+	for iter := 0; iter < 200; iter++ {
+		r, w := pipe.New(pipe.WithSizeLimit(64 * 1024))
+		b := buf.New()
+		_, _ = b.Write(payload)
+		if err := w.WriteMultiBuffer(buf.MultiBuffer{b}); err != nil {
+			t.Fatal(err)
+		}
+		_, cancel := context.WithCancel(context.Background())
+		c := &tcpConn{r: r, w: w, cancel: cancel, ob: &session.Outbound{}}
+
+		// Prime c.left with remaining bytes from the MultiBuffer.
+		tmp := make([]byte, 16)
+		if n, err := c.Read(tmp); err != nil || n != 16 {
+			t.Fatalf("prime Read: n=%d err=%v", n, err)
+		}
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			scratch := make([]byte, 16)
+			for {
+				if _, err := c.Read(scratch); err != nil {
+					return
+				}
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = c.Close()
+		}()
+		close(start)
+		wg.Wait()
 	}
 }

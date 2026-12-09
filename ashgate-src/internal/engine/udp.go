@@ -517,7 +517,7 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 			}
 			if !dns {
 				dstAddr := dstNetIP(flow.orig)
-				ruByCIDR := rubypass.ContainsAddr(dstAddr)
+				ruByCIDR := rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr)
 				ruByResolved := false
 				if !ruByCIDR {
 					_, ruByResolved = e.lookupRUResolvedIP(dstAddr)

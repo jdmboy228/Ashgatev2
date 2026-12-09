@@ -1212,3 +1212,71 @@ func TestOtherQueryTypesGoThroughTheTunnel(t *testing.T) {
 		t.Fatalf("TXT with the tunnel down was answered (raw server saw %d)", count())
 	}
 }
+
+// Direct-list (Russian) domains must never leak AAAA fallback or non-IP
+// queries (HTTPS Type 65, TXT, SRV) into the foreign VLESS tunnel.
+func TestDirectDomainNonIPAndAAAAStayOffTunnel(t *testing.T) {
+	const uuid = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
+	foreignDNS, count := tcpDNSRecorder(t)
+	port := mustFree(t)
+	t.Cleanup(startRealityServer(t, port, uuid, "", tlsDest(t)))
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	params := rawRealityParams(uuid, "", "firefox")
+	routing := vless.Routing{
+		Direct:         []string{"direct.invalid"},
+		ExcludeDomains: []string{"tunnel.direct.invalid"},
+		DNS:            []string{"tcp://" + foreignDNS},
+		Raw:            foreignDNS,
+	}
+	br, err := vless.ListenWith(ctx, net.JoinHostPort("127.0.0.1", itoa(port)), params, vless.Inbound{}, routing)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(br.Close)
+
+	askType := func(id uint16, name string, qtype uint16) bool {
+		us, err := vless.DialUDP(br.Addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer us.Close()
+		if err := us.Send(ctx, &net.UDPAddr{IP: net.ParseIP("192.168.1.1"), Port: 53}, dnsQueryType(id, name, qtype)); err != nil {
+			t.Fatal(err)
+		}
+		got := make(chan []byte, 1)
+		go func() {
+			if _, b, err := us.Recv(ctx); err == nil {
+				got <- b
+			}
+		}()
+		select {
+		case b := <-got:
+			return len(b) >= 12 && int(b[0])<<8|int(b[1]) == int(id) && b[2]&0x80 != 0
+		case <-time.After(10 * time.Second):
+			return false
+		}
+	}
+
+	// 1. HTTPS (Type 65) for a Direct domain must return locally and NEVER hit foreignDNS.
+	replied := askType(0x6101, "app.direct.invalid", 65)
+	if count() != 0 {
+		t.Fatalf("HTTPS (Type 65) for direct domain leaked to foreign DNS (%d queries, replied=%v)", count(), replied)
+	}
+	if !replied {
+		t.Fatal("HTTPS (Type 65) for direct domain got no local reply")
+	}
+
+	// 2. AAAA (Type 28) for a Direct domain with no IPv6 / NXDOMAIN from localhost
+	// must NOT fall back to foreignDNS through the tunnel.
+	_ = askType(0x6102, "app.direct.invalid", 28)
+	if count() != 0 {
+		t.Fatalf("AAAA for direct domain fell back to foreign DNS (%d queries)", count())
+	}
+
+	// 3. Contrast: an explicitly excluded subdomain MUST still reach foreignDNS for Type 65.
+	if !askType(0x6103, "tunnel.direct.invalid", 65) || count() != 1 {
+		t.Fatalf("HTTPS (Type 65) for excluded subdomain: foreign DNS count = %d, want 1", count())
+	}
+}

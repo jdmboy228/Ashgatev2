@@ -347,13 +347,12 @@ type tcpConn struct {
 	cancel context.CancelFunc
 	remote net.Addr
 
-	// Read's own goroutine only.
-	left   buf.MultiBuffer
-	routed bool
 	direct atomic.Bool
 	domain atomic.Pointer[string]
 
 	mu        sync.Mutex
+	left      buf.MultiBuffer
+	routed    bool
 	closed    bool
 	stopAfter func() bool
 	reading   bool
@@ -380,8 +379,14 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 	if len(p) == 0 {
 		return 0, nil
 	}
-	for c.left.IsEmpty() {
+	for {
 		c.mu.Lock()
+		if !c.left.IsEmpty() {
+			var n int
+			c.left, n = buf.SplitBytes(c.left, p)
+			c.mu.Unlock()
+			return n, nil
+		}
 		if c.closed {
 			c.mu.Unlock()
 			return 0, net.ErrClosed
@@ -392,16 +397,18 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 		}
 		c.reading = true
 		c.mu.Unlock()
+
 		mb, err := c.r.ReadMultiBuffer()
+
 		c.mu.Lock()
 		c.reading = false
 		closed, failed := c.closed, c.failed
-		c.mu.Unlock()
 		if err == errWake {
+			c.mu.Unlock()
+			buf.ReleaseMulti(mb)
 			continue
 		}
 		if err != nil {
-			buf.ReleaseMulti(mb)
 			if !closed && !c.routed {
 				c.routed = true
 				c.direct.Store(c.ob.Tag == tagDirect)
@@ -409,6 +416,8 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 					c.domain.Store(&dom)
 				}
 			}
+			c.mu.Unlock()
+			buf.ReleaseMulti(mb)
 			switch {
 			case closed:
 				return 0, net.ErrClosed
@@ -416,6 +425,11 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 				return 0, failed
 			}
 			return 0, err
+		}
+		if closed {
+			c.mu.Unlock()
+			buf.ReleaseMulti(mb)
+			return 0, net.ErrClosed
 		}
 		if !c.routed {
 			// Xray set the outbound tag before the first bytes went into
@@ -426,11 +440,16 @@ func (c *tcpConn) Read(p []byte) (int, error) {
 				c.domain.Store(&dom)
 			}
 		}
-		c.left = mb
+		if mb.IsEmpty() {
+			c.mu.Unlock()
+			buf.ReleaseMulti(mb)
+			continue
+		}
+		var n int
+		c.left, n = buf.SplitBytes(mb, p)
+		c.mu.Unlock()
+		return n, nil
 	}
-	var n int
-	c.left, n = buf.SplitBytes(c.left, p)
-	return n, nil
 }
 
 // Direct reports that the connection left through the direct outbound (a
@@ -525,11 +544,12 @@ func (c *tcpConn) Close() error {
 		if c.wtimer != nil {
 			c.wtimer.Stop()
 		}
-		if len(c.left) > 0 {
-			buf.ReleaseMulti(c.left)
-			c.left = nil
-		}
+		left := c.left
+		c.left = nil
 		c.mu.Unlock()
+		if len(left) > 0 {
+			buf.ReleaseMulti(left)
+		}
 		if stopAfter != nil {
 			stopAfter()
 		}

@@ -42,7 +42,7 @@ func TestDNSOutboundSendsOtherTypesThroughTheTunnel(t *testing.T) {
 		t.Fatalf("dns-out settings %v", set)
 	}
 	rules, _ := json.Marshal(set["rules"])
-	if string(rules) != `[{"action":"hijack","qType":"1,28"},{"action":"direct"}]` {
+	if string(rules) != `[{"action":"hijack","qType":"1,28"},{"action":"return","domain":["domain:ru"]},{"action":"direct"}]` {
 		t.Fatalf("dns-out rules %s", rules)
 	}
 	stream, _ := json.Marshal(out["streamSettings"])
@@ -98,5 +98,59 @@ func TestDialTargetUsesResolveServer(t *testing.T) {
 	}
 	if _, _, err := dialTarget(context.Background(), "gone.example.net", p); err == nil || !strings.Contains(err.Error(), "IP-адрес") {
 		t.Fatalf("failed lookup: %v", err)
+	}
+}
+
+func TestDirectDomainDNSStaysOffTunnelConfig(t *testing.T) {
+	p := Params{UUID: "b7e2c1a0-4f3a-4c2b-9a11-111111111111", Network: "tcp", Security: "none"}
+	raw, err := ClientJSON(ClientConfig{
+		Server: "203.0.113.10", ServerPort: 443, Params: p, Port: 1080, User: "u", Pass: "p",
+		Routing: Routing{
+			Direct:         []string{"ru"},
+			ExcludeDomains: []string{"sub.example.ru"},
+			DNS:            []string{"https://1.1.1.1/dns-query"},
+			Raw:            "1.1.1.1:53",
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. localhost DNS server for Direct domains MUST set finalQuery: true
+	// so AAAA NODATA / NXDOMAIN never falls back to foreign DoH.
+	var doc struct {
+		DNS struct {
+			Servers []any `json:"servers"`
+		} `json:"dns"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatal(err)
+	}
+	foundLocalhost := false
+	for _, entry := range doc.DNS.Servers {
+		s, ok := entry.(map[string]any)
+		if !ok {
+			continue
+		}
+		if s["address"] == "localhost" {
+			foundLocalhost = true
+			if fq, _ := s["finalQuery"].(bool); !fq {
+				t.Fatalf("localhost DNS server missing finalQuery=true: %v", s)
+			}
+		}
+	}
+	if !foundLocalhost {
+		t.Fatalf("localhost DNS server missing from %v", doc.DNS.Servers)
+	}
+
+	// 2. dnsOut rules MUST return empty locally for Direct domains before
+	// forwarding non-IP queries via dialerProxy, while ExcludeDomains still
+	// precede Direct and reach the tunnel.
+	out := outboundByTag(t, raw, tagDNS)
+	set, _ := out["settings"].(map[string]any)
+	rulesJSON, _ := json.Marshal(set["rules"])
+	want := `[{"action":"hijack","qType":"1,28"},{"action":"direct","domain":["domain:sub.example.ru"]},{"action":"return","domain":["domain:ru"]},{"action":"direct"}]`
+	if string(rulesJSON) != want {
+		t.Fatalf("dns-out rules = %s, want %s", rulesJSON, want)
 	}
 }
