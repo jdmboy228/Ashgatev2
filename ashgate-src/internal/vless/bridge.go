@@ -454,12 +454,19 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 			// refused they break SRV and TXT lookups of every program
 			// once Windows' own DNS goes this way.
 			portNum, _ := net.LookupPort("tcp", port)
+			dnsRules := []any{
+				map[string]any{"action": "hijack", "qType": "1,28"},
+			}
+			if len(c.Routing.ExcludeDomains) > 0 {
+				dnsRules = append(dnsRules, map[string]any{"action": "direct", "domain": domainRules(c.Routing.ExcludeDomains)})
+			}
+			if len(c.Routing.Direct) > 0 {
+				dnsRules = append(dnsRules, map[string]any{"action": "return", "domain": domainRules(c.Routing.Direct)})
+			}
+			dnsRules = append(dnsRules, map[string]any{"action": "direct"})
 			dnsOut["settings"] = map[string]any{
 				"rewriteNetwork": "tcp", "rewriteAddress": host, "rewritePort": portNum,
-				"rules": []any{
-					map[string]any{"action": "hijack", "qType": "1,28"},
-					map[string]any{"action": "direct"},
-				},
+				"rules": dnsRules,
 			}
 			dnsOut["streamSettings"] = map[string]any{"sockopt": map[string]any{"dialerProxy": tagProxy}}
 		} else {
@@ -479,7 +486,12 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 			})
 		}
 		if len(c.Routing.Direct) > 0 {
-			servers = append(servers, map[string]any{"address": "localhost", "domains": domainRules(c.Routing.Direct), "skipFallback": true})
+			servers = append(servers, map[string]any{
+				"address":      "localhost",
+				"domains":      domainRules(c.Routing.Direct),
+				"skipFallback": true,
+				"finalQuery":   true,
+			})
 		}
 		for _, s := range c.Routing.DNS {
 			servers = append(servers, s)

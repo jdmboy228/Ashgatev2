@@ -332,6 +332,39 @@ func encryptedDNS(h *packet.Header) bool {
 	return isDoHServer(h.Dst)
 }
 
+// isRUEncryptedDNS reports encrypted DNS aimed at a Russian resolver: Yandex
+// DNS over HTTPS/QUIC (443) or TLS/QUIC (853), or any Russian CIDR over
+// DoT/DoQ (853). Ordinary Russian HTTPS websites on 443 are not matched.
+func isRUEncryptedDNS(h *packet.Header, dstAddr netip.Addr) bool {
+	if h.Dst.Port == 853 && (h.Proto == packet.ProtoTCP || h.Proto == packet.ProtoUDP) {
+		return rubypass.IsYandexDNSIP(dstAddr) || rubypass.ContainsAddr(dstAddr)
+	}
+	return h.Dst.Port == 443 && rubypass.IsYandexDNSIP(dstAddr)
+}
+
+func (e *Engine) blockRUEncryptedDNS(h *packet.Header, proc rules.Process, snap *snapshot, dec rules.Decision, proxyName, parent string) Result {
+	e.ruStats.noteYandexDoHBlocked()
+	e.logYandexDoHBlocked(proc, h.Dst)
+	e.logDecision(h, proc, snap, dec, "block", "ru protection: yandex doh blocked")
+	e.log(logbuf.Event{
+		Process: display(proc),
+		Path:    proc.Path,
+		PID:     proc.PID,
+		Proto:   protoName(h.Proto),
+		Dest:    h.Dst.String(),
+		Via:     proxyName,
+		Status:  "blocked",
+		Parent:  parent,
+		Error:   "Yandex DoH заблокирован для защиты IP моста (переключение на DNS:53)",
+	})
+	if h.Proto == packet.ProtoTCP {
+		return e.reset(h)
+	}
+	e.rememberBlock(h)
+	e.dropFragment(h)
+	return Result{Action: ActionDrop}
+}
+
 // systemEncryptedDNS sends the Windows DNS client's DoT and DoH through
 // the system DNS proxy, to the resolver Windows chose. The names inside
 // are not visible, so none can be let through for the provider's DNS;
@@ -348,25 +381,7 @@ func (e *Engine) systemEncryptedDNS(pkt []byte, h *packet.Header, meta Meta, pro
 	dstAddr := dstNetIP(h.Dst)
 	ruEncrypted := rubypass.IsYandexDNSIP(dstAddr) || rubypass.ContainsAddr(dstAddr)
 	if ruEncrypted && snap.ruProtection {
-		e.ruStats.noteYandexDoHBlocked()
-		e.logYandexDoHBlocked(proc, h.Dst)
-		e.logDecision(h, proc, snap, rules.NoRule(p.Name), "block", "ru protection: yandex doh blocked")
-		e.log(logbuf.Event{
-			Process: display(proc),
-			Path:    proc.Path,
-			PID:     proc.PID,
-			Proto:   protoName(h.Proto),
-			Dest:    h.Dst.String(),
-			Via:     p.Name,
-			Status:  "blocked",
-			Error:   "Yandex DoH заблокирован для защиты IP моста (Windows переключится на DNS:53)",
-		})
-		if h.Proto == packet.ProtoTCP {
-			return e.reset(h)
-		}
-		e.rememberBlock(h)
-		e.dropFragment(h)
-		return Result{Action: ActionDrop}
+		return e.blockRUEncryptedDNS(h, proc, snap, rules.NoRule(p.Name), p.Name, "")
 	}
 	if h.Proto == packet.ProtoTCP && !(h.SYN && !h.ACK) {
 		// Opened before capture: reset, Windows reconnects through the tunnel.

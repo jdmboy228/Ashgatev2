@@ -55,9 +55,9 @@ func TestRUProtectionBypassesRUIPsAcrossAllProxyTypes(t *testing.T) {
 		src  packet.Addr
 		dst  packet.Addr
 	}{
-		{"yandex_dns_v4", packet.V4(10, 0, 0, 10, 41001), packet.V4(77, 88, 8, 8, 443)},
-		{"yandex_web_v4", packet.V4(10, 0, 0, 10, 41002), packet.V4(87, 250, 250, 242, 443)},
-		{"yandex_v6", packet.V6(net.ParseIP("2001:db8:1::10"), 41003), packet.V6(net.ParseIP("2a02:6b8::feed:0ff"), 443)},
+		{"yandex_web1_v4", packet.V4(10, 0, 0, 10, 41001), packet.V4(77, 88, 55, 66, 443)},
+		{"yandex_web2_v4", packet.V4(10, 0, 0, 10, 41002), packet.V4(87, 250, 250, 242, 443)},
+		{"yandex_web_v6", packet.V6(net.ParseIP("2001:db8:1::10"), 41003), packet.V6(net.ParseIP("2a02:6b8::2:242"), 443)},
 	}
 
 	for _, pt := range proxyTypes {
@@ -149,8 +149,8 @@ func TestRUProtectionExcludedIPAndCIDRGoViaProxy(t *testing.T) {
 	if res := e.HandlePacket(udp6, Meta{}, true); res.Action != ActionUDP {
 		t.Fatalf("excluded RU IPv6 UDP = %v, want ActionUDP", res.Action)
 	}
-	// Non-excluded RU IP -> direct.
-	otherSYN, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 43003), packet.V4(77, 88, 8, 8, 443), 0x02)
+	// Non-excluded RU web IP -> direct.
+	otherSYN, _ := packet.BuildTCP(packet.V4(10, 0, 0, 10, 43003), packet.V4(77, 88, 55, 66, 443), 0x02)
 	if res := e.HandlePacket(otherSYN, Meta{}, true); res.Action != ActionPass {
 		t.Fatalf("non-excluded RU IP = %v, want ActionPass", res.Action)
 	}
@@ -809,9 +809,9 @@ func TestRUProtectionUDPRUQuicAndArbitraryVsForeign(t *testing.T) {
 		t.Cleanup(e.Close)
 
 		ruUDPs := []packet.Addr{
-			packet.V4(77, 88, 8, 8, 443),
 			packet.V4(77, 88, 55, 66, 443),
-			packet.V4(77, 88, 8, 8, 5000),
+			packet.V4(87, 250, 250, 242, 443),
+			packet.V4(77, 88, 55, 66, 5000),
 		}
 		for i, dst := range ruUDPs {
 			pkt, _ := packet.BuildUDP(packet.V4(10, 0, 0, 10, uint16(51200+i)), dst, []byte("udp-data"))
@@ -855,9 +855,9 @@ func TestRUProtectionUDPRUQuicAndArbitraryVsForeign(t *testing.T) {
 		t.Cleanup(e.Close)
 
 		ruUDPs := []packet.Addr{
-			packet.V4(77, 88, 8, 8, 443),
 			packet.V4(77, 88, 55, 66, 443),
-			packet.V4(77, 88, 8, 8, 5000),
+			packet.V4(87, 250, 250, 242, 443),
+			packet.V4(77, 88, 55, 66, 5000),
 		}
 		for i, dst := range ruUDPs {
 			pkt, _ := packet.BuildUDP(packet.V4(10, 0, 0, 10, uint16(51300+i)), dst, []byte("udp-data"))
@@ -1222,5 +1222,80 @@ func TestBridgeSwapNeverMarksRelaysDeadOrTriggersFailover(t *testing.T) {
 	_ = appSide.Close()
 	if h := e.RelayHealth("sub-p", none); h.Dead != 1 {
 		t.Fatalf("real remote dial failure did not mark Dead=1: %+v", h)
+	}
+}
+
+func TestProxiedAppYandexEncryptedDNSBlocked(t *testing.T) {
+	inj := &memInj{}
+	cfg := ruTestConfig("socks5", "127.0.0.1:1080", nil)
+	proxied := fixedRes{p: rules.Process{PID: 4040, Name: "chrome.exe"}, ok: true}
+	cfg.Rules = []config.Rule{{Process: "chrome.exe", Action: "proxy", Proxy: "p1"}}
+	e, _ := newEngine(t, cfg, proxied, &fakeDial{}, inj)
+	t.Cleanup(e.Close)
+
+	// 1. Proxied app TCP Yandex DoH (77.88.8.8:443) must be blocked (RST + ActionDrop), NOT bypassed directly.
+	synDoH, _ := packet.BuildTCP(packet.V4(10, 0, 0, 2, 47001), packet.V4(77, 88, 8, 8, 443), 0x02)
+	if r := e.HandlePacket(synDoH, Meta{}, true); r.Action != ActionDrop {
+		t.Fatalf("proxied app Yandex DoH TCP went %v, want ActionDrop", r.Action)
+	}
+	if inj.count() != 1 {
+		t.Fatalf("expected 1 injected RST for proxied app Yandex DoH TCP, got %d", inj.count())
+	}
+
+	// 2. Proxied app UDP Yandex DoQ (77.88.8.1:443) must be dropped, NOT bypassed directly.
+	udpDoQ, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 47002), packet.V4(77, 88, 8, 1, 443), []byte("quic"))
+	if r := e.HandlePacket(udpDoQ, Meta{}, true); r.Action != ActionDrop {
+		t.Fatalf("proxied app Yandex DoQ UDP went %v, want ActionDrop", r.Action)
+	}
+
+	// 3. Proxied app Yandex DoT (77.88.8.8:853 TCP), IPv6 Yandex DoH (2a02:6b8::feed:0ff:443)
+	// and RU DoT (77.88.55.60:853 TCP) must all be blocked.
+	synDoT, _ := packet.BuildTCP(packet.V4(10, 0, 0, 2, 47003), packet.V4(77, 88, 8, 8, 853), 0x02)
+	if r := e.HandlePacket(synDoT, Meta{}, true); r.Action != ActionDrop {
+		t.Fatalf("proxied app Yandex DoT TCP went %v, want ActionDrop", r.Action)
+	}
+	synDoHv6, _ := packet.BuildTCP(packet.V6(net.ParseIP("2001:db8:1::2"), 47006), packet.V6(net.ParseIP("2a02:6b8::feed:0ff"), 443), 0x02)
+	if r := e.HandlePacket(synDoHv6, Meta{}, true); r.Action != ActionDrop {
+		t.Fatalf("proxied app Yandex DoH IPv6 TCP went %v, want ActionDrop", r.Action)
+	}
+	synRUDoT, _ := packet.BuildTCP(packet.V4(10, 0, 0, 2, 47004), packet.V4(77, 88, 55, 60, 853), 0x02)
+	if r := e.HandlePacket(synRUDoT, Meta{}, true); r.Action != ActionDrop {
+		t.Fatalf("proxied app RU DoT TCP went %v, want ActionDrop", r.Action)
+	}
+
+	st := e.RUStats()
+	if !st.YandexDoHBlocked {
+		t.Fatal("YandexDoHBlocked = false, want true")
+	}
+	if st.ProtectedCount != 0 {
+		t.Fatalf("ProtectedCount = %d, want 0 (encrypted DNS must be blocked, not bypassed)", st.ProtectedCount)
+	}
+
+	// 4. Ordinary Russian HTTPS website (non-Yandex DNS RU IP on :443) MUST still bypass directly.
+	synRUWeb, _ := packet.BuildTCP(packet.V4(10, 0, 0, 2, 47005), packet.V4(77, 88, 55, 60, 443), 0x02)
+	if r := e.HandlePacket(synRUWeb, Meta{}, true); r.Action != ActionPass {
+		t.Fatalf("ordinary RU HTTPS site went %v, want ActionPass", r.Action)
+	}
+
+	// 5. Toggling ruProtection false -> true invalidates an existing proxied UDP flow to Yandex DoQ.
+	off := false
+	cfgOff := ruTestConfig("socks5", "127.0.0.1:1080", &off)
+	cfgOff.Rules = []config.Rule{{Process: "chrome.exe", Action: "proxy", Proxy: "p1"}}
+	e2, _ := newEngine(t, cfgOff, proxied, &fakeDial{}, nil)
+	t.Cleanup(e2.Close)
+	doq := packet.V4(77, 88, 8, 8, 443)
+	pktOff, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 47009), doq, []byte("quic"))
+	if r := e2.HandlePacket(pktOff, Meta{}, true); r.Action != ActionUDP || r.UDP == nil {
+		t.Fatalf("ruProtection=false Yandex DoQ = %v, want ActionUDP", r.Action)
+	}
+	on := true
+	cfgOn := ruTestConfig("socks5", "127.0.0.1:1080", &on)
+	cfgOn.Rules = []config.Rule{{Process: "chrome.exe", Action: "proxy", Proxy: "p1"}}
+	cfgOn.ApplyDefaults()
+	if err := e2.Apply(cfgOn); err != nil {
+		t.Fatal(err)
+	}
+	if r := e2.HandlePacket(pktOff, Meta{}, true); r.Action != ActionDrop {
+		t.Fatalf("after Apply(ruProtection=true) Yandex DoQ = %v, want ActionDrop", r.Action)
 	}
 }

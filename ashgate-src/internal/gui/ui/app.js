@@ -2189,12 +2189,16 @@ async function copySocksLoginForModal() {
   const user = p.localUser || live.user || "";
   if (!user) return;
   let pass = p.localUser ? p.localPass || "" : live.pass || "";
-  if (p.localUser && pass === MASKED_SECRET && m.index >= 0 && m.origName && !m.revealed.localPass) {
+  if (pass === MASKED_SECRET && m.index >= 0 && m.origName && (!p.localUser || !m.revealed.localPass)) {
     try {
       const res = await fetchProxySecret(m, "localPass");
       if (modal !== m) return;
-      applyRevealedSecret(m, "localPass", res);
-      pass = p.localPass || "";
+      if (p.localUser) {
+        applyRevealedSecret(m, "localPass", res);
+        pass = p.localPass || "";
+      } else {
+        pass = (res && res.localPass) || "";
+      }
     } catch (err) {
       showToast((err && err.message) || "Не удалось получить пароль");
       return;

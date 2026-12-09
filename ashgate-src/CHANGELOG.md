@@ -2,6 +2,15 @@
 
 ## Desktop
 
+## 0.9.24
+
+Критические исправления безопасности и гонок (P0) по итогам полного аудита:
+
+- **Устранена гонка и use-after-free буферов пула Xray (`internal/vless`):** доступ к `tcpConn.left` в `inproc.go` защищён мьютексом `c.mu` в `Read` и `Close` (с освобождением буферов после снятия замка и при закрытии в момент `ReadMultiBuffer`), исключая панику `slice bounds out of range` и перекрёстное повреждение буферов пула Xray при конкурентных `Read`/`Close` (покрыто `-race` тестом `TestTCPConnReadCloseRace`).
+- **Блокировка зашифрованного RU DNS для проксируемых приложений (`internal/engine`):** запросы проксируемых приложений на Яндекс DoH/DoQ/DoT (`:443`, `:853`) и RU DoT/DoQ (`:853`) при включённой `ruProtection` теперь блокируются (TCP RST / UDP drop, общий путь `blockRUEncryptedDNS` с `systemEncryptedDNS`) вместо обхода напрямую в РФ; обычные российские HTTPS-сайты на `:443` по-прежнему идут напрямую, а `udpFlowMatchesLocked` корректно инвалидирует активные UDP-потоки к Яндекс DNS при включении защиты.
+- **Закрыта утечка российских `AAAA` и не-IP DNS-запросов в зарубежный VLESS-мост (`internal/vless`):** для DNS-сервера `localhost` (домены `Direct`) добавлен `"finalQuery": true`, чтобы пустой ответ `AAAA` (NODATA) не проваливался в зарубежный DoH; в `dnsOut` добавлены правила `return` для `Direct` (с приоритетом `ExcludeDomains` перед `Direct`), чтобы `HTTPS (Type 65)` / `SRV` / `TXT` российских доменов не уходили через `dialerProxy` на зарубежный сервер.
+- **Усиление `/api/state`, `/api/logs/export` и `test-api.json` (`internal/gui`, `internal/gui/ui`):** в `/api/state` маскируется `Bridges[].pass` (`"••••••••"`) и очищается `Subscription.Sealed` (автогенерированный пароль опубликованного порта раскрывается по явному запросу через `POST /api/proxy/secret`, а `keepSubs` сохраняет `Sealed` при обратном сохранении); `/api/logs/export` отклоняет UNC/сетевые, device-, относительные пути, `..`, символические ссылки и не-`.zip` файлы до обращения к ФС; токен `authTest` (`test-api.json`) переведён на строгий белый список эндпоинтов (`GET /api/state`, `/api/ru/classify`, `/api/diagnostics/compat`, `/api/direct`, `POST /api/start`, `/api/config`) и запрет ослабления `ruProtection`, `ruProtectPublished`, настроек DNS, `directDomains`, `ruBypassExclude`, списка прокси и `autostart`.
+
 ## 0.9.23
 
 Техническая гигиена и усиление безопасности по итогам аудита: шифрование секретов `config.json`, маскирование `/api/state`, защита локального тестового API, ускорение DoH bootstrap, диагностика совместимости и полные лицензии третьих сторон.
@@ -780,6 +789,10 @@ hit-test родителя до них не доходил. Рамка снова
 уже существующего перехвата, UDP где это возможно. Отдельный клиент не нужен.
 
 ## Android
+
+## Android 0.1.8
+
+- **Устранена гонка и use-after-free буферов пула Xray в общем пакете `internal/vless` (`inproc.go`):** синхронизирован доступ к `tcpConn.left` при конкурентных `Read` и `Close` во встроенных проверках соединения (`vless.Verify`/`vless.Check` через `dialInstance`).
 
 ## Android 0.1.7
 
