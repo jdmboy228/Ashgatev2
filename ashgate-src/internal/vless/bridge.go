@@ -272,25 +272,49 @@ func listenPrepared(ctx context.Context, cc ClientConfig, generated bool) (*Brid
 			}
 		}
 	}
-	b, err := startBridge(ctx, cc)
-	if err != nil {
-		if bindConflict(err) && in.Port != 0 && (portFree(in.Port, false) != nil || (in.Port < 65535 && portFree(in.Port+1, false) != nil)) {
+	if isProbeContext(ctx) && in.Port == 0 {
+		b, err := startBridge(ctx, cc, false)
+		if err != nil {
+			return nil, humanizeStart(err)
+		}
+		b.Generated = generated
+		return b, nil
+	}
+	var last error
+	for attempt := 0; attempt < 5; attempt++ {
+		port, err := freePort()
+		if err != nil {
+			return nil, err
+		}
+		cc.Port, cc.User, cc.Pass = port, randomToken(8), randomToken(16)
+		b, err := startBridge(ctx, cc, true)
+		if err == nil {
+			b.Generated = generated
+			return b, nil
+		}
+		last = err
+		if !bindConflict(err) {
+			return nil, humanizeStart(err)
+		}
+		if in.Port != 0 && (portFree(in.Port, false) != nil || (in.Port < 65535 && portFree(in.Port+1, false) != nil)) {
 			return nil, portBusy(in.Port)
 		}
-		return nil, humanizeStart(err)
 	}
-	b.Generated = generated
-	return b, nil
+	if last == nil {
+		last = errors.New("VLESS: не удалось запустить локальный мост")
+	}
+	return nil, humanizeStart(last)
 }
 
 var nextBridgeID atomic.Uint64
 
-func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
-	// Ashgate dials bridges in-process via DialTCPContext/DialUDPContext, so
-	// no private loopback SOCKS5 listener is needed; RU CIDRs are checked
-	// directly in ruGuard via rubypass.ContainsAddr instead of serializing
-	// 10,856 CIDR strings into JSON.
-	raw, err := clientJSON(cc, false, false)
+func startBridge(ctx context.Context, cc ClientConfig, includePrivateSOCKS bool) (*Bridge, error) {
+	// RU CIDRs are checked directly in ruGuard via rubypass.ContainsAddr
+	// instead of serializing 10,856 CIDR strings into JSON. Short-lived probe
+	// bridges (WithProbe) dial in-process and omit the private loopback SOCKS5
+	// inbound; normal bridges keep tagAshgate to preserve the private loopback
+	// contract (Bridge.Addr/User/Pass and runtime.WireVLESS).
+	raw, err := clientJSON(cc, false, includePrivateSOCKS)
 	if err != nil {
 		return nil, err
 	}
@@ -301,11 +325,16 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 	}
 	bctx, bcancel := context.WithCancel(context.Background())
 	b := &Bridge{
-		Addr:    fmt.Sprintf("inproc:%d", nextBridgeID.Add(1)),
 		routing: cc.Routing, server: net.JoinHostPort(cc.Server, fmt.Sprint(cc.ServerPort)),
 		inst: inst, tr: newRunTracker(), ctx: bctx, cancel: bcancel, stop: make(chan struct{}),
 		isXHTTP: cc.Params.Network == "xhttp",
 		isProbe: isProbeContext(ctx),
+	}
+	if includePrivateSOCKS {
+		b.Addr = fmt.Sprintf("127.0.0.1:%d", cc.Port)
+		b.User, b.Pass = cc.User, cc.Pass
+	} else {
+		b.Addr = fmt.Sprintf("inproc:%d", nextBridgeID.Add(1))
 	}
 	if cc.Published.Port != 0 {
 		b.Published = fmt.Sprintf("127.0.0.1:%d", cc.Published.Port)
@@ -323,7 +352,11 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 		case <-b.stop:
 		}
 	}()
-	for _, addr := range []string{b.Published, b.HTTP} {
+	addrs := []string{b.Published, b.HTTP}
+	if includePrivateSOCKS {
+		addrs = append([]string{b.Addr}, addrs...)
+	}
+	for _, addr := range addrs {
 		if addr == "" {
 			continue
 		}

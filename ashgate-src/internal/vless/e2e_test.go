@@ -188,7 +188,7 @@ func TestXHTTPRealityEcho(t *testing.T) {
 	}
 	t.Cleanup(br.Close)
 	host, eport := splitHostPort(t, echoAddr)
-	conn, err := vless.DialTCPContext(ctx, br.Addr, host, eport)
+	conn, err := socks5.Dial(ctx, config.Proxy{Type: "socks5", Address: br.Addr, Username: br.User, Password: br.Pass}, host, eport)
 	if err != nil {
 		t.Fatalf("xhttp dial: %v\n%s", err, vless.RecentLog(time.Now().Add(-20*time.Second)))
 	}
@@ -262,7 +262,7 @@ func TestTLSWSEcho(t *testing.T) {
 	}
 	t.Cleanup(br.Close)
 	host, eport := splitHostPort(t, echoAddr)
-	conn, err := vless.DialTCPContext(ctx, br.Addr, host, eport)
+	conn, err := socks5.Dial(ctx, config.Proxy{Type: "socks5", Address: br.Addr, Username: br.User, Password: br.Pass}, host, eport)
 	if err != nil {
 		t.Fatalf("tls dial: %v\n%s", err, vless.RecentLog(time.Now().Add(-20*time.Second)))
 	}
@@ -326,7 +326,7 @@ func TestBadRealityKeyIsRussian(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(br.Close)
-	conn, err := vless.DialTCPContext(ctx, br.Addr, "127.0.0.1", 9)
+	conn, err := socks5.Dial(ctx, config.Proxy{Type: "socks5", Address: br.Addr, Username: br.User, Password: br.Pass}, "127.0.0.1", 9)
 	if err != nil {
 		got := vless.Explain(err)
 		if !wrongKeyExplained(got) {
@@ -924,7 +924,7 @@ func TestClientHelloLooksLikeBrowser(t *testing.T) {
 			}
 			t.Cleanup(br.Close)
 			go func() {
-				conn, err := vless.DialTCPContext(ctx, br.Addr, "1.1.1.1", 443)
+				conn, err := socks5.Dial(ctx, config.Proxy{Type: "socks5", Address: br.Addr, Username: br.User, Password: br.Pass}, "1.1.1.1", 443)
 				if err == nil {
 					_, _ = conn.Write([]byte("x"))
 					<-ctx.Done()
@@ -1023,9 +1023,12 @@ func TestDirectDomainsSkipTheTunnel(t *testing.T) {
 	}
 	t.Cleanup(br.Close)
 	host, port := splitHostPort(t, origin)
-	// In-process dial sniffs HTTP Host / TLS SNI / QUIC and routes direct
-	// domains past the VLESS server.
+	// Both ways in: the private SOCKS5 inbound (health checks) and the
+	// in-process dial (capture), which sniffs the same.
 	dials := map[string]func() (net.Conn, error){
+		"socks5": func() (net.Conn, error) {
+			return socks5.Dial(ctx, config.Proxy{Address: br.Addr, Username: br.User, Password: br.Pass}, host, port)
+		},
 		"in-process": func() (net.Conn, error) { return vless.DialTCP(br.Addr, host, port) },
 	}
 	for how, dial := range dials {

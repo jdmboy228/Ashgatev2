@@ -46,6 +46,20 @@ func BenchmarkBridgeStartPlain(b *testing.B) {
 	}
 }
 
+func BenchmarkBridgeStartProbe(b *testing.B) {
+	params := vless.Params{UUID: benchUUID, Network: "tcp", Security: "none"}
+	ctx := vless.WithProbe(context.Background())
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		br, err := vless.ListenWith(ctx, "127.0.0.1:443", params, vless.Inbound{}, vless.Routing{})
+		if err != nil {
+			b.Fatal(err)
+		}
+		br.Close()
+	}
+}
+
 func BenchmarkManagerSync3Bridges(b *testing.B) {
 	routing := vless.Routing{
 		Direct:       rubypass.BuiltinDomainsASCII(),

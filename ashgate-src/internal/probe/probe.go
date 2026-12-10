@@ -71,7 +71,7 @@ func CheckTarget(ctx context.Context, p config.Proxy, host string, port uint16) 
 		if p.VLESS == nil {
 			return failed(fmt.Errorf("Не удалось разобрать ссылку VLESS"))
 		}
-		br, err := vless.Listen(ctx, p.Address, *p.VLESS, vless.Inbound{})
+		br, err := vless.Listen(vless.WithProbe(ctx), p.Address, *p.VLESS, vless.Inbound{})
 		if err != nil {
 			return failed(vless.Explain(err))
 		}

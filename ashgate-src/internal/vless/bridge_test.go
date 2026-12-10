@@ -885,3 +885,44 @@ func TestRUGuardCompactAndDesktop(t *testing.T) {
 		t.Fatalf("mobile compact port 853 -> %v, want nil (proxy)", h)
 	}
 }
+
+func TestBridgePrivateSOCKSContractAndProbeMode(t *testing.T) {
+	params := Params{
+		UUID:     "33333333-3333-4333-8333-333333333333",
+		Network:  "tcp",
+		Security: "none",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	// Normal bridge must bind a private loopback SOCKS5 listener with random credentials.
+	br, err := Listen(ctx, "127.0.0.1:443", params, Inbound{})
+	if err != nil {
+		t.Fatalf("normal Listen: %v", err)
+	}
+	defer br.Close()
+	if !strings.HasPrefix(br.Addr, "127.0.0.1:") {
+		t.Fatalf("normal bridge Addr = %q, want 127.0.0.1:<port>", br.Addr)
+	}
+	if br.User == "" || br.Pass == "" {
+		t.Fatalf("normal bridge credentials empty: user=%q passLen=%d", br.User, len(br.Pass))
+	}
+	conn, err := net.DialTimeout("tcp", br.Addr, time.Second)
+	if err != nil {
+		t.Fatalf("normal bridge private SOCKS5 port %s not listening: %v", br.Addr, err)
+	}
+	_ = conn.Close()
+
+	// Probe bridge (WithProbe, no published port) skips private loopback SOCKS5 and runs in-process.
+	probeBr, err := Listen(WithProbe(ctx), "127.0.0.1:443", params, Inbound{})
+	if err != nil {
+		t.Fatalf("probe Listen: %v", err)
+	}
+	defer probeBr.Close()
+	if !strings.HasPrefix(probeBr.Addr, "inproc:") {
+		t.Fatalf("probe bridge Addr = %q, want inproc:<id>", probeBr.Addr)
+	}
+	if probeBr.User != "" || probeBr.Pass != "" {
+		t.Fatalf("probe bridge should have empty credentials, got user=%q passLen=%d", probeBr.User, len(probeBr.Pass))
+	}
+}
