@@ -752,7 +752,7 @@ func (s *testEngineSession) RuleStats() map[string]engine.RuleStat {
 }
 func (s *testEngineSession) AutoMatches() []engine.AutoMatch { return s.eng.AutoMatches() }
 
-func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
+func TestEventsRuleTraffic1HzAndGating(t *testing.T) {
 	cfg := config.Default()
 	cfg.Proxies = []config.Proxy{
 		{Name: "socks", Type: "socks5", Address: "127.0.0.1:1080"},
@@ -825,13 +825,13 @@ func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Inject periodic traffic for 1050 ms while on view=rules (visible=true) -> expect ~5 Hz (4..7 events).
+	// 1. Inject periodic traffic for 2600 ms while on view=rules (visible=true) -> expect ~1 Hz (2..4 events).
 	stopInject := make(chan struct{})
 	var injectWg sync.WaitGroup
 	injectWg.Add(1)
 	go func() {
 		defer injectWg.Done()
-		tk := time.NewTicker(40 * time.Millisecond)
+		tk := time.NewTicker(80 * time.Millisecond)
 		defer tk.Stop()
 		for {
 			select {
@@ -845,7 +845,7 @@ func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
 	}()
 
 	var events []ruleTrafficEvent
-	collectUntil := time.Now().Add(1050 * time.Millisecond)
+	collectUntil := time.Now().Add(2600 * time.Millisecond)
 	for time.Now().Before(collectUntil) {
 		select {
 		case f := <-sc.frames:
@@ -862,8 +862,8 @@ func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
 	close(stopInject)
 	injectWg.Wait()
 
-	if len(events) < 4 || len(events) > 7 {
-		t.Fatalf("received %d rule_traffic events in 1050ms, want 4..7 (~5 Hz)", len(events))
+	if len(events) < 2 || len(events) > 4 {
+		t.Fatalf("received %d rule_traffic events in 2600ms, want 2..4 (~1 Hz)", len(events))
 	}
 	sawHelper := false
 	sawRate := false
@@ -892,7 +892,7 @@ func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
 	// 2. Stop traffic -> verify final total bytes arrive without loss, rates decay to 0, then silence.
 	wantFinalUp := eng.RuleStats()["app.exe"].Up
 	var zeroRateSeen bool
-	decayDeadline := time.Now().Add(1800 * time.Millisecond)
+	decayDeadline := time.Now().Add(3500 * time.Millisecond)
 	for time.Now().Before(decayDeadline) {
 		select {
 		case f := <-sc.frames:
@@ -911,7 +911,7 @@ func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
 					}
 				}
 			}
-		case <-time.After(250 * time.Millisecond):
+		case <-time.After(400 * time.Millisecond):
 			if zeroRateSeen {
 				goto decayed
 			}
@@ -925,9 +925,9 @@ decayed:
 		t.Fatalf("final delivered app.exe Up = %d, want %d (final value lost)", lastAppUp, wantFinalUp)
 	}
 
-	// Drain any straggler frames and confirm silence over 500ms (>2 ticks).
+	// Drain any straggler frames and confirm silence over 1250ms (>1 full tick).
 	drainSSE(sc.frames)
-	silenceDeadline := time.Now().Add(500 * time.Millisecond)
+	silenceDeadline := time.Now().Add(1250 * time.Millisecond)
 	for time.Now().Before(silenceDeadline) {
 		select {
 		case f := <-sc.frames:
@@ -938,7 +938,7 @@ decayed:
 		}
 	}
 
-	// 3. Switch to view=proxies -> inject traffic over 500ms (>2 ticks) -> verify 0 rule_traffic events.
+	// 3. Switch to view=proxies -> inject traffic over 1250ms (>1 full tick) -> verify 0 rule_traffic events.
 	resp := postEventsView(t, srv.URL, c.token, initData.SubID, "proxies", false)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -947,9 +947,9 @@ decayed:
 	time.Sleep(50 * time.Millisecond)
 	drainSSE(sc.frames)
 
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		injectTraffic(41001, 256)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(210 * time.Millisecond)
 	}
 	for {
 		select {
@@ -963,7 +963,7 @@ decayed:
 	}
 checkedProxies:
 
-	// 4. Switch back to view=rules, then hide window (tray) -> inject traffic over 500ms -> verify 0 rule_traffic events.
+	// 4. Switch back to view=rules, then hide window (tray) -> inject traffic over 1250ms -> verify 0 rule_traffic events.
 	resp2 := postEventsView(t, srv.URL, c.token, initData.SubID, "rules", false)
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
@@ -973,9 +973,9 @@ checkedProxies:
 	time.Sleep(50 * time.Millisecond)
 	drainSSE(sc.frames)
 
-	for i := 0; i < 5; i++ {
+	for i := 0; i < 6; i++ {
 		injectTraffic(41001, 256)
-		time.Sleep(100 * time.Millisecond)
+		time.Sleep(210 * time.Millisecond)
 	}
 	for {
 		select {

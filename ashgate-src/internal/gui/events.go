@@ -20,7 +20,7 @@ const (
 	defaultSubBufCap     = 64
 	defaultLogCoalesce   = 10 * time.Millisecond
 	defaultStateCoalesce = 15 * time.Millisecond
-	defaultTrafficEvery  = 200 * time.Millisecond
+	defaultTrafficEvery  = rateEvery
 	defaultNonRulesEvery = 500 * time.Millisecond
 )
 
@@ -1195,6 +1195,9 @@ func (t *ruleTrafficTracker) sample(sess sseSession, now time.Time, tickEvery ti
 	dt := now.Sub(t.lastAt)
 	computeRates := t.hasBaseline && dt > 0 && dt <= 5*tickEvery
 	zeroAfter := 3 * tickEvery
+	if zeroAfter > 1500*time.Millisecond {
+		zeroAfter = 1500 * time.Millisecond
+	}
 	if t.rules == nil {
 		t.rules = map[string]*ruleRateState{}
 	}
@@ -1327,6 +1330,7 @@ func (h *eventHub) trafficLoop() {
 	defer func() { stopHubTimer(timer) }()
 
 	var ruleTracker ruleTrafficTracker
+	var lastRulesAt time.Time
 	var lastNonRulesJSON []byte
 	var lastNonRulesAt time.Time
 	var lastHealthAt time.Time
@@ -1363,6 +1367,7 @@ func (h *eventHub) trafficLoop() {
 			stopHubTimer(timer)
 			if !running {
 				ruleTracker.reset(nil)
+				lastRulesAt = time.Time{}
 				lastNonRulesJSON = nil
 				lastNonRulesAt = time.Time{}
 				lastHealthAt = time.Time{}
@@ -1378,7 +1383,8 @@ func (h *eventHub) trafficLoop() {
 		}
 
 		now := time.Now()
-		if hasRules {
+		if hasRules && (lastRulesAt.IsZero() || now.Sub(lastRulesAt) >= rulesEvery) {
+			lastRulesAt = now
 			if ev, ok := ruleTracker.sample(sess, now, rulesEvery); ok {
 				h.broadcast("rule_traffic", ev, func(sub *sseSub) bool {
 					return sub.view == "rules"
@@ -1425,7 +1431,9 @@ func (h *eventHub) trafficLoop() {
 		}
 
 		interval := nonRulesEvery
-		if hasRules {
+		if hasRules && !hasNonRules {
+			interval = rulesEvery
+		} else if hasRules && rulesEvery < interval {
 			interval = rulesEvery
 		}
 		if timer == nil {
