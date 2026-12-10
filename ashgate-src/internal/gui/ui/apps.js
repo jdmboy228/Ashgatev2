@@ -63,15 +63,12 @@ const apHotUntil = new Map();
 // apLastTier remembers each rule's last rendered tier so expired apHotUntil
 // entries can trigger a single FLIP move on the next traffic delta.
 const apLastTier = new Map();
-// Live 1 Hz (rateEvery = 1000 ms) counter smoothing (EMA) + single shared rAF interpolation loop.
-// Transitions glide across nearly the whole interval and settle slightly before the next tick.
+// Live 1 Hz (rateEvery = 1000 ms) counter smoothing (EMA) + lightweight
+// compositor-only fade/slide on each value change (no per-frame number counting).
 const AP_EMA_ALPHA = 0.35;
 const AP_TRAFFIC_PERIOD_MS = 1000;
-const AP_ANIM_MS = AP_TRAFFIC_PERIOD_MS - 100;
+const AP_NUM_FADE_MS = 240;
 const apCounterAnim = new Map();
-let apAnimRAF = 0;
-let apLastAnimPaint = 0;
-const AP_ANIM_FRAME_MS = 33;
 // apExpandedShells holds rule keys whose folded service shells are shown.
 const apExpandedShells = new Set();
 // AP_QUIET_SHELLS are helper shells that rarely deserve a row of their own:
@@ -352,8 +349,8 @@ function apStatus(r) {
   if (!apAlive(r)) return { dot: "ok idle", line: "Не запущено", sub: "Правило сработает при запуске" };
   if (st && st.flows) {
     const anim = apCounterAnim.get("r:" + apKey(r.process));
-    const down = anim ? anim.curDownRate : st.downRate;
-    const up = anim ? anim.curUpRate : st.upRate;
+    const down = anim ? anim.smoothDownRate : st.downRate;
+    const up = anim ? anim.smoothUpRate : st.upRate;
     return { dot: "ok", flows: st.flows, down, up, sub: bytes((st.up || 0) + (st.down || 0)) };
   }
   return { dot: "ok wait", line: "Ждёт входящий трафик", sub: st && (st.up || st.down) ? bytes(st.up + st.down) + " за сессию" : "Запущено в фоне" };
@@ -370,11 +367,6 @@ function apReducedMotion() {
 }
 
 function apStopTrafficAnim() {
-  if (apAnimRAF) {
-    cancelAnimationFrame(apAnimRAF);
-    apAnimRAF = 0;
-  }
-  apLastAnimPaint = 0;
   apCounterAnim.clear();
 }
 
@@ -409,66 +401,35 @@ function apResolveAnimEls(entry) {
   return true;
 }
 
-function apPaintAnimEntry(entry) {
+function apSetNum(el, text, reduced) {
+  if (!el || el.textContent === text) return;
+  el.textContent = text;
+  if (!reduced && typeof el.animate === "function") {
+    el.animate(
+      [
+        { opacity: 0.45, transform: "translateY(2px)" },
+        { opacity: 1, transform: "translateY(0)" },
+      ],
+      { duration: AP_NUM_FADE_MS, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
+    );
+  }
+}
+
+function apPaintAnimEntry(entry, reduced) {
   if (!entry.teleEl || !entry.teleEl.isConnected ||
       (entry.dnEl && !entry.dnEl.isConnected) ||
       (entry.bytesEl && !entry.bytesEl.isConnected)) {
     if (!apResolveAnimEls(entry)) return;
   }
   if (entry.kind === "member") {
-    if (entry.flowsEl) setText(entry.flowsEl, entry.flows ? entry.flows + " пот. · " : "");
-    if (entry.bytesEl) setText(entry.bytesEl, fmtBytes(entry.curBytes));
+    if (entry.flowsEl) apSetNum(entry.flowsEl, entry.flows ? entry.flows + " пот. · " : "", reduced);
+    if (entry.bytesEl) apSetNum(entry.bytesEl, fmtBytes(entry.bytes), reduced);
     return;
   }
-  if (entry.dnEl) setText(entry.dnEl, apRate(entry.curDownRate));
-  if (entry.upEl) setText(entry.upEl, apRate(entry.curUpRate));
-  if (entry.flowsEl) setText(entry.flowsEl, entry.flows + " " + plural(entry.flows, "поток", "потока", "потоков"));
-  if (entry.bytesEl) setText(entry.bytesEl, bytes(entry.curBytes));
-}
-
-function apAnimStep(ts) {
-  apAnimRAF = 0;
-  if (page !== "rules" || document.hidden || (state && state.hidden)) {
-    apStopTrafficAnim();
-    return;
-  }
-  if (apLastAnimPaint && ts - apLastAnimPaint < AP_ANIM_FRAME_MS) {
-    let anyDue = false;
-    apCounterAnim.forEach((entry) => {
-      if (!entry.done && ts - entry.startTime >= AP_ANIM_MS) anyDue = true;
-    });
-    if (!anyDue) {
-      apAnimRAF = requestAnimationFrame(apAnimStep);
-      return;
-    }
-  }
-  apLastAnimPaint = ts;
-  let anyActive = false;
-  apCounterAnim.forEach((entry) => {
-    if (entry.done) return;
-    const elapsed = ts - entry.startTime;
-    const t = elapsed <= 0 ? 0 : elapsed >= AP_ANIM_MS ? 1 : elapsed / AP_ANIM_MS;
-    entry.curBytes = entry.startBytes + (entry.targetBytes - entry.startBytes) * t;
-    entry.curUpRate = entry.startUpRate + (entry.targetUpRate - entry.startUpRate) * t;
-    entry.curDownRate = entry.startDownRate + (entry.targetDownRate - entry.startDownRate) * t;
-    if (
-      t >= 1 ||
-      (Math.abs(entry.targetBytes - entry.curBytes) < 1 &&
-       Math.abs(entry.targetUpRate - entry.curUpRate) < 1 &&
-       Math.abs(entry.targetDownRate - entry.curDownRate) < 1)
-    ) {
-      entry.curBytes = entry.targetBytes;
-      entry.curUpRate = entry.targetUpRate;
-      entry.curDownRate = entry.targetDownRate;
-      entry.done = true;
-    } else {
-      anyActive = true;
-    }
-    apPaintAnimEntry(entry);
-  });
-  if (anyActive) {
-    apAnimRAF = requestAnimationFrame(apAnimStep);
-  }
+  if (entry.dnEl) apSetNum(entry.dnEl, apRate(entry.smoothDownRate), reduced);
+  if (entry.upEl) apSetNum(entry.upEl, apRate(entry.smoothUpRate), reduced);
+  if (entry.flowsEl) apSetNum(entry.flowsEl, entry.flows + " " + plural(entry.flows, "поток", "потока", "потоков"), reduced);
+  if (entry.bytesEl) apSetNum(entry.bytesEl, bytes(entry.bytes), reduced);
 }
 
 function apSmoothRate(prev, raw, flows) {
@@ -477,7 +438,7 @@ function apSmoothRate(prev, raw, flows) {
   return smooth;
 }
 
-function apUpsertAnim(kind, teleKey, rawBytes, rawUpRate, rawDownRate, flows, nowPerf, reduced, paintNow) {
+function apUpsertAnim(kind, teleKey, rawBytes, rawUpRate, rawDownRate, flows, reduced, paintNow) {
   let entry = apCounterAnim.get(teleKey);
   if (!entry) {
     entry = {
@@ -485,18 +446,8 @@ function apUpsertAnim(kind, teleKey, rawBytes, rawUpRate, rawDownRate, flows, no
       teleKey,
       smoothUpRate: rawUpRate,
       smoothDownRate: rawDownRate,
-      startBytes: rawBytes,
-      startUpRate: rawUpRate,
-      startDownRate: rawDownRate,
-      curBytes: rawBytes,
-      curUpRate: rawUpRate,
-      curDownRate: rawDownRate,
-      targetBytes: rawBytes,
-      targetUpRate: rawUpRate,
-      targetDownRate: rawDownRate,
+      bytes: rawBytes,
       flows,
-      startTime: nowPerf,
-      done: true,
       teleEl: null,
       dnEl: null,
       upEl: null,
@@ -504,51 +455,13 @@ function apUpsertAnim(kind, teleKey, rawBytes, rawUpRate, rawDownRate, flows, no
       bytesEl: null,
     };
     apCounterAnim.set(teleKey, entry);
-    if (paintNow) apPaintAnimEntry(entry);
-    return false;
+  } else {
+    entry.smoothUpRate = apSmoothRate(entry.smoothUpRate, rawUpRate, flows);
+    entry.smoothDownRate = apSmoothRate(entry.smoothDownRate, rawDownRate, flows);
+    entry.bytes = rawBytes;
+    entry.flows = flows;
   }
-  const nextUp = apSmoothRate(entry.smoothUpRate, rawUpRate, flows);
-  const nextDn = apSmoothRate(entry.smoothDownRate, rawDownRate, flows);
-  entry.smoothUpRate = nextUp;
-  entry.smoothDownRate = nextDn;
-  const flowsChanged = entry.flows !== flows;
-  entry.flows = flows;
-  if (reduced) {
-    entry.startBytes = rawBytes;
-    entry.startUpRate = nextUp;
-    entry.startDownRate = nextDn;
-    entry.curBytes = rawBytes;
-    entry.curUpRate = nextUp;
-    entry.curDownRate = nextDn;
-    entry.targetBytes = rawBytes;
-    entry.targetUpRate = nextUp;
-    entry.targetDownRate = nextDn;
-    entry.done = true;
-    if (paintNow) apPaintAnimEntry(entry);
-    return false;
-  }
-  entry.startBytes = entry.curBytes;
-  entry.startUpRate = entry.curUpRate;
-  entry.startDownRate = entry.curDownRate;
-  entry.targetBytes = rawBytes;
-  entry.targetUpRate = nextUp;
-  entry.targetDownRate = nextDn;
-  entry.startTime = nowPerf;
-  const close =
-    Math.abs(entry.targetBytes - entry.curBytes) < 1 &&
-    Math.abs(entry.targetUpRate - entry.curUpRate) < 1 &&
-    Math.abs(entry.targetDownRate - entry.curDownRate) < 1;
-  if (close) {
-    entry.curBytes = entry.targetBytes;
-    entry.curUpRate = entry.targetUpRate;
-    entry.curDownRate = entry.targetDownRate;
-    entry.done = true;
-    if (paintNow && flowsChanged) apPaintAnimEntry(entry);
-    return false;
-  }
-  entry.done = false;
-  if (paintNow && flowsChanged) apPaintAnimEntry(entry);
-  return true;
+  if (paintNow) apPaintAnimEntry(entry, reduced);
 }
 
 function apFindRuleByKey(ruleKey) {
@@ -571,7 +484,6 @@ function apApplyTrafficDelta(delta) {
   const rulesObj = delta.rules || {};
   state.ruleStats = state.ruleStats || {};
   const now = Date.now();
-  const nowPerf = performance.now();
   let needsFill = false;
 
   apHotUntil.forEach((until, k) => {
@@ -696,20 +608,12 @@ function apApplyTrafficDelta(delta) {
   if (page !== "rules" || document.hidden || (state && state.hidden)) return;
 
   const reduced = apReducedMotion();
-  let wantRAF = false;
   for (const item of animTargets) {
-    if (apUpsertAnim(item.kind, item.teleKey, item.bytes, item.upRate, item.downRate, item.flows, nowPerf, reduced, !needsFill)) {
-      wantRAF = true;
-    }
+    apUpsertAnim(item.kind, item.teleKey, item.bytes, item.upRate, item.downRate, item.flows, reduced, !needsFill);
   }
 
   if (needsFill) {
     fillApps();
-    return;
-  }
-
-  if (wantRAF && !apAnimRAF) {
-    apAnimRAF = requestAnimationFrame(apAnimStep);
   }
 }
 
@@ -1535,8 +1439,8 @@ function apGroupCardHTML(u) {
   else if (!anyAlive) tele = `<div class="l1">Не запущено</div><div class="l2">Правила сработают при запуске</div>`;
   else if (flows) {
     const gAnim = apCounterAnim.get("g:" + g.name);
-    const gDown = gAnim ? gAnim.curDownRate : down;
-    const gUp = gAnim ? gAnim.curUpRate : up;
+    const gDown = gAnim ? gAnim.smoothDownRate : down;
+    const gUp = gAnim ? gAnim.smoothUpRate : up;
     tele = `<div class="l1"><span class="dn">↓ <span data-num="dn">${esc(apRate(gDown))}</span></span><span class="dim">·</span><span class="up">↑ <span data-num="up">${esc(apRate(gUp))}</span></span></div><div class="l2"><span data-num="flows">${flows} ${plural(flows, "поток", "потока", "потоков")}</span> · <span data-num="bytes">${esc(bytes(total))}</span></div>`;
   }
   else tele = `<div class="l1">Ждёт входящий трафик</div><div class="l2">${total ? bytes(total) + " за сессию" : `${count} · в фоне`}</div>`;

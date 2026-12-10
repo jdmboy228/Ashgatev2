@@ -1026,22 +1026,51 @@ func (h *eventHub) aliveLoop() {
 	}
 }
 
+// aliveStructuralJSON encodes the non-counter structure of alivePayload so
+// aliveLoop only broadcasts when process liveness, member list/hierarchy, or
+// hints actually change — not on every 600 ms tick while rule_traffic owns
+// live byte/flow counters at 1 Hz.
+func aliveStructuralJSON(p alivePayload) ([]byte, error) {
+	stripped := alivePayload{
+		Alive:     p.Alive,
+		RuleHints: p.RuleHints,
+	}
+	if len(p.RuleMembers) > 0 {
+		stripped.RuleMembers = make(map[string][]ruleMemberView, len(p.RuleMembers))
+		for k, list := range p.RuleMembers {
+			cp := make([]ruleMemberView, len(list))
+			for i, m := range list {
+				m.Flows = 0
+				m.Up = 0
+				m.Down = 0
+				cp[i] = m
+			}
+			stripped.RuleMembers[k] = cp
+		}
+	}
+	return marshalSSEData(stripped)
+}
+
 func (h *eventHub) evalAliveAndBroadcast(lastJSON []byte) []byte {
 	payload, ready := h.buildAlivePayload()
 	if !ready {
+		return lastJSON
+	}
+	sig, err := aliveStructuralJSON(payload)
+	if err != nil {
+		return lastJSON
+	}
+	if bytes.Equal(sig, lastJSON) {
 		return lastJSON
 	}
 	raw, err := marshalSSEData(payload)
 	if err != nil {
 		return lastJSON
 	}
-	if bytes.Equal(raw, lastJSON) {
-		return lastJSON
-	}
 	h.broadcastRaw("alive", raw, func(sub *sseSub) bool {
 		return sub.view == "rules"
 	})
-	return raw
+	return sig
 }
 
 func (h *eventHub) buildAlivePayload() (alivePayload, bool) {

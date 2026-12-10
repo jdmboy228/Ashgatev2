@@ -331,6 +331,79 @@ test.describe.serial("Apps page in demo mode", () => {
     await quiet.click();
     await expect(sub.locator(".ap-sub-row")).toHaveCount(4);
   });
+
+  test("rule traffic counters change visible text at most ~1/s and show exact final value", async () => {
+    // Establish active tier 0 on curl.exe and mark its DOM node.
+    await run(page, `(key) => {
+      apStopTrafficAnim();
+      apHotUntil.clear();
+      state.running = true;
+      state.alive[key] = true;
+      state.ruleStats[key] = { flows: 2, up: 100000, down: 200000, upRate: 20000, downRate: 40000 };
+      fillApps();
+      document.querySelector('[data-unit-key="r:' + key + '"]').__demoNode = "kept";
+    }`, K.curl);
+
+    // Observe visible text mutations inside .ap-tele across 3 ticks spaced 1 s apart.
+    await run(page, `(key) => {
+      const unit = document.querySelector('[data-unit-key="r:' + key + '"]');
+      const tele = unit.querySelector('.ap-tele');
+      window.__cntStats = {
+        speedChanges: 0,
+        bytesChanges: 0,
+        lastSpeed: tele.querySelector('.l1')?.textContent?.trim() || "",
+        lastBytes: tele.querySelector('.l2')?.textContent?.trim() || "",
+      };
+      window.__cntObs = new MutationObserver(() => {
+        const s = tele.querySelector('.l1')?.textContent?.trim() || "";
+        const b = tele.querySelector('.l2')?.textContent?.trim() || "";
+        if (s !== window.__cntStats.lastSpeed) {
+          window.__cntStats.speedChanges++;
+          window.__cntStats.lastSpeed = s;
+        }
+        if (b !== window.__cntStats.lastBytes) {
+          window.__cntStats.bytesChanges++;
+          window.__cntStats.lastBytes = b;
+        }
+      });
+      window.__cntObs.observe(tele, { subtree: true, childList: true, characterData: true });
+    }`, K.curl);
+
+    const ticks = [
+      { flows: 2, up: 150000, down: 350000, upRate: 50000, downRate: 150000 },
+      { flows: 2, up: 220000, down: 520000, upRate: 70000, downRate: 170000 },
+      { flows: 2, up: 300000, down: 724000, upRate: 80000, downRate: 204000 },
+    ];
+    for (const r of ticks) {
+      await run(page, `([key, r]) => {
+        apApplyTrafficDelta({
+          ts: Date.now(), active: 2, tcpFlows: 2, udpFlows: 0,
+          bytesUp: r.up, bytesDown: r.down,
+          rules: { [key]: r },
+        });
+      }`, [K.curl, r]);
+      await page.waitForTimeout(1000);
+    }
+
+    const res = await run<{ speedChanges: number; bytesChanges: number; nodeMark: string; finalBytesText: string; expectedBytesText: string }>(page, `(key) => {
+      window.__cntObs.disconnect();
+      const unit = document.querySelector('[data-unit-key="r:' + key + '"]');
+      return {
+        speedChanges: window.__cntStats.speedChanges,
+        bytesChanges: window.__cntStats.bytesChanges,
+        nodeMark: unit && unit.__demoNode,
+        finalBytesText: unit.querySelector('[data-num="bytes"]')?.textContent?.trim() || "",
+        expectedBytesText: bytes(300000 + 724000),
+      };
+    }`, K.curl);
+
+    expect(res.nodeMark, "card DOM node was replaced during traffic ticks").toBe("kept");
+    expect(res.speedChanges, "speed text mutated more than once per 1 s tick").toBeLessThanOrEqual(ticks.length);
+    expect(res.speedChanges, "speed text never updated").toBeGreaterThanOrEqual(ticks.length);
+    expect(res.bytesChanges, "bytes text mutated more than once per 1 s tick").toBeLessThanOrEqual(ticks.length);
+    expect(res.bytesChanges, "bytes text never updated").toBeGreaterThanOrEqual(ticks.length);
+    expect(res.finalBytesText, "final displayed bytes mismatch").toBe(res.expectedBytesText);
+  });
 });
 
 export {};
