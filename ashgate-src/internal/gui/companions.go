@@ -134,48 +134,84 @@ const (
 	candidateLimit = 80
 )
 
-// buildRuleMembers merges what the config saved, what the auto matcher
-// attributed, what is running now, and what the engine counted into one list
-// per rule. The rule's own process is not repeated in the list (the engine
-// reports it as an exact match).
-func buildRuleMembers(cfg *config.Config, stats map[string]engine.RuleStat, live map[string][]liveMember, auto []engine.AutoMatch) map[string][]ruleMemberView {
-	if cfg == nil {
+// compiledRuleCompanions holds a rule's pre-normalized key, pre-built
+// companion template rows, and pre-compiled companion matchers so periodic
+// polls do not recompile rules.Set on every tick.
+type compiledRuleCompanions struct {
+	key   string
+	base  []ruleMemberView
+	comps []*rules.Set
+}
+
+func compileRuleCompanions(cfg *config.Config) []compiledRuleCompanions {
+	if cfg == nil || len(cfg.Rules) == 0 {
 		return nil
 	}
-	out := map[string][]ruleMemberView{}
+	out := make([]compiledRuleCompanions, 0, len(cfg.Rules))
 	for _, r := range cfg.Rules {
 		key := ruleKey(r.Process)
 		if key == "" {
 			continue
 		}
-		var list []ruleMemberView
+		var base []ruleMemberView
 		var comps []*rules.Set
-		seenComp := map[string]bool{}
-		for _, raw := range r.Companions {
-			comp := strings.Trim(strings.TrimSpace(raw), `"`)
-			if comp == "" {
-				continue
+		if len(r.Companions) > 0 {
+			seenComp := make(map[string]bool, len(r.Companions))
+			for _, raw := range r.Companions {
+				comp := strings.Trim(strings.TrimSpace(raw), `"`)
+				if comp == "" {
+					continue
+				}
+				ck := procKey("", comp)
+				if rules.IsPath(comp) {
+					ck = rules.NormalizePath(comp)
+				}
+				if seenComp[ck] {
+					continue
+				}
+				seenComp[ck] = true
+				v := ruleMemberView{Name: displayBase(comp), Kind: "companion", Pattern: comp}
+				if rules.IsPath(comp) {
+					v.Path = comp
+				}
+				if mask, ok := rules.VersionMask(comp); ok {
+					v.Mask = mask
+				}
+				base = append(base, v)
+				comps = append(comps, rules.Compile([]config.Rule{{Process: comp, Action: "direct"}}))
 			}
-			ck := procKey("", comp)
-			if rules.IsPath(comp) {
-				ck = rules.NormalizePath(comp)
-			}
-			if seenComp[ck] {
-				continue
-			}
-			seenComp[ck] = true
-			v := ruleMemberView{Name: displayBase(comp), Kind: "companion", Pattern: comp}
-			if rules.IsPath(comp) {
-				v.Path = comp
-			}
-			if mask, ok := rules.VersionMask(comp); ok {
-				v.Mask = mask
-			}
-			list = append(list, v)
-			comps = append(comps, rules.Compile([]config.Rule{{Process: comp, Action: "direct"}}))
+		}
+		out = append(out, compiledRuleCompanions{
+			key:   key,
+			base:  base,
+			comps: comps,
+		})
+	}
+	return out
+}
+
+// buildRuleMembers merges what the config saved, what the auto matcher
+// attributed, what is running now, and what the engine counted into one list
+// per rule. The rule's own process is not repeated in the list (the engine
+// reports it as an exact match).
+func buildRuleMembers(cfg *config.Config, stats map[string]engine.RuleStat, live map[string][]liveMember, auto []engine.AutoMatch) map[string][]ruleMemberView {
+	return buildRuleMembersCompiled(compileRuleCompanions(cfg), stats, live, auto)
+}
+
+func buildRuleMembersCompiled(compiled []compiledRuleCompanions, stats map[string]engine.RuleStat, live map[string][]liveMember, auto []engine.AutoMatch) map[string][]ruleMemberView {
+	if len(compiled) == 0 {
+		return nil
+	}
+	var out map[string][]ruleMemberView
+	for _, rc := range compiled {
+		key := rc.key
+		var list []ruleMemberView
+		if len(rc.base) > 0 {
+			list = make([]ruleMemberView, len(rc.base))
+			copy(list, rc.base)
 		}
 		savedFor := func(name, path string) int {
-			for i, set := range comps {
+			for i, set := range rc.comps {
 				// Only a companion itself, not a process that merely lives in
 				// its folder: that one is a child and keeps its own row.
 				dec := set.Match(rules.Process{Name: name, Path: path})
@@ -342,6 +378,9 @@ func buildRuleMembers(cfg *config.Config, stats map[string]engine.RuleStat, live
 		}
 		sanitizeParents(list)
 		sortRuleMembers(list)
+		if out == nil {
+			out = map[string][]ruleMemberView{}
+		}
 		out[key] = list
 	}
 	if len(out) == 0 {

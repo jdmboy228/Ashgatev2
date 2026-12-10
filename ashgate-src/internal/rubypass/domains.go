@@ -184,6 +184,12 @@ func BuiltinDomains() []string {
 	return out
 }
 
+// BuiltinDomainsCount returns the number of built-in Russian domains without
+// allocating a copy.
+func BuiltinDomainsCount() int {
+	return len(builtinDomains)
+}
+
 // BuiltinDomainsASCII returns a fresh copy of the built-in Russian domains
 // normalized to lower-case ASCII / punycode.
 func BuiltinDomainsASCII() []string {

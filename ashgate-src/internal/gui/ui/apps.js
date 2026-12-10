@@ -4,6 +4,47 @@
 // Every change is saved at once, like the design it follows.
 
 const AP_GROUP_PRESETS = ["Связь и звонки", "Мессенджеры", "Рабочие инструменты", "Браузеры", "Игры"];
+const apCollator = new Intl.Collator("ru", { sensitivity: "base" });
+const AP_COLLAPSED_KEY = "ashgate.collapsedGroups";
+let apCollapsedMap = null;
+function apLoadCollapsedMap() {
+  if (apCollapsedMap !== null) return apCollapsedMap;
+  apCollapsedMap = {};
+  try {
+    const raw = localStorage.getItem(AP_COLLAPSED_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) apCollapsedMap = parsed;
+    }
+  } catch (e) { /* restricted storage or demo */ }
+  return apCollapsedMap;
+}
+function apSaveCollapsedMap() {
+  try {
+    localStorage.setItem(AP_COLLAPSED_KEY, JSON.stringify(apCollapsedMap || {}));
+  } catch (e) { /* restricted storage or demo */ }
+}
+function apIsCollapsed(g) {
+  if (!g) return false;
+  const k = g.id || g.name || "";
+  const map = apLoadCollapsedMap();
+  if (k && Object.prototype.hasOwnProperty.call(map, k)) return !!map[k];
+  return !!g.collapsed;
+}
+function apSetCollapsed(key, collapsed) {
+  if (!key) return;
+  const map = apLoadCollapsedMap();
+  map[key] = !!collapsed;
+  apSaveCollapsedMap();
+}
+function apDropCollapsed(key) {
+  if (!key) return;
+  const map = apLoadCollapsedMap();
+  if (Object.prototype.hasOwnProperty.call(map, key)) {
+    delete map[key];
+    apSaveCollapsedMap();
+  }
+}
 let apQuery = "";
 // apQueryTimer debounces the filter log so typing does not emit per keystroke.
 let apQueryTimer = null;
@@ -164,7 +205,9 @@ function apUnits() {
 // group is invisible but would still hold its name.
 function apPruneGroups() {
   const used = new Set((cfg().rules || []).map((r) => r.group).filter(Boolean));
-  cfg().groups = apGroups().filter((g) => used.has(g.name));
+  const groups = apGroups();
+  groups.forEach((g) => { if (!used.has(g.name)) apDropCollapsed(g.id || g.name); });
+  cfg().groups = groups.filter((g) => used.has(g.name));
 }
 
 // apSave saves at once. saveConfig queues saves and keeps the local rules
@@ -378,7 +421,7 @@ function fillApps() {
     : apMatches(rules[u.index]));
   const isOn = (u) => (u.group ? apOn(u.group.enabled) : apOn(rules[u.index].enabled));
   const now = Date.now();
-  const byName = (a, b) => apUnitSortName(a).localeCompare(apUnitSortName(b), "ru", { sensitivity: "base" }) || a.stableKey.localeCompare(b.stableKey);
+  const byName = (a, b) => apCollator.compare(apUnitSortName(a), apUnitSortName(b)) || a.stableKey.localeCompare(b.stableKey);
   // Three tiers: traffic now, running and waiting, not running. Inside a
   // tier the order is alphabetical, so a tick never shuffles equal cards.
   const active = visible.filter(isOn).sort((a, b) => apUnitTier(a, now) - apUnitTier(b, now) || byName(a, b));
@@ -476,7 +519,7 @@ function apNewUnitEl(u) {
 }
 
 function apRuleSortName(a, b) {
-  return apLabel(a.process).localeCompare(apLabel(b.process), "ru", { sensitivity: "base" }) || apKey(a.process).localeCompare(apKey(b.process));
+  return apCollator.compare(apLabel(a.process), apLabel(b.process)) || apKey(a.process).localeCompare(apKey(b.process));
 }
 
 function apUpdateUnit(el, u, now) {
@@ -494,7 +537,7 @@ function apUpdateUnit(el, u, now) {
     const sig = apGroupCardHTML(u);
     if (card._sig !== sig) { card.innerHTML = sig; card._sig = sig; }
     let mem = el.querySelector("[data-ap-members]");
-    if (!u.group.collapsed) {
+    if (!apIsCollapsed(u.group)) {
       if (!mem) {
         mem = document.createElement("div");
         mem.className = "ap-members";
@@ -504,7 +547,7 @@ function apUpdateUnit(el, u, now) {
       const idxs = u.members.slice().sort((a, b) => apRuleTier(rules[a], now) - apRuleTier(rules[b], now) || apRuleSortName(rules[a], rules[b]));
       apReconcileUnits(mem, idxs.map((j) => ({ stableKey: "r:" + apKey(rules[j].process), index: j, inGroup: true })), now);
     } else if (mem) mem.remove();
-    apPatchTele(el);
+    apPatchTele(card);
     return;
   }
   const r = rules[u.index];
@@ -930,7 +973,7 @@ function apCompareMembers(a, b) {
     const d = ((mb.up || 0) + (mb.down || 0)) - ((ma.up || 0) + (ma.down || 0));
     if (d) return d;
   }
-  return apMemberName(ma).localeCompare(apMemberName(mb), "ru", { sensitivity: "base" }) ||
+  return apCollator.compare(apMemberName(ma), apMemberName(mb)) ||
     apProcKey(ma.path, ma.name).localeCompare(apProcKey(mb.path, mb.name));
 }
 function apSortTree(nodes) {
@@ -1119,7 +1162,7 @@ function apGroupCardHTML(u) {
   const icons = members.slice(0, 4).map((r) => `<span class="mini" title="${esc(apLabel(r.process))}">${appIconHTML(apPath(r.process), "width:16px;height:16px;font-size:8px")}</span>`).join("");
   const target = "g:" + g.name;
   apTele[target] = tele;
-  const open = !g.collapsed;
+  const open = !apIsCollapsed(g);
   let dot;
   if (!on) dot = "off";
   else if (bad) dot = "err";
@@ -1225,9 +1268,10 @@ function appsClick(id, act) {
     case "ap-collapse": {
       const g = apGroup(gname);
       if (!g) return;
-      g.collapsed = !g.collapsed;
-      apUILog("ui.sort.change", "group collapsed", { target: g.name, meta: { reason: "collapse", collapsed: g.collapsed } });
-      return apSave();
+      const next = !apIsCollapsed(g);
+      apSetCollapsed(g.id || g.name, next);
+      apUILog("ui.sort.change", "group collapsed", { target: g.name, meta: { reason: "collapse", collapsed: next } });
+      return fillApps();
     }
     case "ap-children": {
       const r = rules[i];
@@ -1272,7 +1316,10 @@ function appsClick(id, act) {
       delete r.group;
       rules.splice(i, 1);
       rules.splice(last, 0, r);
-      if (!rules.some((x) => x.group === name)) cfg().groups = apGroups().filter((g) => g.name !== name);
+      if (!rules.some((x) => x.group === name)) {
+        cfg().groups = apGroups().filter((g) => g.name !== name);
+        apDropCollapsed(name);
+      }
       apSelected.clear();
       return apSave(`«${apLabel(r.process)}» вынесено из группы`);
     }
@@ -1280,6 +1327,7 @@ function appsClick(id, act) {
       const n = rules.filter((r) => r.group === gname).length;
       rules.forEach((r) => { if (r.group === gname) delete r.group; });
       cfg().groups = apGroups().filter((g) => g.name !== gname);
+      apDropCollapsed(gname);
       apSelected.clear();
       return apSave(`Группа «${gname}» разделена: ${n} ${plural(n, "приложение", "приложения", "приложений")} снова отдельно`);
     }
@@ -1287,6 +1335,7 @@ function appsClick(id, act) {
       return askConfirm("Удалить группу?", `Группа «${gname}» и все её правила исчезнут из списка.`, "Удалить", true, () => {
         cfg().rules = rules.filter((r) => r.group !== gname);
         cfg().groups = apGroups().filter((g) => g.name !== gname);
+        apDropCollapsed(gname);
         apSelected.clear();
         apSave(`Группа «${gname}» удалена`);
       });
@@ -1353,14 +1402,14 @@ function apLoadApps(m) {
     if (modal !== m) return;
     m.apps = Array.isArray(list) ? list : [];
     apAutoPath(m);
-    renderModal();
-  }).catch(() => { if (modal === m) { m.apps = []; renderModal(); } });
+    apPatchAddModal();
+  }).catch(() => { if (modal === m) { m.apps = []; apPatchAddModal(); } });
   getJSON("/api/installed").then((list) => {
     if (modal !== m) return;
     m.installed = Array.isArray(list) ? list : [];
     apAutoPath(m);
-    renderModal();
-  }).catch(() => { if (modal === m) { m.installed = []; renderModal(); } });
+    apPatchAddModal();
+  }).catch(() => { if (modal === m) { m.installed = []; apPatchAddModal(); } });
 }
 
 function apOpenAdd() {
@@ -1432,8 +1481,10 @@ function apAutoPath(m) {
   }
 }
 
-function apAddHTML() {
-  const m = modal;
+function apAddPathlineHTML(m) {
+  return `<span class="lbl">Путь (.exe)</span>${m.auto && m.path ? `<span class="auto">найден автоматически</span>` : ""}${m.exact ? `<button type="button" class="auto link" data-act="ap-exact">обобщено для обновлений — использовать точный путь</button>` : ""}`;
+}
+function apAddPicksHTML(m) {
   const list = m.q.trim() ? apCandidates(m, m.q, 6) : apCandidates(m, "", 40).filter((c) => c.src === "run" && c.extra && c.extra.window).slice(0, 6);
   const cur = String(m.path || "").toLowerCase();
   const pick = (c) => {
@@ -1445,17 +1496,62 @@ function apAddHTML() {
   const empty = m.q.trim()
     ? (m.installed === null ? "Ищу установленные приложения…" : "Не найдено. Укажите путь вручную или через «Обзор…».")
     : "Открытых окон нет.";
+  return chips || `<div class="ap-none">${esc(empty)}</div>`;
+}
+// apPatchAddModal updates only the dynamic parts of the open «Добавить правило»
+// dialog so typing in #ap-add-q / #ap-add-path or async list arrivals never
+// destroy #modal or clobber focus and cursor position.
+function apPatchAddModal() {
+  const m = modal;
+  const root = document.getElementById("modal");
+  const dlg = root && root.querySelector("#dlg");
+  if (!m || m.kind !== "ap-add" || !dlg || root.drawnFor !== m) {
+    renderModal();
+    return false;
+  }
+  const qEl = dlg.querySelector("#ap-add-q");
+  if (qEl && document.activeElement !== qEl && qEl.value !== (m.q || "")) qEl.value = m.q || "";
+  const pathEl = dlg.querySelector("#ap-add-path");
+  if (pathEl && pathEl.value !== (m.path || "") && (document.activeElement !== pathEl || m.auto)) {
+    pathEl.value = m.path || "";
+  }
+  setHTML(dlg.querySelector(".ap-pathline"), apAddPathlineHTML(m));
+  setText(dlg.querySelector(".ap-or span"), m.q.trim() ? "совпадения" : "или выберите открытое окно");
+  setHTML(dlg.querySelector(".ap-picks"), apAddPicksHTML(m));
+  const syncCheck = (actName, on) => {
+    const btn = dlg.querySelector(`[data-act="${actName}"]`);
+    if (!btn || !btn.firstElementChild) return;
+    const nextSvg = icon(on ? "checkbox" : "square", 16);
+    if (btn._icon !== nextSvg) {
+      btn.firstElementChild.outerHTML = nextSvg;
+      btn._icon = nextSvg;
+    }
+  };
+  syncCheck("ap-add-children", m.children);
+  syncCheck("ap-add-ks", m.ks);
+  dlg.querySelectorAll('[data-act="ap-add-proto"]').forEach((b) => {
+    b.classList.toggle("on", (b.dataset.value === "tcp") === !!m.tcpOnly);
+  });
+  if (typeof ruFillDialogWarning === "function") {
+    ruFillDialogWarning(root);
+    ruDialogTyped();
+  }
+  return true;
+}
+
+function apAddHTML() {
+  const m = modal;
   const box = (on) => icon(on ? "checkbox" : "square", 16);
   return `<div class="scrim"><form class="dialog ap-dlg" id="dlg">
     <div class="ap-dlg-h"><span class="ic">${icon("plus", 16)}</span><div><h2>Добавить правило приложения</h2><div class="dsub">Настройка маршрутизации трафика программы</div></div></div>
     <div class="body">
       <label class="lbl" for="ap-add-q">Поиск приложения по названию</label>
       <div class="field search">${icon("search")}<input id="ap-add-q" value="${esc(m.q)}" placeholder="Например: Telegram, Discord, Steam…" autocomplete="off" autofocus></div>
-      <div class="ap-pathline"><span class="lbl">Путь (.exe)</span>${m.auto && m.path ? `<span class="auto">найден автоматически</span>` : ""}${m.exact ? `<button type="button" class="auto link" data-act="ap-exact">обобщено для обновлений — использовать точный путь</button>` : ""}</div>
+      <div class="ap-pathline">${apAddPathlineHTML(m)}</div>
       <div class="proc-line"><div class="field"><input class="mono" id="ap-add-path" value="${esc(m.path)}" placeholder="Подставится при вводе названия" autocomplete="off"></div><button class="btn" type="button" data-act="ap-browse">${icon("folder")}Обзор…</button></div>
       <div class="help">Пусто — правило по имени файла. Знак * — любые символы в пути: *\\Discord\\app-*\\Discord.exe</div>
       <div class="ap-or"><span>${m.q.trim() ? "совпадения" : "или выберите открытое окно"}</span></div>
-      <div class="ap-picks">${chips || `<div class="ap-none">${esc(empty)}</div>`}</div>
+      <div class="ap-picks">${apAddPicksHTML(m)}</div>
       <label class="lbl" style="margin-top:14px">Маршрутизировать через</label>
       ${apRouteSelect("ap-add-route", m.action, m.proxy)}
       <button type="button" class="ap-checkline" data-act="ap-add-children">${box(m.children)}<span><b>Проксировать дочерние процессы</b><small>Помощники, обновления и всё, что запускает программа, идут по этому же правилу</small></span></button>
@@ -1840,15 +1936,15 @@ function appsModalClick(id, act) {
       modal.path = act.dataset.path;
       modal.exact = act.dataset.exact || "";
       modal.auto = false;
-      return renderModal();
+      return apPatchAddModal();
     case "ap-exact":
       if (!modal.exact) return;
       modal.path = modal.exact;
       modal.exact = "";
-      return renderModal();
-    case "ap-add-children": modal.children = !modal.children; return renderModal();
-    case "ap-add-ks": modal.ks = !modal.ks; return renderModal();
-    case "ap-add-proto": modal.tcpOnly = act.dataset.value === "tcp"; return renderModal();
+      return apPatchAddModal();
+    case "ap-add-children": modal.children = !modal.children; return apPatchAddModal();
+    case "ap-add-ks": modal.ks = !modal.ks; return apPatchAddModal();
+    case "ap-add-proto": modal.tcpOnly = act.dataset.value === "tcp"; return apPatchAddModal();
     case "ap-browse": {
       if (DEMO) return;
       const m = modal;
@@ -1859,7 +1955,7 @@ function appsModalClick(id, act) {
         m.path = apGeneralized(res.path, res.mask);
         m.auto = false;
         if (!m.q.trim()) m.q = apLabel(res.path);
-        renderModal();
+        apPatchAddModal();
       }).catch((err) => showToast(err.message));
     }
     case "ap-win-add": {
@@ -1948,6 +2044,7 @@ function appsSubmit() {
     const g = { name, enabled: true, action: m.action, collapsed: false };
     if (m.proxy) g.proxy = m.proxy;
     apGroups().push(g);
+    apDropCollapsed(name);
     apSelected.clear();
     modal = null;
     renderModal();
@@ -1962,6 +2059,12 @@ function appsSubmit() {
     if (g) {
       g.name = name;
       cfg().rules.forEach((r) => { if (r.group === m.old) r.group = name; });
+      const map = apLoadCollapsedMap();
+      if (m.old !== name && Object.prototype.hasOwnProperty.call(map, m.old)) {
+        map[name] = map[m.old];
+        delete map[m.old];
+        apSaveCollapsedMap();
+      }
     }
     modal = null;
     renderModal();
@@ -1980,7 +2083,9 @@ function appsInput(e) {
     return true;
   }
   if (!modal || !AP_MODALS[modal.kind] || !e.target.closest("#modal")) return false;
-  // renderModal keeps the field, caret and scroll.
-  if (apInput(e.target)) renderModal();
+  if (apInput(e.target)) {
+    if (modal.kind === "ap-add") apPatchAddModal();
+    else renderModal();
+  }
   return true;
 }

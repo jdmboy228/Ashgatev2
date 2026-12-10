@@ -224,6 +224,7 @@ type controller struct {
 	subTicks atomic.Int64
 	ksTicks  atomic.Int64
 	cfgGen   uint64
+	cfgCache *cfgCache
 	// fo is for tests of the failover loop; see foHooks.
 	fo foHooks
 
@@ -539,7 +540,9 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			// The Settings page opened: read the autostart task again.
 			c.askAuto()
 		}
-		writeJSON(w, http.StatusOK, c.snapshotSince(since))
+		view := r.URL.Query().Get("view")
+		wantAlive := view == "" || view == "rules"
+		writeJSON(w, http.StatusOK, c.snapshotFor(since, wantAlive))
 	case "/api/start":
 		c.post(w, r, func() (any, error) {
 			if err := c.start(); err != nil {
@@ -815,7 +818,10 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
-		png, ok := icons.get(r.URL.Query().Get("path"))
+		c.mu.Lock()
+		procs := append([]rules.Process(nil), c.liveProcs...)
+		c.mu.Unlock()
+		png, ok := icons.getWithProcs(r.URL.Query().Get("path"), procs)
 		if !ok {
 			// no-store: the URL carries the window token (an <img> cannot
 			// send headers), and WebView2's disk cache, which any program of
@@ -1356,6 +1362,62 @@ type eventView struct {
 	RUBypassed bool   `json:"ruBypassed,omitempty"`
 }
 
+// cfgCache holds immutable values derived from a single (cfgGen, cfg) pair
+// so high-frequency /api/state polls avoid cloning/masking the config or
+// recompiling rule matchers when nothing in the configuration changed.
+type cfgCache struct {
+	gen             uint64
+	src             *config.Config
+	masked          *config.Config
+	masks           map[string]string
+	ruleCompanions  []compiledRuleCompanions
+	scanRules       *compiledScanRules
+	killWanted      bool
+	theme           string
+	sysTunnel       bool
+	sysDNSProxyName string
+	sysDNSProxySub  bool
+}
+
+// ensureCfgCacheLocked returns the current cfgCache, rebuilding it when cfgGen
+// or the c.cfg pointer changed. Callers hold c.mu.
+func (c *controller) ensureCfgCacheLocked() *cfgCache {
+	if cc := c.cfgCache; cc != nil && cc.gen == c.cfgGen && cc.src == c.cfg {
+		return cc
+	}
+	cc := buildCfgCache(c.cfgGen, c.cfg)
+	c.cfgCache = cc
+	return cc
+}
+
+func buildCfgCache(gen uint64, src *config.Config) *cfgCache {
+	masked := cloneCfg(src)
+	maskProxySecrets(masked)
+	theme := masked.UI.Theme
+	if theme == "" {
+		theme = "dark"
+	}
+	var sysProxyName string
+	var sysProxySub bool
+	if p, ok := selectSystemDNSProxy(masked); ok {
+		sysProxyName = p.Name
+		sysProxySub = p.Sub != nil
+	}
+	return &cfgCache{
+		gen:             gen,
+		src:             src,
+		masked:          masked,
+		masks:           ruleMasks(masked),
+		ruleCompanions:  compileRuleCompanions(masked),
+		scanRules:       compileScanRules(masked.Rules),
+		killWanted:      killWanted(masked),
+		theme:           theme,
+		sysTunnel:       masked.DNS.SystemTunnel(),
+		sysDNSProxyName: sysProxyName,
+		sysDNSProxySub:  sysProxySub,
+	}
+}
+
 func (c *controller) snapshot() stateView {
 	return c.snapshotSince(0)
 }
@@ -1363,115 +1425,149 @@ func (c *controller) snapshot() stateView {
 // snapshotSince leaves Events out and sets EventsSame when the caller
 // already saw log generation since.
 func (c *controller) snapshotSince(since uint64) stateView {
+	return c.snapshotFor(since, true)
+}
+
+// snapshotFor builds stateView for /api/state. When wantAlive is false (tabs
+// other than "rules"), it skips triggering refreshAlive/refreshHints while
+// still returning the last cached alive/member maps.
+func (c *controller) snapshotFor(since uint64, wantAlive bool) stateView {
 	hidden := c.hooks.visible != nil && !c.hooks.visible()
 	c.refreshAuto()
-	if !hidden {
-		// A tray window never shows the running-app scan or its hints, so
-		// skip both while hidden.
+	if !hidden && wantAlive {
+		// A tray window or non-rules tab never shows the running-app scan or
+		// its hints, so skip both.
 		c.refreshAlive()
 		c.refreshHints()
 	}
+
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	cfg := cloneCfg(c.cfg)
-	now := time.Now()
-	running := c.sess != nil && c.sess.Running()
-	var stats map[string]engine.RuleStat
-	var autoMatches []engine.AutoMatch
-	var directCount int
-	if c.sess != nil {
-		stats = c.sess.RuleStats()
-		if running {
-			autoMatches = c.sess.AutoMatches()
-			directCount = c.sess.DirectCount(now, directRecent)
-		}
-	}
-	members := buildRuleMembers(cfg, stats, c.liveMembers, autoMatches)
-	hints := c.hintsCache
-	if !running {
-		hints = nil
-	}
-	var tcp, udp int
-	var up, down int64
-	var active int64
+	cc := c.ensureCfgCacheLocked()
+	sess := c.sess
+	logs := c.logs
 	errText := c.errText
-	if c.sess != nil {
-		active = c.sess.Active()
-		tcp, udp = c.sess.FlowCounts()
-		up, down = c.sess.Traffic()
-		if e := c.sess.Err(); e != nil && !running {
-			errText = e.Error()
-		}
-	}
-	theme := cfg.UI.Theme
-	if theme == "" {
-		theme = "dark"
-	}
+	auto := c.auto
 	notice := c.notice
 	c.notice = ""
-	checks := map[string]probe.Report{}
+	checks := make(map[string]probe.Report, len(c.checks))
 	for k, v := range c.checks {
 		checks[k] = v
 	}
-	bridges := map[string]vless.Status{}
+	bridges := make(map[string]vless.Status, len(c.bridgeSt))
 	for k, v := range c.bridgeSt {
 		if v.PubPass != "" {
 			v.PubPass = config.MaskedSecret
 		}
 		bridges[k] = v
 	}
-	g := gen(c.logs)
+	subsSnap := c.subViewsLocked()
+	alive := c.alive
+	liveMembers := c.liveMembers
+	hints := c.hintsCache
+	ksMissing := append([]string(nil), c.ksMissing...)
+	ksErr := c.ksErr
+	ksFirewallWarn := c.ksFirewallWarn
+	ksFirewallNote := c.ksFirewallNote
+	ruFallback := c.ruFallback.snapshot()
+	var sysDNSSubErr string
+	if cc.sysTunnel && cc.sysDNSProxySub {
+		if g := c.subs[cc.sysDNSProxyName]; g != nil {
+			if g.openErr != "" {
+				sysDNSSubErr = g.openErr
+			} else if len(g.entries) == 0 {
+				sysDNSSubErr = "в подписке нет рабочих серверов"
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	now := time.Now()
+	running := sess != nil && sess.Running()
+	var stats map[string]engine.RuleStat
+	var autoMatches []engine.AutoMatch
+	var directCount int
+	var tcp, udp int
+	var up, down int64
+	var active int64
+	var ruStats engine.RUStats
+	var sysDNS engine.SystemDNSHealth
+	if sess != nil {
+		stats = sess.RuleStats()
+		if running {
+			autoMatches = sess.AutoMatches()
+			directCount = sess.DirectCount(now, directRecent)
+		}
+		active = sess.Active()
+		tcp, udp = sess.FlowCounts()
+		up, down = sess.Traffic()
+		if e := sess.Err(); e != nil && !running {
+			errText = e.Error()
+		}
+		ruStats = sess.RUStats()
+		sysDNS = sess.SystemDNSHealth()
+	}
+	if !running {
+		hints = nil
+	}
+	members := buildRuleMembersCompiled(cc.ruleCompanions, stats, liveMembers, autoMatches)
+	g := gen(logs)
 	var events []eventView
 	same := since != 0 && since == g
 	if !same {
-		events = eventViews(c.logs)
+		events = eventViews(logs)
 	}
 	logLevel, logComponents := logging.Levels().Snapshot()
-	var ruStats engine.RUStats
-	if c.sess != nil {
-		ruStats = c.sess.RUStats()
-	}
-	ruStats = mergeRUStats(ruStats, c.ruFallback.snapshot())
-	var sysDNS engine.SystemDNSHealth
-	if c.sess != nil {
-		sysDNS = c.sess.SystemDNSHealth()
-	}
+	ruStats = mergeRUStats(ruStats, ruFallback)
 	if sysDNS.LastError != "" {
 		sysDNS.LastError = logging.SanitizeText(sysDNS.LastError)
 	}
-	if running && cfg.DNS.SystemTunnel() {
+	if running && cc.sysTunnel {
 		sysDNS.Enabled = true
-		if p, ok := selectSystemDNSProxy(cfg); ok {
+		if cc.sysDNSProxyName != "" {
 			if sysDNS.Proxy == "" {
-				sysDNS.Proxy = p.Name
+				sysDNS.Proxy = cc.sysDNSProxyName
 			}
 			name := sysDNS.Proxy
-			if st, ok := c.bridgeSt[name]; ok && st.Err != "" {
+			if st, ok := bridges[name]; ok && st.Err != "" {
 				sysDNS.Degraded = true
 				if sysDNS.LastError == "" {
 					sysDNS.LastError = logging.SanitizeText(st.Err)
 				}
-			} else if p.Sub != nil {
-				if g := c.subs[name]; g != nil {
-					if g.openErr != "" {
-						sysDNS.Degraded = true
-						if sysDNS.LastError == "" {
-							sysDNS.LastError = logging.SanitizeText(g.openErr)
-						}
-					} else if len(g.entries) == 0 {
-						sysDNS.Degraded = true
-						if sysDNS.LastError == "" {
-							sysDNS.LastError = "в подписке нет рабочих серверов"
-						}
+			} else if name == cc.sysDNSProxyName && sysDNSSubErr != "" {
+				sysDNS.Degraded = true
+				if sysDNS.LastError == "" {
+					if sysDNSSubErr == "в подписке нет рабочих серверов" {
+						sysDNS.LastError = sysDNSSubErr
+					} else {
+						sysDNS.LastError = logging.SanitizeText(sysDNSSubErr)
 					}
 				}
 			}
 		}
 	}
 	v4Ranges, v6Ranges := rubypass.Stats()
-	ksSnap := c.ksSnapshot(killWanted(cfg))
-	masks := ruleMasks(cfg)
-	maskProxySecrets(cfg)
+	ksSnap := ksView{
+		On:              cc.killWanted,
+		Blocked:         []string{},
+		Missing:         ksMissing,
+		Error:           ksErr,
+		FirewallWarning: ksFirewallWarn,
+		FirewallNote:    ksFirewallNote,
+	}
+	if c.hooks.firewall != nil {
+		ksSnap.Blocked = c.hooks.firewall.Blocked()
+	}
+	var ruleStats map[string]ruleStatView
+	if sess != nil {
+		c.mu.Lock()
+		if c.sess == sess {
+			ruleStats = c.ruleStatsLocked(now, stats)
+		}
+		c.mu.Unlock()
+	}
+	if ruleStats == nil {
+		ruleStats = map[string]ruleStatView{}
+	}
 	return stateView{
 		Version:       version.Version,
 		Build:         version.Build(),
@@ -1486,16 +1582,16 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		Driver:        running,
 		Error:         errText,
 		Notice:        notice,
-		Theme:         theme,
-		Autostart:     c.auto,
-		Config:        cfg,
+		Theme:         cc.theme,
+		Autostart:     auto,
+		Config:        cc.masked,
 		Checks:        checks,
 		Bridges:       bridges,
 		KillSwitch:    ksSnap,
-		RuleStats:     c.ruleStatsLocked(now, stats),
-		Subs:          c.subViewsLocked(),
-		Alive:         c.alive,
-		RuleMasks:     masks,
+		RuleStats:     ruleStats,
+		Subs:          subsSnap,
+		Alive:         alive,
+		RuleMasks:     cc.masks,
 		RuleMembers:   members,
 		RuleHints:     hints,
 		DirectCount:   directCount,
@@ -1510,7 +1606,7 @@ func (c *controller) snapshotSince(since uint64) stateView {
 		SystemDNS:     sysDNS,
 		RUStats:       ruStats,
 		RUPreset: ruPresetView{
-			Domains:  len(rubypass.BuiltinDomains()),
+			Domains:  rubypass.BuiltinDomainsCount(),
 			V4Ranges: v4Ranges,
 			V6Ranges: v6Ranges,
 		},
@@ -1518,9 +1614,9 @@ func (c *controller) snapshotSince(since uint64) stateView {
 }
 
 // refreshAuto reads the autostart task once, at the first state request,
-// so the Settings toggle is right from the start. Reading it starts
-// schtasks.exe, far too slow for a poll: later reads happen only when the
-// Settings page opens (askAuto) and the value is set by a change.
+// asynchronously so /api/state never blocks on schtasks.exe. Later reads
+// happen only when the Settings page opens (askAuto) and the value is set by
+// a change.
 func (c *controller) refreshAuto() {
 	if c.hooks.autostart == nil {
 		return
@@ -1532,7 +1628,10 @@ func (c *controller) refreshAuto() {
 	}
 	c.mu.Unlock()
 	if first {
-		c.readAuto()
+		go func() {
+			defer logging.Recover(c.baseCtx(), "gui.read-auto")
+			c.readAuto()
+		}()
 	}
 }
 
@@ -2735,6 +2834,10 @@ func writeErr(w http.ResponseWriter, err error) {
 // looked up by its file name, and a bare name of a program that is neither
 // running nor installed (curl.exe in System32) is searched on PATH.
 func iconPath(proc string) string {
+	return iconPathWithProcs(proc, nil)
+}
+
+func iconPathWithProcs(proc string, procs []rules.Process) string {
 	proc = strings.Trim(strings.TrimSpace(proc), `"`)
 	exact := rules.IsPath(proc) && !strings.ContainsAny(proc, "*?")
 	if exact {
@@ -2755,6 +2858,17 @@ func iconPath(proc string) string {
 	one := rules.Compile([]config.Rule{{Process: match, Action: "direct"}})
 	hit := func(name, path string) bool {
 		return process.IsLocalExePath(path) && one.Match(rules.Process{Name: name, Path: path}).Action != ""
+	}
+	if len(procs) > 0 {
+		for _, p := range procs {
+			name := p.Name
+			if name == "" {
+				name = rules.Base(p.Path)
+			}
+			if hit(name, p.Path) {
+				return p.Path
+			}
+		}
 	}
 	if apps, err := listRunning(); err == nil {
 		for _, a := range apps {
@@ -2800,9 +2914,17 @@ var (
 
 // iconCache keeps app icons, and the names that have none, so redrawing the
 // Apps tab does not scan every process again for each name or mask rule.
+// Concurrent misses for the same key share one in-flight lookup (singleflight).
 type iconCache struct {
-	mu sync.Mutex
-	m  map[string]iconEntry
+	mu       sync.Mutex
+	m        map[string]iconEntry
+	inflight map[string]*iconCall
+}
+
+type iconCall struct {
+	done chan struct{}
+	png  []byte
+	ok   bool
 }
 
 type iconEntry struct {
@@ -2819,28 +2941,61 @@ const (
 var icons = &iconCache{m: map[string]iconEntry{}}
 
 func (c *iconCache) get(process string) ([]byte, bool) {
+	return c.getWithProcs(process, nil)
+}
+
+func (c *iconCache) getWithProcs(process string, procs []rules.Process) ([]byte, bool) {
 	key := strings.ToLower(strings.TrimSpace(process))
 	c.mu.Lock()
-	e, ok := c.m[key]
-	c.mu.Unlock()
-	if ok {
+	if e, ok := c.m[key]; ok {
 		keep := iconMiss
 		if e.png != nil {
 			keep = iconKeep
 		}
 		if time.Since(e.at) < keep {
+			c.mu.Unlock()
 			return e.png, e.png != nil
 		}
 	}
-	png, err := iconPNG(iconPath(process))
+	if call, busy := c.inflight[key]; busy {
+		c.mu.Unlock()
+		<-call.done
+		return call.png, call.ok
+	}
+	call := &iconCall{done: make(chan struct{})}
+	if c.inflight == nil {
+		c.inflight = map[string]*iconCall{}
+	}
+	c.inflight[key] = call
+	c.mu.Unlock()
+
+	finished := false
+	defer func() {
+		if !finished {
+			c.mu.Lock()
+			delete(c.inflight, key)
+			close(call.done)
+			c.mu.Unlock()
+		}
+	}()
+
+	png, err := iconPNG(iconPathWithProcs(process, procs))
 	if err != nil || len(png) == 0 {
 		png = nil
 	}
 	c.mu.Lock()
+	if c.m == nil {
+		c.m = map[string]iconEntry{}
+	}
 	if len(c.m) >= iconMax {
 		clear(c.m)
 	}
 	c.m[key] = iconEntry{png: png, at: time.Now()}
+	delete(c.inflight, key)
+	call.png = png
+	call.ok = png != nil
+	close(call.done)
+	finished = true
 	c.mu.Unlock()
 	return png, png != nil
 }
