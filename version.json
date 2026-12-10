@@ -1,5 +1,5 @@
 {
-  "version": "0.9.24",
+  "version": "0.9.25",
   "download_url": "https://github.com/jdmboy228/Ashgatev2/releases/latest",
-  "release_notes": "Исправления безопасности и гонок (P0): устранена гонка и use-after-free буферов пула Xray в vless/inproc при конкурентных Read/Close; блокировка Яндекс DoH/DoQ/DoT и RU DoT:853 для проксируемых приложений; закрыта утечка российских AAAA (finalQuery) и не-IP DNS-запросов (HTTPS Type 65) в зарубежный VLESS-мост; скрыты Bridges[].pass и Subscription.Sealed из /api/state; усилена валидация путей /api/logs/export (запрет UNC/символических ссылок) и переведён test-api токен на строгий белый список эндпоинтов и защиту настроек."
+  "release_notes": "Оптимизация производительности, памяти и энергопотребления (N17–N22): ускорен запуск мостов VLESS с RU-защитой в ~12 раз и снижено потребление памяти в ~66 раз за счёт прямой проверки RU CIDR в ruGuard без JSON-сериализации 10 856 подсетей; эфемерные пробы failover/UI работают in-process без лишнего loopback SOCKS5-слушателя, внутренние клиенты используют in-process dial, распараллелен запуск мостов и устранён повторный Engine.Apply при старте; ускорен санитайзер логов и форматирование записей (вынесено из-под engine.mu); потоковый расчёт summary.md и diag.Query сократил пиковую память на 5 МБ логах в ~11 раз; убраны холостые фоновые тикеры (capture 15 мс, logging 250 мс, subsLoop, ksLoop); устранена утечка callback-слотов Windows в netmon, переиспользуются буферы IP Helper в process и исправлен ложный учёт не-RU DirectDomains в RUStats.ProtectedCount."
 }

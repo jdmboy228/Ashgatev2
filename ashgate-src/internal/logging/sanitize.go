@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -32,8 +33,9 @@ const (
 // ---------------------------------------------------------------------------
 
 var (
-	runtimeSecretsMu sync.RWMutex
-	runtimeSecrets   = map[string]struct{}{}
+	runtimeSecretsMu   sync.Mutex
+	runtimeSecrets     = map[string]struct{}{}
+	runtimeSecretsSnap atomic.Pointer[[]string]
 )
 
 // RegisterRuntimeSecret records a secret made up while the program runs, such
@@ -46,7 +48,14 @@ func RegisterRuntimeSecret(secret string) {
 		return
 	}
 	runtimeSecretsMu.Lock()
-	runtimeSecrets[secret] = struct{}{}
+	if _, ok := runtimeSecrets[secret]; !ok {
+		runtimeSecrets[secret] = struct{}{}
+		snap := make([]string, 0, len(runtimeSecrets))
+		for sec := range runtimeSecrets {
+			snap = append(snap, sec)
+		}
+		runtimeSecretsSnap.Store(&snap)
+	}
 	runtimeSecretsMu.Unlock()
 }
 
@@ -55,22 +64,16 @@ func RegisterRuntimeSecret(secret string) {
 func ClearRuntimeSecrets() {
 	runtimeSecretsMu.Lock()
 	runtimeSecrets = map[string]struct{}{}
+	runtimeSecretsSnap.Store(nil)
 	runtimeSecretsMu.Unlock()
 }
 
 func maskRuntimeSecrets(s string) string {
-	runtimeSecretsMu.RLock()
-	n := len(runtimeSecrets)
-	if n == 0 {
-		runtimeSecretsMu.RUnlock()
+	snapPtr := runtimeSecretsSnap.Load()
+	if snapPtr == nil {
 		return s
 	}
-	secrets := make([]string, 0, n)
-	for sec := range runtimeSecrets {
-		secrets = append(secrets, sec)
-	}
-	runtimeSecretsMu.RUnlock()
-	for _, sec := range secrets {
+	for _, sec := range *snapPtr {
 		if sec != "" && strings.Contains(s, sec) {
 			s = strings.ReplaceAll(s, sec, Redacted)
 		}
@@ -385,25 +388,80 @@ func SanitizeText(s string) string {
 		s = strings.ToValidUTF8(s, "�")
 	}
 	s = maskRuntimeSecrets(s)
-	s = reProxyLink.ReplaceAllString(s, RedactedProxyLink)
-	s = reURL.ReplaceAllStringFunc(s, sanitizeURL)
-	s = reAuthHeader.ReplaceAllString(s, "${1}"+Redacted)
-	s = reCookieHeader.ReplaceAllString(s, "${1}"+Redacted)
-	s = reTokenHeader.ReplaceAllString(s, "${1}"+Redacted)
-	s = reDPAPIBlob.ReplaceAllString(s, "${1}${2}:"+Redacted)
-	s = reKVQuotedDouble.ReplaceAllString(s, "${1}${2}"+`"[REDACTED]"`)
-	s = reKVQuotedSingle.ReplaceAllString(s, "${1}${2}'[REDACTED]'")
-	s = reKVPlain.ReplaceAllString(s, "${1}${2}"+Redacted)
-	s = strings.ReplaceAll(s, "••••••••", Redacted)
-	s = reUUID.ReplaceAllString(s, RedactedUUID)
-	s = reHex32.ReplaceAllStringFunc(s, func(m string) string {
-		// A bare 32-digit decimal is a number, not a dashless UUID.
-		if strings.ContainsAny(m, "abcdefABCDEF") {
-			return RedactedUUID
+	if strings.Contains(s, "://") {
+		s = reProxyLink.ReplaceAllString(s, RedactedProxyLink)
+		if strings.Contains(s, "://") {
+			s = reURL.ReplaceAllStringFunc(s, sanitizeURL)
 		}
-		return m
-	})
+	}
+	hasColon := strings.IndexByte(s, ':') >= 0
+	if hasColon {
+		s = reAuthHeader.ReplaceAllString(s, "${1}"+Redacted)
+		s = reCookieHeader.ReplaceAllString(s, "${1}"+Redacted)
+		s = reTokenHeader.ReplaceAllString(s, "${1}"+Redacted)
+		s = reDPAPIBlob.ReplaceAllString(s, "${1}${2}:"+Redacted)
+	}
+	if hasColon || strings.IndexByte(s, '=') >= 0 {
+		if strings.IndexByte(s, '"') >= 0 {
+			s = reKVQuotedDouble.ReplaceAllString(s, "${1}${2}"+`"[REDACTED]"`)
+		}
+		if strings.IndexByte(s, '\'') >= 0 {
+			s = reKVQuotedSingle.ReplaceAllString(s, "${1}${2}'[REDACTED]'")
+		}
+		s = reKVPlain.ReplaceAllString(s, "${1}${2}"+Redacted)
+	}
+	if strings.IndexByte(s, 0xe2) >= 0 && strings.Contains(s, "••••••••") {
+		s = strings.ReplaceAll(s, "••••••••", Redacted)
+	}
+	if len(s) >= 32 {
+		hasUUID, hasHex32 := scanHexCandidates(s)
+		if hasUUID {
+			s = reUUID.ReplaceAllString(s, RedactedUUID)
+		}
+		if hasHex32 {
+			s = reHex32.ReplaceAllStringFunc(s, func(m string) string {
+				// A bare 32-digit decimal is a number, not a dashless UUID.
+				if strings.ContainsAny(m, "abcdefABCDEF") {
+					return RedactedUUID
+				}
+				return m
+			})
+		}
+	}
 	return s
+}
+
+// scanHexCandidates does one linear pass over s to detect whether s could
+// possibly match reUUID (8 hex bytes followed by '-') or reHex32 (32 contiguous
+// hex bytes with at least one a-f/A-F letter). Returns false positives only,
+// never false negatives.
+func scanHexCandidates(s string) (maybeUUID, maybeHex32 bool) {
+	hexRun := 0
+	hasAlpha := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hexRun++
+			if hexRun >= 32 && hasAlpha {
+				maybeHex32 = true
+			}
+			continue
+		}
+		if (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			hexRun++
+			hasAlpha = true
+			if hexRun >= 32 {
+				maybeHex32 = true
+			}
+			continue
+		}
+		if c == '-' && hexRun >= 8 && len(s)-(i-8) >= 36 {
+			maybeUUID = true
+		}
+		hexRun = 0
+		hasAlpha = false
+	}
+	return maybeUUID, maybeHex32
 }
 
 // secretQueryKey reports a query parameter whose value is a credential.
@@ -610,7 +668,19 @@ func redactValue(val any) any {
 // normalizeKeyName lower-cases a key and drops '_' and '-' so localPass,
 // local_pass and LOCAL-PASS are the same key.
 func normalizeKeyName(key string) string {
+	clean := true
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == ' ' {
+			clean = false
+			break
+		}
+	}
+	if clean {
+		return key
+	}
 	var b strings.Builder
+	b.Grow(len(key))
 	for _, r := range key {
 		switch {
 		case r >= 'A' && r <= 'Z':

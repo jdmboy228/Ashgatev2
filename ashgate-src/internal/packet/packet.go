@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"math/bits"
 	"net"
+	"net/netip"
+	"strconv"
 )
 
 const (
@@ -59,7 +61,26 @@ func (a Addr) NetIP() net.IP {
 
 // String is host:port.
 func (a Addr) String() string {
-	return net.JoinHostPort(a.NetIP().String(), itoa(a.Port))
+	var buf [64]byte
+	if a.Len == 4 {
+		b := buf[:0]
+		b = strconv.AppendUint(b, uint64(a.IP[0]), 10)
+		b = append(b, '.')
+		b = strconv.AppendUint(b, uint64(a.IP[1]), 10)
+		b = append(b, '.')
+		b = strconv.AppendUint(b, uint64(a.IP[2]), 10)
+		b = append(b, '.')
+		b = strconv.AppendUint(b, uint64(a.IP[3]), 10)
+		b = append(b, ':')
+		b = strconv.AppendUint(b, uint64(a.Port), 10)
+		return string(b)
+	}
+	b := buf[:0]
+	b = append(b, '[')
+	b = netip.AddrFrom16(a.IP).AppendTo(b)
+	b = append(b, ']', ':')
+	b = strconv.AppendUint(b, uint64(a.Port), 10)
+	return string(b)
 }
 
 // IsZero reports an unset address.

@@ -209,10 +209,10 @@ func safeOnLog(sink LogSink, level, component, event, message, ctx string) {
 // sanitizeFields sanitizes every structured field, preserving JSON types:
 // numbers stay numbers, booleans stay booleans and string slices stay arrays.
 func sanitizeFields(fields map[string]any) map[string]any {
-	p := maskingProfile()
+	m := maskingMasker()
 	out := make(map[string]any, len(fields))
 	for k, v := range fields {
-		out[k] = sanitizeFieldValue(k, v, p)
+		out[k] = sanitizeFieldValue(k, v, m)
 	}
 	return out
 }
@@ -221,24 +221,24 @@ func sanitizeFields(fields map[string]any) map[string]any {
 // through the active profile's secret mask. Values that logging already
 // masked (they carry its "*" markers) are not masked a second time, which
 // would corrupt an address such as 203.0.*.* into 2***.0.*.*.
-func sanitizeFieldValue(key string, val any, p mobilecfg.Profile) any {
+func sanitizeFieldValue(key string, val any, m *mobilecfg.Masker) any {
 	addrKey := isAddressKey(key)
 	switch v := val.(type) {
 	case string:
 		if addrKey && alreadyMasked(v) {
-			return sanitizeFieldString(logging.SanitizeText(v), p)
+			return m.Mask(logging.SanitizeText(v))
 		}
 		s, _ := logging.SanitizeValue(key, v).(string)
-		return sanitizeFieldString(s, p)
+		return m.Mask(s)
 	case []string:
 		out := make([]string, len(v))
 		for i, s := range v {
 			if addrKey && alreadyMasked(s) {
-				out[i] = sanitizeFieldString(logging.SanitizeText(s), p)
+				out[i] = m.Mask(logging.SanitizeText(s))
 				continue
 			}
 			san, _ := logging.SanitizeValue(key, s).(string)
-			out[i] = sanitizeFieldString(san, p)
+			out[i] = m.Mask(san)
 		}
 		return out
 	default:
@@ -250,7 +250,25 @@ func sanitizeFieldValue(key string, val any, p mobilecfg.Profile) any {
 // MaskServerAddr, so already-masked addresses are not double-masked while
 // secret keys (even if a password contains "***") are still redacted.
 func isAddressKey(key string) bool {
+	switch key {
+	case "server", "serveraddr", "proxyaddr", "proxyaddress", "remoteserver",
+		"upstreamaddr", "endpoint", "address",
+		"server_addr", "proxy_addr", "proxy_address", "remote_server", "upstream_addr":
+		return true
+	}
+	needsNorm := false
+	for i := 0; i < len(key); i++ {
+		c := key[i]
+		if (c >= 'A' && c <= 'Z') || c == '_' || c == '-' || c == ' ' {
+			needsNorm = true
+			break
+		}
+	}
+	if !needsNorm {
+		return false
+	}
 	var b strings.Builder
+	b.Grow(len(key))
 	for _, r := range key {
 		switch {
 		case r >= 'A' && r <= 'Z':
@@ -268,13 +286,24 @@ func isAddressKey(key string) bool {
 	return false
 }
 
-// sanitizeFieldString hides the active profile's secrets in an already
-// sanitized field value.
-func sanitizeFieldString(s string, p mobilecfg.Profile) string {
-	if p != (mobilecfg.Profile{}) {
-		s = p.Mask(s)
+type cachedProfileMasker struct {
+	profile mobilecfg.Profile
+	masker  *mobilecfg.Masker
+}
+
+var activeMasker atomic.Pointer[cachedProfileMasker]
+
+func maskingMasker() *mobilecfg.Masker {
+	p := maskingProfile()
+	if p == (mobilecfg.Profile{}) {
+		return nil
 	}
-	return s
+	if cur := activeMasker.Load(); cur != nil && cur.profile == p {
+		return cur.masker
+	}
+	m := p.NewMasker()
+	activeMasker.Store(&cachedProfileMasker{profile: p, masker: m})
+	return m
 }
 
 // alreadyMasked reports whether s already carries a MaskServerAddr marker.
@@ -290,8 +319,8 @@ func sanitizeWithActiveProfile(msg string) string {
 	if msg == "" {
 		return ""
 	}
-	if p := maskingProfile(); p != (mobilecfg.Profile{}) {
-		msg = p.Mask(msg)
+	if m := maskingMasker(); m != nil {
+		msg = m.Mask(msg)
 	}
 	return logging.SanitizeText(msg)
 }

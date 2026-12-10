@@ -35,19 +35,29 @@ type Endpoint struct {
 // The first DWORD is the row count. Rows are packed on a 4-byte boundary.
 // Ports occupy the first two bytes of their DWORD in network order.
 func ParseOwnerTable(buf []byte, kind TableKind) ([]Endpoint, error) {
+	return AppendOwnerTable(nil, buf, kind)
+}
+
+// AppendOwnerTable decodes buf like ParseOwnerTable and appends valid endpoints
+// to dst so callers can combine all four tables into one slice.
+func AppendOwnerTable(dst []Endpoint, buf []byte, kind TableKind) ([]Endpoint, error) {
 	if len(buf) < 4 {
-		return nil, fmt.Errorf("ip helper table is shorter than 4 bytes")
+		return dst, fmt.Errorf("ip helper table is shorter than 4 bytes")
 	}
 	count := binary.LittleEndian.Uint32(buf[:4])
 	rowSize, proto, parse := rowLayout(kind)
 	if rowSize == 0 {
-		return nil, fmt.Errorf("unknown ip helper table kind %d", kind)
+		return dst, fmt.Errorf("unknown ip helper table kind %d", kind)
 	}
 	need := 4 + int(count)*rowSize
 	if count > 1_000_000 || need < 0 || need > len(buf) {
-		return nil, fmt.Errorf("ip helper table count %d does not fit %d bytes", count, len(buf))
+		return dst, fmt.Errorf("ip helper table count %d does not fit %d bytes", count, len(buf))
 	}
-	out := make([]Endpoint, 0, count)
+	if cap(dst)-len(dst) < int(count) {
+		grown := make([]Endpoint, len(dst), len(dst)+int(count))
+		copy(grown, dst)
+		dst = grown
+	}
 	for i := 0; i < int(count); i++ {
 		row := buf[4+i*rowSize : 4+(i+1)*rowSize]
 		ep := parse(row)
@@ -55,9 +65,9 @@ func ParseOwnerTable(buf []byte, kind TableKind) ([]Endpoint, error) {
 		if ep.PID == 0 || ep.Addr.Port == 0 {
 			continue
 		}
-		out = append(out, ep)
+		dst = append(dst, ep)
 	}
-	return out, nil
+	return dst, nil
 }
 
 func rowLayout(kind TableKind) (int, uint8, func([]byte) Endpoint) {

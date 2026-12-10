@@ -178,9 +178,27 @@ func imageName(h windows.Handle) (string, bool) {
 	return "", false
 }
 
+const maxTablePoolCap = 512 << 10
+
+var tableBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
 func loadTables() ([]Endpoint, error) {
-	var out []Endpoint
-	specs := []struct {
+	bufPtr := tableBufPool.Get().(*[]byte)
+	scratch := *bufPtr
+	defer func() {
+		if cap(scratch) <= maxTablePoolCap {
+			*bufPtr = scratch
+			tableBufPool.Put(bufPtr)
+		}
+	}()
+
+	out := make([]Endpoint, 0, 256)
+	specs := [4]struct {
 		proc  *windows.LazyProc
 		af    uintptr
 		class uintptr
@@ -193,21 +211,22 @@ func loadTables() ([]Endpoint, error) {
 	}
 	var first error
 	for _, spec := range specs {
-		buf, err := readTable(spec.proc, spec.af, spec.class)
+		var data []byte
+		var err error
+		scratch, data, err = readTableInto(scratch, spec.proc, spec.af, spec.class)
 		if err != nil {
 			if first == nil {
 				first = err
 			}
 			continue
 		}
-		eps, err := ParseOwnerTable(buf, spec.kind)
+		out, err = AppendOwnerTable(out, data, spec.kind)
 		if err != nil {
 			if first == nil {
 				first = err
 			}
 			continue
 		}
-		out = append(out, eps...)
 	}
 	if len(out) == 0 && first != nil {
 		return nil, first
@@ -215,13 +234,21 @@ func loadTables() ([]Endpoint, error) {
 	return out, nil
 }
 
-func readTable(proc *windows.LazyProc, af, class uintptr) ([]byte, error) {
-	size := uint32(64 * 1024)
+func readTableInto(scratch []byte, proc *windows.LazyProc, af, class uintptr) ([]byte, []byte, error) {
+	size := uint32(len(scratch))
+	if size < 64*1024 {
+		size = 64 * 1024
+		scratch = make([]byte, size)
+	}
 	for size <= 4<<20 {
-		buf := make([]byte, size)
+		if uint32(cap(scratch)) < size {
+			scratch = make([]byte, size)
+		} else {
+			scratch = scratch[:size]
+		}
 		sz := size
 		r, _, _ := proc.Call(
-			uintptr(unsafe.Pointer(&buf[0])),
+			uintptr(unsafe.Pointer(&scratch[0])),
 			uintptr(unsafe.Pointer(&sz)),
 			0,
 			af,
@@ -232,10 +259,10 @@ func readTable(proc *windows.LazyProc, af, class uintptr) ([]byte, error) {
 			if sz > size {
 				sz = size
 			}
-			return buf[:sz], nil
+			return scratch, scratch[:sz], nil
 		}
 		if r != uintptr(windows.ERROR_INSUFFICIENT_BUFFER) {
-			return nil, syscall.Errno(r)
+			return scratch, nil, syscall.Errno(r)
 		}
 		if sz > size {
 			size = sz
@@ -243,5 +270,5 @@ func readTable(proc *windows.LazyProc, af, class uintptr) ([]byte, error) {
 			size *= 2
 		}
 	}
-	return nil, windows.ERROR_INSUFFICIENT_BUFFER
+	return scratch, nil, windows.ERROR_INSUFFICIENT_BUFFER
 }

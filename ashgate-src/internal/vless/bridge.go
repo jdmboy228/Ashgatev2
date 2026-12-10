@@ -272,6 +272,14 @@ func listenPrepared(ctx context.Context, cc ClientConfig, generated bool) (*Brid
 			}
 		}
 	}
+	if isProbeContext(ctx) && in.Port == 0 {
+		b, err := startBridge(ctx, cc, false)
+		if err != nil {
+			return nil, humanizeStart(err)
+		}
+		b.Generated = generated
+		return b, nil
+	}
 	var last error
 	for attempt := 0; attempt < 5; attempt++ {
 		port, err := freePort()
@@ -279,7 +287,7 @@ func listenPrepared(ctx context.Context, cc ClientConfig, generated bool) (*Brid
 			return nil, err
 		}
 		cc.Port, cc.User, cc.Pass = port, randomToken(8), randomToken(16)
-		b, err := startBridge(ctx, cc)
+		b, err := startBridge(ctx, cc, true)
 		if err == nil {
 			b.Generated = generated
 			return b, nil
@@ -298,23 +306,35 @@ func listenPrepared(ctx context.Context, cc ClientConfig, generated bool) (*Brid
 	return nil, humanizeStart(last)
 }
 
-func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
-	raw, err := ClientJSON(cc)
+var nextBridgeID atomic.Uint64
+
+func startBridge(ctx context.Context, cc ClientConfig, includePrivateSOCKS bool) (*Bridge, error) {
+	// RU CIDRs are checked directly in ruGuard via rubypass.ContainsAddr
+	// instead of serializing 10,856 CIDR strings into JSON. Short-lived probe
+	// bridges (WithProbe) dial in-process and omit the private loopback SOCKS5
+	// inbound; normal bridges keep tagAshgate to preserve the private loopback
+	// contract (Bridge.Addr/User/Pass and runtime.WireVLESS).
+	raw, err := clientJSON(cc, false, includePrivateSOCKS)
 	if err != nil {
 		return nil, err
 	}
-	inst, err := loadAndStartWithObserver(raw, newRUObserver(cc))
+	inst, err := loadAndStartWith(raw, newDesktopRUGuard(cc), newRUObserver(cc))
 	clear(raw)
 	if err != nil {
 		return nil, err
 	}
 	bctx, bcancel := context.WithCancel(context.Background())
 	b := &Bridge{
-		Addr: fmt.Sprintf("127.0.0.1:%d", cc.Port), User: cc.User, Pass: cc.Pass,
 		routing: cc.Routing, server: net.JoinHostPort(cc.Server, fmt.Sprint(cc.ServerPort)),
 		inst: inst, tr: newRunTracker(), ctx: bctx, cancel: bcancel, stop: make(chan struct{}),
 		isXHTTP: cc.Params.Network == "xhttp",
 		isProbe: isProbeContext(ctx),
+	}
+	if includePrivateSOCKS {
+		b.Addr = fmt.Sprintf("127.0.0.1:%d", cc.Port)
+		b.User, b.Pass = cc.User, cc.Pass
+	} else {
+		b.Addr = fmt.Sprintf("inproc:%d", nextBridgeID.Add(1))
 	}
 	if cc.Published.Port != 0 {
 		b.Published = fmt.Sprintf("127.0.0.1:%d", cc.Published.Port)
@@ -332,7 +352,11 @@ func startBridge(ctx context.Context, cc ClientConfig) (*Bridge, error) {
 		case <-b.stop:
 		}
 	}()
-	for _, addr := range []string{b.Addr, b.Published, b.HTTP} {
+	addrs := []string{b.Published, b.HTTP}
+	if includePrivateSOCKS {
+		addrs = append([]string{b.Addr}, addrs...)
+	}
+	for _, addr := range addrs {
 		if addr == "" {
 			continue
 		}
@@ -372,11 +396,15 @@ type ClientConfig struct {
 
 // ClientJSON is the Xray client document for one bridge.
 func ClientJSON(c ClientConfig) ([]byte, error) {
+	return clientJSON(c, true, true)
+}
+
+func clientJSON(c ClientConfig, includeRUCIDRs, includePrivateSOCKS bool) ([]byte, error) {
 	p := c.Params
 	if err := p.Normalize(); err != nil {
 		return nil, err
 	}
-	if c.User == "" || (c.Published.Port != 0 && c.Published.User == "") {
+	if (includePrivateSOCKS && c.User == "") || (c.Published.Port != 0 && c.Published.User == "") {
 		return nil, errors.New("VLESS: локальный прокси без логина")
 	}
 	proxy, err := outbound(c.Server, c.ServerPort, p)
@@ -384,19 +412,22 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 		return nil, err
 	}
 	sniff := map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true}
-	private := map[string]any{
-		"tag":      tagAshgate,
-		"listen":   "127.0.0.1",
-		"port":     c.Port,
-		"protocol": "socks",
-		"settings": socksSettings(c.User, c.Pass),
+	var inbounds []any
+	if includePrivateSOCKS {
+		private := map[string]any{
+			"tag":      tagAshgate,
+			"listen":   "127.0.0.1",
+			"port":     c.Port,
+			"protocol": "socks",
+			"settings": socksSettings(c.User, c.Pass),
+		}
+		if len(c.Routing.Direct) > 0 || c.Routing.RUProtection || c.Routing.OnRUTraffic != nil {
+			// Route by the name the program asked for (TLS SNI, HTTP Host,
+			// QUIC); the connection still goes to the IP it chose.
+			private["sniffing"] = sniff
+		}
+		inbounds = append(inbounds, private)
 	}
-	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection || c.Routing.OnRUTraffic != nil {
-		// Route by the name the program asked for (TLS SNI, HTTP Host,
-		// QUIC); the connection still goes to the IP it chose.
-		private["sniffing"] = sniff
-	}
-	inbounds := []any{private}
 	if pub := c.Published; pub.Port != 0 {
 		pubSniff := (c.Routing.ProtectPublished && (len(c.Routing.Direct) > 0 || c.Routing.RUProtection)) || c.Routing.OnRUTraffic != nil
 		pubSOCKS := map[string]any{
@@ -507,7 +538,7 @@ func ClientJSON(c ClientConfig) ([]byte, error) {
 	if len(c.Routing.Direct) > 0 {
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "domain": domainRules(c.Routing.Direct), "outboundTag": tagDirect})
 	}
-	if c.Routing.RUProtection {
+	if includeRUCIDRs && c.Routing.RUProtection {
 		rules = append(rules, map[string]any{"type": "field", "inboundTag": targetInbounds, "ip": ruCIDRs(), "outboundTag": tagDirect})
 	}
 	if len(c.Routing.Direct) > 0 || c.Routing.RUProtection {

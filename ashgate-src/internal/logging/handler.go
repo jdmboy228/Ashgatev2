@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,11 +53,11 @@ func (h *schemaHandler) Handle(ctx context.Context, r slog.Record) error {
 	if h == nil {
 		return nil
 	}
-	_, component := h.resolveMeta(r)
+	event, component := h.resolveMeta(r)
 	if h.lc != nil && !h.lc.Enabled(component, r.Level) {
 		return nil
 	}
-	h.handleUnchecked(ctx, r)
+	h.handleResolved(ctx, r, event, component)
 	return nil
 }
 
@@ -66,7 +68,12 @@ func (h *schemaHandler) handleUnchecked(ctx context.Context, r slog.Record) {
 	if h == nil {
 		return
 	}
-	line := h.formatRecord(ctx, r)
+	event, component := h.resolveMeta(r)
+	h.handleResolved(ctx, r, event, component)
+}
+
+func (h *schemaHandler) handleResolved(ctx context.Context, r slog.Record, event, component string) {
+	line := h.formatRecordResolved(ctx, r, event, component)
 	if len(line) == 0 {
 		return
 	}
@@ -167,8 +174,12 @@ func stringValue(v slog.Value) string {
 
 // formatRecord renders one schema v1 JSON object without a trailing newline.
 func (h *schemaHandler) formatRecord(ctx context.Context, r slog.Record) []byte {
-	ctx = ensureCtx(ctx)
 	event, component := h.resolveMeta(r)
+	return h.formatRecordResolved(ctx, r, event, component)
+}
+
+func (h *schemaHandler) formatRecordResolved(ctx context.Context, r slog.Record, event, component string) []byte {
+	ctx = ensureCtx(ctx)
 	now := r.Time
 	if now.IsZero() {
 		now = time.Now()
@@ -378,21 +389,47 @@ func freeKey(fields map[string]any, key string) string {
 	}
 }
 
+var lineBufPool = sync.Pool{
+	New: func() any {
+		b := new(bytes.Buffer)
+		b.Grow(512)
+		return b
+	},
+}
+
 func marshalLine(fields map[string]any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
+	buf := lineBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	enc := json.NewEncoder(buf)
 	enc.SetEscapeHTML(false)
-	if err := enc.Encode(fields); err != nil {
+	err := enc.Encode(fields)
+	if err != nil {
+		if buf.Cap() <= 64<<10 {
+			lineBufPool.Put(buf)
+		}
 		return nil, err
 	}
-	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+	raw := bytes.TrimSuffix(buf.Bytes(), []byte("\n"))
+	out := make([]byte, len(raw))
+	copy(out, raw)
+	if buf.Cap() <= 64<<10 {
+		lineBufPool.Put(buf)
+	}
+	return out, nil
 }
+
+var sourcePCCache sync.Map
 
 // sourceFromPC formats the frame at pc as a path relative to the module root.
 func sourceFromPC(pc uintptr) string {
+	if cached, ok := sourcePCCache.Load(pc); ok {
+		return cached.(string)
+	}
 	frames := runtime.CallersFrames([]uintptr{pc})
 	frame, _ := frames.Next()
-	return shortenSource(frame.File, frame.Line)
+	res := shortenSource(frame.File, frame.Line)
+	sourcePCCache.Store(pc, res)
+	return res
 }
 
 func shortenSource(file string, line int) string {
@@ -529,8 +566,22 @@ func sanitizeValue(key string, val any) (out any) {
 // jsonSafe replaces values encoding/json cannot represent with their textual
 // form, so one odd attribute cannot lose the whole record.
 func jsonSafe(val any) any {
-	if val == nil {
-		return nil
+	switch v := val.(type) {
+	case nil, string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		[]string, map[string]string, time.Time, json.Number:
+		return val
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return fmt.Sprint(val)
+		}
+		return val
+	case float32:
+		if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+			return fmt.Sprint(val)
+		}
+		return val
 	}
 	if _, err := json.Marshal(val); err != nil {
 		return fmt.Sprint(val)

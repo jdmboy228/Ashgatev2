@@ -71,13 +71,12 @@ func CheckTarget(ctx context.Context, p config.Proxy, host string, port uint16) 
 		if p.VLESS == nil {
 			return failed(fmt.Errorf("Не удалось разобрать ссылку VLESS"))
 		}
-		br, err := vless.Listen(ctx, p.Address, *p.VLESS, vless.Inbound{})
+		br, err := vless.Listen(vless.WithProbe(ctx), p.Address, *p.VLESS, vless.Inbound{})
 		if err != nil {
 			return failed(vless.Explain(err))
 		}
 		defer br.Close()
-		via := config.Proxy{Type: "socks5", Address: br.Addr, Username: br.User, Password: br.Pass}
-		conn, err := socks5.Dial(ctx, via, host, port)
+		conn, err := vless.DialTCPContext(ctx, br.Addr, host, port)
 		if err != nil {
 			return failed(vless.Explain(err))
 		}

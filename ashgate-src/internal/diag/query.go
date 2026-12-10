@@ -11,6 +11,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -18,6 +19,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -88,59 +90,73 @@ func Query(filter QueryFilter) ([]Record, error) {
 	if len(dirs) == 0 {
 		dirs = []string{logging.LogDir()}
 	}
-	records, _, err := readAllRecords(dirs)
+	if filter.ChainID != "" {
+		records, _, err := readAllRecords(dirs)
+		if err != nil {
+			return nil, err
+		}
+		return chainRecords(records, filter.ChainID), nil
+	}
+	minRank := -1
+	if filter.MinLevel != "" {
+		if rank, ok := parseLevelRank(filter.MinLevel); ok {
+			minRank = rank
+		}
+	}
+	out := make([]Record, 0, 64)
+	_, err := streamLogDirs(dirs, func(line []byte, fileBase string) bool {
+		cr, ok := decodeCompactLine(line)
+		if !ok {
+			return false
+		}
+		if !matchesCompactFilter(cr, filter, minRank) {
+			return true
+		}
+		rawCopy := append([]byte(nil), line...)
+		rec, ok := decodeLine(rawCopy)
+		if !ok {
+			return false
+		}
+		rec.File = fileBase
+		out = append(out, rec)
+		return true
+	})
 	if err != nil {
 		return nil, err
 	}
-	if filter.ChainID != "" {
-		return chainRecords(records, filter.ChainID), nil
-	}
-	out := filterRecords(records, filter)
+	sortRecords(out)
 	if filter.Limit > 0 && len(out) > filter.Limit {
 		out = out[len(out)-filter.Limit:]
-	}
-	if out == nil {
-		out = []Record{}
 	}
 	return out, nil
 }
 
-func filterRecords(records []Record, f QueryFilter) []Record {
-	minRank := -1
-	if f.MinLevel != "" {
-		if rank, ok := parseLevelRank(f.MinLevel); ok {
-			minRank = rank
+func matchesCompactFilter(cr compactRecord, f QueryFilter, minRank int) bool {
+	if minRank >= 0 {
+		rank, ok := parseLevelRank(cr.Level)
+		if !ok || rank < minRank {
+			return false
 		}
 	}
-	out := make([]Record, 0, len(records))
-	for _, r := range records {
-		if minRank >= 0 {
-			rank, ok := parseLevelRank(r.Level)
-			if !ok || rank < minRank {
-				continue
-			}
-		}
-		if !matchEvent(f.Event, r.Event) {
-			continue
-		}
-		if f.Component != "" && !strings.EqualFold(f.Component, r.Component) {
-			continue
-		}
-		if f.OpID != "" && f.OpID != r.OpID {
-			continue
-		}
-		if f.ConnID != "" && f.ConnID != r.ConnID {
-			continue
-		}
-		if f.RunID != "" && f.RunID != r.RunID {
-			continue
-		}
-		if !f.Since.IsZero() && (r.TS.IsZero() || r.TS.Before(f.Since)) {
-			continue
-		}
-		out = append(out, r)
+	if !matchEvent(f.Event, cr.Event) {
+		return false
 	}
-	return out
+	if f.Component != "" && !strings.EqualFold(f.Component, cr.Component) {
+		return false
+	}
+	if f.OpID != "" && f.OpID != cr.OpID {
+		return false
+	}
+	if f.ConnID != "" && f.ConnID != cr.ConnID {
+		return false
+	}
+	if f.RunID != "" && f.RunID != cr.RunID {
+		return false
+	}
+	if !f.Since.IsZero() && (cr.TS.IsZero() || cr.TS.Before(f.Since)) {
+		return false
+	}
+	return true
 }
 
 // chainRecords expands id into the full correlation chain: records whose
@@ -437,14 +453,17 @@ func discoverLogFiles(dir string) ([]logFile, error) {
 	return files, nil
 }
 
-// readAllRecords reads every log file under dirs in chronological order and
-// drops the copies errors.jsonl and crash files duplicate from ashgate.jsonl.
-func readAllRecords(dirs []string) ([]Record, SummaryStats, error) {
+// streamLogDirs walks every log file under dirs in chronological order,
+// deduplicating lines from errors.jsonl and crash files against ashgate.jsonl
+// using 16-byte SHA-256 hashes (only allocated when non-main files exist).
+// onLine returns true if line decoded validly, false if corrupt. The slice
+// passed to onLine is reused on the next line; callers retaining it must copy.
+func streamLogDirs(dirs []string, onLine func(line []byte, fileBase string) bool) (SummaryStats, error) {
 	var (
-		stats   SummaryStats
-		records []Record
-		seen    = make(map[string]struct{}, 1024)
-		dirsOK  int
+		stats      SummaryStats
+		allFiles   []logFile
+		dirsOK     int
+		hasNonMain bool
 	)
 	for _, dir := range dirs {
 		files, err := discoverLogFiles(dir)
@@ -453,48 +472,56 @@ func readAllRecords(dirs []string) ([]Record, SummaryStats, error) {
 		}
 		dirsOK++
 		for _, lf := range files {
-			lines, corrupt, err := readLines(lf.path)
-			if err != nil {
-				continue
+			if lf.kind != kindMain {
+				hasNonMain = true
 			}
-			stats.FilesAnalyzed++
-			stats.CorruptLines += corrupt
-			for _, line := range lines {
-				if lf.kind != kindMain {
-					if _, dup := seen[string(line)]; dup {
-						continue
-					}
-				}
-				rec, ok := decodeLine(line)
-				if !ok {
-					stats.CorruptLines++
-					continue
-				}
-				seen[string(line)] = struct{}{}
-				rec.File = filepath.Base(lf.path)
-				records = append(records, rec)
-				stats.TotalRecords++
-			}
+			allFiles = append(allFiles, lf)
 		}
 	}
 	if dirsOK == 0 {
-		return nil, stats, fmt.Errorf("no log directories found")
+		return stats, fmt.Errorf("no log directories found")
 	}
-	sortRecords(records)
-	if len(records) > 0 {
-		stats.FirstTS = records[0].TS
-		stats.LastTS = records[len(records)-1].TS
+	var seen map[[16]byte]struct{}
+	if hasNonMain {
+		seen = make(map[[16]byte]struct{}, 256)
 	}
-	return records, stats, nil
+	for _, lf := range allFiles {
+		fileBase := filepath.Base(lf.path)
+		opened, corrupt := streamFileLines(lf.path, func(line []byte) {
+			var hashKey [16]byte
+			if hasNonMain {
+				sum := sha256.Sum256(line)
+				copy(hashKey[:], sum[:16])
+				if lf.kind != kindMain {
+					if _, dup := seen[hashKey]; dup {
+						return
+					}
+				}
+			}
+			if !onLine(line, fileBase) {
+				stats.CorruptLines++
+				return
+			}
+			if hasNonMain {
+				seen[hashKey] = struct{}{}
+			}
+			stats.TotalRecords++
+		})
+		if !opened {
+			continue
+		}
+		stats.FilesAnalyzed++
+		stats.CorruptLines += corrupt
+	}
+	return stats, nil
 }
 
-// readLines returns non-empty lines from a plain or gzipped file. A read or
-// decompression error is reported as one corrupt unit and the partial result
-// is kept, so a log being written while it is read cannot fail the export.
-func readLines(path string) ([][]byte, int64, error) {
+// streamFileLines streams non-empty trimmed lines from a plain or gzipped file
+// without buffering the whole file in memory.
+func streamFileLines(path string, fn func(line []byte)) (opened bool, corrupt int64) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil, 0, err
+		return false, 0
 	}
 	defer f.Close()
 
@@ -502,22 +529,18 @@ func readLines(path string) ([][]byte, int64, error) {
 	if strings.HasSuffix(path, ".gz") {
 		zr, err := gzip.NewReader(f)
 		if err != nil {
-			return nil, 1, nil
+			return true, 1
 		}
 		defer zr.Close()
 		r = zr
 	}
 	br := bufio.NewReaderSize(r, 64<<10)
-	var (
-		lines   [][]byte
-		corrupt int64
-	)
 	for {
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 {
 			trimmed := bytes.TrimSpace(line)
 			if len(trimmed) > 0 {
-				lines = append(lines, append([]byte(nil), trimmed...))
+				fn(trimmed)
 			}
 		}
 		if err == io.EOF {
@@ -528,7 +551,117 @@ func readLines(path string) ([][]byte, int64, error) {
 			break
 		}
 	}
-	return lines, corrupt, nil
+	return true, corrupt
+}
+
+// readAllRecords reads every log file under dirs in chronological order and
+// drops the copies errors.jsonl and crash files duplicate from ashgate.jsonl.
+func readAllRecords(dirs []string) ([]Record, SummaryStats, error) {
+	var records []Record
+	stats, err := streamLogDirs(dirs, func(line []byte, fileBase string) bool {
+		rawCopy := append([]byte(nil), line...)
+		rec, ok := decodeLine(rawCopy)
+		if !ok {
+			return false
+		}
+		rec.File = fileBase
+		records = append(records, rec)
+		return true
+	})
+	if err != nil {
+		return nil, stats, err
+	}
+	sortRecords(records)
+	if len(records) > 0 {
+		stats.FirstTS = records[0].TS
+		stats.LastTS = records[len(records)-1].TS
+	}
+	return records, stats, nil
+}
+
+// compactRecord holds the fixed schema v1 header fields decoded without a
+// map[string]any allocation, used for streaming summary and query pre-filtering.
+type compactRecord struct {
+	TS          time.Time
+	Level       string
+	Event       string
+	Component   string
+	RunID       string
+	OpID        string
+	ConnID      string
+	Result      string
+	Msg         string
+	Err         string
+	ErrCode     string
+	DurationMS  int64
+	HasDuration bool
+}
+
+type rawCompactLine struct {
+	TS         string          `json:"ts"`
+	Level      string          `json:"level"`
+	Event      string          `json:"event"`
+	Component  string          `json:"component"`
+	RunID      string          `json:"run_id"`
+	OpID       string          `json:"op_id"`
+	ConnID     string          `json:"conn_id"`
+	Result     string          `json:"result"`
+	Msg        string          `json:"msg"`
+	Err        string          `json:"err"`
+	ErrCode    string          `json:"err_code"`
+	DurationMS json.RawMessage `json:"duration_ms"`
+}
+
+func decodeCompactLine(line []byte) (compactRecord, bool) {
+	if len(line) < 2 || line[0] != '{' {
+		return compactRecord{}, false
+	}
+	var raw rawCompactLine
+	if err := json.Unmarshal(line, &raw); err != nil {
+		return compactRecord{}, false
+	}
+	ts := parseLogTime(raw.TS)
+	if ts.IsZero() {
+		return compactRecord{}, false
+	}
+	cr := compactRecord{
+		TS:        ts,
+		Level:     raw.Level,
+		Event:     raw.Event,
+		Component: raw.Component,
+		RunID:     raw.RunID,
+		OpID:      raw.OpID,
+		ConnID:    raw.ConnID,
+		Result:    raw.Result,
+		Msg:       raw.Msg,
+		Err:       raw.Err,
+		ErrCode:   raw.ErrCode,
+	}
+	if len(raw.DurationMS) > 0 {
+		if n, ok := parseRawDuration(raw.DurationMS); ok {
+			cr.DurationMS = n
+			cr.HasDuration = true
+		}
+	}
+	return cr, true
+}
+
+func parseRawDuration(raw json.RawMessage) (int64, bool) {
+	b := bytes.TrimSpace(raw)
+	if len(b) == 0 || bytes.Equal(b, []byte("null")) {
+		return 0, false
+	}
+	if b[0] == '"' && len(b) >= 2 && b[len(b)-1] == '"' {
+		b = b[1 : len(b)-1]
+	}
+	s := string(b)
+	if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+		return n, true
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return int64(f), true
+	}
+	return 0, false
 }
 
 // decodeLine parses one JSONL record. A line without a parseable ts is
@@ -574,6 +707,28 @@ func parseLogTime(s string) time.Time {
 	if s == "" {
 		return time.Time{}
 	}
+	// Fast path for schema v1 UTC timestamps: "2006-01-02T15:04:05.000Z" (24 bytes).
+	if len(s) == 24 && s[4] == '-' && s[7] == '-' && s[10] == 'T' &&
+		s[13] == ':' && s[16] == ':' && s[19] == '.' && s[23] == 'Z' {
+		if y, ok := parseDigits(s[0:4]); ok {
+			if mo, ok := parseDigits(s[5:7]); ok && mo >= 1 && mo <= 12 {
+				if d, ok := parseDigits(s[8:10]); ok && d >= 1 && d <= 31 {
+					if hh, ok := parseDigits(s[11:13]); ok && hh <= 23 {
+						if mm, ok := parseDigits(s[14:16]); ok && mm <= 59 {
+							if ss, ok := parseDigits(s[17:19]); ok && ss <= 59 {
+								if ms, ok := parseDigits(s[20:23]); ok {
+									t := time.Date(y, time.Month(mo), d, hh, mm, ss, ms*1_000_000, time.UTC)
+									if t.Year() == y && int(t.Month()) == mo && t.Day() == d {
+										return t
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
 	if t, err := time.Parse(timeFormatLog, s); err == nil {
 		return t
 	}
@@ -581,6 +736,18 @@ func parseLogTime(s string) time.Time {
 		return t
 	}
 	return time.Time{}
+}
+
+func parseDigits(s string) (int, bool) {
+	v := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		v = v*10 + int(c-'0')
+	}
+	return v, true
 }
 
 func sortRecords(recs []Record) {

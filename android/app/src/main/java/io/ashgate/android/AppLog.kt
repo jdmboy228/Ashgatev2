@@ -170,7 +170,7 @@ object AppLog {
             return
         }
         if (line == null) return
-        submit(Runnable { store.appendLine(line) })
+        submit(Runnable { store.appendLine(line, flush = false) })
     }
 
     fun d(
@@ -395,7 +395,7 @@ object AppLog {
             return
         }
         if (line == null) return
-        submit(Runnable { store.appendLine(line) })
+        submit(Runnable { store.appendLine(line, flush = false) })
     }
 
     // -----------------------------------------------------------------------
@@ -712,6 +712,9 @@ object AppLog {
                 task.run()
             } catch (_: RuntimeException) {
                 // One bad record must not stop the writer.
+            }
+            if (queue.isEmpty()) {
+                store.flush()
             }
         }
     }

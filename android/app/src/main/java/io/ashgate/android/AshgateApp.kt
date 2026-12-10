@@ -32,9 +32,8 @@ import java.util.concurrent.atomic.AtomicBoolean
  * logging can never take the app down or keep it from starting.
  */
 class AshgateApp : Application() {
-    /** True while at least one Activity is started and the change is not a rotation. */
-    @Volatile
-    private var isForeground = false
+    /** Blocks the ANR watchdog thread while the app is in the background. */
+    private val watchdogGate = AnrWatchdogGate()
 
     private var startedActivities = 0
 
@@ -335,7 +334,7 @@ class AshgateApp : Application() {
                     // A rotation: the app never left the foreground.
                     configChangePending = false
                 } else {
-                    isForeground = true
+                    watchdogGate.setForeground(true)
                     AppLog.i(LogComponent.APP, LogEvents.APP_FOREGROUND, "app foreground")
                     setCoreInteractive(isDeviceInteractive())
                 }
@@ -383,7 +382,7 @@ class AshgateApp : Application() {
                 if (changingConfigurations) {
                     configChangePending = true
                 } else {
-                    isForeground = false
+                    watchdogGate.setForeground(false)
                     configChangePending = false
                     AppLog.i(LogComponent.APP, LogEvents.APP_BACKGROUND, "app background")
                     setCoreInteractive(false)
@@ -489,7 +488,11 @@ class AshgateApp : Application() {
             var lastReportAt = 0L
             while (true) {
                 try {
-                    if (!isForeground || Debug.isDebuggerConnected()) {
+                    if (!watchdogGate.isForeground) {
+                        watchdogGate.awaitForeground()
+                        continue
+                    }
+                    if (Debug.isDebuggerConnected()) {
                         Thread.sleep(WATCHDOG_IDLE_SLEEP_MS)
                         continue
                     }
@@ -497,7 +500,7 @@ class AshgateApp : Application() {
                     val postedAt = SystemClock.elapsedRealtime()
                     mainHandler.post { answered.set(true) }
                     Thread.sleep(WATCHDOG_BLOCK_MS)
-                    if (answered.get() || !isForeground || Debug.isDebuggerConnected()) continue
+                    if (answered.get() || !watchdogGate.isForeground || Debug.isDebuggerConnected()) continue
                     val now = SystemClock.elapsedRealtime()
                     if (now - lastReportAt < WATCHDOG_COOLDOWN_MS) continue
                     lastReportAt = now

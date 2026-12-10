@@ -2,6 +2,7 @@ package runtime
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"ashgate/internal/engine"
@@ -53,13 +54,14 @@ type held struct {
 // capture decides captured packets and reinjects them with one SendBatch
 // per received batch and per hold tick. Only the consume goroutine uses it.
 type capture struct {
-	eng     classifier
-	out     reinjector
-	udp     *udpQueue
-	limit   int
-	now     func() time.Time
-	pending []held
-	batch   windivert.Batch
+	eng       classifier
+	out       reinjector
+	udp       *udpQueue
+	limit     int
+	now       func() time.Time
+	pending   []held
+	batch     windivert.Batch
+	holdTicks atomic.Int64
 }
 
 func newCapture(eng classifier, out reinjector, udp *udpQueue) *capture {
@@ -67,11 +69,28 @@ func newCapture(eng classifier, out reinjector, udp *udpQueue) *capture {
 }
 
 // consume decides the packets from in until it closes or ctx ends. Held
-// packets are retried every holdTick. When recycle is non-nil, processed
-// batches are returned to recvNet for buffer reuse.
+// packets are retried every holdTick while the hold queue is non-empty; when
+// idle, no timer runs. When recycle is non-nil, processed batches are returned
+// to recvNet for buffer reuse.
 func consume(ctx context.Context, c *capture, in <-chan netBatch, recycle chan<- netBatch) {
-	tick := time.NewTicker(holdTick)
-	defer tick.Stop()
+	var tick *time.Timer
+	var tickCh <-chan time.Time
+	defer func() {
+		if tick != nil {
+			tick.Stop()
+		}
+	}()
+	arm := func() {
+		if len(c.pending) == 0 || tickCh != nil {
+			return
+		}
+		if tick == nil {
+			tick = time.NewTimer(holdTick)
+		} else {
+			tick.Reset(holdTick)
+		}
+		tickCh = tick.C
+	}
 	for {
 		select {
 		case <-ctx.Done():
@@ -83,6 +102,7 @@ func consume(ctx context.Context, c *capture, in <-chan netBatch, recycle chan<-
 				return
 			}
 			c.handle(b)
+			arm()
 			if recycle != nil {
 				clear(b.pkts)
 				b.pkts = b.pkts[:0]
@@ -97,8 +117,11 @@ func consume(ctx context.Context, c *capture, in <-chan netBatch, recycle chan<-
 				default:
 				}
 			}
-		case <-tick.C:
+		case <-tickCh:
+			tickCh = nil
+			c.holdTicks.Add(1)
 			c.release(false)
+			arm()
 		}
 	}
 }

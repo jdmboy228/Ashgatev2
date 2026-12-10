@@ -442,31 +442,28 @@ func loadAndStartWithObserver(raw []byte, obs *ruObserver) (*instance, error) {
 	return loadAndStartWith(raw, nil, obs)
 }
 
+// xrayInitMu serializes core.New / xraylog.RegisterHandler because upstream
+// xray-core mutates package globals (internet.InitSystemDialer, applog handler)
+// without internal locking during instance initialization.
+var xrayInitMu sync.Mutex
+
 func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, error) {
 	cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
 	if err != nil {
 		return nil, err
 	}
+	xrayInitMu.Lock()
 	inst, err := core.New(cfg)
 	if err != nil {
+		xrayInitMu.Unlock()
 		return nil, err
 	}
+	// Restore logHook immediately after core.New's applog.Instance so starting
+	// any bridge or probe never drops XMUX Debug capture or resets Severity.
+	xraylog.RegisterHandler(logHook{})
+	xrayInitMu.Unlock()
 	if ru != nil || obs != nil {
 		if obm, ok := inst.GetFeature(xoutbound.ManagerType()).(xoutbound.Manager); ok {
-			if ru != nil {
-				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
-					directH := obm.GetHandler(tagDirect)
-					blockH := obm.GetHandler(tagBlock)
-					if err := obm.RemoveHandler(context.Background(), tagProxy); err != nil {
-						_ = inst.Close()
-						return nil, err
-					}
-					if err := obm.AddHandler(context.Background(), wrapProxyOutbound(proxyH, directH, blockH, ru)); err != nil {
-						_ = inst.Close()
-						return nil, err
-					}
-				}
-			}
 			if obs != nil {
 				for _, tag := range []string{tagProxy, tagDirect} {
 					h := obm.GetHandler(tag)
@@ -483,23 +480,46 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 					}
 				}
 			}
+			if ru != nil {
+				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
+					directH := obm.GetHandler(tagDirect)
+					blockH := obm.GetHandler(tagBlock)
+					if err := obm.RemoveHandler(context.Background(), tagProxy); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+					if err := obm.AddHandler(context.Background(), wrapProxyOutbound(proxyH, directH, blockH, ru)); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+				}
+			}
 		}
 	}
 	if err := inst.Start(); err != nil {
 		_ = inst.Close()
 		return nil, err
 	}
-	// Restore logHook after core.New's applog.Instance so starting any bridge
-	// or probe never drops XMUX Debug capture or resets Severity to Info.
-	xraylog.RegisterHandler(logHook{})
 	return inst, nil
 }
 
 // Run starts Xray with a ready JSON document. Closing the result stops it
 // and closes every outbound socket it still holds open (including live UDP
 // flows whose TUN queues Xray's stack.Close does not close).
-// The Android core uses it; the desktop goes through Listen.
+// The Android core uses RunCompact; tests calling Run directly keep the
+// document's own routing rules verbatim.
 func Run(raw []byte) (io.Closer, error) {
+	return runWithRU(raw, false)
+}
+
+// RunCompact starts Xray with a compact mobile JSON document that omits the
+// 10,856 RU CIDR strings from JSON routing rules; ruGuard matches RU CIDRs
+// directly via rubypass.ContainsAddr with zero JSON/IPMatcher rebuild cost.
+func RunCompact(raw []byte) (io.Closer, error) {
+	return runWithRU(raw, true)
+}
+
+func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
 	clearLog()
 	tr := newRunTracker()
 	setActiveTracker(tr)
@@ -509,6 +529,7 @@ func Run(raw []byte) (io.Closer, error) {
 	}
 	isXHTTP := extractProxyNetwork(raw) == "xhttp"
 	ru := newRUGuard(raw)
+	ru.matchRUCIDRs = matchRUCIDRs
 	inst, err := loadAndStartWithRU(raw, ru)
 	if err != nil {
 		if server != "" {
@@ -859,14 +880,60 @@ const (
 	tagDNSIn = "dns-in"
 )
 
-// ruGuard protects the Android tunnel from Russian-traffic leaks through TagProxy
-// and handles non-CIDR RU domains (via DNS answer caching with shared-CDN
-// conflict detection) and fast-fail IPv6 blocking when physical IPv6 is absent.
+// ruGuard protects the tunnel from Russian-traffic leaks through TagProxy.
+// On Android it handles RU CIDR bypass (when compact JSON omits the 10,856
+// CIDR strings), non-CIDR RU domains via DNS answer caching with shared-CDN
+// conflict detection, and fast-fail IPv6 blocking when physical IPv6 is absent.
+// On desktop bridges (desktopMode=true) it replaces the 10,856-CIDR Xray JSON
+// rule with zero-alloc rubypass.ContainsAddr lookups, respecting target
+// inbounds and user exclusions.
 type ruGuard struct {
 	cache           *rubypass.ResolvedIPCache
 	directDomains   []string
 	allowDirectIPv6 bool
+	matchRUCIDRs    bool
 	rl              *logging.RateLimiter
+
+	desktopMode      bool
+	protectPublished bool
+	excludeDomains   []string
+	excludePrefixes  []netip.Prefix
+}
+
+func newDesktopRUGuard(cc ClientConfig) *ruGuard {
+	if !cc.Routing.RUProtection {
+		return nil
+	}
+	_, excludePrefixes := rubypass.SplitExcludes(cc.Routing.ExcludeIPs)
+	return &ruGuard{
+		desktopMode:      true,
+		matchRUCIDRs:     true,
+		allowDirectIPv6:  true,
+		protectPublished: cc.Routing.ProtectPublished,
+		excludeDomains:   append([]string(nil), cc.Routing.ExcludeDomains...),
+		excludePrefixes:  excludePrefixes,
+	}
+}
+
+func (g *ruGuard) isDesktopExcluded(domain string, addr netip.Addr) bool {
+	if domain != "" && rubypass.MatchDomain(domain, g.excludeDomains) {
+		return true
+	}
+	if addr.IsValid() && len(g.excludePrefixes) > 0 {
+		for _, p := range g.excludePrefixes {
+			if p.Contains(addr) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (g *ruGuard) desktopInboundProtected(tag string) bool {
+	if tag == tagAshgate {
+		return true
+	}
+	return g.protectPublished && (tag == tagPublished || tag == tagPublishedHTTP)
 }
 
 func newRUGuard(raw []byte) *ruGuard {
@@ -1017,25 +1084,42 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 		}
 	}
 	domain := outboundDomain(ob)
-	isRUDom := domain != "" && (rubypass.IsRussianDomain(domain) || g.isDirectDomain(domain))
 
-	// 1. Reroute non-CIDR RU IPs learned from DNS when no non-RU domain is sniffed.
-	if inboundTag != tagDNSIn &&
-		dest.Port != 853 &&
-		addr.IsValid() && addr.IsGlobalUnicast() && !addr.IsPrivate() &&
-		(domain == "" || isRUDom) &&
-		g.cache.IsDirectRU(addr) {
-		if addr.Is6() && !g.allowDirectIPv6 {
-			if blockH != nil {
-				ob.Tag = tagBlock
-				return blockH, false
-			}
-			ob.Tag = tagBlock
-			return nil, true
+	if g.desktopMode {
+		if !g.desktopInboundProtected(inboundTag) || !addr.IsValid() {
+			return nil, false
 		}
-		if directH != nil {
+		if rubypass.ContainsAddr(addr) && !g.isDesktopExcluded(domain, addr) && directH != nil {
 			ob.Tag = tagDirect
 			return directH, false
+		}
+		return nil, false
+	}
+
+	isRUDom := domain != "" && (rubypass.IsRussianDomain(domain) || g.isDirectDomain(domain))
+
+	// 1. Reroute RU CIDRs (when compact JSON omitted them) and non-CIDR RU IPs
+	// learned from DNS (when no non-RU domain is sniffed).
+	if inboundTag != tagDNSIn &&
+		dest.Port != 853 &&
+		addr.IsValid() {
+		rerouteRU := (g.matchRUCIDRs && rubypass.ContainsAddr(addr)) ||
+			(addr.IsGlobalUnicast() && !addr.IsPrivate() &&
+				(domain == "" || isRUDom) &&
+				g.cache != nil && g.cache.IsDirectRU(addr))
+		if rerouteRU {
+			if addr.Is6() && !g.allowDirectIPv6 {
+				if blockH != nil {
+					ob.Tag = tagBlock
+					return blockH, false
+				}
+				ob.Tag = tagBlock
+				return nil, true
+			}
+			if directH != nil {
+				ob.Tag = tagDirect
+				return directH, false
+			}
 		}
 	}
 

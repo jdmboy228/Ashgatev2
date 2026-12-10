@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unsafe"
@@ -37,7 +38,72 @@ var (
 	procNotifyIPInterfaceChange = modIphlpapi.NewProc("NotifyIpInterfaceChange")
 	procNotifyRouteChange2      = modIphlpapi.NewProc("NotifyRouteChange2")
 	procCancelMibChangeNotify2  = modIphlpapi.NewProc("CancelMibChangeNotify2")
+
+	// Package-level Windows callbacks allocated once via sync.Once.
+	// Go's runtime keeps windows.NewCallback slots in a fixed 2000-entry table
+	// that is never reclaimed, so allocating per-Monitor callbacks leaks slots
+	// and pins Monitor instances forever. CallerContext dispatches to active
+	// monitors via monitorsMap instead.
+	callbackOnce       sync.Once
+	adapterCBAddr      uintptr
+	routeCBAddr        uintptr
+	callbacksAllocated atomic.Int64
+
+	monitorsMu    sync.RWMutex
+	monitorsMap   = map[uintptr]*Monitor{}
+	nextMonitorID atomic.Uintptr
 )
+
+func ensureCallbacks() (uintptr, uintptr) {
+	callbackOnce.Do(func() {
+		adapterCBAddr = windows.NewCallback(adapterCallbackDispatch)
+		callbacksAllocated.Add(1)
+		routeCBAddr = windows.NewCallback(routeCallbackDispatch)
+		callbacksAllocated.Add(1)
+	})
+	return adapterCBAddr, routeCBAddr
+}
+
+func registerMonitor(m *Monitor) uintptr {
+	id := nextMonitorID.Add(1)
+	if id == 0 {
+		id = nextMonitorID.Add(1)
+	}
+	monitorsMu.Lock()
+	monitorsMap[id] = m
+	monitorsMu.Unlock()
+	return id
+}
+
+func unregisterMonitor(id uintptr) {
+	if id == 0 {
+		return
+	}
+	monitorsMu.Lock()
+	delete(monitorsMap, id)
+	monitorsMu.Unlock()
+}
+
+func lookupMonitor(id uintptr) *Monitor {
+	monitorsMu.RLock()
+	m := monitorsMap[id]
+	monitorsMu.RUnlock()
+	return m
+}
+
+func adapterCallbackDispatch(ctx uintptr, row *mibIPInterfaceRow, notificationType uintptr) uintptr {
+	if m := lookupMonitor(ctx); m != nil {
+		return m.adapterChanged(ctx, row, notificationType)
+	}
+	return 0
+}
+
+func routeCallbackDispatch(ctx uintptr, row *mibIPForwardRow, notificationType uintptr) uintptr {
+	if m := lookupMonitor(ctx); m != nil {
+		return m.routeChanged(ctx, row, notificationType)
+	}
+	return 0
+}
 
 // mibIPInterfaceRow is the leading part of MIB_IPINTERFACE_ROW: the fields
 // the callback needs. The rest of the structure is never read.
@@ -58,6 +124,7 @@ type mibIPForwardRow struct {
 type Monitor struct {
 	mu      sync.Mutex
 	handles []windows.Handle
+	id      uintptr
 
 	deb *debouncer
 
@@ -78,18 +145,20 @@ func Start(ctx context.Context) (*Monitor, error) {
 		watcherDone: make(chan struct{}),
 	}
 	m.deb = newDebouncer(notifyDebounce, m.emit)
+	m.id = registerMonitor(m)
 
-	adapterCB := windows.NewCallback(m.adapterChanged)
-	routeCB := windows.NewCallback(m.routeChanged)
+	adapterCB, routeCB := ensureCallbacks()
 
-	adapterH, err := notify(procNotifyIPInterfaceChange, adapterCB)
+	adapterH, err := notify(procNotifyIPInterfaceChange, adapterCB, m.id)
 	if err != nil {
+		unregisterMonitor(m.id)
 		m.deb.stop()
 		return nil, err
 	}
-	routeH, err := notify(procNotifyRouteChange2, routeCB)
+	routeH, err := notify(procNotifyRouteChange2, routeCB, m.id)
 	if err != nil {
 		cancelNotify(adapterH)
+		unregisterMonitor(m.id)
 		m.deb.stop()
 		return nil, err
 	}
@@ -118,23 +187,25 @@ func (m *Monitor) Stop() {
 		m.mu.Lock()
 		handles := m.handles
 		m.handles = nil
+		id := m.id
 		m.mu.Unlock()
 		for _, h := range handles {
 			cancelNotify(h)
 		}
+		unregisterMonitor(id)
 		m.deb.stop()
 		close(m.stopped)
 	})
 }
 
-// notify calls one Notify*Change function. The callback is a C function
-// pointer bound to the monitor's method value.
-func notify(proc *windows.LazyProc, callback uintptr) (windows.Handle, error) {
+// notify calls one Notify*Change function with a shared callback and the
+// monitor's dispatch id as CallerContext.
+func notify(proc *windows.LazyProc, callback, callerCtx uintptr) (windows.Handle, error) {
 	var h windows.Handle
 	r, _, _ := proc.Call(
 		uintptr(addressFamilyUnspec),
 		callback,
-		0, // CallerContext: the callback already knows its monitor
+		callerCtx,
 		0, // InitialNotification: nothing goes to the log before Start returns
 		uintptr(unsafe.Pointer(&h)),
 	)

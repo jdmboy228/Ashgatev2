@@ -105,6 +105,7 @@ func TestBlockNowUsesSavedTargets(t *testing.T) {
 	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
 	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p"}}
 	c := newController(filepath.Join(dir, "config.json"), cfg, nil, hooks{firewall: fw})
+	defer c.shutdown()
 	c.ksMu.Lock()
 	err := c.saveTargetsLocked([]string{`C:\Apps\app.exe`, `C:\Apps\child.exe`})
 	c.ksMu.Unlock()
@@ -833,8 +834,9 @@ func TestNoteKillTargetDebounceAndPreservedOnSyncAndStop(t *testing.T) {
 	var saveCalls atomic.Int32
 	oldSave := saveTargets
 	saveTargets = func(state string, paths []string) error {
+		err := oldSave(state, paths)
 		saveCalls.Add(1)
-		return oldSave(state, paths)
+		return err
 	}
 	t.Cleanup(func() { saveTargets = oldSave })
 

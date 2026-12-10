@@ -141,6 +141,28 @@ class RotatingLogStoreTest {
     }
 
     @Test
+    fun reusesOpenStreamAcrossAppendsWithoutReopening() {
+        val store = RotatingLogStore(tmp.root, maxFileBytes = 1_000_000, maxFiles = 2)
+        try {
+            repeat(50) { index ->
+                store.appendLine(
+                    line(LogLevel.INFO, LogComponent.TUNNEL.wireName, "burst-$index"),
+                    flush = false,
+                )
+            }
+            assertEquals(1, store.streamOpenCount)
+            store.flush()
+            val recent = store.readRecent(maxLines = 100)
+            assertEquals(50, recent.size)
+            assertEquals("burst-49", recent.first().msg)
+            assertEquals("burst-0", recent.last().msg)
+            assertEquals(1, store.streamOpenCount)
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
     fun formatterRoundTripsEverySchemaField() {
         val record = LogRecord(
             ts = "2026-11-28T10:20:30.123Z",

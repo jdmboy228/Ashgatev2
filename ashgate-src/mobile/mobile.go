@@ -92,7 +92,7 @@ var (
 
 	// Core entry points, variables so tests can inject a fake failure without
 	// starting Xray. Production code always uses the vless implementations.
-	startCore  = vless.Run
+	startCore  = vless.RunCompact
 	verifyCore = vless.Verify
 	checkCore  = vless.Check
 
@@ -358,7 +358,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		emitStartFailed(p, reason, attempt, started, err)
 		return formatError(p, err)
 	}
-	raw, err := mobilecfg.XrayJSONWithOptions(p, resolvedIP, allowDirectIPv6())
+	raw, err := mobilecfg.XrayJSONCompact(p, resolvedIP, allowDirectIPv6())
 	if err != nil {
 		emitStartFailed(p, reason, attempt, started, err)
 		return err

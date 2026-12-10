@@ -17,19 +17,35 @@ import (
 // GenerateSummary reads every structured log under logDirs and writes
 // summary.md: the first file an AI agent or an engineer should read in a
 // diagnostic bundle. Every dynamic value goes through logging.SanitizeText.
+//
+// Records are streamed line-by-line into bounded accumulators so summarizing
+// tens of megabytes of logs keeps live heap memory O(1) instead of retaining
+// every decoded record in RAM.
 func GenerateSummary(logDirs []string, sys SystemInfo) (string, SummaryStats, error) {
-	records, stats, err := readAllRecords(logDirs)
+	acc := newSummaryAccumulator()
+	stats, err := streamLogDirs(logDirs, func(line []byte, _ string) bool {
+		cr, ok := decodeCompactLine(line)
+		if !ok {
+			return false
+		}
+		acc.add(cr, line)
+		return true
+	})
 	if err != nil {
 		return "", stats, err
 	}
+	stats.FirstTS = acc.firstTS
+	stats.LastTS = acc.lastTS
+
 	var b strings.Builder
+	b.Grow(4096)
 	writeSummaryHeader(&b, sys, stats, logDirs)
-	writeEventTable(&b, records)
-	writeLastErrors(&b, records, 20)
-	writeFailoverTable(&b, records)
-	writePanics(&b, records, logDirs)
-	writeSlowest(&b, records, 10)
-	writeAnomalies(&b, records)
+	acc.writeEventTable(&b)
+	acc.writeLastErrors(&b)
+	acc.writeFailoverTable(&b)
+	acc.writePanics(&b, logDirs)
+	acc.writeSlowest(&b)
+	acc.writeAnomalies(&b)
 	return b.String(), stats, nil
 }
 
@@ -120,6 +136,227 @@ func orDash(s string) string {
 	return s
 }
 
+const (
+	summaryLastErrorsLimit = 20
+	summarySlowestLimit    = 10
+)
+
+type sequencedError struct {
+	cr  compactRecord
+	seq int64
+}
+
+type sequencedTimed struct {
+	cr  compactRecord
+	seq int64
+}
+
+type anomalySlot struct {
+	event  string
+	label  string
+	count  int
+	latest *Record
+	seq    int64
+}
+
+type summaryAccumulator struct {
+	seq      int64
+	firstTS  time.Time
+	lastTS   time.Time
+	events   map[string]*eventRow
+	errors   []sequencedError
+	failover map[string]*failoverRow
+	panics   int
+	slowest  []sequencedTimed
+	anoms    [4]anomalySlot
+}
+
+func newSummaryAccumulator() *summaryAccumulator {
+	return &summaryAccumulator{
+		events:   make(map[string]*eventRow, 32),
+		errors:   make([]sequencedError, 0, summaryLastErrorsLimit+1),
+		failover: make(map[string]*failoverRow, 8),
+		slowest:  make([]sequencedTimed, 0, summarySlowestLimit+1),
+		anoms: [4]anomalySlot{
+			{event: logging.EventPerfAnomaly, label: "perf.anomaly"},
+			{event: logging.EventWatchdogOpSlow, label: logging.EventWatchdogOpSlow},
+			{event: logging.EventWatchdogGoroutineStalled, label: logging.EventWatchdogGoroutineStalled},
+			{event: logging.EventLogBufferDropped, label: logging.EventLogBufferDropped},
+		},
+	}
+}
+
+func (a *summaryAccumulator) add(cr compactRecord, rawLine []byte) {
+	a.seq++
+	seq := a.seq
+	if a.firstTS.IsZero() || cr.TS.Before(a.firstTS) {
+		a.firstTS = cr.TS
+	}
+	if a.lastTS.IsZero() || cr.TS.After(a.lastTS) {
+		a.lastTS = cr.TS
+	}
+
+	// 1. Event error/warn table + last N errors.
+	switch cr.Level {
+	case "WARN":
+		a.addEventCount(cr.Event, cr.Component, false)
+	case "ERROR":
+		a.addEventCount(cr.Event, cr.Component, true)
+		a.addError(cr, seq)
+	}
+
+	// 2. Failover table (only decode Fields for the 5 failover events).
+	switch cr.Event {
+	case logging.EventFailoverSuspect,
+		logging.EventFailoverServerSwitch,
+		logging.EventFailoverReconnectAttempt,
+		logging.EventFailoverServerReturn:
+		if rec, ok := decodeLine(rawLine); ok {
+			a.addFailover(rec)
+		}
+	case logging.EventFailoverCheckEnd:
+		switch cr.Result {
+		case "error", "timeout", "cancelled":
+			if rec, ok := decodeLine(rawLine); ok {
+				a.addFailover(rec)
+			}
+		}
+	}
+
+	// 3. Panic count.
+	if cr.Event == logging.EventRuntimePanic {
+		a.panics++
+	}
+
+	// 4. Slowest operations (excluding tunnel.disconnect lifetime duration).
+	if cr.HasDuration && cr.Event != logging.EventTunnelDisconnect {
+		a.addSlowest(cr, seq)
+	}
+
+	// 5. Performance and buffer anomalies (only decode Fields for 4 events).
+	for i := range a.anoms {
+		if cr.Event != a.anoms[i].event {
+			continue
+		}
+		a.anoms[i].count++
+		if a.anoms[i].latest == nil || !cr.TS.Before(a.anoms[i].latest.TS) {
+			if rec, ok := decodeLine(rawLine); ok {
+				cp := rec
+				a.anoms[i].latest = &cp
+				a.anoms[i].seq = seq
+			}
+		}
+		break
+	}
+}
+
+func (a *summaryAccumulator) addEventCount(event, component string, isError bool) {
+	key := event + "\x00" + component
+	er := a.events[key]
+	if er == nil {
+		er = &eventRow{event: event, component: component}
+		a.events[key] = er
+	}
+	if isError {
+		er.errors++
+	} else {
+		er.warns++
+	}
+}
+
+// addError retains the summaryLastErrorsLimit latest errors ordered by (TS, seq).
+func (a *summaryAccumulator) addError(cr compactRecord, seq int64) {
+	item := sequencedError{cr: cr, seq: seq}
+	if len(a.errors) < summaryLastErrorsLimit {
+		a.errors = append(a.errors, item)
+		return
+	}
+	// Fast check: in the common chronological case, find the oldest slot once
+	// and replace it if item is newer (or equal TS with higher seq).
+	minIdx := 0
+	for i := 1; i < len(a.errors); i++ {
+		if a.errors[i].cr.TS.Before(a.errors[minIdx].cr.TS) ||
+			(a.errors[i].cr.TS.Equal(a.errors[minIdx].cr.TS) && a.errors[i].seq < a.errors[minIdx].seq) {
+			minIdx = i
+		}
+	}
+	if cr.TS.After(a.errors[minIdx].cr.TS) ||
+		(cr.TS.Equal(a.errors[minIdx].cr.TS) && seq > a.errors[minIdx].seq) {
+		a.errors[minIdx] = item
+	}
+}
+
+// addSlowest retains the top summarySlowestLimit operations by DurationMS,
+// breaking ties in chronological (TS, seq) order to match sort.SliceStable.
+func (a *summaryAccumulator) addSlowest(cr compactRecord, seq int64) {
+	item := sequencedTimed{cr: cr, seq: seq}
+	if len(a.slowest) < summarySlowestLimit {
+		a.slowest = append(a.slowest, item)
+		return
+	}
+	// Find the worst slot (smallest DurationMS; on tie, latest TS/seq).
+	worstIdx := 0
+	for i := 1; i < len(a.slowest); i++ {
+		if slowerBeats(a.slowest[worstIdx], a.slowest[i]) {
+			worstIdx = i
+		}
+	}
+	if slowerBeats(item, a.slowest[worstIdx]) {
+		a.slowest[worstIdx] = item
+	}
+}
+
+func slowerBeats(a, b sequencedTimed) bool {
+	if a.cr.DurationMS != b.cr.DurationMS {
+		return a.cr.DurationMS > b.cr.DurationMS
+	}
+	if !a.cr.TS.Equal(b.cr.TS) {
+		return a.cr.TS.Before(b.cr.TS)
+	}
+	return a.seq < b.seq
+}
+
+func (a *summaryAccumulator) getFailoverRow(server, proxy string) *failoverRow {
+	key := server
+	if key == "" {
+		key = "(unknown)"
+	}
+	fr := a.failover[key]
+	if fr == nil {
+		fr = &failoverRow{server: key}
+		a.failover[key] = fr
+	}
+	if fr.proxy == "" && proxy != "" {
+		fr.proxy = logging.SanitizeText(proxy)
+	}
+	return fr
+}
+
+func (a *summaryAccumulator) addFailover(r Record) {
+	switch r.Event {
+	case logging.EventFailoverSuspect:
+		fr := a.getFailoverRow(maskServerValue(r.field("active_server", "server", "address")),
+			r.field("proxy", "proxy_name", "name"))
+		fr.suspects++
+	case logging.EventFailoverServerSwitch:
+		fr := a.getFailoverRow(maskServerValue(r.field("to_server", "to", "server", "target", "address")),
+			r.field("proxy", "proxy_name", "name"))
+		fr.switches++
+	case logging.EventFailoverReconnectAttempt:
+		fr := a.getFailoverRow(maskServerValue(r.field("server", "address", "addr", "target")),
+			r.field("proxy", "proxy_name", "name"))
+		fr.attempts++
+	case logging.EventFailoverCheckEnd:
+		fr := a.getFailoverRow(maskServerValue(r.field("server", "address", "addr")),
+			r.field("proxy", "proxy_name", "name"))
+		fr.failures++
+	case logging.EventFailoverServerReturn:
+		fr := a.getFailoverRow(maskServerValue(r.field("to_server", "server", "to", "address")),
+			r.field("proxy", "proxy_name", "name"))
+		fr.returns++
+	}
+}
+
 type eventRow struct {
 	event     string
 	component string
@@ -127,38 +364,14 @@ type eventRow struct {
 	warns     int
 }
 
-func writeEventTable(b *strings.Builder, records []Record) {
+func (a *summaryAccumulator) writeEventTable(b *strings.Builder) {
 	b.WriteString("## Errors and warnings by event\n\n")
-	rows := make(map[string]*eventRow)
-	for _, r := range records {
-		var warn, failure bool
-		switch r.Level {
-		case "WARN":
-			warn = true
-		case "ERROR":
-			failure = true
-		}
-		if !warn && !failure {
-			continue
-		}
-		key := r.Event + "\x00" + r.Component
-		er := rows[key]
-		if er == nil {
-			er = &eventRow{event: r.Event, component: r.Component}
-			rows[key] = er
-		}
-		if failure {
-			er.errors++
-		} else {
-			er.warns++
-		}
-	}
-	if len(rows) == 0 {
+	if len(a.events) == 0 {
 		b.WriteString("No warnings or errors were recorded.\n\n")
 		return
 	}
-	list := make([]*eventRow, 0, len(rows))
-	for _, er := range rows {
+	list := make([]*eventRow, 0, len(a.events))
+	for _, er := range a.events {
 		list = append(list, er)
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -180,24 +393,22 @@ func writeEventTable(b *strings.Builder, records []Record) {
 	b.WriteString("\n")
 }
 
-func writeLastErrors(b *strings.Builder, records []Record, limit int) {
-	b.WriteString("## Last " + fmt.Sprint(limit) + " errors\n\n")
-	errs := make([]Record, 0, limit)
-	for _, r := range records {
-		if r.Level == "ERROR" {
-			errs = append(errs, r)
-		}
-	}
-	if len(errs) == 0 {
+func (a *summaryAccumulator) writeLastErrors(b *strings.Builder) {
+	b.WriteString("## Last " + fmt.Sprint(summaryLastErrorsLimit) + " errors\n\n")
+	if len(a.errors) == 0 {
 		b.WriteString("No errors were recorded.\n\n")
 		return
 	}
-	if len(errs) > limit {
-		errs = errs[len(errs)-limit:]
-	}
+	sort.Slice(a.errors, func(i, j int) bool {
+		if !a.errors[i].cr.TS.Equal(a.errors[j].cr.TS) {
+			return a.errors[i].cr.TS.Before(a.errors[j].cr.TS)
+		}
+		return a.errors[i].seq < a.errors[j].seq
+	})
 	b.WriteString("| TS | Event | Component | op_id | conn_id | err_code | Error |\n")
 	b.WriteString("| --- | --- | --- | --- | --- | --- | --- |\n")
-	for _, r := range errs {
+	for _, item := range a.errors {
+		r := item.cr
 		text := r.Err
 		if text == "" {
 			text = r.Msg
@@ -228,57 +439,14 @@ type failoverRow struct {
 	returns  int
 }
 
-func writeFailoverTable(b *strings.Builder, records []Record) {
+func (a *summaryAccumulator) writeFailoverTable(b *strings.Builder) {
 	b.WriteString("## Failover and reconnects by server\n\n")
-	rows := make(map[string]*failoverRow)
-	get := func(server, proxy string) *failoverRow {
-		key := server
-		if key == "" {
-			key = "(unknown)"
-		}
-		fr := rows[key]
-		if fr == nil {
-			fr = &failoverRow{server: key}
-			rows[key] = fr
-		}
-		if fr.proxy == "" && proxy != "" {
-			fr.proxy = logging.SanitizeText(proxy)
-		}
-		return fr
-	}
-	for _, r := range records {
-		switch r.Event {
-		case logging.EventFailoverSuspect:
-			fr := get(maskServerValue(r.field("active_server", "server", "address")),
-				r.field("proxy", "proxy_name", "name"))
-			fr.suspects++
-		case logging.EventFailoverServerSwitch:
-			fr := get(maskServerValue(r.field("to_server", "to", "server", "target", "address")),
-				r.field("proxy", "proxy_name", "name"))
-			fr.switches++
-		case logging.EventFailoverReconnectAttempt:
-			fr := get(maskServerValue(r.field("server", "address", "addr", "target")),
-				r.field("proxy", "proxy_name", "name"))
-			fr.attempts++
-		case logging.EventFailoverCheckEnd:
-			switch r.Result {
-			case "error", "timeout", "cancelled":
-				fr := get(maskServerValue(r.field("server", "address", "addr")),
-					r.field("proxy", "proxy_name", "name"))
-				fr.failures++
-			}
-		case logging.EventFailoverServerReturn:
-			fr := get(maskServerValue(r.field("to_server", "server", "to", "address")),
-				r.field("proxy", "proxy_name", "name"))
-			fr.returns++
-		}
-	}
-	if len(rows) == 0 {
+	if len(a.failover) == 0 {
 		b.WriteString("No failover activity was recorded.\n\n")
 		return
 	}
-	list := make([]*failoverRow, 0, len(rows))
-	for _, fr := range rows {
+	list := make([]*failoverRow, 0, len(a.failover))
+	for _, fr := range a.failover {
 		list = append(list, fr)
 	}
 	sort.Slice(list, func(i, j int) bool {
@@ -306,16 +474,10 @@ type crashInfo struct {
 	panicText string
 }
 
-func writePanics(b *strings.Builder, records []Record, logDirs []string) {
+func (a *summaryAccumulator) writePanics(b *strings.Builder, logDirs []string) {
 	b.WriteString("## Panics and crash files\n\n")
-	panics := 0
-	for _, r := range records {
-		if r.Event == logging.EventRuntimePanic {
-			panics++
-		}
-	}
 	crashes := findCrashFiles(logDirs)
-	fmt.Fprintf(b, "- Panic events: %d\n", panics)
+	fmt.Fprintf(b, "- Panic events: %d\n", a.panics)
 	fmt.Fprintf(b, "- Crash files: %d\n\n", len(crashes))
 	if len(crashes) == 0 {
 		b.WriteString("No crash files.\n\n")
@@ -395,33 +557,19 @@ func firstLine(path string) ([]byte, error) {
 	return []byte(strings.TrimSpace(string(line))), nil
 }
 
-func writeSlowest(b *strings.Builder, records []Record, limit int) {
-	fmt.Fprintf(b, "## Slowest operations (top %d)\n\n", limit)
-	timed := make([]Record, 0, 32)
-	for _, r := range records {
-		// tunnel.disconnect carries the connection's lifetime in duration_ms,
-		// not the duration of an operation: a long-lived connection is not
-		// slow.
-		if r.Event == logging.EventTunnelDisconnect {
-			continue
-		}
-		if r.HasDuration {
-			timed = append(timed, r)
-		}
-	}
-	if len(timed) == 0 {
+func (a *summaryAccumulator) writeSlowest(b *strings.Builder) {
+	fmt.Fprintf(b, "## Slowest operations (top %d)\n\n", summarySlowestLimit)
+	if len(a.slowest) == 0 {
 		b.WriteString("No timed operations were recorded.\n\n")
 		return
 	}
-	sort.SliceStable(timed, func(i, j int) bool {
-		return timed[i].DurationMS > timed[j].DurationMS
+	sort.Slice(a.slowest, func(i, j int) bool {
+		return slowerBeats(a.slowest[i], a.slowest[j])
 	})
-	if len(timed) > limit {
-		timed = timed[:limit]
-	}
 	b.WriteString("| Duration, ms | Event | Component | Result | op_id | conn_id | Message |\n")
 	b.WriteString("| ---: | --- | --- | --- | --- | --- | --- |\n")
-	for _, r := range timed {
+	for _, item := range a.slowest {
+		r := item.cr
 		fmt.Fprintf(b, "| %d | %s | %s | %s | %s | %s | %s |\n",
 			r.DurationMS, cell(r.Event, 60), cell(r.Component, 30), cell(orDash(r.Result), 20),
 			code(r.OpID), code(r.ConnID), cell(r.Msg, 120))
@@ -429,54 +577,24 @@ func writeSlowest(b *strings.Builder, records []Record, limit int) {
 	b.WriteString("\n")
 }
 
-func writeAnomalies(b *strings.Builder, records []Record) {
+func (a *summaryAccumulator) writeAnomalies(b *strings.Builder) {
 	b.WriteString("## Performance and buffer anomalies\n\n")
-	kinds := []struct {
-		event string
-		label string
-	}{
-		{logging.EventPerfAnomaly, "perf.anomaly"},
-		{logging.EventWatchdogOpSlow, logging.EventWatchdogOpSlow},
-		{logging.EventWatchdogGoroutineStalled, logging.EventWatchdogGoroutineStalled},
-		{logging.EventLogBufferDropped, logging.EventLogBufferDropped},
-	}
-	type anomalyRow struct {
-		label  string
-		count  int
-		latest *Record
-	}
-	rows := make(map[string]*anomalyRow, len(kinds))
-	for _, k := range kinds {
-		rows[k.label] = &anomalyRow{label: k.label}
-	}
-	for i := range records {
-		r := &records[i]
-		for _, k := range kinds {
-			if r.Event != k.event {
-				continue
-			}
-			ar := rows[k.label]
-			ar.count++
-			ar.latest = r // records are chronological, so the last one wins
-			break
-		}
-	}
 	total := 0
-	for _, ar := range rows {
-		total += ar.count
+	for i := range a.anoms {
+		total += a.anoms[i].count
 	}
 	if total == 0 {
 		b.WriteString("No performance anomalies recorded.\n\n")
 		return
 	}
 	b.WriteString("| Kind | Count | Latest |\n| --- | ---: | --- |\n")
-	for _, k := range kinds {
-		ar := rows[k.label]
+	for i := range a.anoms {
+		ar := &a.anoms[i]
 		latest := "—"
 		if ar.latest != nil {
 			latest = formatTS(ar.latest.TS) + " " + anomalyDetail(*ar.latest)
 		}
-		fmt.Fprintf(b, "| %s | %d | %s |\n", cell(k.label, 60), ar.count, cell(latest, 200))
+		fmt.Fprintf(b, "| %s | %d | %s |\n", cell(ar.label, 60), ar.count, cell(latest, 200))
 	}
 	b.WriteString("\n")
 }

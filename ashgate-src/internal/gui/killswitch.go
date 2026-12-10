@@ -47,18 +47,80 @@ const (
 	defaultGuardMaxPerWindow = 5
 )
 
+func (c *controller) wakeKS() {
+	if c == nil || c.ksWake == nil {
+		return
+	}
+	select {
+	case c.ksWake <- struct{}{}:
+	default:
+	}
+}
+
+func (c *controller) ksNeedsPoll() bool {
+	c.ksMu.Lock()
+	clean := c.ksClean
+	c.ksMu.Unlock()
+	c.mu.Lock()
+	cfg := c.cfg
+	ksErr := c.ksErr
+	fwWarn := c.ksFirewallWarn
+	c.mu.Unlock()
+	if cfg != nil && killWanted(cfg) {
+		return true
+	}
+	return !clean || ksErr != "" || fwWarn != ""
+}
+
 // ksLoop keeps the firewall rules in step with the config and with the
-// processes that start while capture is stopped.
+// processes that start while capture is stopped. When Kill Switch is disabled
+// and firewall rules are clean, it sleeps on ksWake without periodic wakeups.
 func (c *controller) ksLoop() {
 	defer logging.Recover(context.Background(), "gui.ks-loop")
 	_ = c.syncKill()
-	t := time.NewTicker(ksEvery)
-	defer t.Stop()
+	var timer *time.Timer
+	stopTimer := func() {
+		if timer == nil {
+			return
+		}
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}
+	defer stopTimer()
 	for {
 		select {
 		case <-c.done:
 			return
-		case <-t.C:
+		default:
+		}
+		if !c.ksNeedsPoll() {
+			stopTimer()
+			select {
+			case <-c.done:
+				return
+			case <-c.ksWake:
+				continue
+			}
+		}
+		if timer == nil {
+			timer = time.NewTimer(ksEvery)
+		} else {
+			stopTimer()
+			timer.Reset(ksEvery)
+		}
+		select {
+		case <-c.done:
+			return
+		case <-c.ksWake:
+			// Wake only re-evaluates ksNeedsPoll/timer: callers (kickKill,
+			// start, stop) already run syncKill synchronously or via kickKill.
+			continue
+		case <-timer.C:
+			c.ksTicks.Add(1)
 			_ = c.syncKill()
 		}
 	}
@@ -962,6 +1024,7 @@ func (c *controller) kickKill() {
 	if c.hooks.firewall == nil {
 		return
 	}
+	c.wakeKS()
 	c.mu.Lock()
 	c.ksPending = true
 	start := !c.ksRunning
@@ -982,6 +1045,7 @@ func (c *controller) kickKill() {
 			c.ksPending = false
 			c.mu.Unlock()
 			_ = c.syncKill()
+			c.wakeKS()
 		}
 	}()
 }
