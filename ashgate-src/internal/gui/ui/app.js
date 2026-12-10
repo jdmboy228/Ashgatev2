@@ -707,7 +707,11 @@ function updateRow() {
 }
 function paintUpdate() {
   const el = document.getElementById("update-row");
-  if (el) el.outerHTML = updateRow();
+  if (el) {
+    el.outerHTML = updateRow();
+    const host = document.getElementById("page");
+    if (host && page === "settings") host._html = host.innerHTML;
+  }
 }
 async function checkUpdate() {
   if (updateCheck.busy) return;
@@ -927,18 +931,49 @@ function baseName(process) {
 function appLabel(process) {
   return baseName(process).replace(/\.exe$/i, "");
 }
+const MAX_ICON_CACHE = 256;
 const iconCache = new Map();
 const iconInflight = new Map();
 const iconMisses = new Set();
 // Forget misses now and then: a program may be installed meanwhile.
 setInterval(() => iconMisses.clear(), 5 * 60 * 1000);
+function revokeIconURL(url) {
+  if (url && typeof url === "string" && url.startsWith("blob:")) {
+    try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ }
+  }
+}
+function setIconCache(key, url) {
+  if (iconCache.has(key)) {
+    const prev = iconCache.get(key);
+    if (prev !== url) revokeIconURL(prev);
+    iconCache.delete(key);
+  }
+  iconCache.set(key, url);
+  while (iconCache.size > MAX_ICON_CACHE) {
+    const oldestKey = iconCache.keys().next().value;
+    const oldestUrl = iconCache.get(oldestKey);
+    iconCache.delete(oldestKey);
+    revokeIconURL(oldestUrl);
+  }
+}
+function clearIconCache() {
+  iconCache.forEach(revokeIconURL);
+  iconCache.clear();
+}
+window.addEventListener("pagehide", clearIconCache);
+window.addEventListener("beforeunload", clearIconCache);
 function mountAppIcon(span, key, url) {
   const img = document.createElement("img");
   img.alt = "";
   img.draggable = false;
   img.dataset.key = key;
   img.onload = () => span.classList.add("hasimg");
-  img.onerror = () => { iconMisses.add(key); img.remove(); };
+  img.onerror = () => {
+    iconMisses.add(key);
+    if (iconCache.get(key) === url) iconCache.delete(key);
+    revokeIconURL(url);
+    img.remove();
+  };
   img.src = url;
   span.insertBefore(img, span.firstChild);
   span.removeAttribute("data-icon-key");
@@ -952,7 +987,7 @@ function loadAppIcon(key, path) {
     })
     .then((blob) => {
       const url = URL.createObjectURL(blob);
-      iconCache.set(key, url);
+      setIconCache(key, url);
       document.querySelectorAll(".appicon[data-icon-key]").forEach((span) => {
         if (span.dataset.iconKey === key && !span.querySelector("img")) mountAppIcon(span, key, url);
       });
@@ -978,6 +1013,8 @@ function appIconHTML(process, style) {
   if (iconMisses.has(key)) return `<span class="appicon"${st}>${letter}</span>`;
   const cached = iconCache.get(key);
   if (cached) {
+    iconCache.delete(key);
+    iconCache.set(key, cached);
     return `<span class="appicon hasimg"${st}><img alt="" draggable="false" src="${esc(cached)}" data-key="${esc(key)}">${letter}</span>`;
   }
   loadAppIcon(key, path);
@@ -1541,7 +1578,6 @@ function secretActionsHTML(field, val, opts) {
   return btns.length ? `<span class="lbl-acts">${btns.join("")}</span>` : "";
 }
 function socksFields(p) {
-  const passActs = secretActionsHTML("password", p.password || "", { noReveal: true });
   const showBtn = p.password === MASKED_SECRET && !(modal && modal.revealed && modal.revealed.password)
     ? `<button class="link secret-act" type="button" data-act="reveal-secret" data-field="password">Показать</button>`
     : "";
@@ -1553,7 +1589,7 @@ function socksFields(p) {
       ${modal.addrError ? `<div class="field-err">${esc(modal.addrError)}</div>` : `<div class="help">хост:порт, например 127.0.0.1:1080</div>`}
       <div class="grid" style="margin-top:14px">
         <div><label class="lbl">Логин</label><div class="field"><input id="p-user" value="${esc(p.username || "")}" placeholder="необязательно"></div></div>
-        <div style="position:relative"><div class="lbl-row"><label class="lbl" for="p-pass">Пароль</label>${acts || passActs}</div><div class="field"><input id="p-pass" type="${modal.showPass ? "text" : "password"}" value="${esc(p.password || "")}"></div>
+        <div style="position:relative"><div class="lbl-row"><label class="lbl" for="p-pass">Пароль</label>${acts}</div><div class="field"><input id="p-pass" type="${modal.showPass ? "text" : "password"}" value="${esc(p.password || "")}"></div>
         <button class="eye" type="button" data-act="eye" aria-label="Показать пароль">${icon("eye")}</button></div>
       </div>`;
 }
@@ -1835,7 +1871,7 @@ async function refresh() {
     // connection was logged since.
     const gen = state && state.events ? state.generation || 0 : 0;
     const signal = AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
-    const r = await apiFetch("/api/state?gen=" + gen + (auto ? "&auto=1" : ""), { signal });
+    const r = await apiFetch("/api/state?gen=" + gen + "&view=" + encodeURIComponent(page) + (auto ? "&auto=1" : ""), { signal });
     if (!r.ok) throw new Error("HTTP " + r.status);
     next = await r.json();
   } catch (e) {
@@ -1941,7 +1977,7 @@ async function saveNow(extra) {
       showToast("Демонстрация: сохранение выключено");
       return {};
     }
-    const body = { config: JSON.parse(JSON.stringify(cfg())) };
+    const body = { config: cfg() };
     if ("autostart" in extra) body.autostart = extra.autostart;
     if (extra.renamedProxies) body.renamedProxies = extra.renamedProxies;
     res = await post("/api/config", body);
@@ -2016,18 +2052,20 @@ function openAttachMenu(anchor, procPath, procName) {
 }
 // openAttachNew opens the usual add-rule dialog with the process filled in.
 function openAttachNew(target, procName) {
+  const from = page;
   page = "rules";
   built = "";
   apClosePopover();
   modal = null;
   render();
+  if (from !== "rules" && !DEMO) refresh();
   apOpenAdd();
   const m = modal;
   if (!m || m.kind !== "ap-add") return;
   m.q = apLabel(procName || target);
   m.path = apVersionMask(target) || target;
   m.auto = false;
-  renderModal();
+  apPatchAddModal();
 }
 
 function openProxy(index) {
@@ -2860,7 +2898,9 @@ function onClick(e) {
     const to = nav.dataset.nav;
     apClosePopover();
     if (from !== to) uiLog("ui.tab.switch", "tab " + from + " → " + to, { level: "debug", target: to, meta: { from: from, to: to } });
-    page = to; built = ""; modal = null; closeMenu(); render(); return;
+    page = to; built = ""; modal = null; closeMenu(); render();
+    if (page === "rules" && from !== "rules" && !DEMO) refresh();
+    return;
   }
   const act = e.target.closest("[data-act]");
   if (!act) return;
@@ -2868,7 +2908,13 @@ function onClick(e) {
   const i = Number(act.dataset.i);
   if (id === "copy-text") { copyText(act.dataset.text || "", act.dataset.shown); return; }
   if (id.startsWith("ap-")) { appsClick(id, act); return; }
-  if (id === "goto") { apClosePopover(); closeMenu(); page = act.dataset.page; built = ""; render(); return; }
+  if (id === "goto") {
+    if (settingsPending) flushSettings();
+    const from = page;
+    apClosePopover(); closeMenu(); page = act.dataset.page; built = ""; render();
+    if (page === "rules" && from !== "rules" && !DEMO) refresh();
+    return;
+  }
   if (id === "sel-proxy") { sel.proxy = i; fillProxies(); return; }
   if (id === "sel-log") {
     const key = act.dataset.key || "";
@@ -2880,12 +2926,14 @@ function onClick(e) {
   }
   if (id === "goto-rule") {
     const proc = (act.dataset.proc || "").toLowerCase();
+    const from = page;
     apClosePopover();
     closeMenu();
     page = "rules";
     built = "";
     apQuery = appLabel(proc);
     render();
+    if (from !== "rules" && !DEMO) refresh();
     return;
   }
   if (id === "paste-vless") { pasteVLESS(); return; }
@@ -3118,7 +3166,7 @@ function onClick(e) {
       const pub = document.querySelector('[data-key="ru-prot-pub"]');
       if (pub) pub.disabled = !nowOn;
     }
-    if (page === "settings") queueSettings(key === "auto");
+    if (page === "settings") queueSettings(key === "auto", true);
     return;
   }
   if (id === "seg") {
@@ -3128,7 +3176,7 @@ function onClick(e) {
     act.parentElement.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === act));
     if (page === "settings") {
       uiLog("ui.setting.change", "setting " + key, { target: key, old: oldVal, new: act.dataset.value, meta: { setting: key } });
-      queueSettings();
+      queueSettings(false, true);
     }
     return;
   }
@@ -3230,18 +3278,20 @@ function probeNamed(name) {
     fillProxies();
   }).catch((err) => { probeEnd(name); fillProxies(); showToast(err.message); });
 }
-// Settings are read from the page when they change and saved 400 ms later,
-// whatever page is open by then: leaving by a tab click (its mousedown
-// ends a text edit) used to lose them.
+// Text settings are read from the page when they change and saved 400 ms later,
+// whatever page is open by then: leaving by a tab click (its mousedown ends a
+// text edit) flushes them immediately. Instant click/select controls save at once.
 let settingsPending = null;
 let settingsSaving = 0;
-function queueSettings(autoTouched) {
+function queueSettings(autoTouched, immediate) {
   if (!document.querySelector('[data-key="dns"]')) return;
   const s = readSettings();
   s.autoTouched = !!autoTouched || !!(settingsPending && settingsPending.autoTouched);
   settingsPending = s;
   clearTimeout(settingsTimer);
-  settingsTimer = setTimeout(flushSettings, 400);
+  settingsTimer = null;
+  if (immediate) flushSettings();
+  else settingsTimer = setTimeout(flushSettings, 400);
 }
 function flushSettings() {
   clearTimeout(settingsTimer);
@@ -3448,7 +3498,7 @@ function bootChrome() {
             ? (cfg().ruBypassExclude || []).join("\n")
             : (cfg().dns && cfg().dns.systemResolverProxy) || "";
       uiLog("ui.setting.change", "setting " + setting, { target: setting, old: saved, new: e.target.value.slice(0, 500), meta: { setting: setting } });
-      queueSettings();
+      queueSettings(false, setting === "sys-proxy");
     }
   });
   document.body.addEventListener("focusout", (e) => {

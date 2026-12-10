@@ -379,9 +379,23 @@ func TestAutostartReadOnDemand(t *testing.T) {
 		reads++
 		return reads > 1, nil
 	}})
+	defer c.shutdown()
 	count := func() int { mu.Lock(); defer mu.Unlock(); return reads }
-	if st := c.snapshot(); st.Autostart || count() != 1 {
-		t.Fatalf("first read: %v %d", st.Autostart, count())
+	if st := c.snapshot(); st.Autostart {
+		t.Fatalf("first read: %v", st.Autostart)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c.mu.Lock()
+		done := !c.autoAt.IsZero() && !c.autoBusy
+		c.mu.Unlock()
+		if done {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if count() != 1 {
+		t.Fatalf("first read count = %d, want 1", count())
 	}
 	c.mu.Lock()
 	c.autoAt = time.Now().Add(-time.Hour)
@@ -391,7 +405,7 @@ func TestAutostartReadOnDemand(t *testing.T) {
 		t.Fatal("autostart re-read by a plain poll")
 	}
 	c.askAuto()
-	deadline := time.Now().Add(3 * time.Second)
+	deadline = time.Now().Add(3 * time.Second)
 	for !c.snapshot().Autostart && time.Now().Before(deadline) {
 		time.Sleep(10 * time.Millisecond)
 	}

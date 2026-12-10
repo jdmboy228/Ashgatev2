@@ -141,7 +141,7 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 			paths = append(paths, p)
 		}
 	}
-	running := process.Snapshot()
+	running := defaultSnapshotter.Snapshot()
 	for _, p := range running {
 		if d := set.Match(p); d.Action == "proxy" && d.KillSwitch {
 			add(p.Path)

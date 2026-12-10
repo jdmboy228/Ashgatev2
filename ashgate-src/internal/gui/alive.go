@@ -90,6 +90,48 @@ type liveMember struct {
 	Count     int // live instances collapsed into this image entry
 }
 
+type compiledAliveRule struct {
+	key string
+	set *rules.Set
+}
+
+// compiledScanRules caches the compiled rules.Set and per-rule fallback
+// matchers for scanRules across refreshAlive ticks.
+type compiledScanRules struct {
+	set      *rules.Set
+	ruleKeys []string
+	rules    []compiledAliveRule
+}
+
+func compileScanRules(rs []config.Rule) *compiledScanRules {
+	if len(rs) == 0 {
+		return &compiledScanRules{}
+	}
+	all := make([]config.Rule, len(rs))
+	ruleKeys := make([]string, len(rs))
+	perRule := make([]compiledAliveRule, 0, len(rs))
+	for i, r := range rs {
+		k := ruleKey(r.Process)
+		ruleKeys[i] = k
+		on := true
+		r.Enabled = &on
+		r.Action = "direct"
+		r.Proxy = ""
+		all[i] = r
+		if k != "" {
+			perRule = append(perRule, compiledAliveRule{
+				key: k,
+				set: rules.Compile([]config.Rule{{Process: r.Process, Companions: r.Companions, Action: "direct"}}),
+			})
+		}
+	}
+	return &compiledScanRules{
+		set:      rules.Compile(all),
+		ruleKeys: ruleKeys,
+		rules:    perRule,
+	}
+}
+
 // scanRules matches every running process against the rules, keeping a rule
 // enabled and direct for the purpose: whether its application runs must not
 // depend on the action or on a group's switch. It returns:
@@ -101,29 +143,21 @@ type liveMember struct {
 //
 // Ancestors are read from p.Parents, which process.Snapshot fills.
 func scanRules(rs []config.Rule, procs []rules.Process) (map[string]bool, map[string][]liveMember, map[string][]rules.Process) {
-	alive := make(map[string]bool, len(rs))
+	return scanRulesCompiled(compileScanRules(rs), procs)
+}
+
+func scanRulesCompiled(csr *compiledScanRules, procs []rules.Process) (map[string]bool, map[string][]liveMember, map[string][]rules.Process) {
+	if csr == nil || len(csr.ruleKeys) == 0 {
+		return map[string]bool{}, map[string][]liveMember{}, map[string][]rules.Process{}
+	}
+	alive := make(map[string]bool, len(csr.rules))
 	members := map[string][]liveMember{}
 	running := map[string][]rules.Process{}
-	for _, r := range rs {
-		if k := ruleKey(r.Process); k != "" {
-			if _, ok := alive[k]; !ok {
-				alive[k] = false
-			}
+	for _, r := range csr.rules {
+		if _, ok := alive[r.key]; !ok {
+			alive[r.key] = false
 		}
 	}
-	if len(rs) == 0 {
-		return alive, members, running
-	}
-
-	all := make([]config.Rule, len(rs))
-	for i, r := range rs {
-		on := true
-		r.Enabled = &on
-		r.Action = "direct"
-		r.Proxy = ""
-		all[i] = r
-	}
-	set := rules.Compile(all)
 
 	// One hit list per rule, in process order, plus a PID index for walking
 	// ancestors. Every process matches at most one rule here.
@@ -135,11 +169,11 @@ func scanRules(rs []config.Rule, procs []rules.Process) (map[string]bool, map[st
 	hits := map[string][]ruleHit{}
 	byPID := map[string]map[uint32]ruleHit{}
 	for _, p := range procs {
-		dec := set.Match(p)
-		if dec.Action == "" || dec.RuleIndex < 0 || dec.RuleIndex >= len(rs) {
+		dec := csr.set.Match(p)
+		if dec.Action == "" || dec.RuleIndex < 0 || dec.RuleIndex >= len(csr.ruleKeys) {
 			continue
 		}
-		key := ruleKey(rs[dec.RuleIndex].Process)
+		key := csr.ruleKeys[dec.RuleIndex]
 		if key == "" {
 			continue
 		}
@@ -215,23 +249,24 @@ func scanRules(rs []config.Rule, procs []rules.Process) (map[string]bool, map[st
 	// Two rules can overlap (one names a folder another's process lives in),
 	// so the first rule took the process. Check the remaining rules directly,
 	// the way aliveRules does, so their app still counts as running.
-	flat := flatProcs(procs)
-	for _, r := range rs {
-		key := ruleKey(r.Process)
-		if key == "" || alive[key] {
+	var flat []rules.Process
+	for _, r := range csr.rules {
+		if alive[r.key] {
 			continue
 		}
-		one := rules.Compile([]config.Rule{{Process: r.Process, Companions: r.Companions, Action: "direct"}})
+		if flat == nil {
+			flat = flatProcs(procs)
+		}
 		for _, p := range flat {
-			dec := one.Match(p)
+			dec := r.set.Match(p)
 			if dec.Action == "" || dec.MatchKind == rules.MatchFolder || dec.MatchKind == rules.MatchChild {
 				continue
 			}
-			alive[key] = true
-			running[key] = append(running[key], p)
+			alive[r.key] = true
+			running[r.key] = append(running[r.key], p)
 			if dec.MatchKind == rules.MatchCompanion {
 				if p.Path != "" || p.Name != "" {
-					members[key] = append(members[key], liveMember{
+					members[r.key] = append(members[r.key], liveMember{
 						Name: p.Name, Path: p.Path, Kind: rules.MatchCompanion,
 						PID: p.PID, PPID: p.PPID, Count: 1,
 					})
@@ -248,15 +283,19 @@ func scanRules(rs []config.Rule, procs []rules.Process) (map[string]bool, map[st
 func (c *controller) refreshAlive() {
 	c.mu.Lock()
 	stale := time.Since(c.aliveAt) >= aliveEvery && !c.aliveBusy
+	var csr *compiledScanRules
+	var gen uint64
 	if stale {
 		c.aliveBusy = true
+		cc := c.ensureCfgCacheLocked()
+		csr = cc.scanRules
+		gen = cc.gen
 	}
-	rs := append([]config.Rule(nil), c.cfg.Rules...)
 	c.mu.Unlock()
 	if !stale {
 		return
 	}
-	if len(rs) == 0 {
+	if csr == nil || len(csr.rules) == 0 {
 		c.mu.Lock()
 		c.alive, c.aliveSince, c.liveMembers = map[string]bool{}, nil, nil
 		c.liveProcs, c.liveRuleProcs = nil, nil
@@ -267,30 +306,33 @@ func (c *controller) refreshAlive() {
 	go func() {
 		defer logging.Recover(context.Background(), "gui.refresh-alive")
 		procs := snapshotProcs()
-		a, mem, run := scanRules(rs, procs)
+		a, mem, run := scanRulesCompiled(csr, procs)
 		now := time.Now()
 		c.mu.Lock()
-		since := c.aliveSince
-		if since == nil {
-			since = map[string]time.Time{}
-		}
-		for k, v := range a {
-			if !v {
-				delete(since, k)
-				continue
+		if c.cfgGen == gen {
+			since := c.aliveSince
+			if since == nil {
+				since = map[string]time.Time{}
 			}
-			if _, ok := since[k]; !ok {
-				since[k] = now
+			for k, v := range a {
+				if !v {
+					delete(since, k)
+					continue
+				}
+				if _, ok := since[k]; !ok {
+					since[k] = now
+				}
 			}
-		}
-		for k := range since {
-			if !a[k] {
-				delete(since, k)
+			for k := range since {
+				if !a[k] {
+					delete(since, k)
+				}
 			}
+			c.alive, c.aliveSince, c.liveMembers = a, since, mem
+			c.liveProcs, c.liveRuleProcs = procs, run
+			c.aliveAt = now
 		}
-		c.alive, c.aliveSince, c.liveMembers = a, since, mem
-		c.liveProcs, c.liveRuleProcs = procs, run
-		c.aliveAt, c.aliveBusy = now, false
+		c.aliveBusy = false
 		c.mu.Unlock()
 	}()
 }
