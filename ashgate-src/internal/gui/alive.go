@@ -301,6 +301,7 @@ func (c *controller) refreshAlive() {
 		c.liveProcs, c.liveRuleProcs = nil, nil
 		c.aliveAt, c.aliveBusy = time.Now(), false
 		c.mu.Unlock()
+		c.notifyAlive()
 		return
 	}
 	go func() {
@@ -334,6 +335,7 @@ func (c *controller) refreshAlive() {
 		}
 		c.aliveBusy = false
 		c.mu.Unlock()
+		c.notifyAlive()
 	}()
 }
 

@@ -299,3 +299,63 @@ func cutPrefixIP(cidr string) (string, string, bool) {
 	}
 	return "", "", false
 }
+
+func TestSessionSSECountersPassThroughNilSafe(t *testing.T) {
+	var nilSess *Session
+	_ = nilSess.RuleTrafficSnapshot()
+	_ = nilSess.TrafficStamp()
+	if procs, evs, gen, gap := nilSess.DirectSince(0); procs != nil || evs != nil || gen != 0 || gap {
+		t.Fatalf("nil DirectSince = (%v, %v, %d, %v)", procs, evs, gen, gap)
+	}
+	nilSess.SetOnDirectChange(func() {})
+	nilSess.SetOnFlowChange(func() {})
+
+	empty := &Session{}
+	_ = empty.RuleTrafficSnapshot()
+	_ = empty.TrafficStamp()
+	if procs, evs, gen, gap := empty.DirectSince(0); procs != nil || evs != nil || gen != 0 || gap {
+		t.Fatalf("empty DirectSince = (%v, %v, %d, %v)", procs, evs, gen, gap)
+	}
+	empty.SetOnDirectChange(func() {})
+	empty.SetOnFlowChange(func() {})
+
+	cfg := &config.Config{
+		Relay: config.Relay{TCP4: "127.0.0.1:34010", TCP6: "[::1]:34011"},
+		Proxies: []config.Proxy{
+			{Name: "socks", Type: "socks5", Address: "127.0.0.1:1080"},
+		},
+		Rules: []config.Rule{
+			{Process: "curl.exe", Action: "proxy", Proxy: "socks"},
+		},
+	}
+	eng, err := engine.New(cfg, engine.Options{
+		Resolver: stubRes{p: rules.Process{PID: 10, Name: "curl.exe"}},
+		Alloc:    &stubAlloc{},
+		SkipSelf: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(eng.Close)
+
+	s := &Session{eng: eng}
+	if s.TrafficStamp() != eng.TrafficStamp() {
+		t.Fatal("TrafficStamp mismatch")
+	}
+	snap := s.RuleTrafficSnapshot()
+	if snap.Active != 0 || len(snap.Rules) != 0 {
+		t.Fatalf("unexpected initial snap: %+v", snap)
+	}
+	var directCalls, flowCalls int
+	s.SetOnDirectChange(func() { directCalls++ })
+	s.SetOnFlowChange(func() { flowCalls++ })
+	eng.ClearDirectEvents()
+	if directCalls != 1 {
+		t.Fatalf("directCalls = %d, want 1", directCalls)
+	}
+	_, evs, gen, gap := s.DirectSince(0)
+	if !gap || gen == 0 || len(evs) != 0 {
+		t.Fatalf("DirectSince after clear = (evs=%d, gen=%d, gap=%v)", len(evs), gen, gap)
+	}
+	_ = flowCalls
+}

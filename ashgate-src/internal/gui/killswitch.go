@@ -219,11 +219,15 @@ func killWanted(cfg *config.Config) bool {
 func (c *controller) checkFirewallStatus(cfg *config.Config) {
 	if c.hooks.firewallStatus == nil || !killWanted(cfg) {
 		c.mu.Lock()
+		prevWarn, prevNote := c.ksFirewallWarn, c.ksFirewallNote
 		c.ksFirewallWarn = ""
 		c.ksFirewallNote = ""
 		c.ksLastFWWarn = ""
 		c.ksLastFWWarnAt = time.Time{}
 		c.mu.Unlock()
+		if prevWarn != "" || prevNote != "" {
+			c.notifyState()
+		}
 		return
 	}
 	st := c.hooks.firewallStatus()
@@ -237,6 +241,7 @@ func (c *controller) checkFirewallStatus(cfg *config.Config) {
 		key = fmt.Sprintf("err:%s:%d:%v", st.Stage, st.ErrCode, st.Err)
 	}
 	c.mu.Lock()
+	prevWarn, prevNote := c.ksFirewallWarn, c.ksFirewallNote
 	c.ksFirewallWarn = warn
 	c.ksFirewallNote = note
 	due := false
@@ -250,6 +255,9 @@ func (c *controller) checkFirewallStatus(cfg *config.Config) {
 		due = true
 	}
 	c.mu.Unlock()
+	if prevWarn != warn || prevNote != note {
+		c.notifyState()
+	}
 	if !due {
 		return
 	}
@@ -530,7 +538,10 @@ func (c *controller) syncKill() error {
 	c.mu.Lock()
 	nowCfg := cloneCfg(c.cfg)
 	sess, running := c.currentActiveLocked()
+	prevMissing := append([]string(nil), c.ksMissing...)
+	prevErr := c.ksErr
 	c.mu.Unlock()
+	prevBlocked := fw.Blocked()
 	nowWanted := killWanted(nowCfg)
 	c.checkFirewallStatus(nowCfg)
 
@@ -601,7 +612,12 @@ func (c *controller) syncKill() error {
 		c.ksErr = err.Error()
 		retErr = err
 	}
+	newErr := c.ksErr
 	c.mu.Unlock()
+	afterBlocked := fw.Blocked()
+	if !reflect.DeepEqual(prevMissing, missing) || prevErr != newErr || !reflect.DeepEqual(prevBlocked, afterBlocked) {
+		c.notifyState()
+	}
 	return retErr
 }
 
@@ -638,6 +654,7 @@ func (c *controller) blockNow() {
 		c.ksErr = err.Error()
 	}
 	c.mu.Unlock()
+	c.notifyState()
 }
 
 // blockFast installs firewall rules from the targets this process already
@@ -682,6 +699,7 @@ func (c *controller) blockFast() error {
 		retErr = err
 	}
 	c.mu.Unlock()
+	c.notifyState()
 	return retErr
 }
 

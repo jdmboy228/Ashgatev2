@@ -145,6 +145,33 @@ func (s *Session) RuleStats() map[string]engine.RuleStat {
 	return s.eng.RuleStats()
 }
 
+// RuleTrafficSnapshot returns a lock-free snapshot of global and per-rule
+// traffic counters.
+func (s *Session) RuleTrafficSnapshot() engine.RuleTrafficSnap {
+	if s == nil || s.eng == nil {
+		return engine.RuleTrafficSnap{}
+	}
+	return s.eng.RuleTrafficSnapshot()
+}
+
+// TrafficStamp returns a lock-free stamp of the engine's traffic and flow
+// counters.
+func (s *Session) TrafficStamp() engine.TrafficStamp {
+	if s == nil || s.eng == nil {
+		return engine.TrafficStamp{}
+	}
+	return s.eng.TrafficStamp()
+}
+
+// SetOnFlowChange installs a non-blocking callback invoked when a proxied TCP
+// or UDP flow opens or closes.
+func (s *Session) SetOnFlowChange(fn func()) {
+	if s == nil || s.eng == nil {
+		return
+	}
+	s.eng.SetOnFlowChange(fn)
+}
+
 // RelayHealth is how the TCP relays through proxy that started at since
 // or later go; see engine.RelayHealth.
 func (s *Session) RelayHealth(proxy string, since time.Time) engine.RelayHealth {
@@ -188,6 +215,24 @@ func (s *Session) DirectSnapshot() ([]engine.DirectProc, []logbuf.Event, uint64)
 		return nil, nil, 0
 	}
 	return s.eng.DirectSnapshot()
+}
+
+// DirectSince returns the unmatched programs, events added after sinceGen,
+// the current feed generation, and whether a gap occurred.
+func (s *Session) DirectSince(sinceGen uint64) ([]engine.DirectProc, []logbuf.Event, uint64, bool) {
+	if s == nil || s.eng == nil {
+		return nil, nil, 0, false
+	}
+	return s.eng.DirectSince(sinceGen)
+}
+
+// SetOnDirectChange installs a non-blocking callback invoked when unmatched
+// direct events are recorded or cleared.
+func (s *Session) SetOnDirectChange(fn func()) {
+	if s == nil || s.eng == nil {
+		return
+	}
+	s.eng.SetOnDirectChange(fn)
 }
 
 // DirectCount returns the number of non-system unmatched programs active within window.

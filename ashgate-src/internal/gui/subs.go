@@ -253,6 +253,7 @@ func (c *controller) syncSubsLocked(cfg *config.Config, now time.Time) {
 	if c.subs == nil {
 		c.subs = map[string]*subGroup{}
 	}
+	changed := false
 	seen := map[string]bool{}
 	for _, p := range cfg.Proxies {
 		if p.Sub == nil {
@@ -263,13 +264,18 @@ func (c *controller) syncSubsLocked(cfg *config.Config, now time.Time) {
 			continue
 		}
 		c.subs[p.Name] = openSub(p, now)
+		changed = true
 	}
 	for name := range c.subs {
 		if !seen[name] {
 			delete(c.subs, name)
+			changed = true
 		}
 	}
 	c.wakeSubs()
+	if changed {
+		c.notifyState()
+	}
 }
 
 // materializeLocked fills each subscription proxy of cfg (a copy) with its
@@ -480,6 +486,7 @@ func (c *controller) subsTick(now time.Time) {
 	}
 	c.mu.Unlock()
 	if fetch != "" {
+		c.notifyState()
 		go func() {
 			defer logging.Recover(c.baseCtx(), "subs.fetch")
 			_ = c.fetchSub(fetch)
@@ -512,6 +519,7 @@ func (c *controller) refreshSub(name string) error {
 	}
 	c.subFetching, c.subFetchName = true, name
 	c.mu.Unlock()
+	c.notifyState()
 	return c.fetchSub(name)
 }
 
@@ -523,6 +531,7 @@ func (c *controller) fetchSub(name string) error {
 		c.mu.Lock()
 		c.subFetching = false
 		c.mu.Unlock()
+		c.notifyState()
 	}()
 	c.mu.Lock()
 	g := c.subs[name]
@@ -687,6 +696,7 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 	}
 	c.mu.Unlock()
 	c.wakeSubs()
+	c.notifyState()
 	c.subLog(name, "info", "Подписка обновлена: серверов "+strconv.Itoa(len(ordered)))
 	logging.Info(c.baseCtx(), "subs", logging.EventSubsUpdateApplied, "subscription update applied",
 		"proxy", name, "servers_count", len(ordered), "switched", reconnect)
@@ -730,6 +740,7 @@ func (c *controller) subFailed(name string, err error, now time.Time) {
 		c.mu.Unlock()
 	}
 	c.wakeSubs()
+	c.notifyState()
 	c.subLog(name, "error", "Подписка не обновилась: "+err.Error()+". Остаётся прежний список")
 }
 
@@ -825,6 +836,7 @@ func (c *controller) healthCheck(name, trigger string) {
 	}
 	c.mu.Unlock()
 	if switched {
+		c.notifyState()
 		logging.Warn(c.baseCtx(), "failover", logging.EventFailoverServerSwitch, "switched to another server",
 			"proxy", name,
 			"from_server", logging.MaskServerAddr(fromAddr),
@@ -918,6 +930,7 @@ func (c *controller) switchedGen(g *subGroup, applyGen uint64) {
 		g.fo.Ready(time.Now())
 	}
 	c.mu.Unlock()
+	c.notifyState()
 }
 
 // probePrimary checks the primary server through a short-lived tunnel of
@@ -976,6 +989,7 @@ func (c *controller) probePrimary(name string) {
 	}
 	c.mu.Unlock()
 	if back {
+		c.notifyState()
 		logging.Info(c.baseCtx(), "failover", logging.EventFailoverServerReturn, "returned to the primary server",
 			"proxy", name, "server", logging.MaskServerAddr(e.Address), "reason", reason)
 		c.subLog(name, "info", "Переключение сервера: "+reason)
@@ -1161,6 +1175,7 @@ func (c *controller) addSub(name, rawURL string) error {
 		c.mu.Lock()
 		c.subFetching = false
 		c.mu.Unlock()
+		c.notifyState()
 	}()
 	client := directClient()
 	defer client.CloseIdleConnections()

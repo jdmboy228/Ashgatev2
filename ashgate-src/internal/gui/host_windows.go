@@ -46,6 +46,9 @@ const (
 const (
 	wmQueryEndSession = 0x0011
 	wmEndSession      = 0x0016
+	// wmTrayUpdate refreshes the tray icon/tooltip on state or flow changes.
+	// win_windows.go uses 0x8001..0x8008.
+	wmTrayUpdate = 0x8009
 )
 
 // Budgets for stopping on WM_ENDSESSION. Windows allows the process only a
@@ -353,7 +356,12 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		}
 		h.ctrl.mu.Unlock()
 	}
-	pSetTimer.Call(hwnd, 1, 1000, 0)
+	h.ctrl.setTrayNotify(func() {
+		if cur := h.hwnd.Load(); cur != 0 {
+			pPostMessage.Call(cur, wmTrayUpdate, 0, 0)
+		}
+	})
+	pPostMessage.Call(hwnd, wmTrayUpdate, 0, 0)
 	if startCapture {
 		go func() {
 			defer logging.Recover(context.Background(), "gui.autostart-capture")
@@ -572,6 +580,9 @@ func hostProc(hwnd, msg, wp, lp uintptr) uintptr {
 			h.noteNormal()
 			h.saveWindow()
 			pShowWindow.Call(hwnd, swHide)
+			if h.ctrl != nil {
+				h.ctrl.setWindowVisible(false)
+			}
 			logging.Info(context.Background(), "ui", logging.EventUIWindowHide, "window hidden to tray")
 			// Hidden now: a quick re-show must wake the page again.
 			h.shown = false
@@ -612,6 +623,9 @@ func hostProc(hwnd, msg, wp, lp uintptr) uintptr {
 		return 0
 	case wmSize, wmExitSizeMove:
 		h.noteNormal()
+		if h.ctrl != nil {
+			h.ctrl.setWindowVisible(h.onScreen())
+		}
 		h.wakePage()
 	case trayMsg:
 		switch lp {
@@ -636,12 +650,11 @@ func hostProc(hwnd, msg, wp, lp uintptr) uintptr {
 			pShowWindow.Call(hwnd, swMaximize)
 		}
 		return 0
-	case wmTimer:
+	case wmTrayUpdate:
 		if h.ctrl != nil {
 			on, n, errText := h.ctrl.running()
 			trayUpdate(on, n, errText)
 		}
-		h.wakePage()
 		return 0
 	case wmPowerBroadcast:
 		switch wp {
@@ -686,6 +699,9 @@ func showMain() {
 	}
 	pSetForeground.Call(hwnd)
 	logging.Info(context.Background(), "ui", logging.EventUIWindowShow, "window shown")
+	if h.ctrl != nil {
+		h.ctrl.setWindowVisible(true)
+	}
 	h.wakePage()
 }
 
@@ -1503,6 +1519,6 @@ func toggleEngine() {
 		h.ctrl.mu.Unlock()
 	}
 	if hwnd := h.hwnd.Load(); hwnd != 0 {
-		pPostMessage.Call(hwnd, wmTimer, 0, 0)
+		pPostMessage.Call(hwnd, wmTrayUpdate, 0, 0)
 	}
 }

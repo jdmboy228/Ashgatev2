@@ -57,14 +57,14 @@ func idle(t *testing.T, env *harness.Env, a *harness.App, label string, d time.D
 		})
 	}
 	if err == nil && label != "tray" {
-		// Pin the page. The app asks /api/state once a second on most tabs,
-		// but twice a second on «Приложения» (the rules tab); which tab it
-		// opens on is a race between the config write and the page's first
-		// fetch (a config without proxies lands on «Прокси»). Left alone,
-		// ui.*.state_polls jumps between 60 and 120/min from run to run,
-		// which reads as a regression twice. The click goes through the
-		// app's own nav button: the window has no hash listener, only the
-		// demo page does. The tray page does not poll, so it needs no pin
+		// Pin the page to «Приложения» (the rules tab) so idle runs measure a
+		// deterministic view. The UI receives state updates via SSE push on
+		// GET /api/events (replacing periodic /api/state polling, so
+		// ui.*.state_polls_per_min drops to 0 when SSE is active); which tab
+		// it opens on initially is a race between the config write and the
+		// page's first fetch (a config without proxies lands on «Прокси»).
+		// The click goes through the app's own nav button: the window has no
+		// hash listener, only the demo page does. The tray page stays hidden
 		// and must not get a stray render.
 		const click = `(() => {
 			const b = document.querySelector('#nav [data-nav="rules"]');

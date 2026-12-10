@@ -150,10 +150,14 @@ type directTracker struct {
 	mu    sync.Mutex
 	procs map[string]*directProcEntry
 	// events is a ring of the newest unmatched-traffic events.
-	events []logbuf.Event
-	pos    int
-	full   bool
-	gen    uint64
+	events     []logbuf.Event
+	evGens     []uint64
+	pos        int
+	full       bool
+	gen        uint64
+	clearGen   uint64
+	evictedGen uint64
+	onChange   atomic.Pointer[func()]
 	// lastEv throttles the feed: the same (program, destination) pair is
 	// logged at most once per directEventEvery.
 	lastEv map[directEvKey]int64
@@ -162,7 +166,25 @@ type directTracker struct {
 func (t *directTracker) init() {
 	t.procs = map[string]*directProcEntry{}
 	t.events = make([]logbuf.Event, maxDirectEvents)
+	t.evGens = make([]uint64, maxDirectEvents)
 	t.lastEv = map[directEvKey]int64{}
+}
+
+func (t *directTracker) setOnChange(fn func()) {
+	if t == nil {
+		return
+	}
+	if fn == nil {
+		t.onChange.Store(nil)
+		return
+	}
+	t.onChange.Store(&fn)
+}
+
+func (t *directTracker) notifyChange() {
+	if p := t.onChange.Load(); p != nil && *p != nil {
+		(*p)()
+	}
 }
 
 // record credits one packet of proc that was not matched by any rule. It
@@ -182,7 +204,6 @@ func (t *directTracker) record(proc rules.Process, proto, dest string, pktBytes 
 	system := rules.IsShellOrSystem(proc) || rules.IsSystemDNS(proc.Name)
 
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.procs == nil {
 		t.init()
 	}
@@ -208,6 +229,7 @@ func (t *directTracker) record(proc rules.Process, proto, dest string, pktBytes 
 	e.lastSeen.Store(nowMs)
 	e.addDest(dest)
 
+	pushed := false
 	if !e.system {
 		evKey := directEvKey{proc: key, dest: dest}
 		prev, seen := t.lastEv[evKey]
@@ -226,7 +248,12 @@ func (t *directTracker) record(proc rules.Process, proto, dest string, pktBytes 
 				Via:     "direct",
 				Status:  "unmatched",
 			})
+			pushed = true
 		}
+	}
+	t.mu.Unlock()
+	if pushed {
+		t.notifyChange()
 	}
 	return e
 }
@@ -255,12 +282,19 @@ func (t *directTracker) pushEventLocked(ev logbuf.Event) {
 	if len(t.events) == 0 {
 		t.events = make([]logbuf.Event, maxDirectEvents)
 	}
+	if len(t.evGens) != len(t.events) {
+		t.evGens = make([]uint64, len(t.events))
+	}
+	if t.full {
+		t.evictedGen = t.evGens[t.pos]
+	}
+	t.gen++
 	t.events[t.pos] = ev
+	t.evGens[t.pos] = t.gen
 	t.pos = (t.pos + 1) % len(t.events)
 	if t.pos == 0 {
 		t.full = true
 	}
-	t.gen++
 }
 
 // pruneMatched forgets the programs a rule now names. Apply calls it, so a
@@ -336,6 +370,43 @@ func (t *directTracker) countRecent(now time.Time, window time.Duration) int {
 	return n
 }
 
+func (t *directTracker) snapshotProcsLocked() []DirectProc {
+	if len(t.procs) == 0 {
+		return nil
+	}
+	procs := make([]DirectProc, 0, len(t.procs))
+	for _, e := range t.procs {
+		procs = append(procs, DirectProc{
+			Name:        e.name,
+			Path:        e.path,
+			PID:         e.pid,
+			Started:     e.started,
+			Conns:       e.conns.Load(),
+			Bytes:       e.bytes.Load(),
+			FirstSeen:   e.firstSeen,
+			LastSeen:    e.lastSeen.Load(),
+			SampleDests: append([]string(nil), e.sampleDests...),
+			System:      e.system,
+		})
+	}
+	return procs
+}
+
+func sortDirectProcs(procs []DirectProc) {
+	if len(procs) <= 1 {
+		return
+	}
+	sort.Slice(procs, func(i, j int) bool {
+		if procs[i].LastSeen != procs[j].LastSeen {
+			return procs[i].LastSeen > procs[j].LastSeen
+		}
+		if procs[i].Bytes != procs[j].Bytes {
+			return procs[i].Bytes > procs[j].Bytes
+		}
+		return procs[i].Name < procs[j].Name
+	})
+}
+
 // snapshot returns the programs (newest first, then by traffic), the events
 // oldest first, and the event generation.
 func (t *directTracker) snapshot() ([]DirectProc, []logbuf.Event, uint64) {
@@ -343,58 +414,86 @@ func (t *directTracker) snapshot() ([]DirectProc, []logbuf.Event, uint64) {
 		return nil, nil, 0
 	}
 	t.mu.Lock()
-	var procs []DirectProc
-	if len(t.procs) > 0 {
-		procs = make([]DirectProc, 0, len(t.procs))
-		for _, e := range t.procs {
-			procs = append(procs, DirectProc{
-				Name:        e.name,
-				Path:        e.path,
-				PID:         e.pid,
-				Started:     e.started,
-				Conns:       e.conns.Load(),
-				Bytes:       e.bytes.Load(),
-				FirstSeen:   e.firstSeen,
-				LastSeen:    e.lastSeen.Load(),
-				SampleDests: append([]string(nil), e.sampleDests...),
-				System:      e.system,
-			})
-		}
-	}
+	procs := t.snapshotProcsLocked()
 	evs := t.recentEventsLocked()
 	gen := t.gen
 	t.mu.Unlock()
-	if len(procs) > 1 {
-		sort.Slice(procs, func(i, j int) bool {
-			if procs[i].LastSeen != procs[j].LastSeen {
-				return procs[i].LastSeen > procs[j].LastSeen
-			}
-			if procs[i].Bytes != procs[j].Bytes {
-				return procs[i].Bytes > procs[j].Bytes
-			}
-			return procs[i].Name < procs[j].Name
-		})
-	}
+	sortDirectProcs(procs)
 	return procs, evs, gen
+}
+
+// since returns the programs (newest first, then by traffic), only events
+// added after sinceGen (or the full ring with gap=true when sinceGen==0,
+// sinceGen>curGen, clearEvents happened after sinceGen, or the ring wrapped
+// past sinceGen), and the current generation.
+func (t *directTracker) since(sinceGen uint64) (procs []DirectProc, events []logbuf.Event, curGen uint64, gap bool) {
+	if t == nil {
+		return nil, nil, 0, false
+	}
+	t.mu.Lock()
+	procs = t.snapshotProcsLocked()
+	curGen = t.gen
+	switch {
+	case sinceGen == curGen:
+	case sinceGen == 0 || sinceGen > curGen || t.clearGen > sinceGen || t.evictedGen > sinceGen:
+		events = t.recentEventsLocked()
+		gap = true
+	default:
+		events = t.eventsSinceLocked(sinceGen)
+	}
+	t.mu.Unlock()
+	sortDirectProcs(procs)
+	return procs, events, curGen, gap
+}
+
+func (t *directTracker) ringSizeLocked() int {
+	if t.full {
+		return len(t.events)
+	}
+	return t.pos
+}
+
+func (t *directTracker) eventsSinceLocked(sinceGen uint64) []logbuf.Event {
+	size := t.ringSizeLocked()
+	if size == 0 || len(t.evGens) != len(t.events) {
+		return nil
+	}
+	n := len(t.events)
+	k := 0
+	for k < size {
+		idx := (t.pos - 1 - k + n) % n
+		if t.evGens[idx] <= sinceGen {
+			break
+		}
+		k++
+	}
+	if k == 0 {
+		return nil
+	}
+	return t.copyNewestEventsLocked(k)
 }
 
 // recentEventsLocked copies the ring oldest first. Callers hold t.mu.
 func (t *directTracker) recentEventsLocked() []logbuf.Event {
-	size := t.pos
-	if t.full {
-		size = len(t.events)
-	}
-	if size == 0 {
+	return t.copyNewestEventsLocked(t.ringSizeLocked())
+}
+
+func (t *directTracker) copyNewestEventsLocked(n int) []logbuf.Event {
+	size := t.ringSizeLocked()
+	if size == 0 || n <= 0 {
 		return nil
 	}
-	out := make([]logbuf.Event, size)
-	start := t.pos - size
+	if n > size {
+		n = size
+	}
+	out := make([]logbuf.Event, n)
+	start := t.pos - n
 	if start >= 0 {
 		copy(out, t.events[start:t.pos])
 		return out
 	}
-	n := copy(out, t.events[len(t.events)+start:])
-	copy(out[n:], t.events[:t.pos])
+	k := copy(out, t.events[len(t.events)+start:])
+	copy(out[k:], t.events[:t.pos])
 	return out
 }
 
@@ -404,14 +503,18 @@ func (t *directTracker) clearEvents() {
 		return
 	}
 	t.mu.Lock()
-	defer t.mu.Unlock()
 	for i := range t.events {
 		t.events[i] = logbuf.Event{}
 	}
+	clear(t.evGens)
 	t.pos = 0
 	t.full = false
 	clear(t.lastEv)
 	t.gen++
+	t.clearGen = t.gen
+	t.evictedGen = 0
+	t.mu.Unlock()
+	t.notifyChange()
 }
 
 // DirectSnapshot returns the unmatched programs and their event feed.
@@ -420,6 +523,25 @@ func (e *Engine) DirectSnapshot() ([]DirectProc, []logbuf.Event, uint64) {
 		return nil, nil, 0
 	}
 	return e.direct.snapshot()
+}
+
+// DirectSince returns the unmatched programs, events added after sinceGen,
+// the current feed generation, and whether a gap occurred.
+func (e *Engine) DirectSince(sinceGen uint64) ([]DirectProc, []logbuf.Event, uint64, bool) {
+	if e == nil {
+		return nil, nil, 0, false
+	}
+	return e.direct.since(sinceGen)
+}
+
+// SetOnDirectChange installs a non-blocking callback invoked strictly after
+// directTracker's mutex is released when a new unmatched event is recorded or
+// the feed is cleared.
+func (e *Engine) SetOnDirectChange(fn func()) {
+	if e == nil {
+		return
+	}
+	e.direct.setOnChange(fn)
 }
 
 // DirectCount returns the number of non-system unmatched programs active within window.

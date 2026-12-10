@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -222,5 +224,122 @@ func TestFileReopensAfterFailedRotation(t *testing.T) {
 	w.write(Event{Process: "y"})
 	if w.file != nil {
 		t.Fatal("retried at once after a failed try")
+	}
+}
+
+func TestSinceIncrementalWrapAndClear(t *testing.T) {
+	var nilBuf *Buffer
+	if evs, gen, gap := nilBuf.Since(0); evs != nil || gen != 0 || gap {
+		t.Fatalf("nil Since(0) = (%v, %d, %v)", evs, gen, gap)
+	}
+
+	b, err := New(4, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if evs, gen, gap := b.Since(0); evs != nil || gen != 0 || gap {
+		t.Fatalf("empty Since(0) = (%v, %d, %v)", evs, gen, gap)
+	}
+
+	b.Add(Event{Dest: "1"})
+	b.Add(Event{Dest: "2"})
+	evs, gen, gap := b.Since(0)
+	if !gap || gen != 2 || len(evs) != 2 || evs[0].Dest != "1" || evs[1].Dest != "2" {
+		t.Fatalf("Since(0) = (%+v, %d, %v)", evs, gen, gap)
+	}
+	if evs, g, gp := b.Since(gen); evs != nil || g != 2 || gp {
+		t.Fatalf("Since(cur) = (%+v, %d, %v)", evs, g, gp)
+	}
+
+	// Fill ring (cap=4): exact boundary delta==cap has no gap.
+	b.Add(Event{Dest: "3"})
+	b.Add(Event{Dest: "4"})
+	evs, gen, gap = b.Since(2)
+	if gap || gen != 4 || len(evs) != 2 || evs[0].Dest != "3" || evs[1].Dest != "4" {
+		t.Fatalf("Since(2) at gen=4 = (%+v, %d, %v)", evs, gen, gap)
+	}
+
+	b.Add(Event{Dest: "5"})
+	b.Add(Event{Dest: "6"})
+	evs, gen, gap = b.Since(2)
+	if gap || gen != 6 || len(evs) != 4 || evs[0].Dest != "3" || evs[3].Dest != "6" {
+		t.Fatalf("Since(2) at gen=6 = (%+v, %d, %v)", evs, gen, gap)
+	}
+
+	// One more push wraps past sinceGen=2 -> gap=true.
+	b.Add(Event{Dest: "7"})
+	evs, gen, gap = b.Since(2)
+	if !gap || gen != 7 || len(evs) != 4 || evs[0].Dest != "4" || evs[3].Dest != "7" {
+		t.Fatalf("Since(2) after wrap = (%+v, %d, %v)", evs, gen, gap)
+	}
+
+	// sinceGen ahead of current -> gap=true with full snapshot.
+	evs, gen, gap = b.Since(99)
+	if !gap || gen != 7 || len(evs) != 4 || evs[0].Dest != "4" {
+		t.Fatalf("Since(99) = (%+v, %d, %v)", evs, gen, gap)
+	}
+
+	// Clear bumps clearGen and forces gap=true for older generations.
+	b.Clear()
+	evs, clearGen, gap := b.Since(7)
+	if !gap || clearGen != 8 || len(evs) != 0 {
+		t.Fatalf("Since(7) after Clear = (%+v, %d, %v)", evs, clearGen, gap)
+	}
+	if evs, g, gp := b.Since(clearGen); gp || g != 8 || len(evs) != 0 {
+		t.Fatalf("Since(clearGen) = (%+v, %d, %v)", evs, g, gp)
+	}
+
+	b.Add(Event{Dest: "after-clear"})
+	evs, gen, gap = b.Since(7)
+	if !gap || gen != 9 || len(evs) != 1 || evs[0].Dest != "after-clear" {
+		t.Fatalf("Since(7) after Clear+Add = (%+v, %d, %v)", evs, gen, gap)
+	}
+	evs, gen, gap = b.Since(clearGen)
+	if gap || gen != 9 || len(evs) != 1 || evs[0].Dest != "after-clear" {
+		t.Fatalf("Since(clearGen) after Add = (%+v, %d, %v)", evs, gen, gap)
+	}
+}
+
+func TestSetOnChangeInvokedOutsideLock(t *testing.T) {
+	b, err := New(16, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var addCalls, clearCalls atomic.Int64
+	var lastGen atomic.Uint64
+	b.SetOnChange(func(gen uint64, cleared bool) {
+		// Calling Since and Generation inside the hook would deadlock if b.mu were held.
+		_, cur, _ := b.Since(lastGen.Load())
+		_ = b.Generation()
+		lastGen.Store(cur)
+		if cleared {
+			clearCalls.Add(1)
+		} else {
+			addCalls.Add(1)
+		}
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			b.Add(Event{Dest: fmt.Sprint(i)})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_, _, _ = b.Since(uint64(i))
+		}
+	}()
+	wg.Wait()
+	b.Clear()
+
+	if addCalls.Load() != 100 {
+		t.Fatalf("addCalls = %d, want 100", addCalls.Load())
+	}
+	if clearCalls.Load() != 1 {
+		t.Fatalf("clearCalls = %d, want 1", clearCalls.Load())
 	}
 }
