@@ -20,7 +20,7 @@ const (
 	defaultSubBufCap     = 64
 	defaultLogCoalesce   = 10 * time.Millisecond
 	defaultStateCoalesce = 15 * time.Millisecond
-	defaultTrafficEvery  = 100 * time.Millisecond
+	defaultTrafficEvery  = 200 * time.Millisecond
 	defaultNonRulesEvery = 500 * time.Millisecond
 )
 

@@ -752,7 +752,7 @@ func (s *testEngineSession) RuleStats() map[string]engine.RuleStat {
 }
 func (s *testEngineSession) AutoMatches() []engine.AutoMatch { return s.eng.AutoMatches() }
 
-func TestEventsRuleTraffic10HzAndGating(t *testing.T) {
+func TestEventsRuleTraffic5HzAndGating(t *testing.T) {
 	cfg := config.Default()
 	cfg.Proxies = []config.Proxy{
 		{Name: "socks", Type: "socks5", Address: "127.0.0.1:1080"},
@@ -825,7 +825,7 @@ func TestEventsRuleTraffic10HzAndGating(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Inject periodic traffic for 550 ms while on view=rules (visible=true) -> expect ~10 Hz (3-7 events).
+	// 1. Inject periodic traffic for 1050 ms while on view=rules (visible=true) -> expect ~5 Hz (4..7 events).
 	stopInject := make(chan struct{})
 	var injectWg sync.WaitGroup
 	injectWg.Add(1)
@@ -845,7 +845,7 @@ func TestEventsRuleTraffic10HzAndGating(t *testing.T) {
 	}()
 
 	var events []ruleTrafficEvent
-	collectUntil := time.Now().Add(550 * time.Millisecond)
+	collectUntil := time.Now().Add(1050 * time.Millisecond)
 	for time.Now().Before(collectUntil) {
 		select {
 		case f := <-sc.frames:
@@ -862,16 +862,18 @@ func TestEventsRuleTraffic10HzAndGating(t *testing.T) {
 	close(stopInject)
 	injectWg.Wait()
 
-	if len(events) < 3 || len(events) > 8 {
-		t.Fatalf("received %d rule_traffic events in 550ms, want 3..8 (~10 Hz)", len(events))
+	if len(events) < 4 || len(events) > 7 {
+		t.Fatalf("received %d rule_traffic events in 1050ms, want 4..7 (~5 Hz)", len(events))
 	}
 	sawHelper := false
 	sawRate := false
+	var lastAppUp int64
 	for _, ev := range events {
 		if _, hasIdle := ev.Rules["idle.exe"]; hasIdle {
 			t.Fatalf("idle.exe included in rule_traffic delta when unchanged: %+v", ev.Rules)
 		}
 		if r, ok := ev.Rules["app.exe"]; ok {
+			lastAppUp = r.Up
 			if r.UpRate > 0 {
 				sawRate = true
 			}
@@ -887,9 +889,10 @@ func TestEventsRuleTraffic10HzAndGating(t *testing.T) {
 		t.Fatalf("never saw positive upRate during active traffic: %+v", events)
 	}
 
-	// 2. Stop traffic -> verify rates decay to 0 and then silence (0 further rule_traffic events).
+	// 2. Stop traffic -> verify final total bytes arrive without loss, rates decay to 0, then silence.
+	wantFinalUp := eng.RuleStats()["app.exe"].Up
 	var zeroRateSeen bool
-	decayDeadline := time.Now().Add(900 * time.Millisecond)
+	decayDeadline := time.Now().Add(1800 * time.Millisecond)
 	for time.Now().Before(decayDeadline) {
 		select {
 		case f := <-sc.frames:
@@ -898,14 +901,17 @@ func TestEventsRuleTraffic10HzAndGating(t *testing.T) {
 				if err := json.Unmarshal([]byte(f.Data), &ev); err != nil {
 					t.Fatal(err)
 				}
-				if r, ok := ev.Rules["app.exe"]; ok && r.UpRate == 0 && r.DownRate == 0 {
-					p := r.Procs[`c:\apps\helper.exe`]
-					if p.UpRate == 0 && p.DownRate == 0 {
-						zeroRateSeen = true
+				if r, ok := ev.Rules["app.exe"]; ok {
+					lastAppUp = r.Up
+					if r.UpRate == 0 && r.DownRate == 0 {
+						p := r.Procs[`c:\apps\helper.exe`]
+						if p.UpRate == 0 && p.DownRate == 0 {
+							zeroRateSeen = true
+						}
 					}
 				}
 			}
-		case <-time.After(150 * time.Millisecond):
+		case <-time.After(250 * time.Millisecond):
 			if zeroRateSeen {
 				goto decayed
 			}
@@ -915,10 +921,13 @@ decayed:
 	if !zeroRateSeen {
 		t.Fatal("rates did not decay to 0 after traffic stopped")
 	}
+	if lastAppUp != wantFinalUp {
+		t.Fatalf("final delivered app.exe Up = %d, want %d (final value lost)", lastAppUp, wantFinalUp)
+	}
 
-	// Drain any straggler frames and confirm silence over 350ms.
+	// Drain any straggler frames and confirm silence over 500ms (>2 ticks).
 	drainSSE(sc.frames)
-	silenceDeadline := time.Now().Add(350 * time.Millisecond)
+	silenceDeadline := time.Now().Add(500 * time.Millisecond)
 	for time.Now().Before(silenceDeadline) {
 		select {
 		case f := <-sc.frames:
@@ -929,7 +938,7 @@ decayed:
 		}
 	}
 
-	// 3. Switch to view=proxies -> inject traffic -> verify 0 rule_traffic events.
+	// 3. Switch to view=proxies -> inject traffic over 500ms (>2 ticks) -> verify 0 rule_traffic events.
 	resp := postEventsView(t, srv.URL, c.token, initData.SubID, "proxies", false)
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -938,9 +947,9 @@ decayed:
 	time.Sleep(50 * time.Millisecond)
 	drainSSE(sc.frames)
 
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		injectTraffic(41001, 256)
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	for {
 		select {
@@ -954,7 +963,7 @@ decayed:
 	}
 checkedProxies:
 
-	// 4. Switch back to view=rules, then hide window (tray) -> inject traffic -> verify 0 rule_traffic events.
+	// 4. Switch back to view=rules, then hide window (tray) -> inject traffic over 500ms -> verify 0 rule_traffic events.
 	resp2 := postEventsView(t, srv.URL, c.token, initData.SubID, "rules", false)
 	_ = resp2.Body.Close()
 	if resp2.StatusCode != http.StatusOK {
@@ -964,9 +973,9 @@ checkedProxies:
 	time.Sleep(50 * time.Millisecond)
 	drainSSE(sc.frames)
 
-	for i := 0; i < 4; i++ {
+	for i := 0; i < 5; i++ {
 		injectTraffic(41001, 256)
-		time.Sleep(80 * time.Millisecond)
+		time.Sleep(100 * time.Millisecond)
 	}
 	for {
 		select {

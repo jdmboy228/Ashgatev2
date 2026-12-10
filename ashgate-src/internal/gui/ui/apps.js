@@ -63,9 +63,11 @@ const apHotUntil = new Map();
 // apLastTier remembers each rule's last rendered tier so expired apHotUntil
 // entries can trigger a single FLIP move on the next traffic delta.
 const apLastTier = new Map();
-// Live 10 Hz counter smoothing (EMA) + single shared rAF interpolation loop.
+// Live 5 Hz (200 ms) counter smoothing (EMA) + single shared rAF interpolation loop.
+// Transitions finish slightly before the next backend tick so values settle cleanly.
 const AP_EMA_ALPHA = 0.35;
-const AP_ANIM_MS = 100;
+const AP_TRAFFIC_PERIOD_MS = 200;
+const AP_ANIM_MS = AP_TRAFFIC_PERIOD_MS - 30;
 const apCounterAnim = new Map();
 let apAnimRAF = 0;
 let apLastAnimPaint = 0;
