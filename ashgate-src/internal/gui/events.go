@@ -32,6 +32,7 @@ type sseSession interface {
 	TrafficStamp() engine.TrafficStamp
 	RuleTrafficSnapshot() engine.RuleTrafficSnap
 	RUStats() engine.RUStats
+	SystemDNSHealth() engine.SystemDNSHealth
 	DirectSince(sinceGen uint64) ([]engine.DirectProc, []logbuf.Event, uint64, bool)
 	SetOnDirectChange(fn func())
 	SetOnFlowChange(fn func())
@@ -714,6 +715,17 @@ func (c *controller) handleEventsView(w http.ResponseWriter, r *http.Request) {
 	if view == "settings" {
 		c.askAuto()
 	}
+	if view == "rules" && !c.isHidden() {
+		if payload, ready := c.hub.buildAlivePayload(); ready {
+			if raw, err := marshalSSEData(payload); err == nil {
+				sub.send(sseFrame{
+					event: "alive",
+					id:    c.hub.nextSeq(),
+					data:  raw,
+				})
+			}
+		}
+	}
 	if view == "log" && c.logs != nil {
 		c.hub.logSeqMu.Lock()
 		evs, curGen, gap := c.logs.Since(prevLogGen)
@@ -1317,6 +1329,10 @@ func (h *eventHub) trafficLoop() {
 	var ruleTracker ruleTrafficTracker
 	var lastNonRulesJSON []byte
 	var lastNonRulesAt time.Time
+	var lastHealthAt time.Time
+	var lastSysDNS engine.SystemDNSHealth
+	var haveSysDNS bool
+	var lastRulesRUJSON []byte
 
 	for {
 		select {
@@ -1349,6 +1365,9 @@ func (h *eventHub) trafficLoop() {
 				ruleTracker.reset(nil)
 				lastNonRulesJSON = nil
 				lastNonRulesAt = time.Time{}
+				lastHealthAt = time.Time{}
+				haveSysDNS = false
+				lastRulesRUJSON = nil
 			}
 			select {
 			case <-h.done:
@@ -1369,6 +1388,40 @@ func (h *eventHub) trafficLoop() {
 		if hasNonRules && (lastNonRulesAt.IsZero() || now.Sub(lastNonRulesAt) >= nonRulesEvery) {
 			lastNonRulesAt = now
 			lastNonRulesJSON = h.sampleNonRulesAndBroadcast(sess, lastNonRulesJSON)
+		}
+		if lastHealthAt.IsZero() || now.Sub(lastHealthAt) >= nonRulesEvery {
+			lastHealthAt = now
+			sysDNS := sess.SystemDNSHealth()
+			if !haveSysDNS {
+				lastSysDNS, haveSysDNS = sysDNS, true
+			} else if sysDNS != lastSysDNS {
+				lastSysDNS = sysDNS
+				h.ctrl.notifyState()
+			}
+			if hasRules {
+				h.ctrl.mu.Lock()
+				ruFallback := h.ctrl.ruFallback.snapshot()
+				h.ctrl.mu.Unlock()
+				ruStats := mergeRUStats(sess.RUStats(), ruFallback)
+				if ruRaw, err := marshalSSEData(ruStats); err == nil {
+					if lastRulesRUJSON == nil {
+						lastRulesRUJSON = ruRaw
+					} else if !bytes.Equal(ruRaw, lastRulesRUJSON) {
+						lastRulesRUJSON = ruRaw
+						stamp := sess.TrafficStamp()
+						h.broadcast("traffic", trafficEvent{
+							Active:    stamp.Active,
+							TCPFlows:  stamp.TCPFlows,
+							UDPFlows:  stamp.UDPFlows,
+							BytesUp:   stamp.BytesUp,
+							BytesDown: stamp.BytesDown,
+							RUStats:   ruStats,
+						}, func(sub *sseSub) bool {
+							return sub.view == "rules"
+						})
+					}
+				}
+			}
 		}
 
 		interval := nonRulesEvery

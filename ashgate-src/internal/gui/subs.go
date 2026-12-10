@@ -1171,6 +1171,7 @@ func (c *controller) addSub(name, rawURL string) error {
 	}
 	c.subFetching, c.subFetchName = true, name
 	c.mu.Unlock()
+	c.notifyState()
 	defer func() {
 		c.mu.Lock()
 		c.subFetching = false

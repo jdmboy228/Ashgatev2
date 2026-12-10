@@ -1058,11 +1058,15 @@ func (c *controller) refreshHints() {
 			}
 		}
 		c.mu.Lock()
-		if c.hintsGen == gen {
+		updated := c.hintsGen == gen
+		if updated {
 			c.hintsCache = hints
 			c.hintsAt = time.Now()
 		}
 		c.hintsBusy = false
 		c.mu.Unlock()
+		if updated {
+			c.notifyAlive()
+		}
 	}()
 }

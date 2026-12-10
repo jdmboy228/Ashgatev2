@@ -374,6 +374,9 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		cmd = swRestore
 	}
 	pShowWindow.Call(hwnd, cmd)
+	if h.ctrl != nil {
+		h.ctrl.setWindowVisible(h.onScreen())
+	}
 	logging.Info(context.Background(), "ui", logging.EventUIWindowOpen, "window opened")
 	w.Run()
 	trayRemove()

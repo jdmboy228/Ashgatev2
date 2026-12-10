@@ -963,6 +963,7 @@ func (c *controller) onGuardUnexpectedExit(gen uint64, pid int, exitErr error) {
 			c.mu.Lock()
 			c.ksErr = err.Error()
 			c.mu.Unlock()
+			c.notifyState()
 		}
 		return
 	}
@@ -1003,6 +1004,7 @@ func (c *controller) restartGuardIfNeeded(gen uint64) {
 		c.mu.Lock()
 		c.ksErr = err.Error()
 		c.mu.Unlock()
+		c.notifyState()
 	}
 }
 

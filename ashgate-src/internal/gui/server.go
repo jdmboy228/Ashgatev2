@@ -343,10 +343,10 @@ func (c *controller) isHidden() bool {
 	if c == nil {
 		return false
 	}
-	if c.hidden.Load() {
-		return true
+	if c.hooks.visible != nil {
+		return !c.hooks.visible()
 	}
-	return c.hooks.visible != nil && !c.hooks.visible()
+	return c.hidden.Load()
 }
 
 func (c *controller) setWindowVisible(visible bool) {
@@ -935,6 +935,7 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			if c.hub != nil {
 				c.hub.wakeDirect()
 			}
+			c.notifyState()
 			return nil, nil
 		})
 	case "/api/ru/classify":
@@ -1945,12 +1946,20 @@ func (c *controller) start() error {
 	c.wakeKS()
 	sess.SetOnKillSwitchTarget(c.noteKillTarget)
 	if c.hub != nil {
-		sess.SetOnDirectChange(c.hub.wakeDirect)
+		onDirect := func() {
+			c.hub.wakeDirect()
+			c.notifyState()
+		}
+		sess.SetOnDirectChange(onDirect)
 	}
 	sess.SetOnFlowChange(c.notifyTray)
 	if ss := c.activeSSESession(); ss != nil && ss != sess {
 		if c.hub != nil {
-			ss.SetOnDirectChange(c.hub.wakeDirect)
+			onDirect := func() {
+				c.hub.wakeDirect()
+				c.notifyState()
+			}
+			ss.SetOnDirectChange(onDirect)
 		}
 		ss.SetOnFlowChange(c.notifyTray)
 	}

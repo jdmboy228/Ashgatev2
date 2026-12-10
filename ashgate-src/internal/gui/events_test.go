@@ -739,6 +739,9 @@ func (s *testEngineSession) RuleTrafficSnapshot() engine.RuleTrafficSnap {
 	return s.eng.RuleTrafficSnapshot()
 }
 func (s *testEngineSession) RUStats() engine.RUStats { return s.eng.RUStats() }
+func (s *testEngineSession) SystemDNSHealth() engine.SystemDNSHealth {
+	return s.eng.SystemDNSHealth()
+}
 func (s *testEngineSession) DirectSince(gen uint64) ([]engine.DirectProc, []logbuf.Event, uint64, bool) {
 	return s.eng.DirectSince(gen)
 }
@@ -1292,5 +1295,259 @@ func TestEventsTrayThrottle(t *testing.T) {
 	c.notifyTrayNow()
 	if got := calls.Load(); got != before+1 {
 		t.Fatalf("notifyTrayNow did not fire immediately: before=%d after=%d", before, got)
+	}
+}
+
+// TestEventsVisibleNotTrappedByEarlyHide guards against the Windows startup
+// regression where WM_SIZE fired before ShowWindow, calling
+// setWindowVisible(false) and leaving c.hidden=true even after hooks.visible()
+// reported true — freezing aliveLoop and refreshAlive for the whole session.
+func TestEventsVisibleNotTrappedByEarlyHide(t *testing.T) {
+	oldSnap := snapshotProcs
+	snapshotProcs = func() []rules.Process {
+		return []rules.Process{
+			{Name: "ashgate-e2e-servers.exe", Path: `C:\e2e\ashgate-e2e-servers.exe`, PID: 4242},
+		}
+	}
+	t.Cleanup(func() { snapshotProcs = oldSnap })
+
+	var onScreen atomic.Bool
+	onScreen.Store(false)
+
+	cfg := config.Default()
+	on := true
+	cfg.Rules = []config.Rule{
+		{Enabled: &on, Process: `C:\e2e\ashgate-e2e-client.exe`, Action: "direct"},
+		{Enabled: &on, Process: `C:\e2e\ashgate-e2e-servers.exe`, Action: "direct"},
+	}
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{
+		visible: func() bool { return onScreen.Load() },
+	})
+	defer c.shutdown()
+
+	// Simulate early WM_SIZE before ShowWindow:
+	c.setWindowVisible(false)
+	if !c.isHidden() {
+		t.Fatal("expected hidden while onScreen is false")
+	}
+
+	// Simulate ShowWindow making the window visible (even before setWindowVisible(true)):
+	onScreen.Store(true)
+	if c.isHidden() {
+		t.Fatal("isHidden() stayed trapped true after hooks.visible() became true")
+	}
+
+	srv := httptest.NewServer(c.Handler())
+	defer srv.Close()
+
+	sc, err := dialSSE(t, srv.URL+"/api/events?view=rules", c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.close()
+
+	initF := sc.next(t, 2*time.Second)
+	if initF.Event != "init" {
+		t.Fatalf("first event = %q, want init", initF.Event)
+	}
+	var initData initPayload
+	if err := json.Unmarshal([]byte(initF.Data), &initData); err != nil {
+		t.Fatal(err)
+	}
+	if initData.State.Hidden {
+		t.Fatal("init state reported hidden=true for a visible window")
+	}
+
+	// Alive scan must run and deliver servers=true, client=false via SSE.
+	var gotAlive map[string]bool
+	if initData.State.Alive != nil && len(initData.State.Alive) == 2 {
+		gotAlive = initData.State.Alive
+	} else {
+		f := sc.nextEvent(t, "alive", 2*time.Second)
+		var ap alivePayload
+		if err := json.Unmarshal([]byte(f.Data), &ap); err != nil {
+			t.Fatal(err)
+		}
+		gotAlive = ap.Alive
+	}
+	if !gotAlive[`c:\e2e\ashgate-e2e-servers.exe`] {
+		t.Fatalf("expected servers alive=true, got %+v", gotAlive)
+	}
+	if gotAlive[`c:\e2e\ashgate-e2e-client.exe`] {
+		t.Fatalf("expected client alive=false, got %+v", gotAlive)
+	}
+}
+
+// TestEventsAliveOnAddRuleAndViewSwitch reproduces the ui.spec.ts:590 sequence:
+// start with 0 rules -> switch to proxies -> switch to rules -> add stopped
+// client -> add running servers -> verify SSE pushes alive updates on both
+// rule additions and on returning to the rules tab.
+func TestEventsAliveOnAddRuleAndViewSwitch(t *testing.T) {
+	oldSnap := snapshotProcs
+	snapshotProcs = func() []rules.Process {
+		return []rules.Process{
+			{Name: "ashgate-e2e-servers.exe", Path: `C:\e2e\ashgate-e2e-servers.exe`, PID: 5001},
+		}
+	}
+	t.Cleanup(func() { snapshotProcs = oldSnap })
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{
+		visible: func() bool { return true },
+	})
+	defer c.shutdown()
+
+	srv := httptest.NewServer(c.Handler())
+	defer srv.Close()
+
+	sc, err := dialSSE(t, srv.URL+"/api/events?view=rules", c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.close()
+
+	initF := sc.next(t, 2*time.Second)
+	var initData initPayload
+	if err := json.Unmarshal([]byte(initF.Data), &initData); err != nil {
+		t.Fatal(err)
+	}
+
+	// Switch to proxies (simulates empty-config redirect), then back to rules.
+	r1 := postEventsView(t, srv.URL, c.token, initData.SubID, "proxies", false)
+	_ = r1.Body.Close()
+	r2 := postEventsView(t, srv.URL, c.token, initData.SubID, "rules", false)
+	_ = r2.Body.Close()
+
+	// Add stopped client rule.
+	on := true
+	cfg1 := config.Default()
+	cfg1.Rules = []config.Rule{
+		{Enabled: &on, Process: `C:\e2e\ashgate-e2e-client.exe`, Action: "direct"},
+	}
+	if err := c.replace(cfg1); err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait for alive event showing client=false.
+	deadline := time.Now().Add(2 * time.Second)
+	var seenClientFalse bool
+	for time.Now().Before(deadline) && !seenClientFalse {
+		select {
+		case f := <-sc.frames:
+			if f.Event == "alive" {
+				var ap alivePayload
+				if json.Unmarshal([]byte(f.Data), &ap) == nil {
+					if v, ok := ap.Alive[`c:\e2e\ashgate-e2e-client.exe`]; ok && !v {
+						seenClientFalse = true
+					}
+				}
+			}
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if !seenClientFalse {
+		t.Fatal("did not receive alive event with client=false after adding client rule")
+	}
+
+	// Add running servers rule.
+	cfg2 := config.Default()
+	cfg2.Rules = []config.Rule{
+		{Enabled: &on, Process: `C:\e2e\ashgate-e2e-client.exe`, Action: "direct"},
+		{Enabled: &on, Process: `C:\e2e\ashgate-e2e-servers.exe`, Action: "direct"},
+	}
+	if err := c.replace(cfg2); err != nil {
+		t.Fatal(err)
+	}
+
+	deadline = time.Now().Add(2 * time.Second)
+	var seenBoth bool
+	for time.Now().Before(deadline) && !seenBoth {
+		select {
+		case f := <-sc.frames:
+			if f.Event == "alive" {
+				var ap alivePayload
+				if json.Unmarshal([]byte(f.Data), &ap) == nil {
+					if ap.Alive[`c:\e2e\ashgate-e2e-servers.exe`] && !ap.Alive[`c:\e2e\ashgate-e2e-client.exe`] {
+						seenBoth = true
+					}
+				}
+			}
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if !seenBoth {
+		t.Fatal("did not receive alive event with servers=true and client=false after adding servers rule")
+	}
+
+	// Second subscriber starting on proxies and switching to rules must receive alive immediately.
+	sc2, err := dialSSE(t, srv.URL+"/api/events?view=proxies", c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc2.close()
+	init2F := sc2.next(t, 2*time.Second)
+	var init2 initPayload
+	if err := json.Unmarshal([]byte(init2F.Data), &init2); err != nil {
+		t.Fatal(err)
+	}
+	r3 := postEventsView(t, srv.URL, c.token, init2.SubID, "rules", false)
+	_ = r3.Body.Close()
+	af2 := sc2.nextEvent(t, "alive", 2*time.Second)
+	var ap2 alivePayload
+	if err := json.Unmarshal([]byte(af2.Data), &ap2); err != nil {
+		t.Fatal(err)
+	}
+	if !ap2.Alive[`c:\e2e\ashgate-e2e-servers.exe`] || ap2.Alive[`c:\e2e\ashgate-e2e-client.exe`] {
+		t.Fatalf("view switch to rules returned unexpected alive map: %+v", ap2.Alive)
+	}
+}
+
+// TestEventsRulesRUStatsDelivery verifies that RUStats changes push to
+// subscribers on view=rules (so RU leak banners update live on the Apps tab).
+func TestEventsRulesRUStatsDelivery(t *testing.T) {
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{{Name: "socks", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.DNS = config.DNS{Mode: "original"}
+
+	eng, err := engine.New(cfg, engine.Options{
+		Resolver: testPortResolver{},
+		Alloc:    &testSeqAlloc{},
+		Dialer:   testDummyDialer{},
+		SkipSelf: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer eng.Close()
+
+	sess := &testEngineSession{eng: eng}
+	sess.running.Store(true)
+
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	c.sseSessOverride = func() sseSession { return sess }
+	c.hub.setIntervals(aliveEvery, 50*time.Millisecond, 50*time.Millisecond)
+	defer c.shutdown()
+
+	srv := httptest.NewServer(c.Handler())
+	defer srv.Close()
+
+	sc, err := dialSSE(t, srv.URL+"/api/events?view=rules", c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.close()
+	_ = sc.next(t, 2*time.Second) // init
+
+	// Wait one health tick to establish baseline, then trigger external RU traffic.
+	time.Sleep(120 * time.Millisecond)
+	eng.RecordExternalRUTraffic("test.exe", "87.250.250.242:443", "ya.ru", "socks", "test_leak", true)
+
+	f := sc.nextEvent(t, "traffic", 2*time.Second)
+	var tv trafficEvent
+	if err := json.Unmarshal([]byte(f.Data), &tv); err != nil {
+		t.Fatal(err)
+	}
+	if tv.RUStats.ViaProxyTotal == 0 {
+		t.Fatalf("expected non-zero RUStats.ViaProxyTotal on rules tab, got %+v", tv.RUStats)
 	}
 }
