@@ -752,7 +752,7 @@ func (s *testEngineSession) RuleStats() map[string]engine.RuleStat {
 }
 func (s *testEngineSession) AutoMatches() []engine.AutoMatch { return s.eng.AutoMatches() }
 
-func TestEventsRuleTraffic1HzAndGating(t *testing.T) {
+func TestEventsRuleTrafficParityAndGating(t *testing.T) {
 	cfg := config.Default()
 	cfg.Proxies = []config.Proxy{
 		{Name: "socks", Type: "socks5", Address: "127.0.0.1:1080"},
@@ -825,7 +825,9 @@ func TestEventsRuleTraffic1HzAndGating(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Inject periodic traffic for 2600 ms while on view=rules (visible=true) -> expect ~1 Hz (2..4 events).
+	// 1. Inject periodic traffic for 2600 ms while on view=rules (visible=true):
+	// matches 0.9.26 cadence — cumulative bytes update every 500 ms (~2 Hz, 3..7 events),
+	// while rates recompute once per rateEvery (1 s, 1..3 distinct non-zero values).
 	stopInject := make(chan struct{})
 	var injectWg sync.WaitGroup
 	injectWg.Add(1)
@@ -862,20 +864,26 @@ func TestEventsRuleTraffic1HzAndGating(t *testing.T) {
 	close(stopInject)
 	injectWg.Wait()
 
-	if len(events) < 2 || len(events) > 4 {
-		t.Fatalf("received %d rule_traffic events in 2600ms, want 2..4 (~1 Hz)", len(events))
+	if len(events) < 3 || len(events) > 7 {
+		t.Fatalf("received %d rule_traffic events in 2600ms, want 3..7 (~2 Hz, 500ms tick)", len(events))
 	}
 	sawHelper := false
-	sawRate := false
 	var lastAppUp int64
+	var lastRate int64
+	upChanges := 0
+	rateChanges := 0
 	for _, ev := range events {
 		if _, hasIdle := ev.Rules["idle.exe"]; hasIdle {
 			t.Fatalf("idle.exe included in rule_traffic delta when unchanged: %+v", ev.Rules)
 		}
 		if r, ok := ev.Rules["app.exe"]; ok {
-			lastAppUp = r.Up
-			if r.UpRate > 0 {
-				sawRate = true
+			if r.Up != lastAppUp {
+				upChanges++
+				lastAppUp = r.Up
+			}
+			if r.UpRate > 0 && r.UpRate != lastRate {
+				rateChanges++
+				lastRate = r.UpRate
 			}
 			if p, ok := r.Procs[`c:\apps\helper.exe`]; ok && p.Up > 0 {
 				sawHelper = true
@@ -885,8 +893,14 @@ func TestEventsRuleTraffic1HzAndGating(t *testing.T) {
 	if !sawHelper {
 		t.Fatalf("never saw helper.exe sub-process delta in rule_traffic: %+v", events)
 	}
-	if !sawRate {
-		t.Fatalf("never saw positive upRate during active traffic: %+v", events)
+	if upChanges < 3 {
+		t.Fatalf("app.exe Up changed only %d times in 2600ms, want >= 3 (~500ms cadence)", upChanges)
+	}
+	if rateChanges < 1 || rateChanges > 3 {
+		t.Fatalf("app.exe non-zero UpRate changed %d times in 2600ms, want 1..3 (1s rateEvery cadence)", rateChanges)
+	}
+	if upChanges >= 4 && rateChanges >= upChanges {
+		t.Fatalf("UpRate changed %d times vs Up %d times; rate should recompute once per 1s, not every 500ms", rateChanges, upChanges)
 	}
 
 	// 2. Stop traffic -> verify final total bytes arrive without loss, rates decay to 0, then silence.

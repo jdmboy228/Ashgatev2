@@ -63,12 +63,6 @@ const apHotUntil = new Map();
 // apLastTier remembers each rule's last rendered tier so expired apHotUntil
 // entries can trigger a single FLIP move on the next traffic delta.
 const apLastTier = new Map();
-// Live 1 Hz (rateEvery = 1000 ms) counter smoothing (EMA) + lightweight
-// compositor-only fade/slide on each value change (no per-frame number counting).
-const AP_EMA_ALPHA = 0.35;
-const AP_TRAFFIC_PERIOD_MS = 1000;
-const AP_NUM_FADE_MS = 240;
-const apCounterAnim = new Map();
 // apExpandedShells holds rule keys whose folded service shells are shown.
 const apExpandedShells = new Set();
 // AP_QUIET_SHELLS are helper shells that rarely deserve a row of their own:
@@ -348,10 +342,7 @@ function apStatus(r) {
   }
   if (!apAlive(r)) return { dot: "ok idle", line: "Не запущено", sub: "Правило сработает при запуске" };
   if (st && st.flows) {
-    const anim = apCounterAnim.get("r:" + apKey(r.process));
-    const down = anim ? anim.smoothDownRate : st.downRate;
-    const up = anim ? anim.smoothUpRate : st.upRate;
-    return { dot: "ok", flows: st.flows, down, up, sub: bytes((st.up || 0) + (st.down || 0)) };
+    return { dot: "ok", flows: st.flows, down: st.downRate, up: st.upRate, sub: bytes((st.up || 0) + (st.down || 0)) };
   }
   return { dot: "ok wait", line: "Ждёт входящий трафик", sub: st && (st.up || st.down) ? bytes(st.up + st.down) + " за сессию" : "Запущено в фоне" };
 }
@@ -362,106 +353,41 @@ function apTelemetry(s) {
   return `<div class="l1${s.bad ? " bad" : ""}" title="${esc(s.error || s.line)}">${esc(s.line)}</div><div class="l2">${esc(s.sub)}</div>`;
 }
 
-function apReducedMotion() {
-  return !!(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
-}
-
-function apStopTrafficAnim() {
-  apCounterAnim.clear();
-}
-
-function apResolveAnimEls(entry) {
+function apFindTeleEl(kind, teleKey) {
   const host = document.getElementById("ap-body");
-  if (!host) return false;
-  let teleEl = null;
-  if (entry.kind === "rule" || entry.kind === "group") {
-    const unitSel = '[data-unit-key="' + CSS.escape(entry.teleKey) + '"]';
-    const unit = host.querySelector(unitSel);
-    if (unit) {
-      if (entry.kind === "group") {
-        teleEl = unit.querySelector('[data-tele="' + CSS.escape(entry.teleKey) + '"]');
-      } else {
-        for (const ch of unit.children) {
-          if (ch.classList && ch.classList.contains("ap-card")) {
-            teleEl = ch.querySelector(".ap-tele");
-            break;
-          }
-        }
+  if (!host) return null;
+  if (kind === "rule" || kind === "group") {
+    const unit = host.querySelector('[data-unit-key="' + CSS.escape(teleKey) + '"]');
+    if (!unit) return null;
+    if (kind === "group") {
+      return unit.querySelector('[data-tele="' + CSS.escape(teleKey) + '"]');
+    }
+    for (const ch of unit.children) {
+      if (ch.classList && ch.classList.contains("ap-card")) {
+        return ch.querySelector(".ap-tele");
       }
     }
-  } else {
-    teleEl = host.querySelector('[data-tele="' + CSS.escape(entry.teleKey) + '"]');
+    return null;
   }
-  if (!teleEl) return false;
-  entry.teleEl = teleEl;
-  entry.dnEl = teleEl.querySelector('[data-num="dn"]');
-  entry.upEl = teleEl.querySelector('[data-num="up"]');
-  entry.flowsEl = teleEl.querySelector('[data-num="flows"]');
-  entry.bytesEl = teleEl.querySelector('[data-num="bytes"]');
-  return true;
+  return host.querySelector('[data-tele="' + CSS.escape(teleKey) + '"]');
 }
 
-function apSetNum(el, text, reduced) {
-  if (!el || el.textContent === text) return;
-  el.textContent = text;
-  if (!reduced && typeof el.animate === "function") {
-    el.animate(
-      [
-        { opacity: 0.45, transform: "translateY(2px)" },
-        { opacity: 1, transform: "translateY(0)" },
-      ],
-      { duration: AP_NUM_FADE_MS, easing: "cubic-bezier(0.22, 1, 0.36, 1)" }
-    );
-  }
+function apSetText(el, text) {
+  if (el && el.textContent !== text) el.textContent = text;
 }
 
-function apPaintAnimEntry(entry, reduced) {
-  if (!entry.teleEl || !entry.teleEl.isConnected ||
-      (entry.dnEl && !entry.dnEl.isConnected) ||
-      (entry.bytesEl && !entry.bytesEl.isConnected)) {
-    if (!apResolveAnimEls(entry)) return;
-  }
-  if (entry.kind === "member") {
-    if (entry.flowsEl) apSetNum(entry.flowsEl, entry.flows ? entry.flows + " пот. · " : "", reduced);
-    if (entry.bytesEl) apSetNum(entry.bytesEl, fmtBytes(entry.bytes), reduced);
+function apPaintCounterTarget(item) {
+  const teleEl = apFindTeleEl(item.kind, item.teleKey);
+  if (!teleEl) return;
+  if (item.kind === "member") {
+    apSetText(teleEl.querySelector('[data-num="flows"]'), item.flows ? item.flows + " пот. · " : "");
+    apSetText(teleEl.querySelector('[data-num="bytes"]'), fmtBytes(item.bytes));
     return;
   }
-  if (entry.dnEl) apSetNum(entry.dnEl, apRate(entry.smoothDownRate), reduced);
-  if (entry.upEl) apSetNum(entry.upEl, apRate(entry.smoothUpRate), reduced);
-  if (entry.flowsEl) apSetNum(entry.flowsEl, entry.flows + " " + plural(entry.flows, "поток", "потока", "потоков"), reduced);
-  if (entry.bytesEl) apSetNum(entry.bytesEl, bytes(entry.bytes), reduced);
-}
-
-function apSmoothRate(prev, raw, flows) {
-  let smooth = prev + AP_EMA_ALPHA * (raw - prev);
-  if ((raw === 0 && smooth < 64) || (flows === 0 && raw === 0)) smooth = 0;
-  return smooth;
-}
-
-function apUpsertAnim(kind, teleKey, rawBytes, rawUpRate, rawDownRate, flows, reduced, paintNow) {
-  let entry = apCounterAnim.get(teleKey);
-  if (!entry) {
-    entry = {
-      kind,
-      teleKey,
-      smoothUpRate: rawUpRate,
-      smoothDownRate: rawDownRate,
-      bytes: rawBytes,
-      flows,
-      teleEl: null,
-      dnEl: null,
-      upEl: null,
-      flowsEl: null,
-      bytesEl: null,
-    };
-    apCounterAnim.set(teleKey, entry);
-  } else {
-    entry.smoothUpRate = apSmoothRate(entry.smoothUpRate, rawUpRate, flows);
-    entry.smoothDownRate = apSmoothRate(entry.smoothDownRate, rawDownRate, flows);
-    entry.bytes = rawBytes;
-    entry.flows = flows;
-  }
-  if (paintNow) apPaintAnimEntry(entry, reduced);
+  apSetText(teleEl.querySelector('[data-num="dn"]'), apRate(item.downRate));
+  apSetText(teleEl.querySelector('[data-num="up"]'), apRate(item.upRate));
+  apSetText(teleEl.querySelector('[data-num="flows"]'), item.flows + " " + plural(item.flows, "поток", "потока", "потоков"));
+  apSetText(teleEl.querySelector('[data-num="bytes"]'), bytes(item.bytes));
 }
 
 function apFindRuleByKey(ruleKey) {
@@ -494,7 +420,7 @@ function apApplyTrafficDelta(delta) {
   });
 
   const touchedGroups = new Set();
-  const animTargets = [];
+  const targets = [];
 
   for (const [rawKey, rd] of Object.entries(rulesObj)) {
     if (!rd) continue;
@@ -544,11 +470,10 @@ function apApplyTrafficDelta(delta) {
         const nextMBytes = m.up + m.down;
         if (apExpanded.has(ruleKey)) {
           if ((prevMFlows > 0) !== (m.flows > 0) || (prevMBytes === 0 && nextMBytes > 0)) {
-            if (m.flows === 0 && nextMBytes === 0) apCounterAnim.delete(`m:${ruleKey}:${apProcKey(m.path, m.name)}:${m.pid || 0}`);
             needsFill = true;
           } else if (m.flows > 0 || nextMBytes > 0) {
             const teleKey = `m:${ruleKey}:${apProcKey(m.path, m.name)}:${m.pid || 0}`;
-            animTargets.push({ kind: "member", teleKey, bytes: nextMBytes, upRate: m.upRate, downRate: m.downRate, flows: m.flows });
+            targets.push({ kind: "member", teleKey, bytes: nextMBytes, flows: m.flows });
           }
         }
       }
@@ -568,9 +493,7 @@ function apApplyTrafficDelta(delta) {
     if (rule) {
       const eff = apEffective(rule);
       if (eff.enabled && eff.action === "proxy" && state.running && alive && nextSt.flows > 0) {
-        animTargets.push({ kind: "rule", teleKey: "r:" + ruleKey, bytes: nextBytes, upRate: nextSt.upRate, downRate: nextSt.downRate, flows: nextSt.flows });
-      } else {
-        apCounterAnim.delete("r:" + ruleKey);
+        targets.push({ kind: "rule", teleKey: "r:" + ruleKey, bytes: nextBytes, upRate: nextSt.upRate, downRate: nextSt.downRate, flows: nextSt.flows });
       }
       if (rule.group && apGroup(rule.group)) {
         touchedGroups.add(rule.group);
@@ -580,10 +503,7 @@ function apApplyTrafficDelta(delta) {
 
   for (const gName of touchedGroups) {
     const g = apGroup(gName);
-    if (!g || !apOn(g.enabled) || g.action !== "proxy" || !state.running) {
-      apCounterAnim.delete("g:" + gName);
-      continue;
-    }
+    if (!g || !apOn(g.enabled) || g.action !== "proxy" || !state.running) continue;
     const members = (cfg().rules || []).filter((r) => r.group === gName);
     let gFlows = 0;
     let gUpRate = 0;
@@ -599,21 +519,18 @@ function apApplyTrafficDelta(delta) {
       }
     });
     if (gFlows > 0) {
-      animTargets.push({ kind: "group", teleKey: "g:" + gName, bytes: gTotal, upRate: gUpRate, downRate: gDownRate, flows: gFlows });
-    } else {
-      apCounterAnim.delete("g:" + gName);
+      targets.push({ kind: "group", teleKey: "g:" + gName, bytes: gTotal, upRate: gUpRate, downRate: gDownRate, flows: gFlows });
     }
   }
 
   if (page !== "rules" || document.hidden || (state && state.hidden)) return;
 
-  const reduced = apReducedMotion();
-  for (const item of animTargets) {
-    apUpsertAnim(item.kind, item.teleKey, item.bytes, item.upRate, item.downRate, item.flows, reduced, !needsFill);
-  }
-
   if (needsFill) {
     fillApps();
+    return;
+  }
+  for (const item of targets) {
+    apPaintCounterTarget(item);
   }
 }
 
@@ -1437,12 +1354,7 @@ function apGroupCardHTML(u) {
   else if (g.action !== "proxy") tele = `<div class="l1">${g.action === "direct" ? "Напрямую" : "Блокируется"}</div><div class="l2">${count}</div>`;
   else if (!state.running) tele = `<div class="l1">Перехват выключен</div><div class="l2">${count}</div>`;
   else if (!anyAlive) tele = `<div class="l1">Не запущено</div><div class="l2">Правила сработают при запуске</div>`;
-  else if (flows) {
-    const gAnim = apCounterAnim.get("g:" + g.name);
-    const gDown = gAnim ? gAnim.smoothDownRate : down;
-    const gUp = gAnim ? gAnim.smoothUpRate : up;
-    tele = `<div class="l1"><span class="dn">↓ <span data-num="dn">${esc(apRate(gDown))}</span></span><span class="dim">·</span><span class="up">↑ <span data-num="up">${esc(apRate(gUp))}</span></span></div><div class="l2"><span data-num="flows">${flows} ${plural(flows, "поток", "потока", "потоков")}</span> · <span data-num="bytes">${esc(bytes(total))}</span></div>`;
-  }
+  else if (flows) tele = `<div class="l1"><span class="dn">↓ <span data-num="dn">${esc(apRate(down))}</span></span><span class="dim">·</span><span class="up">↑ <span data-num="up">${esc(apRate(up))}</span></span></div><div class="l2"><span data-num="flows">${flows} ${plural(flows, "поток", "потока", "потоков")}</span> · <span data-num="bytes">${esc(bytes(total))}</span></div>`;
   else tele = `<div class="l1">Ждёт входящий трафик</div><div class="l2">${total ? bytes(total) + " за сессию" : `${count} · в фоне`}</div>`;
   const icons = members.slice(0, 4).map((r) => `<span class="mini" title="${esc(apLabel(r.process))}">${appIconHTML(apPath(r.process), "width:16px;height:16px;font-size:8px")}</span>`).join("");
   const target = "g:" + g.name;

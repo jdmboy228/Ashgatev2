@@ -20,7 +20,7 @@ const (
 	defaultSubBufCap     = 64
 	defaultLogCoalesce   = 10 * time.Millisecond
 	defaultStateCoalesce = 15 * time.Millisecond
-	defaultTrafficEvery  = rateEvery
+	defaultTrafficEvery  = 500 * time.Millisecond
 	defaultNonRulesEvery = 500 * time.Millisecond
 )
 
@@ -1029,7 +1029,7 @@ func (h *eventHub) aliveLoop() {
 // aliveStructuralJSON encodes the non-counter structure of alivePayload so
 // aliveLoop only broadcasts when process liveness, member list/hierarchy, or
 // hints actually change — not on every 600 ms tick while rule_traffic owns
-// live byte/flow counters at 1 Hz.
+// live byte/flow counters.
 func aliveStructuralJSON(p alivePayload) ([]byte, error) {
 	stripped := alivePayload{
 		Alive:     p.Alive,
@@ -1118,10 +1118,8 @@ func (h *eventHub) buildAlivePayload() (alivePayload, bool) {
 }
 
 type procRateState struct {
-	up, down         int64
+	rateUp, rateDown int64
 	upRate, downRate int64
-	lastUpAt         time.Time
-	lastDownAt       time.Time
 	sentFlows        int64
 	sentUp           int64
 	sentDown         int64
@@ -1130,10 +1128,8 @@ type procRateState struct {
 }
 
 type ruleRateState struct {
-	up, down         int64
+	rateUp, rateDown int64
 	upRate, downRate int64
-	lastUpAt         time.Time
-	lastDownAt       time.Time
 	sentFlows        int64
 	sentUp           int64
 	sentDown         int64
@@ -1146,10 +1142,9 @@ type ruleRateState struct {
 type ruleTrafficTracker struct {
 	sess        sseSession
 	hasBaseline bool
-	lastAt      time.Time
+	rateAt      time.Time
 	lastStamp   engine.TrafficStamp
 
-	sentAny    bool
 	sentActive int64
 	sentTCP    int
 	sentUDP    int
@@ -1162,9 +1157,8 @@ type ruleTrafficTracker struct {
 func (t *ruleTrafficTracker) reset(sess sseSession) {
 	t.sess = sess
 	t.hasBaseline = false
-	t.lastAt = time.Time{}
+	t.rateAt = time.Time{}
 	t.lastStamp = engine.TrafficStamp{}
-	t.sentAny = false
 	t.sentActive = 0
 	t.sentTCP = 0
 	t.sentUDP = 0
@@ -1187,91 +1181,95 @@ func (t *ruleTrafficTracker) hasNonZeroRates() bool {
 	return false
 }
 
-func stepRate(deltaBytes int64, dt time.Duration, now time.Time, zeroAfter time.Duration, rate *int64, lastAt *time.Time) {
-	if deltaBytes > 0 && dt > 0 {
-		inst := int64(float64(deltaBytes) / dt.Seconds())
-		if *rate == 0 {
-			*rate = inst
-		} else {
-			*rate = int64(0.5*float64(inst) + 0.5*float64(*rate))
-		}
-		*lastAt = now
-		return
-	}
-	if *rate <= 0 {
-		return
-	}
-	if now.Sub(*lastAt) > zeroAfter {
-		*rate = 0
-		return
-	}
-	*rate /= 2
-	if *rate < 10 {
-		*rate = 0
-	}
-}
-
+// sample matches rulestats.go's exact visible behavior over SSE push:
+// cumulative bytes and flow counts update on every tick (default 500 ms, same
+// as the 0.9.26 Apps tab poll), while upRate/downRate are recomputed once per
+// rateEvery (1 s) via perSec(delta, dt) without smoothing or decay steps.
 func (t *ruleTrafficTracker) sample(sess sseSession, now time.Time, tickEvery time.Duration) (ruleTrafficEvent, bool) {
 	if t.sess != sess {
 		t.reset(sess)
 	}
+	rateWindow := rateEvery
+	if tickEvery > 0 && tickEvery < defaultTrafficEvery {
+		rateWindow = 2 * tickEvery
+	}
+
 	stamp := sess.TrafficStamp()
-	if t.hasBaseline && stamp == t.lastStamp && !t.hasNonZeroRates() {
-		return ruleTrafficEvent{}, false
+	if t.hasBaseline && stamp == t.lastStamp {
+		if !t.hasNonZeroRates() || now.Sub(t.rateAt) < rateWindow {
+			return ruleTrafficEvent{}, false
+		}
 	}
 
 	snap := sess.RuleTrafficSnapshot()
-	dt := now.Sub(t.lastAt)
-	computeRates := t.hasBaseline && dt > 0 && dt <= 5*tickEvery
-	zeroAfter := 3 * tickEvery
-	if zeroAfter > 1500*time.Millisecond {
-		zeroAfter = 1500 * time.Millisecond
-	}
 	if t.rules == nil {
 		t.rules = map[string]*ruleRateState{}
 	}
 
+	dt := now.Sub(t.rateAt)
+	recalcRates := t.rateAt.IsZero() || dt >= rateWindow
+	havePrevRates := !t.rateAt.IsZero() && dt > 0 && dt <= 5*rateWindow
+
+	var seenRules map[string]struct{}
+	if recalcRates && len(t.rules) > 0 {
+		seenRules = make(map[string]struct{}, len(snap.Rules))
+	}
+
 	var changedRules map[string]ruleTrafficDelta
 	for _, r := range snap.Rules {
+		if seenRules != nil {
+			seenRules[r.Key] = struct{}{}
+		}
 		st := t.rules[r.Key]
 		if st == nil {
 			st = &ruleRateState{procs: map[string]*procRateState{}}
 			t.rules[r.Key] = st
 		}
-		if computeRates {
-			stepRate(r.Up-st.up, dt, now, zeroAfter, &st.upRate, &st.lastUpAt)
-			stepRate(r.Down-st.down, dt, now, zeroAfter, &st.downRate, &st.lastDownAt)
-		} else {
-			st.upRate = 0
-			st.downRate = 0
+		if recalcRates {
+			if havePrevRates {
+				st.upRate = perSec(r.Up-st.rateUp, dt)
+				st.downRate = perSec(r.Down-st.rateDown, dt)
+			} else {
+				st.upRate = 0
+				st.downRate = 0
+			}
+			st.rateUp = r.Up
+			st.rateDown = r.Down
 		}
-		st.up = r.Up
-		st.down = r.Down
 
 		errStr := ""
 		if r.Err != "" && now.Sub(r.ErrAt) < errShown {
 			errStr = r.Err
 		}
 
+		var seenProcs map[string]struct{}
+		if recalcRates && len(st.procs) > 0 {
+			seenProcs = make(map[string]struct{}, len(r.Procs))
+		}
 		var changedProcs map[string]ruleProcTrafficDelta
 		for _, p := range r.Procs {
 			if p.Key == "" {
 				continue
+			}
+			if seenProcs != nil {
+				seenProcs[p.Key] = struct{}{}
 			}
 			ps := st.procs[p.Key]
 			if ps == nil {
 				ps = &procRateState{}
 				st.procs[p.Key] = ps
 			}
-			if computeRates {
-				stepRate(p.Up-ps.up, dt, now, zeroAfter, &ps.upRate, &ps.lastUpAt)
-				stepRate(p.Down-ps.down, dt, now, zeroAfter, &ps.downRate, &ps.lastDownAt)
-			} else {
-				ps.upRate = 0
-				ps.downRate = 0
+			if recalcRates {
+				if havePrevRates {
+					ps.upRate = perSec(p.Up-ps.rateUp, dt)
+					ps.downRate = perSec(p.Down-ps.rateDown, dt)
+				} else {
+					ps.upRate = 0
+					ps.downRate = 0
+				}
+				ps.rateUp = p.Up
+				ps.rateDown = p.Down
 			}
-			ps.up = p.Up
-			ps.down = p.Down
 
 			if p.Flows != ps.sentFlows || p.Up != ps.sentUp || p.Down != ps.sentDown ||
 				ps.upRate != ps.sentUpRate || ps.downRate != ps.sentDownRate {
@@ -1290,6 +1288,14 @@ func (t *ruleTrafficTracker) sample(sess sseSession, now time.Time, tickEvery ti
 				ps.sentDown = p.Down
 				ps.sentUpRate = ps.upRate
 				ps.sentDownRate = ps.downRate
+			}
+		}
+		if seenProcs != nil {
+			for k, ps := range st.procs {
+				if _, ok := seenProcs[k]; !ok {
+					ps.upRate = 0
+					ps.downRate = 0
+				}
 			}
 		}
 
@@ -1316,9 +1322,23 @@ func (t *ruleTrafficTracker) sample(sess sseSession, now time.Time, tickEvery ti
 			st.sentErr = errStr
 		}
 	}
+	if seenRules != nil {
+		for k, st := range t.rules {
+			if _, ok := seenRules[k]; !ok {
+				st.upRate = 0
+				st.downRate = 0
+				for _, ps := range st.procs {
+					ps.upRate = 0
+					ps.downRate = 0
+				}
+			}
+		}
+	}
 
+	if recalcRates {
+		t.rateAt = now
+	}
 	t.hasBaseline = true
-	t.lastAt = now
 	t.lastStamp = stamp
 
 	globalsChanged := snap.Active != t.sentActive ||
@@ -1333,7 +1353,6 @@ func (t *ruleTrafficTracker) sample(sess sseSession, now time.Time, tickEvery ti
 	if changedRules == nil {
 		changedRules = map[string]ruleTrafficDelta{}
 	}
-	t.sentAny = true
 	t.sentActive = snap.Active
 	t.sentTCP = snap.TCPFlows
 	t.sentUDP = snap.UDPFlows

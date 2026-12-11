@@ -547,7 +547,6 @@ table.table { min-width: 560px; }
 .ap-name .stack .appicon { border-radius: 50%; }
 
 .ap-tele { width: 224px; flex: none; display: flex; flex-direction: column; justify-content: center; gap: 2px; font-variant-numeric: tabular-nums; min-width: 0; contain: layout style; }
-.ap-tele [data-num], .ap-sub-traffic [data-num] { display: inline-block; font-variant-numeric: tabular-nums; }
 .ap-tele .l1 { display: flex; align-items: center; gap: 5px; font-size: 12px; line-height: 16px; color: var(--tx); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .ap-tele .l1 .dim { opacity: 1; color: var(--tx3); }
 .ap-tele .l1.bad { display: block; color: var(--err); }

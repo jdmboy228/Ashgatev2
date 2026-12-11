@@ -1224,7 +1224,6 @@ function render() {
   // The portal lives outside #page: leaving the Apps tab must close it.
   if (page !== "rules") {
     if (apOpen) apClosePopover();
-    if (typeof apStopTrafficAnim === "function") apStopTrafficAnim();
   }
   if (page === "tray") {
     const appEl = document.getElementById("app");
@@ -1892,7 +1891,6 @@ function applyFullState(next, preserveNullEvents) {
   const keep = state && cfgSaving > 0 ? state.config : null;
   state = next;
   if (keep) state.config = keep;
-  if (state.hidden && typeof apStopTrafficAnim === "function") apStopTrafficAnim();
   if (!paused) frozen = null;
   render();
   if (next.notice) showToast(next.notice);
@@ -2145,11 +2143,9 @@ function onWindowShown() {
 
 window.addEventListener("pagehide", () => {
   disconnectEvents();
-  if (typeof apStopTrafficAnim === "function") apStopTrafficAnim();
 });
 window.addEventListener("beforeunload", () => {
   disconnectEvents();
-  if (typeof apStopTrafficAnim === "function") apStopTrafficAnim();
 });
 
 // Single-shot /api/state fallback used only for save error rollbacks or when
@@ -3847,9 +3843,7 @@ async function main() {
   // The host calls ashgateShown when the window is back on screen.
   window.ashgateShown = onWindowShown;
   document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      if (typeof apStopTrafficAnim === "function") apStopTrafficAnim();
-    } else {
+    if (!document.hidden) {
       onWindowShown();
     }
   });
