@@ -331,6 +331,113 @@ test.describe.serial("Apps page in demo mode", () => {
     await quiet.click();
     await expect(sub.locator(".ap-sub-row")).toHaveCount(4);
   });
+
+  test("rule traffic counters match 0.9.26 cadence with exact values and no animation", async () => {
+    // Establish active tier 0 on curl.exe and mark its DOM node.
+    await run(page, `(key) => {
+      apHotUntil.clear();
+      state.running = true;
+      state.alive[key] = true;
+      state.ruleStats[key] = { flows: 2, up: 100000, down: 200000, upRate: 20000, downRate: 40000 };
+      fillApps();
+      document.querySelector('[data-unit-key="r:' + key + '"]').__demoNode = "kept";
+    }`, K.curl);
+
+    // Observe visible text mutations inside .ap-tele across 4 ticks spaced 500 ms apart
+    // (0.9.26 cadence: cumulative bytes every 500 ms, speed recomputed once per 1 s).
+    await run(page, `(key) => {
+      const unit = document.querySelector('[data-unit-key="r:' + key + '"]');
+      const tele = unit.querySelector('.ap-tele');
+      window.__cntStats = {
+        speedChanges: 0,
+        bytesChanges: 0,
+        animationsSeen: 0,
+        speedHistory: [],
+        bytesHistory: [],
+        lastSpeed: tele.querySelector('.l1')?.textContent?.trim() || "",
+        lastBytes: tele.querySelector('.l2')?.textContent?.trim() || "",
+      };
+      window.__cntObs = new MutationObserver(() => {
+        const s = tele.querySelector('.l1')?.textContent?.trim() || "";
+        const b = tele.querySelector('.l2')?.textContent?.trim() || "";
+        if (s !== window.__cntStats.lastSpeed) {
+          window.__cntStats.speedChanges++;
+          window.__cntStats.speedHistory.push(s);
+          window.__cntStats.lastSpeed = s;
+        }
+        if (b !== window.__cntStats.lastBytes) {
+          window.__cntStats.bytesChanges++;
+          window.__cntStats.bytesHistory.push(b);
+          window.__cntStats.lastBytes = b;
+        }
+        if (typeof tele.getAnimations === "function") {
+          window.__cntStats.animationsSeen += tele.getAnimations({ subtree: true }).length;
+        }
+      });
+      window.__cntObs.observe(tele, { subtree: true, childList: true, characterData: true });
+    }`, K.curl);
+
+    const ticks = [
+      { flows: 2, up: 150000, down: 350000, upRate: 50000, downRate: 150000 },
+      { flows: 2, up: 185000, down: 435000, upRate: 50000, downRate: 150000 },
+      { flows: 2, up: 220000, down: 520000, upRate: 80000, downRate: 204000 },
+      { flows: 2, up: 300000, down: 724000, upRate: 80000, downRate: 204000 },
+    ];
+    for (const r of ticks) {
+      await run(page, `([key, r]) => {
+        apApplyTrafficDelta({
+          ts: Date.now(), active: 2, tcpFlows: 2, udpFlows: 0,
+          bytesUp: r.up, bytesDown: r.down,
+          rules: { [key]: r },
+        });
+      }`, [K.curl, r]);
+      await page.waitForTimeout(500);
+    }
+
+    const res = await run<{
+      speedChanges: number;
+      bytesChanges: number;
+      animationsSeen: number;
+      speedHistory: string[];
+      bytesHistory: string[];
+      nodeMark: string;
+      finalBytesText: string;
+      expectedBytesText: string;
+      expectedSpeedHistory: string[];
+      expectedBytesHistory: string[];
+    }>(page, `(key) => {
+      window.__cntObs.disconnect();
+      const unit = document.querySelector('[data-unit-key="r:' + key + '"]');
+      return {
+        speedChanges: window.__cntStats.speedChanges,
+        bytesChanges: window.__cntStats.bytesChanges,
+        animationsSeen: window.__cntStats.animationsSeen,
+        speedHistory: window.__cntStats.speedHistory,
+        bytesHistory: window.__cntStats.bytesHistory,
+        nodeMark: unit && unit.__demoNode,
+        finalBytesText: unit.querySelector('[data-num="bytes"]')?.textContent?.trim() || "",
+        expectedBytesText: bytes(300000 + 724000),
+        expectedSpeedHistory: [
+          "↓ " + apRate(150000) + "·↑ " + apRate(50000),
+          "↓ " + apRate(204000) + "·↑ " + apRate(80000),
+        ],
+        expectedBytesHistory: [
+          "2 потока · " + bytes(150000 + 350000),
+          "2 потока · " + bytes(185000 + 435000),
+          "2 потока · " + bytes(220000 + 520000),
+          "2 потока · " + bytes(300000 + 724000),
+        ],
+      };
+    }`, K.curl);
+
+    expect(res.nodeMark, "card DOM node was replaced during traffic ticks").toBe("kept");
+    expect(res.animationsSeen, "traffic counters must not run any CSS/Web animations").toBe(0);
+    expect(res.speedChanges, "speed text must change once per 1 s rateEvery update without intermediate values").toBe(2);
+    expect(res.bytesChanges, "bytes text must change once per 500 ms tick without intermediate values").toBe(4);
+    expect(res.speedHistory, "speed values must match exact raw rates without smoothing").toEqual(res.expectedSpeedHistory);
+    expect(res.bytesHistory, "bytes values must match exact totals without intermediate steps").toEqual(res.expectedBytesHistory);
+    expect(res.finalBytesText, "final displayed bytes mismatch").toBe(res.expectedBytesText);
+  });
 });
 
 export {};

@@ -205,7 +205,8 @@ type Engine struct {
 	parseDrops int
 	parseLogAt time.Time
 	// stats are per-rule counters keyed by RuleKey.
-	stats map[string]*ruleStat
+	stats    map[string]*ruleStat
+	statList atomic.Pointer[[]ruleStatEntry]
 	// rotatedAt is when the direct/block caches last aged; see sweep.
 	rotatedAt time.Time
 
@@ -214,10 +215,16 @@ type Engine struct {
 	// relays is how TCP relays go per proxy; see RelayHealth.
 	relays relayBook
 
-	active    atomic.Int64
-	bytesUp   atomic.Int64
-	bytesDown atomic.Int64
-	dnsRR     atomic.Uint64
+	active     atomic.Int64
+	tcpFlows   atomic.Int64
+	udpFlows   atomic.Int64
+	bytesUp    atomic.Int64
+	bytesDown  atomic.Int64
+	ruleErrGen atomic.Uint64
+	dnsRR      atomic.Uint64
+
+	onFlowChange      atomic.Pointer[func()]
+	pendingFlowChange bool
 
 	// auto attributes the processes rules cover indirectly (see auto.go). It
 	// is nil unless Options.Inspector was set.
@@ -674,24 +681,33 @@ func (e *Engine) FlowCounts() (tcp, udp int) {
 	if e == nil {
 		return 0, 0
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	for _, f := range e.byClient {
-		if f.live {
-			tcp++
-		}
+	return int(e.tcpFlows.Load()), int(e.udpFlows.Load())
+}
+
+// SetOnFlowChange installs a non-blocking callback invoked strictly after
+// Engine's mutex is released whenever a proxied TCP or UDP flow opens or
+// closes.
+func (e *Engine) SetOnFlowChange(fn func()) {
+	if e == nil {
+		return
 	}
-	for _, f := range e.udp {
-		if f.live {
-			udp++
-		}
+	if fn == nil {
+		e.onFlowChange.Store(nil)
+		return
 	}
-	for _, f := range e.draining {
-		if f.live {
-			udp++
-		}
+	e.onFlowChange.Store(&fn)
+}
+
+func (e *Engine) notifyFlowChange() {
+	if p := e.onFlowChange.Load(); p != nil && *p != nil {
+		(*p)()
 	}
-	return tcp, udp
+}
+
+func (e *Engine) takeFlowChangeLocked() bool {
+	changed := e.pendingFlowChange
+	e.pendingFlowChange = false
+	return changed
 }
 
 // Traffic is the bytes relayed since the engine was created.
@@ -880,11 +896,19 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 	e.mu.Lock()
 	if res, done := e.fastPath(pkt, &h); done {
 		e.firstFragmentLocked(&h, res.Action)
+		flowChanged := e.takeFlowChangeLocked()
 		e.mu.Unlock()
+		if flowChanged {
+			e.notifyFlowChange()
+		}
 		return res
 	}
 	again := !final && h.Proto == packet.ProtoUDP && e.unknownUDP.has(udpKey{Src: h.Src, Dst: h.Dst})
+	flowChanged := e.takeFlowChangeLocked()
 	e.mu.Unlock()
+	if flowChanged {
+		e.notifyFlowChange()
+	}
 
 	var proc rules.Process
 	found := false
@@ -913,7 +937,11 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 		e.hasPendingProc = false
 		hasPProc = true
 	}
+	flowChanged = e.takeFlowChangeLocked()
 	e.mu.Unlock()
+	if flowChanged {
+		e.notifyFlowChange()
+	}
 	if hasPProc {
 		logging.Debug(context.Background(), "process", logging.EventProcessDiscover,
 			"process discovered",
@@ -1436,6 +1464,8 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 	e.byClient[tcpKey{Src: h.Src, Dst: h.Dst}] = flow
 	e.byAlloc[allocKey{ver: h.Ver, port: port}] = flow
 	e.active.Add(1)
+	e.tcpFlows.Add(1)
+	e.pendingFlowChange = true
 	return e.rewriteForward(pkt, h, flow, snap)
 }
 
@@ -1584,6 +1614,8 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 	e.bytesUp.Add(n)
 	e.udp[key] = flow
 	e.active.Add(1)
+	e.udpFlows.Add(1)
+	e.pendingFlowChange = true
 	if sys {
 		e.noteSystemDNSQuery(payloadOf(pkt, h))
 	}

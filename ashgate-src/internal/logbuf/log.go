@@ -50,12 +50,14 @@ type Event struct {
 // file. One goroutine writes the file, so Add never waits for the disk: the
 // engine logs while holding its packet lock.
 type Buffer struct {
-	mu   sync.Mutex
-	ev   []Event
-	cap  int
-	pos  int
-	full bool
-	gen  uint64
+	mu       sync.Mutex
+	ev       []Event
+	cap      int
+	pos      int
+	full     bool
+	gen      uint64
+	clearGen uint64
+	onChange atomic.Pointer[func(uint64, bool)]
 	// File output, nil without a file. queued counts the events handed to
 	// lines; skipped those a full lines dropped, not yet reported.
 	lines   chan Event
@@ -122,6 +124,26 @@ func (b *Buffer) Flush() {
 	}
 }
 
+// SetOnChange installs a hook called when Add appends an event or Clear
+// empties the buffer. fn is invoked strictly after Buffer's mutex is
+// released and MUST be non-blocking.
+func (b *Buffer) SetOnChange(fn func(gen uint64, cleared bool)) {
+	if b == nil {
+		return
+	}
+	if fn == nil {
+		b.onChange.Store(nil)
+		return
+	}
+	b.onChange.Store(&fn)
+}
+
+func (b *Buffer) notifyChange(gen uint64, cleared bool) {
+	if p := b.onChange.Load(); p != nil && *p != nil {
+		(*p)(gen, cleared)
+	}
+}
+
 // Add appends an event. A zero time is replaced with the current local time.
 func (b *Buffer) Add(e Event) {
 	if b == nil {
@@ -137,6 +159,7 @@ func (b *Buffer) Add(e Event) {
 		b.full = true
 	}
 	b.gen++
+	gen := b.gen
 	if b.lines != nil && !b.closed {
 		select {
 		case b.lines <- e:
@@ -146,6 +169,7 @@ func (b *Buffer) Add(e Event) {
 		}
 	}
 	b.mu.Unlock()
+	b.notifyChange(gen, false)
 }
 
 // fileWriter owns the log file. Only its run goroutine writes; Flush and
@@ -337,13 +361,16 @@ func (b *Buffer) Clear() {
 		return
 	}
 	b.mu.Lock()
-	defer b.mu.Unlock()
 	for i := range b.ev {
 		b.ev[i] = Event{}
 	}
 	b.pos = 0
 	b.full = false
 	b.gen++
+	b.clearGen = b.gen
+	gen := b.gen
+	b.mu.Unlock()
+	b.notifyChange(gen, true)
 }
 
 // Generation changes every time an event is added.
@@ -354,6 +381,34 @@ func (b *Buffer) Generation() uint64 {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.gen
+}
+
+// Since returns events added after sinceGen (oldest first), the current
+// generation, and whether a gap occurred (sinceGen is 0 or ahead of current,
+// Clear happened after sinceGen, or the ring wrapped past sinceGen), in
+// which case a full ring snapshot is returned.
+func (b *Buffer) Since(sinceGen uint64) (events []Event, curGen uint64, gap bool) {
+	if b == nil {
+		return nil, 0, false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	curGen = b.gen
+	if sinceGen == curGen {
+		return nil, curGen, false
+	}
+	if sinceGen == 0 || sinceGen > curGen || b.clearGen > sinceGen {
+		return b.copyNewestLocked(0), curGen, true
+	}
+	delta := curGen - sinceGen
+	size := b.pos
+	if b.full {
+		size = b.cap
+	}
+	if delta > uint64(size) {
+		return b.copyNewestLocked(0), curGen, true
+	}
+	return b.copyNewestLocked(int(delta)), curGen, false
 }
 
 // Snapshot returns events from oldest to newest.
@@ -370,6 +425,10 @@ func (b *Buffer) Recent(n int) []Event {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.copyNewestLocked(n)
+}
+
+func (b *Buffer) copyNewestLocked(n int) []Event {
 	size := b.pos
 	if b.full {
 		size = b.cap

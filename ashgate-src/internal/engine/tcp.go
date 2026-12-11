@@ -228,7 +228,11 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 func (e *Engine) finishTCP(flow *tcpFlow) {
 	e.mu.Lock()
 	e.closeFlowLocked(flow)
+	changed := e.takeFlowChangeLocked()
 	e.mu.Unlock()
+	if changed {
+		e.notifyFlowChange()
+	}
 }
 
 // tcpCloseGrace keeps the mapping of an ended flow. Its last FIN and ACKs
@@ -249,6 +253,8 @@ func (e *Engine) closeFlowLocked(flow *tcpFlow) {
 	if flow.live {
 		flow.live = false
 		e.active.Add(-1)
+		e.tcpFlows.Add(-1)
+		e.pendingFlowChange = true
 		if flow.stat != nil {
 			flow.stat.flows.Add(-1)
 		}
@@ -284,6 +290,8 @@ func (e *Engine) dropFlowLocked(flow *tcpFlow) {
 	if flow.live {
 		flow.live = false
 		e.active.Add(-1)
+		e.tcpFlows.Add(-1)
+		e.pendingFlowChange = true
 		if flow.stat != nil {
 			flow.stat.flows.Add(-1)
 		}

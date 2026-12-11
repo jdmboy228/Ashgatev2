@@ -490,6 +490,24 @@ function demoState() {
 
 function cfg() { return state.config; }
 
+function paintSideTraffic() {
+  if (!state) return;
+  const running = !!state.running;
+  const sideName = running ? "Работает" : "Остановлен";
+  const traffic = bytes((state.bytesUp || 0) + (state.bytesDown || 0));
+  const ksBlocked = state.killSwitch && state.killSwitch.on && (state.killSwitch.blocked || []).length;
+  const sideSub = running ? (state.active || 0) + " потоков · " + traffic : (ksBlocked ? "kill switch: приложения без сети" : "перехват выключен");
+  const btn = document.getElementById("side-power");
+  const tip = sideName + " · " + sideSub;
+  if (btn && btn.title !== tip) btn.title = tip;
+  const upEl = document.getElementById("side-up");
+  if (upEl) upEl.textContent = bytes(state.bytesUp || 0);
+  const dnEl = document.getElementById("side-down");
+  if (dnEl) dnEl.textContent = bytes(state.bytesDown || 0);
+  const flEl = document.getElementById("side-flows");
+  if (flEl) flEl.textContent = String(state.active || 0);
+}
+
 function paintChrome() {
   const running = !!(state && state.running);
   // The window is dark only.
@@ -499,19 +517,13 @@ function paintChrome() {
   setHTML(document.getElementById("nav-foot"), NAV_FOOT.map(item).join(""));
   const side = document.getElementById("side-card");
   if (!side) return;
-  const sideName = running ? "Работает" : "Остановлен";
   const powerLabel = running ? "Стоп" : "Запустить";
-  const traffic = state ? bytes((state.bytesUp || 0) + (state.bytesDown || 0)) : "0 Б";
-  const ksBlocked = state && state.killSwitch && state.killSwitch.on && (state.killSwitch.blocked || []).length;
-  const sideSub = running ? (state.active || 0) + " потоков · " + traffic : (ksBlocked ? "kill switch: приложения без сети" : "перехват выключен");
   side.className = "side-card" + (running ? " run" : "");
   // The button is rebuilt only when the state flips; the live details go
   // into its tooltip in place, so clicks on it are not lost.
   setHTML(side, `<button class="side-power" id="side-power" type="button" aria-label="${powerLabel}"${powerBusy ? " disabled" : ""}>${icon("power", 20)}</button>
     <div class="side-state"><i class="dot"></i><span>${powerLabel}</span></div>`);
-  const btn = document.getElementById("side-power");
-  const tip = sideName + " · " + sideSub;
-  if (btn && btn.title !== tip) btn.title = tip;
+  paintSideTraffic();
 }
 
 function pageHTML() {
@@ -1090,7 +1102,7 @@ function fillLog() {
   const pause = document.getElementById("pause-btn");
   if (live) {
     live.className = "live" + (paused ? " pause" : "");
-    live.querySelector("span").textContent = paused ? "пауза" : "в реальном времени · 250 мс";
+    live.querySelector("span").textContent = paused ? "пауза" : "в реальном времени";
   }
   if (pause) setHTML(pause, paused ? `${icon("play")}Продолжить` : `${icon("pause")}Пауза`);
   const banner = document.getElementById("pause-banner");
@@ -1210,7 +1222,9 @@ function fillLog() {
 function render() {
   if (!state) return;
   // The portal lives outside #page: leaving the Apps tab must close it.
-  if (page !== "rules" && apOpen) apClosePopover();
+  if (page !== "rules") {
+    if (apOpen) apClosePopover();
+  }
   if (page === "tray") {
     const appEl = document.getElementById("app");
     appEl.hidden = true;
@@ -1232,8 +1246,8 @@ function render() {
     host.innerHTML = html;
     host._html = html;
     host.dataset.page = page;
-    // The autostart task and compatibility check run when Settings opens, not on a timer.
-    if (page === "settings") { askAuto = true; loadCompat(false); }
+    // The compatibility check runs when Settings opens, not on a timer.
+    if (page === "settings") loadCompat(false);
     built = page;
   }
   // The page behind an open dialog stays current. The dialog itself is
@@ -1561,8 +1575,8 @@ function refreshSub(name) {
   if (DEMO || !name) return;
   if (state.subs && state.subs[name]) state.subs[name].fetching = true;
   fillProxies();
-  post("/api/subscription/refresh", { name }).then(() => { showToast("Подписка обновлена"); return refresh(); })
-    .catch((err) => { showToast(err.message); return refresh(); });
+  post("/api/subscription/refresh", { name }).then(() => { showToast("Подписка обновлена"); if (!sseConnected) return refresh(); })
+    .catch((err) => { showToast(err.message); if (!sseConnected) return refresh(); });
 }
 function secretActionsHTML(field, val, opts) {
   opts = opts || {};
@@ -1848,50 +1862,33 @@ async function getJSON(path) {
   if (!r.ok) throw new Error((data && data.error) || "ошибка");
   return data;
 }
-let reqSeq = 0;
-let shownSeq = 0;
-// cfgSaving counts config saves queued or in flight; cfgSeq is the last
-// request asked before the newest save landed. Answers to those may
-// predate the save, so they keep the local config.
+// cfgSaving counts config saves queued or in flight so optimistic local edits
+// are not overwritten by an older SSE state frame arriving mid-save.
 let cfgSaving = 0;
-let cfgSeq = 0;
-let failedPolls = 0;
 // shownErr is the server error last shown (or dismissed) as an alert.
 let shownErr = "";
-// askAuto makes the next state request read the autostart task again.
-let askAuto = false;
-async function refresh() {
-  if (DEMO) { render(); return; }
-  const seq = ++reqSeq;
-  const auto = askAuto;
-  askAuto = false;
-  let next;
-  try {
-    // With the last generation the server skips the event list when no
-    // connection was logged since.
-    const gen = state && state.events ? state.generation || 0 : 0;
-    const signal = AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
-    const r = await apiFetch("/api/state?gen=" + gen + "&view=" + encodeURIComponent(page) + (auto ? "&auto=1" : ""), { signal });
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    next = await r.json();
-  } catch (e) {
-    // A dead or hung backend: after a few misses say so, instead of
-    // showing the last frame as if it were live.
-    if (auto) askAuto = true;
-    failedPolls++;
-    setOffline(failedPolls >= 3);
-    return;
+
+// SSE event-driven transport state.
+let sseAbort = null;
+let sseSubId = "";
+let sseConnected = false;
+let sseFails = 0;
+let sseBackoff = 100;
+let sseRetryTimer = 0;
+let sseDisconnectedAt = 0;
+let sseInitPromise = null;
+let sseInitResolve = null;
+
+function applyFullState(next, preserveNullEvents) {
+  if (!next) return;
+  if (next.eventsSame || (preserveNullEvents && next.events == null)) {
+    next.events = (state && state.events) || [];
+  } else if (!Array.isArray(next.events)) {
+    next.events = [];
   }
-  failedPolls = 0;
-  setOffline(false);
-  // Requests can overlap (poll plus a save); never show an older answer
-  // over a newer one.
-  if (seq < shownSeq) return;
-  shownSeq = seq;
-  if (next.eventsSame) next.events = (state && state.events) || [];
   const err = next.error || "";
   next.error = "";
-  const keep = state && (cfgSaving > 0 || seq <= cfgSeq) ? state.config : null;
+  const keep = state && cfgSaving > 0 ? state.config : null;
   state = next;
   if (keep) state.config = keep;
   if (!paused) frozen = null;
@@ -1900,24 +1897,269 @@ async function refresh() {
   noteError(err);
   noteBridge();
 }
-// pollDirect keeps the unmatched feed current while «Без правила» is open.
-// The server skips the event list when the log generation is unchanged.
-let directSeq = 0;
-let directShownSeq = 0;
-async function pollDirect() {
-  if (DEMO) return;
-  const seq = ++directSeq;
+
+function applyDirectPayload(msg) {
+  if (!msg) return;
+  directState.procs = Array.isArray(msg.procs) ? msg.procs : [];
+  directState.gen = Number(msg.generation) || 0;
+  if (Array.isArray(msg.events)) {
+    directState.events = msg.events;
+  } else if (msg.clear) {
+    directState.events = Array.isArray(msg.append) ? msg.append : [];
+  } else if (Array.isArray(msg.append) && msg.append.length) {
+    directState.events = msg.append.concat(directState.events || []).slice(0, 200);
+  }
+}
+
+function notifyView() {
+  if (DEMO || !sseSubId) return;
+  post("/api/events/view", {
+    id: sseSubId,
+    view: page,
+    unmatched: page === "log" && !!logUnmatched,
+  }).catch(() => {});
+}
+
+function handleSSEEvent(name, raw) {
+  let msg;
   try {
-    const res = await getJSON("/api/direct?gen=" + (directState.gen || 0));
-    if (!res || seq < directShownSeq || !logUnmatched) return;
-    directShownSeq = seq;
-    directState.procs = Array.isArray(res.procs) ? res.procs : [];
-    if (!res.eventsSame) {
-      directState.events = Array.isArray(res.events) ? res.events : [];
-      directState.gen = Number(res.generation) || 0;
+    msg = JSON.parse(raw);
+  } catch (e) {
+    return;
+  }
+  if (!msg || typeof msg !== "object") return;
+  switch (name) {
+    case "init":
+      sseSubId = msg.subId || "";
+      sseConnected = true;
+      sseFails = 0;
+      sseBackoff = 100;
+      sseDisconnectedAt = 0;
+      setOffline(false);
+      if (msg.direct) applyDirectPayload(msg.direct);
+      applyFullState(msg.state, false);
+      if (sseInitResolve) {
+        const resolve = sseInitResolve;
+        sseInitResolve = null;
+        resolve();
+      }
+      break;
+    case "resync":
+      if (msg.subId) sseSubId = msg.subId;
+      applyFullState(msg.state, false);
+      break;
+    case "state":
+      applyFullState(msg, true);
+      break;
+    case "log":
+      if (!state) break;
+      if (msg.generation !== undefined) state.generation = msg.generation;
+      if (msg.clear) {
+        state.events = Array.isArray(msg.append) ? msg.append : [];
+      } else if (Array.isArray(msg.append) && msg.append.length) {
+        state.events = msg.append.concat(state.events || []).slice(0, 2000);
+      }
+      if (page === "log" && !paused && !logUnmatched) fillLog();
+      break;
+    case "direct":
+      applyDirectPayload(msg);
+      if (page === "log" && logUnmatched && !paused) fillLog();
+      break;
+    case "alive":
+      if (!state) break;
+      if (msg.alive !== undefined) state.alive = msg.alive || {};
+      if (msg.ruleMembers !== undefined) state.ruleMembers = msg.ruleMembers || {};
+      if (msg.ruleHints !== undefined) state.ruleHints = msg.ruleHints || {};
+      if (page === "rules") fillApps();
+      break;
+    case "rule_traffic":
+      if (typeof apApplyTrafficDelta === "function") apApplyTrafficDelta(msg);
+      break;
+    case "traffic":
+      if (!state) break;
+      if (msg.active !== undefined) state.active = msg.active;
+      if (msg.tcpFlows !== undefined) state.tcpFlows = msg.tcpFlows;
+      if (msg.udpFlows !== undefined) state.udpFlows = msg.udpFlows;
+      if (msg.bytesUp !== undefined) state.bytesUp = msg.bytesUp;
+      if (msg.bytesDown !== undefined) state.bytesDown = msg.bytesDown;
+      if (msg.ruStats !== undefined) state.ruStats = msg.ruStats;
+      paintSideTraffic();
+      if (msg.ruStats !== undefined) {
+        if (page === "log") paintRULeakBadge();
+        if (page === "rules") paintRUBanners();
+      }
+      break;
+    default:
+  }
+}
+
+function disconnectEvents() {
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = 0;
+  }
+  if (sseAbort) {
+    sseAbort.abort();
+    sseAbort = null;
+  }
+  sseConnected = false;
+  sseSubId = "";
+}
+
+async function startEventStream() {
+  if (DEMO) return;
+  if (sseRetryTimer) {
+    clearTimeout(sseRetryTimer);
+    sseRetryTimer = 0;
+  }
+  if (sseAbort) {
+    sseAbort.abort();
+    sseAbort = null;
+  }
+  const ac = new AbortController();
+  sseAbort = ac;
+  const url = "/api/events?view=" + encodeURIComponent(page) + (page === "log" && logUnmatched ? "&unmatched=1" : "");
+  try {
+    const res = await fetch(url, {
+      headers: {
+        "X-Ashgate-Token": TOKEN,
+        "Accept": "text/event-stream",
+      },
+      signal: ac.signal,
+    });
+    if (!res.ok || !res.body) throw new Error("HTTP " + res.status);
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder("utf-8");
+    let buf = "";
+    let eventName = "";
+    let dataLines = [];
+
+    const processLine = (line) => {
+      if (line === "") {
+        if (dataLines.length > 0) {
+          handleSSEEvent(eventName || "message", dataLines.join("\n"));
+        }
+        eventName = "";
+        dataLines = [];
+        return;
+      }
+      if (line.charCodeAt(0) === 58) return; // ':' comment
+      const colon = line.indexOf(":");
+      let field;
+      let val;
+      if (colon < 0) {
+        field = line;
+        val = "";
+      } else {
+        field = line.slice(0, colon);
+        val = line.slice(colon + 1);
+        if (val.charCodeAt(0) === 32) val = val.slice(1);
+      }
+      if (field === "event") eventName = val;
+      else if (field === "data") dataLines.push(val);
+    };
+
+    const drainLines = (flush) => {
+      let pos = 0;
+      while (pos < buf.length) {
+        let nl = -1;
+        let step = 1;
+        for (let i = pos; i < buf.length; i++) {
+          const ch = buf.charCodeAt(i);
+          if (ch === 10) { nl = i; step = 1; break; }
+          if (ch === 13) {
+            if (i + 1 < buf.length) {
+              nl = i;
+              step = buf.charCodeAt(i + 1) === 10 ? 2 : 1;
+              break;
+            }
+            // Wait for next chunk to distinguish trailing \r from \r\n unless flushing.
+            if (!flush) {
+              buf = buf.slice(pos);
+              return;
+            }
+            nl = i;
+            step = 1;
+            break;
+          }
+        }
+        if (nl < 0) break;
+        processLine(buf.slice(pos, nl));
+        pos = nl + step;
+      }
+      buf = buf.slice(pos);
+      if (flush && buf.length > 0) {
+        processLine(buf);
+        buf = "";
+      }
+    };
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (ac.signal.aborted || sseAbort !== ac) return;
+      if (done) {
+        buf += decoder.decode();
+        drainLines(true);
+        if (dataLines.length > 0) processLine("");
+        break;
+      }
+      buf += decoder.decode(value, { stream: true });
+      drainLines(false);
     }
-    if (page === "log" && logUnmatched) fillLog();
-  } catch (e) { /* the next poll tries again */ }
+  } catch (e) {
+    if (ac.signal.aborted || sseAbort !== ac) return;
+  }
+
+  if (ac.signal.aborted || sseAbort !== ac) return;
+  sseAbort = null;
+  sseConnected = false;
+  sseSubId = "";
+  sseFails++;
+  if (!sseDisconnectedAt) sseDisconnectedAt = Date.now();
+  if (sseFails >= 2 || Date.now() - sseDisconnectedAt >= 1000) setOffline(true);
+  const delay = sseBackoff;
+  sseBackoff = Math.min(2000, sseBackoff * 2);
+  sseRetryTimer = setTimeout(startEventStream, delay);
+}
+
+function connectEvents() {
+  if (DEMO) { render(); return Promise.resolve(); }
+  if (!sseInitPromise) {
+    sseInitPromise = new Promise((resolve) => { sseInitResolve = resolve; });
+  }
+  startEventStream();
+  return sseInitPromise;
+}
+
+function onWindowShown() {
+  if (DEMO) return;
+  if (!sseConnected && !sseAbort) {
+    sseBackoff = 100;
+    startEventStream();
+    return;
+  }
+  notifyView();
+}
+
+window.addEventListener("pagehide", () => {
+  disconnectEvents();
+});
+window.addEventListener("beforeunload", () => {
+  disconnectEvents();
+});
+
+// Single-shot /api/state fallback used only for save error rollbacks or when
+// SSE is not connected.
+async function refresh() {
+  if (DEMO) { render(); return; }
+  try {
+    const gen = state && state.events ? state.generation || 0 : 0;
+    const signal = AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
+    const r = await apiFetch("/api/state?gen=" + gen + "&view=" + encodeURIComponent(page), { signal });
+    if (!r.ok) throw new Error("HTTP " + r.status);
+    const next = await r.json();
+    applyFullState(next, false);
+  } catch (e) { /* SSE handles reconnect and offline banner */ }
 }
 function setOffline(on) {
   const el = document.getElementById("offline");
@@ -1970,6 +2212,7 @@ function saveConfig(extra) {
   saveChain = p.catch(() => {});
   return p;
 }
+let quietBridgeTimer = 0;
 async function saveNow(extra) {
   let res;
   try {
@@ -1983,7 +2226,6 @@ async function saveNow(extra) {
     res = await post("/api/config", body);
   } finally {
     cfgSaving--;
-    cfgSeq = reqSeq;
   }
   // Saved, but a bridge or the engine did not take it all (a busy port):
   // a warning, not a failure, and not repeated on every later save.
@@ -1992,7 +2234,12 @@ async function saveNow(extra) {
   else if (!extra.quiet) showToast("Сохранено");
   lastWarning = warn;
   quietBridge = !!warn;
-  try { await refresh(); } finally { quietBridge = false; }
+  clearTimeout(quietBridgeTimer);
+  if (!sseConnected) {
+    try { await refresh(); } finally { quietBridge = false; }
+  } else if (quietBridge) {
+    quietBridgeTimer = setTimeout(() => { quietBridge = false; }, 500);
+  }
   return res;
 }
 function showToast(text) {
@@ -2058,7 +2305,7 @@ function openAttachNew(target, procName) {
   apClosePopover();
   modal = null;
   render();
-  if (from !== "rules" && !DEMO) refresh();
+  if (from !== "rules" && !DEMO) notifyView();
   apOpenAdd();
   const m = modal;
   if (!m || m.kind !== "ap-add") return;
@@ -2769,7 +3016,7 @@ async function commitSub(m) {
     const res = await post("/api/subscription", { name: p.name, url: p.subUrl });
     if (modal === m) modal = null;
     built = "";
-    await refresh();
+    if (!sseConnected) await refresh();
     // The subscription URL is never part of the event.
     uiLog("ui.proxy.change", "subscription added", { target: p.name, meta: { kind: "sub", added: true } });
     sel.proxy = (cfg().proxies || []).findIndex((x) => x.name === p.name);
@@ -2899,7 +3146,7 @@ function onClick(e) {
     apClosePopover();
     if (from !== to) uiLog("ui.tab.switch", "tab " + from + " → " + to, { level: "debug", target: to, meta: { from: from, to: to } });
     page = to; built = ""; modal = null; closeMenu(); render();
-    if (page === "rules" && from !== "rules" && !DEMO) refresh();
+    if (from !== to && !DEMO) notifyView();
     return;
   }
   const act = e.target.closest("[data-act]");
@@ -2912,7 +3159,7 @@ function onClick(e) {
     if (settingsPending) flushSettings();
     const from = page;
     apClosePopover(); closeMenu(); page = act.dataset.page; built = ""; render();
-    if (page === "rules" && from !== "rules" && !DEMO) refresh();
+    if (from !== page && !DEMO) notifyView();
     return;
   }
   if (id === "sel-proxy") { sel.proxy = i; fillProxies(); return; }
@@ -2933,7 +3180,7 @@ function onClick(e) {
     built = "";
     apQuery = appLabel(proc);
     render();
-    if (from !== "rules" && !DEMO) refresh();
+    if (from !== "rules" && !DEMO) notifyView();
     return;
   }
   if (id === "paste-vless") { pasteVLESS(); return; }
@@ -2952,14 +3199,15 @@ function onClick(e) {
     uiLog("ui.filter.change", "ru via proxy " + ruLeakOnly, { target: "ruViaProxy", old: before, new: ruLeakOnly, meta: { filter: "ruViaProxy" } });
     // The RU-leak feed is the normal log; leave the unmatched view so the
     // filter has rows to show.
+    const wasUnmatched = logUnmatched;
     if (ruLeakOnly && logUnmatched) {
       logUnmatched = false;
-      directShownSeq = ++directSeq;
     }
     paused = false;
     frozen = null;
     built = "";
     render();
+    if (wasUnmatched && !logUnmatched) notifyView();
     return;
   }
   if (id === "ru-enable") {
@@ -2983,6 +3231,8 @@ function onClick(e) {
     return;
   }
   if (id === "ru-open-log") {
+    const from = page;
+    const wasUnmatched = logUnmatched;
     apClosePopover();
     closeMenu();
     page = "log";
@@ -2997,14 +3247,17 @@ function onClick(e) {
     sel.log = "";
     built = "";
     render();
+    if (from !== "log" || wasUnmatched) notifyView();
     return;
   }
   if (id === "goto-proxies") {
+    const from = page;
     apClosePopover();
     closeMenu();
     page = "proxies";
     built = "";
     render();
+    if (from !== "proxies") notifyView();
     return;
   }
   if (id === "sysdns-direct") {
@@ -3104,11 +3357,10 @@ function onClick(e) {
     uiLog("ui.filter.change", "unmatched " + logUnmatched, { target: "unmatched", old: before, new: logUnmatched, meta: { filter: "unmatched" } });
     paused = false;
     frozen = null;
-    directShownSeq = ++directSeq;
     if (logUnmatched) directState = { procs: [], events: [], gen: 0 };
     built = "";
     render();
-    if (logUnmatched) pollDirect();
+    notifyView();
     return;
   }
   if (id === "log-attach") {
@@ -3119,15 +3371,14 @@ function onClick(e) {
     if (logUnmatched) {
       askConfirm("Очистить ленту?", "Строки трафика без правила исчезнут с экрана.", "Очистить", true, () => {
         frozen = [];
-        directShownSeq = ++directSeq;
-        if (!DEMO) post("/api/direct/clear").then(() => { directShownSeq = ++directSeq; directState.events = []; directState.gen = 0; fillLog(); }).catch((err) => showToast(err.message));
+        if (!DEMO) post("/api/direct/clear").then(() => { directState.events = []; directState.gen = 0; fillLog(); }).catch((err) => showToast(err.message));
         else { directState.events = []; fillLog(); }
       });
       return;
     }
     askConfirm("Очистить экран?", "Строки исчезнут с экрана. Файл ashgate.log останется.", "Очистить", true, () => {
       frozen = [];
-      if (!DEMO) post("/api/log/clear").then(refresh).catch((err) => showToast(err.message));
+      if (!DEMO) post("/api/log/clear").then(() => { state.events = []; fillLog(); if (!sseConnected) return refresh(); }).catch((err) => showToast(err.message));
       else { state.events = []; fillLog(); }
     });
     return;
@@ -3322,9 +3573,11 @@ async function pasteVLESS(silent) {
     if (!silent) showToast("В буфере нет ссылки vless://");
     return;
   }
+  const from = page;
   page = "proxies";
   built = "";
   render();
+  if (from !== "proxies") notifyView();
   openProxy(-1);
   const m = modal;
   m.draft.type = "vless";
@@ -3362,7 +3615,7 @@ function startStop() {
   const starting = !state.running;
   powerBusy = true;
   render();
-  post(path).then(refresh).catch((err) => {
+  post(path).then(() => { if (!sseConnected) return refresh(); }).catch((err) => {
     if (starting) { shownErr = err.message; showStartError(err.message); }
     else showToast(err.message);
   }).finally(() => { powerBusy = false; render(); });
@@ -3587,41 +3840,18 @@ async function main() {
     });
     return;
   }
-  await refresh();
-  // Without proxies there is nothing to route yet: start on the Proxies tab.
-  if (state && !(cfg().proxies || []).length) { page = "proxies"; built = ""; render(); pasteVLESS(true); }
-  poll();
   // The host calls ashgateShown when the window is back on screen.
-  window.ashgateShown = wakePoll;
-  document.addEventListener("visibilitychange", () => { if (!document.hidden) wakePoll(); });
-  window.addEventListener("focus", wakePoll);
-}
-// poll waits for each answer before asking again, so slow replies cannot
-// pile up; it goes on while a dialog is open. The live log needs 250 ms,
-// the Apps tab 500 ms (traffic tiers move cards), the other pages show
-// figures that change once a second. In the tray or minimized (the host
-// reports it: WebView2 does not set document.hidden) it stops: the tray
-// icon gets its state from Go, and the host wakes the page when it is
-// shown again.
-let polling = false;
-// wakeAsked: the window came back while a poll was in flight. That poll may
-// have read "hidden" before the wake, so it must not stop on it.
-let wakeAsked = false;
-async function poll() {
-  polling = true;
-  wakeAsked = false;
-  await refresh();
-  if (page === "log" && logUnmatched) await pollDirect();
-  if (!wakeAsked && (document.hidden || (state && state.hidden && failedPolls === 0))) { polling = false; return; }
-  let wait = 1000;
-  if (failedPolls) wait = 2000;
-  else if (page === "log" && !paused) wait = 250;
-  else if (page === "rules") wait = 500;
-  setTimeout(poll, wait);
-}
-function wakePoll() {
-  if (DEMO) return;
-  if (polling) wakeAsked = true;
-  else poll();
+  window.ashgateShown = onWindowShown;
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden) {
+      onWindowShown();
+    }
+  });
+  window.addEventListener("focus", () => {
+    if (!sseConnected && !sseAbort) onWindowShown();
+  });
+  await connectEvents();
+  // Without proxies there is nothing to route yet: start on the Proxies tab.
+  if (state && !(cfg().proxies || []).length) { page = "proxies"; built = ""; render(); notifyView(); pasteVLESS(true); }
 }
 main();

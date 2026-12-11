@@ -248,6 +248,16 @@ type controller struct {
 	testAPIURL    string
 	testAPIPath   string
 	testAPIActive bool
+
+	// SSE push hub, window visibility, and throttled tray notifications.
+	hub             *eventHub
+	hidden          atomic.Bool
+	sseSessOverride func() sseSession
+	trayMu          sync.Mutex
+	trayNotifyFn    func()
+	trayLastAt      time.Time
+	trayPending     bool
+	trayTimer       *time.Timer
 }
 
 // baseCtx is the controller's context; controllers built without one (in
@@ -289,6 +299,12 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 	}
 	logging.RegisterRuntimeSecret(c.token)
 	logging.RegisterRuntimeSecret(c.testToken)
+	c.hub = newEventHub(c)
+	if logs != nil {
+		logs.SetOnChange(func(_ uint64, cleared bool) {
+			c.hub.onLogChange(cleared)
+		})
+	}
 	c.syncSubsLocked(cfg, time.Now())
 	_ = c.syncBridges(c.runtimeCfg())
 	go c.subsLoop()
@@ -308,6 +324,148 @@ func (c *controller) setNotice(text string) {
 	c.mu.Lock()
 	c.notice = text
 	c.mu.Unlock()
+	c.notifyState()
+}
+
+func (c *controller) notifyState() {
+	if c != nil && c.hub != nil {
+		c.hub.wakeState()
+	}
+}
+
+func (c *controller) notifyAlive() {
+	if c != nil && c.hub != nil {
+		c.hub.wakeAliveEval()
+	}
+}
+
+func (c *controller) isHidden() bool {
+	if c == nil {
+		return false
+	}
+	if c.hooks.visible != nil {
+		return !c.hooks.visible()
+	}
+	return c.hidden.Load()
+}
+
+func (c *controller) setWindowVisible(visible bool) {
+	if c == nil {
+		return
+	}
+	wantHidden := !visible
+	if c.hidden.Swap(wantHidden) == wantHidden {
+		return
+	}
+	if c.hub != nil {
+		c.hub.wakeVisibility()
+	}
+	c.notifyState()
+}
+
+func (c *controller) activeSSESession() sseSession {
+	if c == nil {
+		return nil
+	}
+	if c.sseSessOverride != nil {
+		return c.sseSessOverride()
+	}
+	c.mu.Lock()
+	sess := c.sess
+	c.mu.Unlock()
+	if sess == nil {
+		return nil
+	}
+	return sess
+}
+
+const trayMinInterval = 500 * time.Millisecond
+
+func (c *controller) setTrayNotify(fn func()) {
+	if c == nil {
+		return
+	}
+	c.trayMu.Lock()
+	c.trayNotifyFn = fn
+	c.trayMu.Unlock()
+}
+
+func (c *controller) stopTrayTimer() {
+	if c == nil {
+		return
+	}
+	c.trayMu.Lock()
+	c.trayPending = false
+	if c.trayTimer != nil {
+		c.trayTimer.Stop()
+		c.trayTimer = nil
+	}
+	c.trayMu.Unlock()
+}
+
+func (c *controller) notifyTrayNow() {
+	if c == nil {
+		return
+	}
+	c.trayMu.Lock()
+	if c.trayTimer != nil {
+		c.trayTimer.Stop()
+		c.trayTimer = nil
+	}
+	c.trayPending = false
+	c.trayLastAt = time.Now()
+	fn := c.trayNotifyFn
+	c.trayMu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func (c *controller) notifyTray() {
+	if c == nil {
+		return
+	}
+	c.trayMu.Lock()
+	fn := c.trayNotifyFn
+	if fn == nil {
+		c.trayMu.Unlock()
+		return
+	}
+	elapsed := time.Since(c.trayLastAt)
+	if elapsed >= trayMinInterval {
+		if c.trayTimer != nil {
+			c.trayTimer.Stop()
+			c.trayTimer = nil
+		}
+		c.trayPending = false
+		c.trayLastAt = time.Now()
+		c.trayMu.Unlock()
+		fn()
+		return
+	}
+	if !c.trayPending {
+		c.trayPending = true
+		wait := trayMinInterval - elapsed
+		c.trayTimer = time.AfterFunc(wait, func() {
+			c.trayMu.Lock()
+			if !c.trayPending {
+				c.trayMu.Unlock()
+				return
+			}
+			c.trayPending = false
+			c.trayTimer = nil
+			c.trayLastAt = time.Now()
+			fn := c.trayNotifyFn
+			c.trayMu.Unlock()
+			c.mu.Lock()
+			closed := c.closed
+			c.mu.Unlock()
+			if !closed && fn != nil {
+				fn()
+			}
+		})
+	}
+	c.trayMu.Unlock()
 }
 
 // shutdown prevents any new capture session from starting, stops an active
@@ -331,6 +489,7 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	c.closed = true
 	c.stopKillFlushLocked()
 	c.mu.Unlock()
+	c.stopTrayTimer()
 	c.syncTestAPI(context.Background(), "exit")
 	if deadline.IsZero() {
 		c.startMu.Lock()
@@ -342,6 +501,9 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 		// reboot. Block from the targets already known, without the slow
 		// installed-apps scan the start or stop may be running.
 		_ = c.blockFast()
+		if c.hub != nil {
+			c.hub.Close()
+		}
 		return
 	}
 	_ = c.stopLocked()
@@ -361,6 +523,9 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	}
 	if c.done != nil {
 		c.doneOnce.Do(func() { close(c.done) })
+	}
+	if c.hub != nil {
+		c.hub.Close()
 	}
 	if c.cancel != nil {
 		c.cancel()
@@ -543,6 +708,10 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 		view := r.URL.Query().Get("view")
 		wantAlive := view == "" || view == "rules"
 		writeJSON(w, http.StatusOK, c.snapshotFor(since, wantAlive))
+	case "/api/events":
+		c.serveEvents(w, r)
+	case "/api/events/view":
+		c.handleEventsView(w, r)
 	case "/api/start":
 		c.post(w, r, func() (any, error) {
 			if err := c.start(); err != nil {
@@ -763,6 +932,10 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			sess := c.sess
 			c.mu.Unlock()
 			sess.ClearDirectEvents()
+			if c.hub != nil {
+				c.hub.wakeDirect()
+			}
+			c.notifyState()
 			return nil, nil
 		})
 	case "/api/ru/classify":
@@ -1432,7 +1605,7 @@ func (c *controller) snapshotSince(since uint64) stateView {
 // other than "rules"), it skips triggering refreshAlive/refreshHints while
 // still returning the last cached alive/member maps.
 func (c *controller) snapshotFor(since uint64, wantAlive bool) stateView {
-	hidden := c.hooks.visible != nil && !c.hooks.visible()
+	hidden := c.isHidden()
 	c.refreshAuto()
 	if !hidden && wantAlive {
 		// A tray window or non-rules tab never shows the running-app scan or
@@ -1657,12 +1830,16 @@ func (c *controller) askAuto() {
 func (c *controller) readAuto() {
 	on, err := c.hooks.autostart()
 	c.mu.Lock()
+	prev := c.auto
 	c.autoAt = time.Now()
 	c.autoBusy = false
 	if err == nil {
 		c.auto = on
 	}
 	c.mu.Unlock()
+	if err == nil && prev != on {
+		c.notifyState()
+	}
 }
 
 func (c *controller) running() (bool, int64, string) {
@@ -1700,6 +1877,8 @@ func (c *controller) start() error {
 		c.mu.Lock()
 		c.errText = err.Error()
 		c.mu.Unlock()
+		c.notifyState()
+		c.notifyTrayNow()
 		return err
 	}
 	// Hold applyMu BEFORE publishing c.sess so neither ksLoop nor a
@@ -1743,6 +1922,8 @@ func (c *controller) start() error {
 		c.mu.Unlock()
 		c.applyMu.Unlock()
 		stopUnpublished(sess)
+		c.notifyState()
+		c.notifyTrayNow()
 		return applyErr
 	}
 	c.mu.Lock()
@@ -1764,6 +1945,30 @@ func (c *controller) start() error {
 	c.wakeSubs()
 	c.wakeKS()
 	sess.SetOnKillSwitchTarget(c.noteKillTarget)
+	if c.hub != nil {
+		onDirect := func() {
+			c.hub.wakeDirect()
+			c.notifyState()
+		}
+		sess.SetOnDirectChange(onDirect)
+	}
+	sess.SetOnFlowChange(c.notifyTray)
+	if ss := c.activeSSESession(); ss != nil && ss != sess {
+		if c.hub != nil {
+			onDirect := func() {
+				c.hub.wakeDirect()
+				c.notifyState()
+			}
+			ss.SetOnDirectChange(onDirect)
+		}
+		ss.SetOnFlowChange(c.notifyTray)
+	}
+	c.notifyState()
+	c.notifyTrayNow()
+	if c.hub != nil {
+		c.hub.wakeTraffic()
+		c.hub.wakeAlive()
+	}
 	// Capture is up, so the firewall block can be lifted. Wait for it (and
 	// for the guard), like stop does: until then proxied apps are still
 	// blocked, and the window would already say "running". Persist targets
@@ -1777,6 +1982,11 @@ func (c *controller) start() error {
 		select {
 		case <-sess.Failed():
 			c.blockNow() // see killswitch.go
+			c.notifyState()
+			c.notifyTrayNow()
+			if c.hub != nil {
+				c.hub.wakeTraffic()
+			}
 			<-sess.Done()
 		case <-sess.Done():
 		}
@@ -1805,6 +2015,12 @@ func (c *controller) start() error {
 		c.mu.Unlock()
 		c.wakeSubs()
 		c.wakeKS()
+		c.notifyState()
+		c.notifyTrayNow()
+		if c.hub != nil {
+			c.hub.wakeTraffic()
+			c.hub.wakeAlive()
+		}
 	}()
 	return nil
 }
@@ -1851,6 +2067,12 @@ func (c *controller) stopLocked() error {
 			}
 			return fmt.Errorf("не удалось синхронизировать kill switch: %w", err)
 		}
+		c.notifyState()
+		c.notifyTrayNow()
+		if c.hub != nil {
+			c.hub.wakeTraffic()
+			c.hub.wakeAlive()
+		}
 		return nil
 	}
 	// Block before capture stops, so there is no moment when proxied
@@ -1891,6 +2113,12 @@ func (c *controller) stopLocked() error {
 		c.stopKillFlushLocked()
 	}
 	c.mu.Unlock()
+	c.notifyState()
+	c.notifyTrayNow()
+	if c.hub != nil {
+		c.hub.wakeTraffic()
+		c.hub.wakeAlive()
+	}
 	return nil
 }
 
@@ -1979,6 +2207,10 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	}
 	c.mu.Unlock()
 	c.syncTestAPI(ctx, "config")
+	c.notifyState()
+	if c.hub != nil {
+		c.hub.wakeAlive()
+	}
 	if old != nil && engineView(old) == engineView(cp) {
 		// Only window settings changed (theme, a collapsed group): nothing
 		// for the bridges, the engine or the kill switch to redo. Applying
@@ -2387,6 +2619,9 @@ func (c *controller) syncBridgesWired(cfg *config.Config) (*config.Config, error
 	c.mu.Lock()
 	c.bridgeSt = st
 	c.mu.Unlock()
+	if !reflect.DeepEqual(before, st) {
+		c.notifyState()
+	}
 	for name, s := range st {
 		prev := before[name]
 		if s.Err != "" && s.Err != prev.Err {
@@ -2572,6 +2807,7 @@ func (c *controller) applyAutostart(on bool) error {
 	c.auto = on
 	c.autoAt = time.Now()
 	c.mu.Unlock()
+	c.notifyState()
 	return nil
 }
 
@@ -2615,6 +2851,7 @@ func (c *controller) probeOneCtx(ctx context.Context, p config.Proxy) probe.Repo
 		c.mu.Lock()
 		c.checks[p.Name] = rep
 		c.mu.Unlock()
+		c.notifyState()
 	}
 	return rep
 }
@@ -3150,9 +3387,9 @@ func (c *controller) restoreDraftProxySecrets(draft *config.Proxy, lookupName st
 // the scoped local test token from test-api.json.
 func testTokenAllowed(method, path string) bool {
 	switch path {
-	case "/api/state", "/api/ru/classify", "/api/diagnostics/compat", "/api/direct":
+	case "/api/state", "/api/ru/classify", "/api/diagnostics/compat", "/api/direct", "/api/events":
 		return method == http.MethodGet
-	case "/api/start", "/api/config":
+	case "/api/start", "/api/config", "/api/events/view":
 		return method == http.MethodPost
 	default:
 		return false

@@ -10,14 +10,38 @@ import (
 	"ashgate/internal/rules"
 )
 
+type ruleStatEntry struct {
+	key  string
+	stat *ruleStat
+}
+
+type subProcEntry struct {
+	key string
+	sub *subProcStat
+}
+
+type subProcMeta struct {
+	name string
+	path string
+	kind string
+}
+
+type ruleErrState struct {
+	msg string
+	at  time.Time
+}
+
 // ruleStat counts the traffic of one rule, including child processes that
 // inherited it. The window shows it on the rule's row.
 type ruleStat struct {
-	flows    atomic.Int64
-	up, down atomic.Int64
-	mu       sync.Mutex
-	err      string
-	errAt    time.Time
+	flows     atomic.Int64
+	up, down  atomic.Int64
+	errGen    *atomic.Uint64
+	errPtr    atomic.Pointer[ruleErrState]
+	procsList atomic.Pointer[[]subProcEntry]
+	mu        sync.Mutex
+	err       string
+	errAt     time.Time
 	// procs splits the counters by the processes that produced them. It is
 	// bounded to maxSubProcs entries and guarded by mu.
 	procs map[string]*subProcStat
@@ -32,6 +56,7 @@ type subProcStat struct {
 	name     string
 	path     string
 	kind     string
+	meta     atomic.Pointer[subProcMeta]
 	flows    atomic.Int64
 	up, down atomic.Int64
 	lastSeen atomic.Int64
@@ -113,17 +138,31 @@ func (s *ruleStat) procFor(proc rules.Process, kind string) *subProcStat {
 			}
 			delete(s.procs, oldKey)
 		}
-		sub = &subProcStat{name: display(proc), path: proc.Path, kind: kind}
+		name := display(proc)
+		sub = &subProcStat{name: name, path: proc.Path, kind: kind}
+		sub.meta.Store(&subProcMeta{name: name, path: proc.Path, kind: kind})
 		s.procs[key] = sub
-	} else {
-		if name := display(proc); name != "" {
-			sub.name = name
+		list := make([]subProcEntry, 0, len(s.procs))
+		for k, p := range s.procs {
+			list = append(list, subProcEntry{key: k, sub: p})
 		}
-		if proc.Path != "" {
+		s.procsList.Store(&list)
+	} else {
+		changed := false
+		if name := display(proc); name != "" && name != sub.name {
+			sub.name = name
+			changed = true
+		}
+		if proc.Path != "" && proc.Path != sub.path {
 			sub.path = proc.Path
+			changed = true
 		}
 		if kind != "" && kindRank(kind) > kindRank(sub.kind) {
 			sub.kind = kind
+			changed = true
+		}
+		if changed {
+			sub.meta.Store(&subProcMeta{name: sub.name, path: sub.path, kind: sub.kind})
 		}
 	}
 	sub.lastSeen.Store(time.Now().UnixMilli())
@@ -136,7 +175,11 @@ func (s *ruleStat) fail(msg string, at time.Time) {
 	}
 	s.mu.Lock()
 	s.err, s.errAt = msg, at
+	s.errPtr.Store(&ruleErrState{msg: msg, at: at})
 	s.mu.Unlock()
+	if s.errGen != nil {
+		s.errGen.Add(1)
+	}
 }
 
 // RuleProcStat is a snapshot of one process's traffic under a rule.
@@ -161,6 +204,53 @@ type RuleStat struct {
 	Procs []RuleProcStat
 }
 
+// TrafficStamp is a compact, lock-free summary of engine counters and error
+// state used to detect whether any counter changed since the last sample.
+type TrafficStamp struct {
+	BytesUp   int64
+	BytesDown int64
+	Active    int64
+	TCPFlows  int
+	UDPFlows  int
+	ErrGen    uint64
+	StatsLen  int
+}
+
+// RuleProcTrafficEntry is a lock-free snapshot of one sub-process's traffic
+// counters under a rule.
+type RuleProcTrafficEntry struct {
+	Key      string `json:"key"`
+	Name     string `json:"name"`
+	Path     string `json:"path,omitempty"`
+	Kind     string `json:"kind"`
+	Flows    int64  `json:"flows"`
+	Up       int64  `json:"up"`
+	Down     int64  `json:"down"`
+	LastSeen int64  `json:"lastSeen"` // Unix ms
+}
+
+// RuleTrafficEntry is a lock-free snapshot of one rule's counters and errors.
+type RuleTrafficEntry struct {
+	Key   string                 `json:"key"`
+	Flows int64                  `json:"flows"`
+	Up    int64                  `json:"up"`
+	Down  int64                  `json:"down"`
+	Err   string                 `json:"err,omitempty"`
+	ErrAt time.Time              `json:"errAt,omitempty"`
+	Procs []RuleProcTrafficEntry `json:"procs,omitempty"`
+}
+
+// RuleTrafficSnap is a lock-free snapshot of engine-wide and per-rule traffic
+// counters.
+type RuleTrafficSnap struct {
+	BytesUp   int64              `json:"bytesUp"`
+	BytesDown int64              `json:"bytesDown"`
+	Active    int64              `json:"active"`
+	TCPFlows  int                `json:"tcpFlows"`
+	UDPFlows  int                `json:"udpFlows"`
+	Rules     []RuleTrafficEntry `json:"rules,omitempty"`
+}
+
 // RuleKey identifies a rule for statistics: its process field, lower-case.
 // It stays the same when rules are reordered.
 func RuleKey(process string) string {
@@ -174,10 +264,118 @@ func (e *Engine) statFor(key string) *ruleStat {
 	}
 	s := e.stats[key]
 	if s == nil {
-		s = &ruleStat{}
+		s = &ruleStat{errGen: &e.ruleErrGen}
 		e.stats[key] = s
+		var next []ruleStatEntry
+		if cur := e.statList.Load(); cur != nil {
+			next = make([]ruleStatEntry, len(*cur)+1)
+			copy(next, *cur)
+			next[len(*cur)] = ruleStatEntry{key: key, stat: s}
+		} else {
+			next = []ruleStatEntry{{key: key, stat: s}}
+		}
+		e.statList.Store(&next)
 	}
 	return s
+}
+
+func lessProcTraffic(flowsA, upA, downA int64, nameA string, flowsB, upB, downB int64, nameB string) bool {
+	if flowsA != flowsB {
+		return flowsA > flowsB
+	}
+	if ta, tb := upA+downA, upB+downB; ta != tb {
+		return ta > tb
+	}
+	return nameA < nameB
+}
+
+// TrafficStamp returns a lock-free stamp of the engine's counters using only
+// atomic loads (zero locks, zero allocations).
+func (e *Engine) TrafficStamp() TrafficStamp {
+	if e == nil {
+		return TrafficStamp{}
+	}
+	statsLen := 0
+	if sl := e.statList.Load(); sl != nil {
+		statsLen = len(*sl)
+	}
+	return TrafficStamp{
+		BytesUp:   e.bytesUp.Load(),
+		BytesDown: e.bytesDown.Load(),
+		Active:    e.active.Load(),
+		TCPFlows:  int(e.tcpFlows.Load()),
+		UDPFlows:  int(e.udpFlows.Load()),
+		ErrGen:    e.ruleErrGen.Load(),
+		StatsLen:  statsLen,
+	}
+}
+
+// RuleTrafficSnapshot returns a lock-free snapshot of global and per-rule
+// traffic counters without acquiring Engine or ruleStat mutexes.
+func (e *Engine) RuleTrafficSnapshot() RuleTrafficSnap {
+	if e == nil {
+		return RuleTrafficSnap{}
+	}
+	snap := RuleTrafficSnap{
+		BytesUp:   e.bytesUp.Load(),
+		BytesDown: e.bytesDown.Load(),
+		Active:    e.active.Load(),
+		TCPFlows:  int(e.tcpFlows.Load()),
+		UDPFlows:  int(e.udpFlows.Load()),
+	}
+	sl := e.statList.Load()
+	if sl == nil || len(*sl) == 0 {
+		return snap
+	}
+	entries := *sl
+	snap.Rules = make([]RuleTrafficEntry, 0, len(entries))
+	for _, re := range entries {
+		s := re.stat
+		if s == nil {
+			continue
+		}
+		entry := RuleTrafficEntry{
+			Key:   re.key,
+			Flows: s.flows.Load(),
+			Up:    s.up.Load(),
+			Down:  s.down.Load(),
+		}
+		if errState := s.errPtr.Load(); errState != nil {
+			entry.Err = errState.msg
+			entry.ErrAt = errState.at
+		}
+		if pl := s.procsList.Load(); pl != nil && len(*pl) > 0 {
+			procs := *pl
+			entry.Procs = make([]RuleProcTrafficEntry, 0, len(procs))
+			for _, pe := range procs {
+				if pe.sub == nil {
+					continue
+				}
+				var name, path, kind string
+				if m := pe.sub.meta.Load(); m != nil {
+					name, path, kind = m.name, m.path, m.kind
+				}
+				entry.Procs = append(entry.Procs, RuleProcTrafficEntry{
+					Key:      pe.key,
+					Name:     name,
+					Path:     path,
+					Kind:     kind,
+					Flows:    pe.sub.flows.Load(),
+					Up:       pe.sub.up.Load(),
+					Down:     pe.sub.down.Load(),
+					LastSeen: pe.sub.lastSeen.Load(),
+				})
+			}
+			if len(entry.Procs) > 1 {
+				sort.Slice(entry.Procs, func(i, j int) bool {
+					a, b := entry.Procs[i], entry.Procs[j]
+					return lessProcTraffic(a.Flows, a.Up, a.Down, a.Name, b.Flows, b.Up, b.Down, b.Name)
+				})
+			}
+		}
+		snap.Rules = append(snap.Rules, entry)
+	}
+	return snap
 }
 
 // RuleStats returns every rule's counters since the engine started.
@@ -206,13 +404,7 @@ func (e *Engine) RuleStats() map[string]RuleStat {
 			}
 			sort.Slice(st.Procs, func(i, j int) bool {
 				a, b := st.Procs[i], st.Procs[j]
-				if a.Flows != b.Flows {
-					return a.Flows > b.Flows
-				}
-				if ta, tb := a.Up+a.Down, b.Up+b.Down; ta != tb {
-					return ta > tb
-				}
-				return a.Name < b.Name
+				return lessProcTraffic(a.Flows, a.Up, a.Down, a.Name, b.Flows, b.Up, b.Down, b.Name)
 			})
 		}
 		out[k] = st

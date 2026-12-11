@@ -269,15 +269,19 @@ func (e *Engine) retireUDP(flow *udpFlow) {
 	e.removeDrainingLocked(flow)
 	dec := flow.live
 	flow.live = false
-	if dec && flow.stat != nil {
-		flow.stat.flows.Add(-1)
-	}
-	if dec && flow.owner != nil {
-		flow.owner.flows.Add(-1)
+	if dec {
+		e.active.Add(-1)
+		e.udpFlows.Add(-1)
+		if flow.stat != nil {
+			flow.stat.flows.Add(-1)
+		}
+		if flow.owner != nil {
+			flow.owner.flows.Add(-1)
+		}
 	}
 	e.mu.Unlock()
 	if dec {
-		e.active.Add(-1)
+		e.notifyFlowChange()
 	}
 	e.log(logbuf.Event{
 		Process:    display(flow.proc),
@@ -392,7 +396,11 @@ func (e *Engine) sweep(now time.Time) {
 	for _, f := range staleTCP {
 		e.dropFlowLocked(f)
 	}
+	changed := e.takeFlowChangeLocked()
 	e.mu.Unlock()
+	if changed {
+		e.notifyFlowChange()
+	}
 	e.direct.sweep(now)
 	for _, f := range staleUDP {
 		f.mu.Lock()
@@ -434,7 +442,11 @@ func (e *Engine) closeAll() {
 	for _, f := range tcps {
 		e.dropFlowLocked(f)
 	}
+	changed := e.takeFlowChangeLocked()
 	e.mu.Unlock()
+	if changed {
+		e.notifyFlowChange()
+	}
 	for _, f := range udps {
 		f.mu.Lock()
 		sess := f.sess
