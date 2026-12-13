@@ -230,6 +230,22 @@ test("check up-to-date and check error states match existing Russian style", asy
   assert.match(errHtml, /class="d warn"/);
 });
 
+// GitHub answers 404 while the repository has no published release. The
+// server reports that as a normal no-update result, so the UI must show the
+// usual up-to-date status instead of turning it into an error.
+test("no published release shows the normal up-to-date status", async () => {
+  const ctrl = createUpdateController({
+    getVersion: () => "0.9.30",
+    post: async () => ({ current: "0.9.30", latest: "0.9.30", available: false, installable: false }),
+  });
+
+  await ctrl.check();
+  const html = ctrl.row();
+  assert.match(html, /У вас последняя версия, 0\.9\.30/);
+  assert.doesNotMatch(html, /Не удалось проверить/);
+  assert.doesNotMatch(html, /class="d warn"/);
+});
+
 test("one-click update happy path: check -> download -> status polls -> ready -> automatic apply", async () => {
   const timers = createFakeTimers();
   const dom = createFakeRowDOM();

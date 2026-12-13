@@ -76,6 +76,13 @@ func Check(ctx context.Context, client *http.Client, src, current string) (res R
 		return Result{}, errors.New("нет связи с GitHub")
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// No release has been published yet (or the latest one has no
+		// version.json), so GitHub answers 404 here. That means nothing is
+		// newer than current: return a normal result, not an error. The
+		// window shows "У вас последняя версия" for Available=false.
+		return Result{Current: current, Latest: current}, nil
+	}
 	if resp.StatusCode != http.StatusOK {
 		return Result{}, fmt.Errorf("GitHub ответил %d", resp.StatusCode)
 	}
