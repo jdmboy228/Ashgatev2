@@ -6,7 +6,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..api_client import DEBUG_ENV_VAR, discover_via_cdp, find_ashgate_exe, is_admin
+from ..api_client import APIError, DEBUG_ENV_VAR, discover_via_cdp, find_ashgate_exe, is_admin
 from ..fixtures import FOREIGN_IP_ECHO_URLS
 from ..models import AnomalyFinding, ScenarioResult, Status, utc_now_iso
 from ..sanitizer import mask_ip_partial
@@ -101,14 +101,44 @@ class KillSwitchScenario(BaseScenario):
         recovery_err = ""
 
         ctx.log_action("Включение killSwitch=true на временном правиле тестового клиента")
-        ctx.config_guard.add_temp_proxy_rule(
-            str(exe),
-            ctx.capabilities.active_proxy_name,
-            children=False,
-            kill_switch=True,
-        )
-        if not ctx.capabilities.running:
-            ctx.api_client.start_capture(wait_ready=True)
+        try:
+            ctx.config_guard.add_temp_proxy_rule(
+                str(exe),
+                ctx.capabilities.active_proxy_name,
+                children=False,
+                kill_switch=True,
+            )
+            if not ctx.capabilities.running:
+                ctx.api_client.start_capture(wait_ready=True)
+        except APIError as exc:
+            msg = (
+                "Сервер Ashgate отклонил подготовку проверки Kill Switch "
+                "(HTTP 403 forbidden — ограничение тестового токена): "
+                f"{ctx.masker.mask_text(exc.message)}"
+                if exc.is_forbidden
+                else f"Ошибка API при подготовке Kill Switch: {ctx.masker.mask_text(str(exc))}"
+            )
+            ctx.log_action(f"Kill Switch: FAIL ({msg})")
+            return ScenarioResult(
+                name=self.name,
+                title_ru=self.title_ru,
+                status=Status.FAIL,
+                duration_sec=round(max(0.0, time.monotonic() - started), 3),
+                what_done="Попытка включить временное правило с killSwitch=true и запустить перехват.",
+                expected="Временное правило с Kill Switch активно, перехват запущен.",
+                actual=msg,
+                errors_count=1,
+                anomalies=[
+                    AnomalyFinding(
+                        scenario=self.name,
+                        kind="api_forbidden" if exc.is_forbidden else "killswitch_setup_failed",
+                        severity="FAIL",
+                        message=msg,
+                        ts=utc_now_iso(),
+                    )
+                ],
+                metrics={"http_status": exc.status},
+            )
 
         # Ждём появления сторожевого процесса killswitch-guard
         guard_pids: list[int] = []
@@ -286,8 +316,17 @@ class KillSwitchScenario(BaseScenario):
                         time.sleep(0.4)
 
                     if reconnected:
-                        ctx.config_guard.restore()
-                        recovery_ok = True
+                        try:
+                            ctx.config_guard.restore()
+                            recovery_ok = True
+                        except APIError as exc:
+                            if exc.is_forbidden:
+                                recovery_err = (
+                                    "HTTP 403 forbidden при снятии временного правила с killSwitch=true "
+                                    "(ограничение тестового токена — удалите временное правило в Ashgate вручную)"
+                                )
+                            else:
+                                recovery_err = ctx.masker.mask_text(str(exc))
                     else:
                         recovery_err = "Не удалось переподключиться к API Ashgate после перезапуска"
                 except Exception as exc:

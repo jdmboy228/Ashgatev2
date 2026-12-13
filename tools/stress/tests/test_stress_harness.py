@@ -2747,7 +2747,7 @@ def test_unexpected_bridge_restart_detector_and_affected_processes(tmp_path: Pat
     )
     rubypass = RuBypassLocal()
     detector = LeakDetector(
-        api_client=AshgateAPIClient(api_url=None, masker=masker),
+        api_client=AshgateAPIClient(api_url=None, log_only=True, masker=masker),
         log_watcher=watcher,
         rubypass_local=rubypass,
         masker=masker,
@@ -2861,7 +2861,7 @@ def test_probe_noise_separation_and_leak_never_noise(tmp_path: Path) -> None:
     from stress.scenarios.base import reconcile_visit_noise, results_to_visits
 
     masker = SecretMasker()
-    api = AshgateAPIClient(api_url=None, masker=masker)
+    api = AshgateAPIClient(api_url=None, log_only=True, masker=masker)
     ctx = _make_ctx(tmp_path, api_client=api, caps=Capabilities())
 
     targets = [
@@ -2921,7 +2921,7 @@ def test_non_cidr_ru_domain_leak_detected_via_visit_resolved_ip(tmp_path: Path) 
     assert rubypass.is_russian_domain("wbbasket.net")
 
     detector = LeakDetector(
-        api_client=AshgateAPIClient(api_url=None, masker=masker),
+        api_client=AshgateAPIClient(api_url=None, log_only=True, masker=masker),
         log_watcher=watcher,
         rubypass_local=rubypass,
         masker=masker,

@@ -3,6 +3,7 @@ from __future__ import annotations
 import time
 from typing import Any
 
+from ..api_client import APIError
 from ..fixtures import FOREIGN_IP_ECHO_URLS
 from ..models import AnomalyFinding, ScenarioResult, Status, utc_now_iso
 from ..sanitizer import mask_ip_partial
@@ -50,12 +51,73 @@ class ChildInheritScenario(BaseScenario):
             f"Добавление временного правила (children=true) для {browser_exe.name} "
             f"и запуск дочернего {child_exe.name} в Temp"
         )
-        ctx.config_guard.add_temp_proxy_rule(
-            str(browser_exe),
-            caps.active_proxy_name,
-            children=True,
-            kill_switch=False,
-        )
+        try:
+            ctx.config_guard.add_temp_proxy_rule(
+                str(browser_exe),
+                caps.active_proxy_name,
+                children=True,
+                kill_switch=False,
+            )
+        except APIError as exc:
+            if exc.is_forbidden:
+                msg = (
+                    "Сервер Ashgate отклонил добавление временного правила (children=true) "
+                    "с HTTP 403 forbidden (ограничение тестового токена): "
+                    f"{ctx.masker.mask_text(exc.message)}"
+                )
+                kind = "temp_rule_forbidden"
+            else:
+                msg = (
+                    "Не удалось добавить временное правило (children=true): "
+                    f"{ctx.masker.mask_text(str(exc))}"
+                )
+                kind = "temp_rule_failed"
+            ctx.log_action(f"Наследование Downloads/Temp: FAIL ({msg})")
+            return ScenarioResult(
+                name=self.name,
+                title_ru=self.title_ru,
+                status=Status.FAIL,
+                duration_sec=round(max(0.0, time.monotonic() - started), 3),
+                what_done=f"Попытка добавить временное правило (children=true) для {browser_exe.name}.",
+                expected="Успешное добавление временного правила через /api/config.",
+                actual=msg,
+                errors_count=1,
+                anomalies=[
+                    AnomalyFinding(
+                        scenario=self.name,
+                        kind=kind,
+                        severity="FAIL",
+                        message=msg,
+                        ts=utc_now_iso(),
+                    )
+                ],
+                metrics={"http_status": exc.status},
+            )
+        except Exception as exc:
+            msg = (
+                "Не удалось добавить временное правило (children=true): "
+                f"{ctx.masker.mask_text(str(exc))}"
+            )
+            ctx.log_action(f"Наследование Downloads/Temp: FAIL ({msg})")
+            return ScenarioResult(
+                name=self.name,
+                title_ru=self.title_ru,
+                status=Status.FAIL,
+                duration_sec=round(max(0.0, time.monotonic() - started), 3),
+                what_done=f"Попытка добавить временное правило (children=true) для {browser_exe.name}.",
+                expected="Успешное добавление временного правила через /api/config.",
+                actual=msg,
+                errors_count=1,
+                anomalies=[
+                    AnomalyFinding(
+                        scenario=self.name,
+                        kind="temp_rule_failed",
+                        severity="FAIL",
+                        message=msg,
+                        ts=utc_now_iso(),
+                    )
+                ],
+            )
         time.sleep(0.4)
 
         before = ctx.leak_detector.begin_window()

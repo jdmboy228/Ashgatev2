@@ -42,13 +42,109 @@ _policy_prior_state: dict[str, Any] = {
 }
 
 
+MASKED_SECRET = "••••••••"
+
+
 class APIError(RuntimeError):
     """Error returned by Ashgate's local HTTP API."""
 
-    def __init__(self, status: int, message: str) -> None:
+    def __init__(
+        self,
+        status: int,
+        message: str,
+        *,
+        path: str = "",
+        method: str = "",
+    ) -> None:
         self.status = status
         self.message = message
+        self.path = path
+        self.method = method
         super().__init__(f"api {status}: {message}")
+
+    @property
+    def is_forbidden(self) -> bool:
+        return self.status == 403
+
+
+def _extract_json_member_raw(raw_json: str, keys: tuple[str, ...]) -> str | None:
+    """Return the exact raw JSON substring for a nested object key path, or None."""
+    decoder = json.JSONDecoder()
+    s = raw_json
+    for key_target in keys:
+        n = len(s)
+        pos = 0
+        while pos < n and s[pos] in " \t\r\n":
+            pos += 1
+        if pos >= n or s[pos] != "{":
+            return None
+        pos += 1
+        found_span: tuple[int, int] | None = None
+        while pos < n:
+            while pos < n and s[pos] in " \t\r\n":
+                pos += 1
+            if pos >= n or s[pos] == "}":
+                break
+            if s[pos] != '"':
+                return None
+            try:
+                key, key_end = decoder.raw_decode(s, pos)
+            except json.JSONDecodeError:
+                return None
+            pos = key_end
+            while pos < n and s[pos] in " \t\r\n":
+                pos += 1
+            if pos >= n or s[pos] != ":":
+                return None
+            pos += 1
+            while pos < n and s[pos] in " \t\r\n":
+                pos += 1
+            val_start = pos
+            try:
+                _, val_end = decoder.raw_decode(s, val_start)
+            except json.JSONDecodeError:
+                return None
+            if key == key_target:
+                found_span = (val_start, val_end)
+                break
+            pos = val_end
+            while pos < n and s[pos] in " \t\r\n":
+                pos += 1
+            if pos < n and s[pos] == ",":
+                pos += 1
+        if found_span is None:
+            return None
+        s = s[found_span[0] : found_span[1]]
+    return s
+
+
+def _serialize_config_payload(
+    cfg: dict[str, Any],
+    *,
+    autostart: bool | None = None,
+    raw_proxies_json: str | None = None,
+) -> bytes:
+    """Serialize POST /api/config body using Go-compatible compact UTF-8 JSON.
+
+    When raw_proxies_json is provided, 'proxies' is embedded verbatim from the
+    latest /api/state response so json.RawMessage fields (e.g. vless.extra) match
+    Go's reflect.DeepEqual byte-for-byte under the scoped test token.
+    """
+    cfg_items: list[str] = []
+    for k, v in cfg.items():
+        key_enc = json.dumps(k, ensure_ascii=False)
+        if k == "proxies" and raw_proxies_json is not None:
+            val_enc = raw_proxies_json
+        else:
+            val_enc = json.dumps(v, ensure_ascii=False, separators=(",", ":"))
+        cfg_items.append(f"{key_enc}:{val_enc}")
+    cfg_json = "{" + ",".join(cfg_items) + "}"
+    if autostart is not None:
+        auto_enc = json.dumps(autostart, ensure_ascii=False)
+        body_json = f'{{"config":{cfg_json},"autostart":{auto_enc}}}'
+    else:
+        body_json = f'{{"config":{cfg_json}}}'
+    return body_json.encode("utf-8")
 
 
 def is_admin() -> bool:
@@ -678,6 +774,7 @@ class AshgateAPIClient:
         self._closed = False
         self.policy_rollback_ok: bool | None = None
         self.policy_rollback_detail: str = ""
+        self._last_proxies_cache: tuple[Any, str] | None = None
 
         if log_only:
             self.mechanism = "log-only"
@@ -879,15 +976,20 @@ class AshgateAPIClient:
         finally:
             self._rollback_policy()
 
-    def _request(
+    @property
+    def is_test_token(self) -> bool:
+        return self.mechanism == "test-api-file"
+
+    def _request_raw(
         self,
         method: str,
         path: str,
         body: Any = None,
         *,
+        raw_body: bytes | None = None,
         allow_404: bool = False,
         timeout: float | None = None,
-    ) -> tuple[int, Any]:
+    ) -> tuple[int, Any, str]:
         if not self.available:
             raise RuntimeError("Ashgate API client is not available (--log-only mode)")
         url = f"{self.base_url}{path}"
@@ -898,8 +1000,13 @@ class AshgateAPIClient:
         data: bytes | None = None
         if method == "POST":
             headers["Content-Type"] = "application/json"
-            payload = {} if body is None else body
-            data = json.dumps(payload).encode("utf-8")
+            if raw_body is not None:
+                data = raw_body
+            else:
+                payload = {} if body is None else body
+                data = json.dumps(
+                    payload, ensure_ascii=False, separators=(",", ":")
+                ).encode("utf-8")
 
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         req_timeout = self.timeout if timeout is None else timeout
@@ -907,11 +1014,11 @@ class AshgateAPIClient:
             with urllib.request.urlopen(req, timeout=req_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
                 parsed = json.loads(raw) if raw.strip() else None
-                return resp.status, parsed
+                return resp.status, parsed, raw
         except urllib.error.HTTPError as exc:
             raw = exc.read().decode("utf-8", errors="replace")
             if allow_404 and exc.code == 404:
-                return 404, None
+                return 404, None, raw
             err_msg = raw.strip()
             try:
                 err_obj = json.loads(raw)
@@ -919,12 +1026,41 @@ class AshgateAPIClient:
                     err_msg = str(err_obj["error"])
             except Exception:
                 pass
-            raise APIError(exc.code, self.masker.mask_text(err_msg)) from exc
+            raise APIError(
+                exc.code,
+                self.masker.mask_text(err_msg),
+                path=path,
+                method=method,
+            ) from exc
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        raw_body: bytes | None = None,
+        allow_404: bool = False,
+        timeout: float | None = None,
+    ) -> tuple[int, Any]:
+        status, parsed, _ = self._request_raw(
+            method,
+            path,
+            body,
+            raw_body=raw_body,
+            allow_404=allow_404,
+            timeout=timeout,
+        )
+        return status, parsed
 
     def get_state(self, gen: int = 0) -> dict[str, Any]:
-        _, data = self._request("GET", f"/api/state?gen={int(gen)}")
+        _, data, raw = self._request_raw("GET", f"/api/state?gen={int(gen)}")
         if not isinstance(data, dict):
             raise RuntimeError("Unexpected non-object /api/state response")
+        raw_proxies = _extract_json_member_raw(raw, ("config", "proxies"))
+        cfg = data.get("config")
+        if raw_proxies is not None and isinstance(cfg, dict) and "proxies" in cfg:
+            self._last_proxies_cache = (json.loads(raw_proxies), raw_proxies)
         self.masker.register_from_state(data)
         self.extract_bridge_ips(data)
         return data
@@ -933,10 +1069,20 @@ class AshgateAPIClient:
         self, cfg: dict[str, Any], *, autostart: bool | None = None
     ) -> dict[str, Any]:
         self.masker.register_from_config(cfg)
-        body: dict[str, Any] = {"config": cfg}
-        if autostart is not None:
-            body["autostart"] = autostart
-        _, data = self._request("POST", "/api/config", body)
+        raw_proxies: str | None = None
+        cache = self._last_proxies_cache
+        if (
+            cache is not None
+            and "proxies" in cfg
+            and cfg.get("proxies") == cache[0]
+        ):
+            raw_proxies = cache[1]
+        raw_body = _serialize_config_payload(
+            cfg,
+            autostart=autostart,
+            raw_proxies_json=raw_proxies,
+        )
+        _, data = self._request("POST", "/api/config", raw_body=raw_body)
         return data if isinstance(data, dict) else {"ok": True}
 
     def start_capture(
@@ -1225,6 +1371,7 @@ __all__ = [
     "AshgateAPIClient",
     "DEBUG_ENV_VAR",
     "DEFAULT_CDP_PORT",
+    "MASKED_SECRET",
     "POLICY_KEY",
     "POLICY_VALUE_NAME",
     "default_test_api_path",
