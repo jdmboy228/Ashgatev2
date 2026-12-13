@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -686,6 +687,31 @@ func finishSync(changed bool, commit func() error, stats *blockStats) error {
 	return nil
 }
 
+const guardAppIDWorkers = 4
+
+type appIDResult struct {
+	id  []byte
+	err error
+}
+
+// resolveGuardAppIDs finishes all lookups before opening the WFP transaction.
+// A worker writes only its own slots. Sync consumes results in input order,
+// preserving the serial missing-path and error handling. Nothing is cached.
+func resolveGuardAppIDs(paths []string, resolve func(string) ([]byte, error)) []appIDResult {
+	results := make([]appIDResult, len(paths))
+	workers := min(guardAppIDWorkers, len(paths))
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(paths); i += workers {
+				results[i].id, results[i].err = resolve(paths[i])
+			}
+		})
+	}
+	wg.Wait()
+	return results
+}
+
 func (b wfpBackend) Sync(paths []string) ([]string, error) {
 	stats := b.stats
 	if stats == nil {
@@ -700,8 +726,18 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 	wantKeys := make(map[wfpFilterKey]appTarget, len(paths)*len(wfpBlockLayers))
 	var applied []string
 
-	for _, p := range paths {
-		appID, err := appIDFromPath(p)
+	var resolved []appIDResult
+	if b.stats != nil && len(paths) > 1 {
+		resolved = resolveGuardAppIDs(paths, appIDFromPath)
+	}
+	for i, p := range paths {
+		var appID []byte
+		var err error
+		if resolved != nil {
+			appID, err = resolved[i].id, resolved[i].err
+		} else {
+			appID, err = appIDFromPath(p)
+		}
 		if err != nil {
 			stats.appID = time.Since(start)
 		}

@@ -242,6 +242,9 @@ func RunGuard(args []string) error {
 }
 
 func waitGuard(ev, ph windows.Handle, parentPID uint32, state string) error {
+	// Warm the system DLL without delaying the parent wait or opening a
+	// transaction. LazyDLL retries on demand if this best-effort load fails.
+	go func() { _ = modFwpuclnt.Load() }()
 	got, err := windows.WaitForMultipleObjects([]windows.Handle{ev, ph}, false, windows.INFINITE)
 	if err != nil {
 		return err

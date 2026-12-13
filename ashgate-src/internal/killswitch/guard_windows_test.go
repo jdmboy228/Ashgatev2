@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -520,5 +521,67 @@ func TestGuardSaveFailureAfterActivation(t *testing.T) {
 	recs := triggeredRecords(readGuardLog(t, dir))
 	if len(recs) != 1 || recs[0]["result"] != "error" || recs[0]["apply_ms"].(float64) < 0 || strings.Contains(fmt.Sprint(recs), "private-name") {
 		t.Fatalf("save failure: %v", recs)
+	}
+}
+
+func TestGuardAppIDsBoundedAndOrdered(t *testing.T) {
+	paths := make([]string, 24)
+	for i := range paths {
+		paths[i] = strconv.Itoa(i)
+	}
+	failed := errors.New("lookup failed")
+	var inFlight, calls atomic.Int32
+	ready := make(chan struct{}, len(paths))
+	release := make(chan struct{})
+	done := make(chan []appIDResult, 1)
+	go func() {
+		done <- resolveGuardAppIDs(paths, func(p string) ([]byte, error) {
+			calls.Add(1)
+			if n := inFlight.Add(1); n > guardAppIDWorkers {
+				t.Errorf("%d concurrent lookups", n)
+			}
+			defer inFlight.Add(-1)
+			ready <- struct{}{}
+			<-release
+			switch p {
+			case "5":
+				return nil, errPathMissing
+			case "8":
+				return nil, failed
+			}
+			return []byte(p), nil
+		})
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range guardAppIDWorkers {
+		select {
+		case <-ready:
+		case <-timer.C:
+			close(release)
+			<-done
+			t.Fatal("expected four parallel lookups")
+		}
+	}
+	close(release)
+	results := <-done
+	if len(results) != len(paths) || int(calls.Load()) != len(paths) || inFlight.Load() != 0 {
+		t.Fatal("lookups incomplete")
+	}
+	for i, r := range results {
+		switch i {
+		case 5:
+			if r.err != errPathMissing {
+				t.Errorf("missing path: %v", r.err)
+			}
+		case 8:
+			if r.err != failed {
+				t.Errorf("lookup failure: %v", r.err)
+			}
+		default:
+			if r.err != nil || string(r.id) != paths[i] {
+				t.Errorf("result %d: %v", i, r)
+			}
+		}
 	}
 }
