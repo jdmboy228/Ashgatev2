@@ -99,6 +99,7 @@ type controller struct {
 	logs     *logbuf.Buffer
 	sess     *rt.Session
 	checks   map[string]probe.Report
+	probing  map[string]*config.Proxy
 	bridges  *vless.Manager
 	bridgeSt map[string]vless.Status
 	errText  string
@@ -824,7 +825,7 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 					logging.Error(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe failed", err)
 					return nil, err
 				}
-				rep = c.probeOneCtx(r.Context(), p)
+				rep, _ = c.probeOneCtx(r.Context(), p)
 			}
 			logging.Info(r.Context(), "probe", logging.EventFailoverProbeEnd, "probe finished",
 				"duration_ms", time.Since(start).Milliseconds(), "ok", rep.OK)
@@ -833,20 +834,28 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 	case "/api/probe-all":
 		c.post(w, r, func() (any, error) {
 			ctx, op := logging.StartOp(r.Context(), "probe", "failover.probe", "probing all proxies")
-			list := c.runtimeCfg().Proxies
+			c.mu.Lock()
+			list := c.materializeLocked(cloneCfg(c.cfg)).Proxies
+			// Register the whole batch before a newer single check can start.
+			for i := range list {
+				c.beginProbeLocked(&list[i])
+			}
+			c.mu.Unlock()
 			out := map[string]probe.Report{}
 			var mu sync.Mutex
 			var wg sync.WaitGroup
-			for _, p := range list {
+			for i := range list {
 				wg.Add(1)
-				go func(p config.Proxy) {
+				go func(p *config.Proxy) {
 					defer wg.Done()
 					defer logging.Recover(ctx, "gui.probe-all")
-					rep := c.probeOneCtx(ctx, p)
-					mu.Lock()
-					out[p.Name] = rep
-					mu.Unlock()
-				}(p)
+					rep, current := c.probeOneCtx(ctx, p)
+					if current {
+						mu.Lock()
+						out[p.Name] = rep
+						mu.Unlock()
+					}
+				}(&list[i])
 			}
 			wg.Wait()
 			op.End(nil, "proxies", len(list))
@@ -2195,10 +2204,22 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	// Rules changed: the next poll must rescan processes right away instead of
 	// showing the old alive/member map until the interval passes.
 	c.aliveAt = time.Time{}
-	for name := range c.checks {
-		if _, ok := cp.ProxyByName(name); !ok {
-			delete(c.checks, name) // deleted or renamed
+	pruneProbe := func(name string) {
+		if old == nil {
+			c.forgetProbeLocked(name)
+			return
 		}
+		prev, had := old.ProxyByName(name)
+		cur, has := cp.ProxyByName(name)
+		if !had || !has || !sameProxy(prev, cur) {
+			c.forgetProbeLocked(name)
+		}
+	}
+	for name := range c.checks {
+		pruneProbe(name)
+	}
+	for name := range c.probing {
+		pruneProbe(name)
 	}
 	c.syncSubsLocked(cp, time.Now())
 	if !c.captureActiveLocked(c.sess) || !sameKillRules(old, cp) {
@@ -2829,31 +2850,68 @@ func draftForProbe(p config.Proxy) (config.Proxy, error) {
 	return p, nil
 }
 
-func (c *controller) proxyForProbe(name string) (config.Proxy, error) {
+func (c *controller) proxyForProbe(name string) (*config.Proxy, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	// A subscription is checked on its active server.
-	got, ok := c.runtimeCfg().ProxyByName(name)
+	got, ok := c.materializeLocked(cloneCfg(c.cfg)).ProxyByName(name)
 	if !ok {
-		return config.Proxy{}, errors.New("прокси не найден")
+		return nil, errors.New("прокси не найден")
 	}
 	if got.Sub != nil && got.VLESS == nil {
-		return config.Proxy{}, errors.New("Подписка: нет рабочих серверов")
+		return nil, errors.New("Подписка: нет рабочих серверов")
 	}
-	return got, nil
+	c.beginProbeLocked(&got)
+	return &got, nil
 }
 
-func (c *controller) probeOne(p config.Proxy) probe.Report {
-	return c.probeOneCtx(c.baseCtx(), p)
+// The private copy of the target identifies this run, even when two checks
+// use identical settings. Register it under the same lock as the lookup.
+func (c *controller) beginProbeLocked(p *config.Proxy) {
+	if c.probing == nil {
+		c.probing = make(map[string]*config.Proxy)
+	}
+	c.probing[p.Name] = p
 }
 
-func (c *controller) probeOneCtx(ctx context.Context, p config.Proxy) probe.Report {
-	rep := probeCheck(ctx, p)
-	if p.Name != "" {
-		c.mu.Lock()
+func (c *controller) forgetProbeLocked(name string) {
+	delete(c.checks, name)
+	delete(c.probing, name)
+}
+
+func sameProxy(a, b config.Proxy) bool {
+	if a.Name != b.Name || a.Type != b.Type || a.Address != b.Address ||
+		a.Username != b.Username || a.Password != b.Password || a.Link != b.Link ||
+		a.SOCKSPort != b.SOCKSPort || a.LocalUser != b.LocalUser || a.LocalPass != b.LocalPass {
+		return false
+	}
+	if subscriptionDiffers(a, b) {
+		return false
+	}
+	if a.VLESS == nil || b.VLESS == nil {
+		return a.VLESS == b.VLESS
+	}
+	av, bv := *a.VLESS, *b.VLESS
+	av.Extra, bv.Extra = nil, nil
+	return reflect.DeepEqual(av, bv) && bytes.Equal(canonicalExtraBytes(a.VLESS), canonicalExtraBytes(b.VLESS))
+}
+
+func (c *controller) probeOneCtx(ctx context.Context, p *config.Proxy) (probe.Report, bool) {
+	rep := probeCheck(ctx, *p)
+	c.mu.Lock()
+	current := c.probing[p.Name] == p
+	if current {
+		delete(c.probing, p.Name)
+		if c.checks == nil {
+			c.checks = map[string]probe.Report{}
+		}
 		c.checks[p.Name] = rep
-		c.mu.Unlock()
+	}
+	c.mu.Unlock()
+	if current {
 		c.notifyState()
 	}
-	return rep
+	return rep, current
 }
 
 func cloneCfg(cfg *config.Config) *config.Config {

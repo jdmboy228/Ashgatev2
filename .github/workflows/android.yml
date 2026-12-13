@@ -145,7 +145,7 @@ jobs:
           ASHGATE_VERSION_CODE: ${{ github.run_number }}
         # Сначала JVM-тесты и lintRelease, затем релизный arm64 APK, затем clean и x86_64 APK для эмулятора.
         run: |
-          gradle --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+          gradle --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleDebug :app:assembleRelease
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/app-release.apk
           # Убеждаемся, что релизный APK содержит только arm64-v8a libgojni.so.

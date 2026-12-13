@@ -335,6 +335,104 @@ func TestChecksPrunedOnSave(t *testing.T) {
 	}
 }
 
+func TestProbeResultsFollowCurrentProxy(t *testing.T) {
+	old := probeCheck
+	defer func() { probeCheck = old }()
+	cfg := config.Default()
+	cfg.Proxies = []config.Proxy{
+		{Name: "target", Type: "socks5", Address: "first.invalid:1080"},
+		{Name: "other", Type: "socks5", Address: "other.invalid:1080"},
+	}
+	edited := config.DeepCopy(cfg)
+	edited.Proxies[0].Address = "second.invalid:1080"
+	deleted := config.DeepCopy(cfg)
+	deleted.Proxies = deleted.Proxies[1:]
+	const single, batch = "/api/probe", "/api/probe-all"
+	const body = `{"name":"target"}`
+	for _, tc := range []struct {
+		name, first, second string
+		save                []*config.Config
+	}{
+		{"edit after check", batch, "", []*config.Config{edited}},
+		{"edit during check", single, "", []*config.Config{edited}},
+		{"delete during check", single, "", []*config.Config{deleted}},
+		{"recreate during single", single, "", []*config.Config{deleted, cfg}},
+		{"recreate during batch", batch, "", []*config.Config{deleted, cfg}},
+		{"newer single", single, single, nil},
+		{"single overtakes batch", batch, single, nil},
+		{"batch overtakes single", single, batch, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newController(filepath.Join(t.TempDir(), "config.json"), config.DeepCopy(cfg), nil, hooks{})
+			defer c.shutdown()
+			started, release := make(chan struct{}), make(chan struct{})
+			probeCheck = func(_ context.Context, p config.Proxy) probe.Report {
+				if p.Name != "target" {
+					return probe.Report{OK: true, Label: "unrelated"}
+				}
+				select {
+				case <-started:
+					return probe.Report{OK: true, Label: "new"}
+				default:
+					close(started)
+					<-release
+					return probe.Report{OK: true, Label: "old"}
+				}
+			}
+			type probeResp struct {
+				code int
+				body string
+			}
+			done := make(chan probeResp, 1)
+			go func() {
+				code, respBody := apiPost(t, c, tc.first, body)
+				done <- probeResp{code, respBody}
+			}()
+			var firstResp probeResp
+			finish := sync.OnceFunc(func() {
+				close(release)
+				firstResp = <-done
+				if firstResp.code != http.StatusOK {
+					t.Errorf("first probe: HTTP %d", firstResp.code)
+				}
+			})
+			defer finish()
+			select {
+			case <-started:
+			case <-time.After(5 * time.Second):
+				t.Fatal("first probe did not start")
+			}
+			if tc.name == "edit after check" {
+				finish()
+				if got := c.snapshotFor(0, false).Checks["target"].Label; got != "old" {
+					t.Fatalf("initial result = %q", got)
+				}
+			}
+			for _, next := range tc.save {
+				if err := c.replace(config.DeepCopy(next)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.second != "" {
+				if code, _ := apiPost(t, c, tc.second, body); code != http.StatusOK {
+					t.Fatalf("second probe: HTTP %d", code)
+				}
+			}
+			finish()
+			if tc.first == batch && tc.name != "edit after check" && strings.Contains(firstResp.body, `"old"`) {
+				t.Errorf("stale batch response leaked old report: %s", firstResp.body)
+			}
+			checks := c.snapshotFor(0, false).Checks
+			if got, ok := checks["target"]; ok != (tc.second != "") || ok && got.Label != "new" {
+				t.Errorf("stale or missing result: %+v", checks)
+			}
+			if (tc.first == batch || tc.second == batch) && checks["other"].Label != "unrelated" {
+				t.Errorf("unrelated result lost: %+v", checks)
+			}
+		})
+	}
+}
+
 // Check all answers with the checks and leaves the one-shot notice alone.
 func TestProbeAllKeepsNotice(t *testing.T) {
 	old := probeCheck

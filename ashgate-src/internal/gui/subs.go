@@ -690,6 +690,7 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 	c.cfgGen++
 	var applyGen uint64
 	if reconnect {
+		c.forgetProbeLocked(name)
 		g.applyGen++
 		applyGen = g.applyGen
 		g.applying = true
@@ -828,6 +829,7 @@ func (c *controller) healthCheck(name, trigger string) {
 	}
 	var applyGen uint64
 	if switched {
+		c.forgetProbeLocked(name)
 		g.gen++
 		g.applyGen++
 		applyGen = g.applyGen
@@ -980,6 +982,7 @@ func (c *controller) probePrimary(name string) {
 	reason := g.fo.Reason
 	var applyGen uint64
 	if back {
+		c.forgetProbeLocked(name)
 		g.retries = 0
 		g.gen++
 		g.applyGen++

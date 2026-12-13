@@ -30,9 +30,15 @@ internal data class StoreSnapshot(
 
 internal interface StoreBackend {
     fun writeProfiles(profiles: List<StoreProfile>): Boolean
+    fun writeProfilesAndSelected(profiles: List<StoreProfile>, selectedId: String?): Boolean
     fun writeSelected(id: String?): Boolean
     fun writeApps(apps: Set<String>): Boolean
 }
+
+internal class StoreWriteException(
+    message: String,
+    cause: Throwable? = null,
+) : Exception(message, cause)
 
 /**
  * In-memory snapshot + FIFO single-thread writer for encrypted preferences.
@@ -40,7 +46,8 @@ internal interface StoreBackend {
  * [stateLock] protects only tiny in-memory copies and [ioExecutor] queue submission,
  * never crypto or disk I/O. Reads never wait on in-flight disk writes; UI writes
  * ([select], [saveApps]) return immediately after updating memory and enqueueing the
- * write in FIFO order.
+ * write in FIFO order. Failed writes revert only the failed operation from [snapshot]
+ * by replaying still-pending operations on top of the last [committed] state.
  */
 internal class StoreWriter(
     initial: StoreSnapshot,
@@ -50,7 +57,11 @@ internal class StoreWriter(
     private val onAsyncWriteError: (Throwable) -> Unit = {},
 ) {
     private val stateLock = Any()
+    private var committed = initial
     private var snapshot = initial
+    private val pending = ArrayDeque<(StoreSnapshot) -> StoreSnapshot>()
+
+    fun confirmed(): StoreSnapshot = synchronized(stateLock) { committed }
 
     fun profiles(): List<String> = synchronized(stateLock) {
         snapshot.profiles.map { it.json }
@@ -77,74 +88,60 @@ internal class StoreWriter(
     }
 
     /** Updates the in-memory selection immediately and enqueues persistence; returns the old id. */
-    fun select(id: String?): String? {
-        val old: String?
-        synchronized(stateLock) {
-            old = snapshot.selectedId
-            snapshot = snapshot.copy(selectedId = id)
-            submitAsync { backend.writeSelected(id) }
-        }
-        return old
+    fun select(
+        id: String?,
+        onResult: ((ok: Boolean, oldSelected: String?, error: Throwable?) -> Unit)? = null,
+    ): String? {
+        return submitWrite(
+            async = true,
+            prepare = { base -> base.copy(selectedId = id) to base.selectedId },
+            persist = { next, _ -> backend.writeSelected(next.selectedId) },
+            onResult = onResult,
+        )
     }
 
     /** Updates the in-memory app set immediately and enqueues persistence; returns the old count. */
-    fun saveApps(apps: Set<String>): Int {
+    fun saveApps(
+        apps: Set<String>,
+        onResult: ((ok: Boolean, oldCount: Int, error: Throwable?) -> Unit)? = null,
+    ): Int {
         val copy = apps.toSet()
-        val oldCount: Int
-        synchronized(stateLock) {
-            oldCount = snapshot.apps.size
-            snapshot = snapshot.copy(apps = copy)
-            submitAsync { backend.writeApps(copy) }
-        }
-        return oldCount
+        return submitWrite(
+            async = true,
+            prepare = { base -> base.copy(apps = copy) to base.apps.size },
+            persist = { next, _ -> backend.writeApps(next.apps) },
+            onResult = onResult,
+        )
     }
 
     data class PutResult(
         val added: Int,
         val total: Int,
         val autoSelectedId: String?,
+        val oldSelected: String? = null,
     )
 
-    fun putAll(incoming: List<StoreProfile>): PutResult {
+    fun putAll(
+        incoming: List<StoreProfile>,
+        removeDuplicateId: String? = null,
+        onSuccess: ((PutResult) -> Unit)? = null,
+    ): PutResult {
         if (incoming.isEmpty()) {
             val total = synchronized(stateLock) { snapshot.profiles.size }
-            return PutResult(added = 0, total = total, autoSelectedId = null)
+            val res = PutResult(added = 0, total = total, autoSelectedId = null)
+            onSuccess?.invoke(res)
+            return res
         }
-        val callerIsMain = isMainThread()
-        val listFuture: Future<*>
-        val selFuture: Future<*>?
-        val added: Int
-        val total: Int
-        val autoSelectedId: String?
-        synchronized(stateLock) {
-            val list = snapshot.profiles.toMutableList()
-            val before = list.size
-            for (profile in incoming) {
-                val at = list.indexOfFirst { it.id == profile.id }
-                if (at >= 0) list[at] = profile else list.add(profile)
-            }
-            val updated = list.toList()
-            added = updated.size - before
-            total = updated.size
-            val needAutoSelect = snapshot.selectedId == null
-            autoSelectedId = if (needAutoSelect) incoming.first().id else null
-            snapshot = if (needAutoSelect) {
-                snapshot.copy(profiles = updated, selectedId = autoSelectedId)
-            } else {
-                snapshot.copy(profiles = updated)
-            }
-            listFuture = submitWrite(callerIsMain) { backend.writeProfiles(updated) }
-            selFuture = if (needAutoSelect) {
-                submitWrite(callerIsMain) { backend.writeSelected(autoSelectedId) }
-            } else {
-                null
-            }
-        }
-        if (!callerIsMain) {
-            await(listFuture)
-            if (selFuture != null) await(selFuture)
-        }
-        return PutResult(added = added, total = total, autoSelectedId = autoSelectedId)
+        val entries = incoming.toList()
+        return submitWrite(
+            async = isMainThread(),
+            prepare = { base -> applyPutAll(base, entries, removeDuplicateId) },
+            persist = { next, res ->
+                if (res.autoSelectedId != null) backend.writeProfilesAndSelected(next.profiles, next.selectedId)
+                else backend.writeProfiles(next.profiles)
+            },
+            onResult = { ok, result, _ -> if (ok) onSuccess?.invoke(result) },
+        )
     }
 
     data class DeleteResult(
@@ -154,33 +151,51 @@ internal class StoreWriter(
         val selectionChanged: Boolean,
     )
 
-    fun delete(id: String): DeleteResult {
-        val callerIsMain = isMainThread()
-        val listFuture: Future<*>
-        val selFuture: Future<*>?
-        val total: Int
-        val oldSelected: String?
-        val newSelected: String?
-        val selectionChanged: Boolean
-        synchronized(stateLock) {
-            oldSelected = snapshot.selectedId
-            val updated = snapshot.profiles.filter { it.id != id }
-            total = updated.size
-            selectionChanged = oldSelected == id
-            newSelected = if (selectionChanged) updated.firstOrNull()?.id else oldSelected
-            snapshot = snapshot.copy(profiles = updated, selectedId = newSelected)
-            listFuture = submitWrite(callerIsMain) { backend.writeProfiles(updated) }
-            selFuture = if (selectionChanged) {
-                submitWrite(callerIsMain) { backend.writeSelected(newSelected) }
-            } else {
-                null
-            }
+    fun delete(
+        id: String,
+        onSuccess: ((DeleteResult) -> Unit)? = null,
+    ): DeleteResult {
+        return submitWrite(
+            async = isMainThread(),
+            prepare = { base -> applyDelete(base, id) },
+            persist = { next, res ->
+                if (res.selectionChanged) backend.writeProfilesAndSelected(next.profiles, next.selectedId)
+                else backend.writeProfiles(next.profiles)
+            },
+            onResult = { ok, result, _ -> if (ok) onSuccess?.invoke(result) },
+        )
+    }
+
+    private fun applyPutAll(
+        base: StoreSnapshot,
+        incoming: List<StoreProfile>,
+        removeDuplicateId: String?,
+    ): Pair<StoreSnapshot, PutResult> {
+        val list = base.profiles.toMutableList()
+        val before = list.size
+        for (profile in incoming) {
+            val at = list.indexOfFirst { it.id == profile.id }
+            if (at >= 0) list[at] = profile else list.add(profile)
         }
-        if (!callerIsMain) {
-            await(listFuture)
-            if (selFuture != null) await(selFuture)
-        }
-        return DeleteResult(
+        val added = list.size - before
+        // The first incoming profile keeps the edited id. A later row of a
+        // multi-line import can still use the other copy, in which case it stays.
+        val removed = removeDuplicateId != null && incoming.none { it.id == removeDuplicateId } &&
+            list.removeAll { it.id == removeDuplicateId }
+        val transfer = removed && base.selectedId == removeDuplicateId
+        val autoSelectedId = if (base.selectedId == null || transfer) incoming.first().id else null
+        val next = base.copy(profiles = list.toList(), selectedId = autoSelectedId ?: base.selectedId)
+        return next to PutResult(added, list.size, autoSelectedId, base.selectedId)
+    }
+
+    private fun applyDelete(base: StoreSnapshot, id: String): Pair<StoreSnapshot, DeleteResult> {
+        val oldSelected = base.selectedId
+        val updated = base.profiles.filter { it.id != id }
+        val total = updated.size
+        val selectionChanged = oldSelected == id
+        val newSelected = if (selectionChanged) updated.firstOrNull()?.id else oldSelected
+        val next = base.copy(profiles = updated, selectedId = newSelected)
+        return next to DeleteResult(
             total = total,
             oldSelected = oldSelected,
             newSelected = newSelected,
@@ -188,29 +203,62 @@ internal class StoreWriter(
         )
     }
 
-    private fun submitAsync(block: () -> Unit): Future<*> = submitWrite(callerIsMain = true, block = block)
-
-    private fun submitWrite(callerIsMain: Boolean, block: () -> Unit): Future<*> =
-        ioExecutor.submit(
-            Runnable {
-                try {
-                    block()
-                } catch (t: Throwable) {
-                    if (callerIsMain) {
-                        onAsyncWriteError(t)
-                    } else {
-                        throw t
+    // Each pending edit is evaluated once. Only a failed commit requires rebasing
+    // later edits, in FIFO order, on the last successfully written snapshot.
+    private fun <R> submitWrite(
+        async: Boolean,
+        prepare: (StoreSnapshot) -> Pair<StoreSnapshot, R>,
+        persist: (StoreSnapshot, R) -> Boolean,
+        onResult: ((Boolean, R, Throwable?) -> Unit)?,
+    ): R {
+        val optimistic: R
+        val future: Future<R>
+        synchronized(stateLock) {
+            var change = prepare(snapshot)
+            optimistic = change.second
+            pending.addLast { base ->
+                change = prepare(base)
+                change.first
+            }
+            try {
+                future = ioExecutor.submit<R> {
+                    val (next, result) = change
+                    val failure = try {
+                        if (persist(next, result)) null else StoreWriteException("store commit returned false")
+                    } catch (e: Exception) {
+                        e
                     }
+                    synchronized(stateLock) {
+                        pending.removeFirst()
+                        if (failure == null) committed = next
+                        else snapshot = pending.fold(committed) { base, edit -> edit(base) }
+                    }
+                    if (failure != null) {
+                        if (!async) throw failure
+                        onAsyncWriteError(failure)
+                    }
+                    onResult?.invoke(failure == null, result, failure)
+                    result
                 }
-            },
-        )
+            } catch (e: java.util.concurrent.RejectedExecutionException) {
+                pending.removeLast()
+                throw e
+            }
+            snapshot = change.first
+        }
+        return if (async) optimistic else await(future)
+    }
 
-    private fun await(future: Future<*>) {
+    private fun <R> await(future: Future<R>): R {
         try {
-            future.get()
+            return future.get()
         } catch (e: ExecutionException) {
             val cause = e.cause
-            if (cause is Exception) throw cause else throw e
+            when (cause) {
+                is Error -> throw cause
+                is Exception -> throw cause
+                else -> throw e
+            }
         }
     }
 }
@@ -227,17 +275,42 @@ object Store {
     /** The Keystore is failing right now; the saved data is untouched. */
     class Unavailable : Exception()
 
-    private class SharedPreferencesBackend(private val prefs: SharedPreferences) : StoreBackend {
-        override fun writeProfiles(profiles: List<StoreProfile>): Boolean {
-            val json = profiles.joinToString(separator = ",", prefix = "[", postfix = "]") { it.json }
-            return prefs.edit().putString("profiles", json).commit()
+    private class SharedPreferencesBackend(
+        private val prefs: SharedPreferences,
+        private var saved: StoreSnapshot,
+    ) : StoreBackend {
+        // SharedPreferences can change its memory cache even if commit fails.
+        // Overwrite all fields on the next attempt so a different edit cannot
+        // accidentally flush that failed change to disk.
+        private var repair = false
+
+        private fun write(next: StoreSnapshot, profiles: Boolean = false, selection: Boolean = false, apps: Boolean = false): Boolean {
+            val full = repair
+            repair = true
+            val editor = prefs.edit()
+            if (profiles || full) {
+                val json = next.profiles.joinToString(separator = ",", prefix = "[", postfix = "]") { it.json }
+                editor.putString("profiles", json)
+            }
+            if (selection || full) editor.putString("selected", next.selectedId)
+            if (apps || full) editor.putStringSet("apps", next.apps)
+            if (!editor.commit()) return false
+            saved = next
+            repair = false
+            return true
         }
 
+        override fun writeProfiles(profiles: List<StoreProfile>): Boolean =
+            write(saved.copy(profiles = profiles), profiles = true)
+
+        override fun writeProfilesAndSelected(profiles: List<StoreProfile>, selectedId: String?): Boolean =
+            write(saved.copy(profiles = profiles, selectedId = selectedId), profiles = true, selection = true)
+
         override fun writeSelected(id: String?): Boolean =
-            prefs.edit().putString("selected", id).commit()
+            write(saved.copy(selectedId = id), selection = true)
 
         override fun writeApps(apps: Set<String>): Boolean =
-            prefs.edit().putStringSet("apps", apps).commit()
+            write(saved.copy(apps = apps), apps = true)
     }
 
     private val openLock = Any()
@@ -277,7 +350,7 @@ object Store {
             val (prefs, initial) = openOrWipe(ctx)
             val created = StoreWriter(
                 initial = initial,
-                backend = SharedPreferencesBackend(prefs),
+                backend = SharedPreferencesBackend(prefs, initial),
                 ioExecutor = ioExecutor,
                 isMainThread = ::isMainThread,
                 onAsyncWriteError = { err ->
@@ -455,8 +528,8 @@ object Store {
     }
 
     fun profiles(ctx: Context): MutableList<JSONObject> {
-        val raw = openIfNeeded(ctx).profiles()
-        return MutableList(raw.size) { JSONObject(raw[it]) }
+        val raw = openIfNeeded(ctx).confirmed().profiles
+        return MutableList(raw.size) { JSONObject(raw[it].json) }
     }
 
     /** Adds a profile, or replaces the one with the same id. */
@@ -465,100 +538,133 @@ object Store {
     }
 
     /** Adds or replaces several profiles in one encrypted write. */
-    fun putAll(ctx: Context, incoming: List<JSONObject>) {
+    fun putAll(ctx: Context, incoming: List<JSONObject>, removeDuplicateId: String? = null) {
         if (incoming.isEmpty()) return
         val w = openIfNeeded(ctx)
         val entries = incoming.map { profile ->
             if (!profile.has("id")) profile.put("id", UUID.randomUUID().toString())
             StoreProfile(profile.getString("id"), profile.toString())
         }
-        val res = w.putAll(entries)
-        AppLog.d(
-            LogComponent.CONFIG,
-            LogEvents.CONFIG_SAVE_END,
-            "profiles stored",
-            mapOf(
-                "incoming" to incoming.size,
-                "added" to res.added,
-                "profiles_count" to res.total,
-            ),
-            result = "ok",
-        )
-        if (res.autoSelectedId != null) {
-            AppLog.d(
+        try {
+            w.putAll(entries, removeDuplicateId) { res ->
+                AppLog.d(
+                    LogComponent.CONFIG,
+                    LogEvents.CONFIG_SAVE_END,
+                    "profiles stored",
+                    mapOf(
+                        "incoming" to incoming.size,
+                        "added" to res.added,
+                        "profiles_count" to res.total,
+                    ),
+                    result = "ok",
+                )
+                if (res.autoSelectedId != null) {
+                    AppLog.d(
+                        LogComponent.CONFIG,
+                        LogEvents.CONFIG_SAVE_END,
+                        "selection stored",
+                        mapOf("old_selected" to res.oldSelected?.take(8), "new_selected" to res.autoSelectedId.take(8)),
+                        result = "ok",
+                    )
+                }
+            }
+        } catch (e: Exception) {
+            AppLog.e(
                 LogComponent.CONFIG,
                 LogEvents.CONFIG_SAVE_END,
-                "selection stored",
-                mapOf("old_selected" to null, "new_selected" to res.autoSelectedId.take(8)),
-                result = "ok",
+                "profiles store failed",
+                mapOf("incoming" to incoming.size),
+                throwable = e,
+                result = "error",
             )
+            throw StoreWriteException(ctx.getString(R.string.store_save_failed), e)
         }
     }
 
     fun delete(ctx: Context, id: String) {
         val w = openIfNeeded(ctx)
-        val res = w.delete(id)
-        if (res.selectionChanged) {
-            AppLog.d(
+        try {
+            w.delete(id) { res ->
+                if (res.selectionChanged) {
+                    AppLog.d(
+                        LogComponent.CONFIG,
+                        LogEvents.CONFIG_SAVE_END,
+                        "selection stored",
+                        mapOf("old_selected" to res.oldSelected?.take(8), "new_selected" to res.newSelected?.take(8)),
+                        result = "ok",
+                    )
+                }
+                AppLog.d(
+                    LogComponent.CONFIG,
+                    LogEvents.CONFIG_SAVE_END,
+                    "profile deleted",
+                    mapOf(
+                        "profiles_count" to res.total,
+                        "old_selected" to res.oldSelected?.take(8),
+                        "new_selected" to res.newSelected?.take(8),
+                    ),
+                    result = "ok",
+                )
+            }
+        } catch (e: Exception) {
+            AppLog.e(
                 LogComponent.CONFIG,
                 LogEvents.CONFIG_SAVE_END,
-                "selection stored",
-                mapOf("old_selected" to res.oldSelected?.take(8), "new_selected" to res.newSelected?.take(8)),
-                result = "ok",
+                "profile delete failed",
+                mapOf("profile_id" to id.take(8)),
+                throwable = e,
+                result = "error",
             )
+            throw StoreWriteException(ctx.getString(R.string.store_save_failed), e)
         }
-        AppLog.d(
-            LogComponent.CONFIG,
-            LogEvents.CONFIG_SAVE_END,
-            "profile deleted",
-            mapOf(
-                "profiles_count" to res.total,
-                "old_selected" to res.oldSelected?.take(8),
-                "new_selected" to res.newSelected?.take(8),
-            ),
-            result = "ok",
-        )
     }
 
     fun find(ctx: Context, id: String?): JSONObject? {
-        val raw = openIfNeeded(ctx).find(id) ?: return null
+        val raw = openIfNeeded(ctx).confirmed().profiles.firstOrNull { it.id == id }?.json ?: return null
         return JSONObject(raw)
     }
 
-    fun selectedId(ctx: Context): String? = openIfNeeded(ctx).selectedId()
+    fun selectedId(ctx: Context): String? = openIfNeeded(ctx).confirmed().selectedId
 
-    fun select(ctx: Context, id: String?) {
+    fun select(ctx: Context, id: String?, onResult: ((Boolean, Throwable?) -> Unit)? = null) {
         val w = openIfNeeded(ctx)
-        val old = w.select(id)
-        if (old != id) {
-            AppLog.d(
-                LogComponent.CONFIG,
-                LogEvents.CONFIG_SAVE_END,
-                "selection stored",
-                mapOf("old_selected" to old?.take(8), "new_selected" to id?.take(8)),
-                result = "ok",
-            )
+        w.select(id) { ok, old, err ->
+            if (ok && old != id) {
+                AppLog.d(
+                    LogComponent.CONFIG,
+                    LogEvents.CONFIG_SAVE_END,
+                    "selection stored",
+                    mapOf("old_selected" to old?.take(8), "new_selected" to id?.take(8)),
+                    result = "ok",
+                )
+            }
+            onResult?.invoke(ok, err)
         }
     }
 
     fun selected(ctx: Context): JSONObject? {
-        val raw = openIfNeeded(ctx).selected() ?: return null
+        val state = openIfNeeded(ctx).confirmed()
+        val raw = state.profiles.firstOrNull { it.id == state.selectedId }?.json ?: return null
         return JSONObject(raw)
     }
 
     /** Package names of the apps that go through the tunnel. */
-    fun apps(ctx: Context): Set<String> = openIfNeeded(ctx).apps()
+    fun apps(ctx: Context): Set<String> = openIfNeeded(ctx).confirmed().apps
 
-    fun saveApps(ctx: Context, apps: Set<String>) {
+    fun saveApps(ctx: Context, apps: Set<String>, onResult: ((Boolean, Throwable?) -> Unit)? = null) {
         val w = openIfNeeded(ctx)
         val copy = apps.toSet()
-        val oldCount = w.saveApps(copy)
-        AppLog.d(
-            LogComponent.CONFIG,
-            LogEvents.CONFIG_SAVE_END,
-            "apps stored",
-            mapOf("apps_count" to copy.size, "old_count" to oldCount),
-            result = "ok",
-        )
+        w.saveApps(copy) { ok, oldCount, err ->
+            if (ok) {
+                AppLog.d(
+                    LogComponent.CONFIG,
+                    LogEvents.CONFIG_SAVE_END,
+                    "apps stored",
+                    mapOf("apps_count" to copy.size, "old_count" to oldCount),
+                    result = "ok",
+                )
+            }
+            onResult?.invoke(ok, err)
+        }
     }
 }

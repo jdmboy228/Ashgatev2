@@ -74,4 +74,20 @@ object ProfileInput {
         val used = assignedIds.filterNotNull().toSet()
         return savedForFirst.firstOrNull { it !in used }
     }
+
+    /** Persist the whole edit before deciding whether a running tunnel needs the new profile. */
+    internal fun saveAndReconnect(
+        existing: Map<String, List<String>>,
+        incoming: List<String?>,
+        edited: String?,
+        persist: (assigned: List<String?>, duplicate: String?) -> Set<String>,
+        activeSelection: () -> String?,
+        reconnect: () -> Unit,
+    ): Set<String> {
+        val assigned = ids(existing, incoming, edited)
+        val duplicate = duplicateOnEdit(existing, incoming, assigned, edited)
+        val changed = persist(assigned, duplicate)
+        if (activeSelection()?.let { it in changed } == true) reconnect()
+        return changed
+    }
 }

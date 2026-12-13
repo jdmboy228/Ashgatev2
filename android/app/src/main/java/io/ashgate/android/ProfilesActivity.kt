@@ -9,6 +9,7 @@ import android.view.ViewGroup
 import android.widget.BaseAdapter
 import android.widget.ListView
 import android.widget.TextView
+import android.widget.Toast
 import io.ashgate.android.TunnelService.State
 import org.json.JSONObject
 import kotlin.concurrent.thread
@@ -20,6 +21,8 @@ class ProfilesActivity : Activity() {
 
     /** Read once per refresh: every read decrypts, and each row needs it. */
     private var selectedId: String? = null
+    private var pendingSelectedId: String? = null
+    private var selectSeq = 0L
     private val adapter = Adapter()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -42,37 +45,76 @@ class ProfilesActivity : Activity() {
         list.emptyView = findViewById(R.id.empty)
         list.adapter = adapter
         list.setOnItemClickListener { _, row, position, _ ->
-            val id = profiles[position].getString("id")
-            if (id == selectedId) return@setOnItemClickListener
             val p = profiles[position]
-            val reconnecting = TunnelService.state != State.OFF
-            val oldId = selectedId
+            val id = p.getString("id")
+            if (id == (pendingSelectedId ?: selectedId)) return@setOnItemClickListener
+            val kind = kindOf(p)
+            val server = LogSanitizer.maskServerAddr(hostOf(p))
             val opId = AppLog.newId()
-            Store.select(this, id)
-            selectedId = id
-            AppLog.i(
-                LogComponent.UI,
-                LogEvents.UI_PROXY_CHANGE,
-                "profile selected",
-                mapOf(
-                    "action" to "select",
-                    "old_id" to oldId?.take(8),
-                    "new_id" to id.take(8),
-                    "kind" to kindOf(p),
-                    "server" to LogSanitizer.maskServerAddr(hostOf(p)),
-                    "reconnecting" to reconnecting,
-                ),
-                opId = opId,
-            )
-            adapter.notifyDataSetChanged()
-            // The check fades in on the picked profile.
-            row.findViewById<View>(R.id.check).apply {
-                animate().cancel()
-                alpha = 0f
-                animate().alpha(1f).setDuration(200).start()
+            val appCtx = applicationContext
+            val seq = ++selectSeq
+            pendingSelectedId = id
+            val onFailure: (Throwable?) -> Unit = { err ->
+                runOnUiThread {
+                    if (seq == selectSeq) pendingSelectedId = null
+                    val msg = if (err is Store.Unavailable) R.string.store_unavailable else R.string.store_save_failed
+                    Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+                    if (!isFinishing && !isDestroyed) {
+                        adapter.notifyDataSetChanged()
+                    }
+                }
             }
-            // A running tunnel moves to the new profile.
-            if (reconnecting) TunnelService.connect(this, opId, TunnelLogRules.PROFILE_SWITCH)
+            try {
+                Store.select(appCtx, id) { ok, err ->
+                    if (!ok) {
+                        onFailure(err)
+                        return@select
+                    }
+                    runOnUiThread {
+                        if (seq == selectSeq) pendingSelectedId = null
+                        val oldId = selectedId
+                        selectedId = id
+                        val reconnecting = TunnelService.state != State.OFF
+                        AppLog.i(
+                            LogComponent.UI,
+                            LogEvents.UI_PROXY_CHANGE,
+                            "profile selected",
+                            mapOf(
+                                "action" to "select",
+                                "old_id" to oldId?.take(8),
+                                "new_id" to id.take(8),
+                                "kind" to kind,
+                                "server" to server,
+                                "reconnecting" to reconnecting,
+                            ),
+                            opId = opId,
+                        )
+                        if (!isFinishing && !isDestroyed) {
+                            adapter.notifyDataSetChanged()
+                            if (row.tag == id) {
+                                // The check fades in on the picked profile.
+                                row.findViewById<View>(R.id.check).apply {
+                                    animate().cancel()
+                                    alpha = 0f
+                                    animate().alpha(1f).setDuration(200).start()
+                                }
+                            }
+                        }
+                        // A running tunnel moves to the new profile.
+                        if (reconnecting) TunnelService.connect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
+                    }
+                }
+            } catch (e: Exception) {
+                AppLog.e(
+                    LogComponent.CONFIG,
+                    LogEvents.CONFIG_SAVE_END,
+                    "profile select failed",
+                    mapOf("new_selected" to id.take(8)),
+                    throwable = e,
+                    result = "error",
+                )
+                onFailure(e)
+            }
         }
         list.setOnItemLongClickListener { _, _, position, _ ->
             // A tap on «Назад» or «Добавить» right before would open two screens.
@@ -144,7 +186,9 @@ class ProfilesActivity : Activity() {
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
             val v = convertView ?: layoutInflater.inflate(R.layout.profile_row, parent, false)
             val p = profiles[position]
-            val selected = p.getString("id") == selectedId
+            val rowId = p.getString("id")
+            v.tag = rowId
+            val selected = rowId == selectedId
             // Hairlines only between rows.
             v.findViewById<View>(R.id.divider).visibility = if (position == 0) View.GONE else View.VISIBLE
             v.findViewById<TextView>(R.id.name).apply {
