@@ -131,6 +131,8 @@ jobs:
           GOOS: windows
           GOARCH: amd64
         run: |
+          go test -count=1 ./internal/windivert -run '^TestEmbeddedRelease$'
+          if ($LASTEXITCODE -ne 0) { throw "Embedded WinDivert integrity check failed" }
           go run github.com/tc-hib/go-winres@v0.3.1 make --in winres/winres.json --arch amd64 --out cmd/ashgate/rsrc
           if ($LASTEXITCODE -ne 0) { throw "go-winres failed (exit code $LASTEXITCODE)" }
 

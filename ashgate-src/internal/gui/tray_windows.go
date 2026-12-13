@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"image/color"
 	"runtime"
+	"strings"
+	"time"
 	"unsafe"
 
 	"ashgate/internal/logging"
+	"ashgate/internal/version"
 	"golang.org/x/sys/windows"
 )
 
@@ -47,6 +50,19 @@ type trayState struct {
 }
 
 var tray trayState
+
+func addStartupTray(owner uintptr) error {
+	var err error
+	for attempt := 0; attempt < 5; attempt++ {
+		if attempt > 0 {
+			time.Sleep(150 * time.Millisecond)
+		}
+		if err = trayAdd(owner); err == nil {
+			return nil
+		}
+	}
+	return err
+}
 
 func trayAdd(owner uintptr) error {
 	tray.hwnd = owner
@@ -137,6 +153,14 @@ func trayUpdate(running bool, flows int64, errText string) {
 	}
 }
 
+// Explorer can retain an orphan after a forced exit. Delete only the
+// predecessor's HWND/UID pair, before registering the new window.
+func removeOldTray(hwnd uintptr) {
+	nid := NotifyIconData{HWnd: hwnd, UID: 1}
+	nid.CbSize = uint32(unsafe.Sizeof(nid))
+	shellNotify(nimDelete, &nid)
+}
+
 func trayNotify(msg uint32, icon uintptr, tip string) bool {
 	nid := NotifyIconData{
 		CbSize:           uint32(unsafe.Sizeof(NotifyIconData{})),
@@ -149,6 +173,9 @@ func trayNotify(msg uint32, icon uintptr, tip string) bool {
 	if msg == nimDelete {
 		nid.UFlags = 0
 	}
+	if msg != nimDelete {
+		tip = strings.Replace(tip, "Ashgate", "Ashgate "+version.Version, 1)
+	}
 	u, err := windows.UTF16FromString(tip)
 	if err == nil {
 		if len(u) > len(nid.SzTip) {
@@ -156,7 +183,11 @@ func trayNotify(msg uint32, icon uintptr, tip string) bool {
 		}
 		copy(nid.SzTip[:], u)
 	}
-	r, _, _ := pNotifyIcon.Call(uintptr(msg), uintptr(unsafe.Pointer(&nid)))
+	return shellNotify(msg, &nid)
+}
+
+var shellNotify = func(msg uint32, nid *NotifyIconData) bool {
+	r, _, _ := pNotifyIcon.Call(uintptr(msg), uintptr(unsafe.Pointer(nid)))
 	return r != 0
 }
 

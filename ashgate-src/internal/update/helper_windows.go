@@ -14,7 +14,9 @@ import (
 	"time"
 
 	"ashgate/internal/killswitch"
+	"ashgate/internal/securepath"
 	"ashgate/internal/service"
+	"ashgate/internal/windivert"
 	"golang.org/x/sys/windows"
 )
 
@@ -80,7 +82,8 @@ func Prepare(dir, digest, config string, resume, svc bool) error {
 		return err
 	}
 	helper := filepath.Join(dir, "apply.exe")
-	src, err := os.Open(exe)
+	// Run a copy of the verified release so its embedded pair matches new.exe.
+	src, err := os.Open(filepath.Join(dir, "new.exe"))
 	if err != nil {
 		return err
 	}
@@ -96,7 +99,10 @@ func Prepare(dir, digest, config string, resume, svc bool) error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(helper, "apply-update", strconv.Itoa(os.Getpid()), digest, config, strconv.FormatBool(resume), strconv.FormatBool(svc))
+	if err = verifyFile(helper, digest); err != nil {
+		return err
+	}
+	cmd := exec.Command(helper, "apply-update", strconv.Itoa(os.Getpid()), digest, config, strconv.FormatBool(resume), strconv.FormatBool(svc), exe)
 	cmd.Dir = dir
 	return confirmHelper(cmd, dir, digest, 20*time.Second)
 }
@@ -158,12 +164,19 @@ func RunHelper(args []string, quit func()) error {
 	root := filepath.Dir(dir)
 	live := filepath.Join(root, "ashgate.exe")
 	staged := filepath.Join(dir, "new.exe")
-	if len(args) != 5 || !Resuming() || !windows.GetCurrentProcessToken().IsElevated() || filepath.Base(exe) != "apply.exe" || !strings.HasPrefix(filepath.Base(dir), ".ashgate-") || !protected(dir) || !protected(root) || !protected(live) {
+	target, err := installRoot()
+	if err != nil {
+		return err
+	}
+	if len(args) != 6 || !strings.EqualFold(root, target) || !Resuming() || !windows.GetCurrentProcessToken().IsElevated() || filepath.Base(exe) != "apply.exe" || !strings.HasPrefix(filepath.Base(dir), ".ashgate-") || !securepath.Protected(dir) || !securepath.Protected(staged) {
 		return errors.New("небезопасный путь обновления")
 	}
 	pid, err := strconv.ParseUint(args[0], 10, 32)
 	if err != nil {
 		return err
+	}
+	if int(pid) != os.Getppid() {
+		return errors.New("не удалось подтвердить родительский процесс")
 	}
 	ph, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, uint32(pid))
 	if err != nil {
@@ -172,14 +185,39 @@ func RunHelper(args []string, quit func()) error {
 	defer windows.CloseHandle(ph)
 	buf := make([]uint16, 32768)
 	size := uint32(len(buf))
-	if windows.QueryFullProcessImageName(ph, 0, &buf[0], &size) != nil || !strings.EqualFold(windows.UTF16ToString(buf), live) {
+	if windows.QueryFullProcessImageName(ph, 0, &buf[0], &size) != nil || !strings.EqualFold(windows.UTF16ToString(buf), args[5]) {
 		return errors.New("не удалось подтвердить процесс Ashgate")
 	}
 	if err = verifyFile(staged, args[1]); err != nil {
 		return err
 	}
-	// Give the installed image the same read/execute permissions as its predecessor.
-	sd, err := windows.GetNamedSecurityInfo(live, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
+	if err = verifyFile(exe, args[1]); err != nil {
+		return err
+	}
+	if err = windivert.Stage(dir); err != nil {
+		return err
+	}
+	// A first installation has no predecessor. Use a new file inheriting the
+	// installation directory's ACL, never permissions from Downloads.
+	aclSource := live
+	if _, e := os.Lstat(live); os.IsNotExist(e) {
+		f, e := os.CreateTemp(root, ".permissions-")
+		if e != nil {
+			return e
+		}
+		aclSource = f.Name()
+		f.Close()
+		defer os.Remove(aclSource)
+	} else if e != nil || !securepath.Protected(live) {
+		return errors.New("небезопасные права ashgate.exe")
+	}
+	for _, name := range driverNames {
+		path := filepath.Join(root, name)
+		if _, e := os.Lstat(path); !os.IsNotExist(e) && !securepath.Protected(path) {
+			return fmt.Errorf("небезопасные права %s", name)
+		}
+	}
+	sd, err := windows.GetNamedSecurityInfo(aclSource, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return err
 	}
@@ -191,14 +229,19 @@ func RunHelper(args []string, quit func()) error {
 	if err != nil {
 		return err
 	}
-	if err = windows.SetNamedSecurityInfo(staged, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, owner, nil, acl, nil); err != nil {
-		return err
+	for _, name := range []string{"new.exe", driverNames[0], driverNames[1]} {
+		if err = windows.SetNamedSecurityInfo(filepath.Join(dir, name), windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION, owner, nil, acl, nil); err != nil {
+			return err
+		}
 	}
 	svc, err := ActiveService(live, args[2])
 	if err != nil || svc != (args[4] == "true") {
 		return errors.New("состояние службы Ashgate изменилось")
 	}
 	defer func() {
+		for _, name := range driverNames {
+			os.Remove(filepath.Join(dir, name))
+		}
 		for _, p := range []string{staged, filepath.Join(dir, "confirmed"), filepath.Join(dir, "previous.exe"), exe, dir} {
 			if e := os.Remove(p); e != nil && !os.IsNotExist(e) {
 				name, _ := windows.UTF16PtrFromString(p)
@@ -246,12 +289,15 @@ func RunHelper(args []string, quit func()) error {
 		}
 	}
 	if err = verifyFile(staged, args[1]); err == nil {
-		err = replace(dir, start)
+		err = replaceBundle(dir, start)
 	}
 	if errors.Is(err, errRollback) {
 		return err
 	}
 	if err != nil && !errors.Is(err, errStillRunning) {
+		if _, statErr := os.Stat(live); os.IsNotExist(statErr) {
+			return err
+		}
 		if e := start(); e != nil {
 			return fmt.Errorf("%w. Не удалось повторно запустить Ashgate: %v", err, e)
 		}

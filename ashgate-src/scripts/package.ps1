@@ -25,6 +25,13 @@ $dll = Get-ChildItem -Recurse $dest -Filter WinDivert.dll | Where-Object { $_.Fu
 $sys = Get-ChildItem -Recurse $dest -Filter WinDivert64.sys | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
 if (-not $dll -or -not $sys) { throw "WinDivert x64 files not found in $zip" }
 
+foreach ($file in @($dll, $sys)) {
+    $embedded = Join-Path $root ("internal\windivert\" + $file.Name + ".bin")
+    if ((Get-FileHash $file.FullName).Hash -ne (Get-FileHash $embedded).Hash) {
+        throw "Embedded WinDivert differs from the verified release: $($file.Name)"
+    }
+}
+
 $winres = Join-Path $root "winres\winres.json"
 $out = Join-Path $root "cmd\ashgate\rsrc"
 # Native commands do not throw on failure: check $LASTEXITCODE.

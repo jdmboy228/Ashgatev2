@@ -106,9 +106,9 @@ const (
 	fwpMatchEqual        = 0
 	fwpMatchFlagsNoneSet = 8
 
-	fwpUint32        = 3
-	fwpUint64        = 4
-	fwpByteBlobType  = 12
+	fwpUint32       = 3
+	fwpUint64       = 4
+	fwpByteBlobType = 12
 
 	fwpConditionFlagIsLoopback = 0x00000001
 
@@ -204,24 +204,24 @@ type fwpmFilterEnumTemplate0 struct {
 var (
 	modFwpuclnt = windows.NewLazySystemDLL("fwpuclnt.dll")
 
-	procFwpmEngineOpen0               = modFwpuclnt.NewProc("FwpmEngineOpen0")
-	procFwpmEngineClose0              = modFwpuclnt.NewProc("FwpmEngineClose0")
-	procFwpmTransactionBegin0         = modFwpuclnt.NewProc("FwpmTransactionBegin0")
-	procFwpmTransactionCommit0        = modFwpuclnt.NewProc("FwpmTransactionCommit0")
-	procFwpmTransactionAbort0         = modFwpuclnt.NewProc("FwpmTransactionAbort0")
-	procFwpmProviderAdd0              = modFwpuclnt.NewProc("FwpmProviderAdd0")
-	procFwpmProviderGetByKey0         = modFwpuclnt.NewProc("FwpmProviderGetByKey0")
-	procFwpmProviderDeleteByKey0      = modFwpuclnt.NewProc("FwpmProviderDeleteByKey0")
-	procFwpmSubLayerAdd0              = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
-	procFwpmSubLayerGetByKey0         = modFwpuclnt.NewProc("FwpmSubLayerGetByKey0")
-	procFwpmSubLayerDeleteByKey0      = modFwpuclnt.NewProc("FwpmSubLayerDeleteByKey0")
-	procFwpmFilterAdd0                = modFwpuclnt.NewProc("FwpmFilterAdd0")
-	procFwpmFilterDeleteById0         = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
-	procFwpmFilterCreateEnumHandle0   = modFwpuclnt.NewProc("FwpmFilterCreateEnumHandle0")
-	procFwpmFilterEnum0               = modFwpuclnt.NewProc("FwpmFilterEnum0")
-	procFwpmFilterDestroyEnumHandle0  = modFwpuclnt.NewProc("FwpmFilterDestroyEnumHandle0")
-	procFwpmGetAppIdFromFileName0     = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
-	procFwpmFreeMemory0               = modFwpuclnt.NewProc("FwpmFreeMemory0")
+	procFwpmEngineOpen0              = modFwpuclnt.NewProc("FwpmEngineOpen0")
+	procFwpmEngineClose0             = modFwpuclnt.NewProc("FwpmEngineClose0")
+	procFwpmTransactionBegin0        = modFwpuclnt.NewProc("FwpmTransactionBegin0")
+	procFwpmTransactionCommit0       = modFwpuclnt.NewProc("FwpmTransactionCommit0")
+	procFwpmTransactionAbort0        = modFwpuclnt.NewProc("FwpmTransactionAbort0")
+	procFwpmProviderAdd0             = modFwpuclnt.NewProc("FwpmProviderAdd0")
+	procFwpmProviderGetByKey0        = modFwpuclnt.NewProc("FwpmProviderGetByKey0")
+	procFwpmProviderDeleteByKey0     = modFwpuclnt.NewProc("FwpmProviderDeleteByKey0")
+	procFwpmSubLayerAdd0             = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
+	procFwpmSubLayerGetByKey0        = modFwpuclnt.NewProc("FwpmSubLayerGetByKey0")
+	procFwpmSubLayerDeleteByKey0     = modFwpuclnt.NewProc("FwpmSubLayerDeleteByKey0")
+	procFwpmFilterAdd0               = modFwpuclnt.NewProc("FwpmFilterAdd0")
+	procFwpmFilterDeleteById0        = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
+	procFwpmFilterCreateEnumHandle0  = modFwpuclnt.NewProc("FwpmFilterCreateEnumHandle0")
+	procFwpmFilterEnum0              = modFwpuclnt.NewProc("FwpmFilterEnum0")
+	procFwpmFilterDestroyEnumHandle0 = modFwpuclnt.NewProc("FwpmFilterDestroyEnumHandle0")
+	procFwpmGetAppIdFromFileName0    = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
+	procFwpmFreeMemory0              = modFwpuclnt.NewProc("FwpmFreeMemory0")
 )
 
 func wfpErr(op string, r1 uintptr) error {
@@ -438,7 +438,10 @@ type wfpFilterKey struct {
 // each of our four ALE layers explicitly with providerKey scoped to
 // AshgateProviderGUID.
 func enumAshgateFilters(engine uintptr) ([]wfpFilterEntry, error) {
-	provKey := AshgateProviderGUID
+	return enumProviderFilters(engine, AshgateProviderGUID)
+}
+
+func enumProviderFilters(engine uintptr, provKey windows.GUID) ([]wfpFilterEntry, error) {
 	var out []wfpFilterEntry
 	for _, layer := range wfpBlockLayers {
 		tmpl := fwpmFilterEnumTemplate0{
@@ -545,8 +548,7 @@ func (e wfpFilterEntry) matchesSpec() bool {
 		e.hasLoopback
 }
 
-func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
-	provKey := AshgateProviderGUID
+func ensureProvider(engine uintptr, provKey windows.GUID) (created bool, err error) {
 	hasProv, err := fwpmProviderGetByKey0(engine, &provKey)
 	if err != nil {
 		return false, err
@@ -561,7 +563,7 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 			return false, err
 		}
 		prov := fwpmProvider0{
-			providerKey: AshgateProviderGUID,
+			providerKey: provKey,
 			displayData: fwpmDisplayData0{name: provName, description: provDesc},
 			flags:       fwpmProviderFlagPersistent,
 		}
@@ -573,6 +575,15 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 		created = true
 	}
 
+	return created, nil
+}
+
+func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
+	provKey := AshgateProviderGUID
+	created, err = ensureProvider(engine, provKey)
+	if err != nil {
+		return false, err
+	}
 	slKey := AshgateSubLayerGUID
 	hasSL, err := fwpmSubLayerGetByKey0(engine, &slKey)
 	if err != nil {
@@ -605,7 +616,7 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 	return created, nil
 }
 
-func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byte) error {
+func addBlockFilter(engine uintptr, provKey, layer windows.GUID, path string, appID []byte) error {
 	name16, err := windows.UTF16PtrFromString(RuleName)
 	if err != nil {
 		return err
@@ -636,7 +647,6 @@ func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byt
 			},
 		},
 	}
-	provKey := AshgateProviderGUID
 	maxW := wfpMaxFilterWeight
 	filter := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: name16, description: desc16},
@@ -667,7 +677,20 @@ type wfpBackend struct{}
 
 func newDefaultBackend() Backend { return wfpBackend{} }
 
+// Older releases clear their own provider on exit when the permanent kill
+// switch is off. Keep the transfer filters under a separate persistent key.
+var transferProvider = windows.GUID{Data1: 0x56408cb2, Data2: 0xb251, Data3: 0x4910, Data4: [8]byte{0x92, 0xb3, 0x88, 0x13, 0x5c, 0x22, 0xa0, 0x71}}
+
+func ProtectTransfer(paths []string) error {
+	_, err := syncProvider(paths, transferProvider)
+	return err
+}
+
 func (wfpBackend) Sync(paths []string) ([]string, error) {
+	return syncProvider(paths, AshgateProviderGUID)
+}
+
+func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 	type appTarget struct {
 		path  string
 		appID []byte
@@ -718,7 +741,14 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 		}
 	}
 
-	existing, err := enumAshgateFilters(engine)
+	if provider == transferProvider && len(targets) > 0 {
+		added, e := ensureProvider(engine, provider)
+		if e != nil {
+			return nil, e
+		}
+		createdMeta = createdMeta || added
+	}
+	existing, err := enumProviderFilters(engine, provider)
 	if err != nil {
 		return nil, err
 	}
@@ -733,7 +763,9 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 				continue
 			}
 		}
-		toDelete = append(toDelete, f.id)
+		if provider != transferProvider {
+			toDelete = append(toDelete, f.id)
+		}
 	}
 
 	// Add missing filters BEFORE deleting stale ones so there is no gap
@@ -745,7 +777,7 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 			if present[k] {
 				continue
 			}
-			if err := addBlockFilter(engine, layer, t.path, t.appID); err != nil {
+			if err := addBlockFilter(engine, provider, layer, t.path, t.appID); err != nil {
 				return nil, err
 			}
 			present[k] = true
@@ -771,7 +803,13 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 	return applied, nil
 }
 
-func (wfpBackend) Clear() error {
+func (wfpBackend) Clear() error { return clearProvider(AshgateProviderGUID, nil) }
+
+// Check ownership inside the WFP write transaction. An outgoing GUI's
+// delayed startup sync must not remove filters just installed by a successor.
+func FinishTransfer(outgoing func() bool) error { return clearProvider(transferProvider, outgoing) }
+
+func clearProvider(provider windows.GUID, outgoing func() bool) error {
 	engine, err := fwpmEngineOpen0()
 	if err != nil {
 		return err
@@ -788,7 +826,16 @@ func (wfpBackend) Clear() error {
 		}
 	}()
 
-	existing, err := enumAshgateFilters(engine)
+	if provider == transferProvider {
+		exists, e := fwpmProviderGetByKey0(engine, &provider)
+		if e != nil || !exists {
+			return e
+		}
+		if outgoing != nil && outgoing() {
+			return errors.New("идёт передача управления Ashgate")
+		}
+	}
+	existing, err := enumProviderFilters(engine, provider)
 	if err != nil {
 		return err
 	}
@@ -798,6 +845,11 @@ func (wfpBackend) Clear() error {
 		}
 	}
 
+	if provider == transferProvider {
+		if err := fwpmProviderDeleteByKey0(engine, &provider); err != nil {
+			return err
+		}
+	}
 	if err := fwpmTransactionCommit0(engine); err != nil {
 		return err
 	}
@@ -806,6 +858,9 @@ func (wfpBackend) Clear() error {
 }
 
 func (wfpBackend) Cleanup() error {
+	if err := FinishTransfer(nil); err != nil {
+		return err
+	}
 	engine, err := fwpmEngineOpen0()
 	if err != nil {
 		return err

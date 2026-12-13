@@ -609,6 +609,11 @@ func (c *controller) syncKill() error {
 	default:
 		err = c.blockFailClosedLocked(fw, paths)
 	}
+	if err == nil && c.hooks.finishTransfer != nil && (!c.updateResume || running && c.ksClean) {
+		if err = c.hooks.finishTransfer(); err == nil {
+			c.hooks.finishTransfer = nil
+		}
+	}
 	if running && err == nil && c.ksClean {
 		c.updateResume = false
 	}

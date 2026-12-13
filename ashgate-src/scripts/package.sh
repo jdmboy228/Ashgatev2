@@ -34,6 +34,9 @@ if [ -z "$dll" ] || [ -z "$sys" ]; then
   exit 1
 fi
 
+cmp "$dll" internal/windivert/WinDivert.dll.bin
+cmp "$sys" internal/windivert/WinDivert64.sys.bin
+
 if command -v go >/dev/null 2>&1; then
   if ! go run github.com/tc-hib/go-winres@v0.3.1 make --in "$PWD/winres/winres.json" --arch amd64 --out "$PWD/cmd/ashgate/rsrc"; then
     echo "warning: go-winres failed; administrator rights will be requested at runtime" >&2

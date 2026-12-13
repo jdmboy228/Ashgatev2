@@ -15,6 +15,7 @@ import (
 )
 
 const (
+	transferMutex = `Global\AshgateTransfer`
 	instanceMutex = `Global\Ashgate`
 	instanceEvent = `Global\AshgateShow`
 	// The creator (elevated admin / SYSTEM) gets full access. Everyone else
@@ -30,18 +31,35 @@ const (
 
 const alreadyRunning = "Ashgate уже запущен. Если окна не видно, откройте диспетчер задач и завершите лишний ashgate.exe, затем запустите снова."
 
-// claimInstance makes this process the only window. A second process, elevated
-// or not, asks the first to come forward and leaves. release closes the mutex
-// so the next launch can open a window after Выход.
-func claimInstance() (release func(), already bool) {
+// Serialize contenders until the successor holds the original mutex. A
+// second click during shutdown must not acquire it between the two GUIs.
+func claimInstance(path string, explicit bool) (release func(), already bool) {
+	if isAdmin() {
+		gateSA := sdSA(quitSDDL)
+		if gateSA == nil {
+			alert("Не удалось защитить передачу управления Ashgate.")
+			return func() {}, true
+		}
+		gate, exists, err := createInstanceMutex(gateSA, transferMutex)
+		if gate != 0 {
+			defer windows.CloseHandle(gate)
+		}
+		if exists || err != nil {
+			return func() {}, true
+		}
+		if instancePresent() {
+			if _, err := takeOver(path, explicit); err != nil {
+				alert("Не удалось передать управление Ashgate: " + err.Error())
+				return func() {}, true
+			}
+		}
+	}
 	sa := sdSA(mutexSDDL)
 	if sa == nil {
 		alert("Не удалось подготовить единственный экземпляр Ashgate.")
 		return func() {}, true
 	}
-	mutex, exists, err := createNamed(func(name *uint16) (windows.Handle, error) {
-		return windows.CreateMutex(sa, false, name)
-	}, instanceMutex)
+	mutex, exists, err := createInstanceMutex(sa, instanceMutex)
 	if exists || accessDenied(err) {
 		if mutex != 0 {
 			windows.CloseHandle(mutex)
@@ -158,8 +176,10 @@ func createStrictEvent(sddl, name string) windows.Handle {
 	return ev
 }
 
-func instancePresent() bool {
-	ptr, err := windows.UTF16PtrFromString(instanceMutex)
+func instancePresent() bool { return mutexPresent(instanceMutex) }
+
+func mutexPresent(name string) bool {
+	ptr, err := windows.UTF16PtrFromString(name)
 	if err != nil {
 		return false
 	}
@@ -333,4 +353,8 @@ func sdSA(sddl string) *windows.SecurityAttributes {
 		SecurityDescriptor: sd,
 		InheritHandle:      0,
 	}
+}
+
+func createInstanceMutex(sa *windows.SecurityAttributes, name string) (windows.Handle, bool, error) {
+	return createNamed(func(n *uint16) (windows.Handle, error) { return windows.CreateMutex(sa, false, n) }, name)
 }
