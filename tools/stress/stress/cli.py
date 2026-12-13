@@ -956,7 +956,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         unremovable_temp_rules: list[dict[str, str]] = []
         config_rollback_error = ""
         if config_guard is not None:
-            had_temp_rules = config_guard.has_temp_rules()
+            had_temp_rules = config_guard.has_temp_rules() or config_guard.has_orphan_temp_rules()
             try:
                 config_guard.restore(retries=3)
                 if had_temp_rules:

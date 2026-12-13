@@ -1326,13 +1326,159 @@ def test_orphaned_temp_rules_file_cleaned_up_on_next_restore(tmp_path: Path) -> 
             install_signal_hook=False,
         )
         guard.backup()
-        assert guard.has_temp_rules() is True
+        # The leftover record is an orphan of a previous run, not a rule of this run.
+        assert guard.has_temp_rules() is False
+        assert guard.has_orphan_temp_rules() is False
+        assert guard.orphan_cleanup_error == ""
         assert guard.restore() is True
         assert not temp_file.exists()
         assert srv.forbidden_calls == 0
         procs = [r["process"] for r in srv.cfg["rules"]]
         assert r"C:\synthetic\orphaned_client.exe" not in procs
         assert "protected-browser.exe" in procs
+
+
+def test_current_run_temp_rule_is_tracked_only_after_add(tmp_path: Path) -> None:
+    """has_temp_rules() reports rules added by this run, not persisted leftovers."""
+    cfg, raw_extras = _make_synthetic_config(socks_port=0, kill_switch=True)
+    runtime_dir = tmp_path / ".runtime"
+
+    with _FakeAshgate0928Server(cfg=cfg, extra_raw_by_proxy=raw_extras) as srv:
+        masker = SecretMasker()
+        client = _make_test_token_client(srv, masker)
+        guard = ConfigGuard(
+            client,
+            backup_dir=runtime_dir,
+            masker=masker,
+            install_signal_hook=False,
+        )
+        guard.backup()
+        assert guard.has_temp_rules() is False
+        assert guard.has_orphan_temp_rules() is False
+
+        guard.add_temp_proxy_rule(
+            r"C:\synthetic\current_run_client.exe",
+            "vless-xhttp-synth",
+        )
+        assert guard.has_temp_rules() is True
+        assert guard.has_orphan_temp_rules() is False
+        assert (runtime_dir / "temp_rules.json").is_file()
+
+        assert guard.restore() is True
+        assert guard.has_temp_rules() is False
+        assert guard.has_orphan_temp_rules() is False
+        assert not (runtime_dir / "temp_rules.json").exists()
+
+
+def test_orphan_record_absent_from_config_is_not_counted_as_current_run(tmp_path: Path) -> None:
+    """A stale persisted record for an already-removed rule is dropped without a config write."""
+    cfg, raw_extras = _make_synthetic_config(socks_port=0, kill_switch=True)
+    runtime_dir = tmp_path / ".runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    temp_file = runtime_dir / "temp_rules.json"
+    temp_file.write_text(
+        json.dumps(
+            {"version": 1, "temp_rules": [{"process": r"C:\synthetic\already_gone.exe"}]}
+        ),
+        encoding="utf-8",
+    )
+
+    with _FakeAshgate0928Server(cfg=cfg, extra_raw_by_proxy=raw_extras) as srv:
+        masker = SecretMasker()
+        client = _make_test_token_client(srv, masker)
+        guard = ConfigGuard(
+            client,
+            backup_dir=runtime_dir,
+            masker=masker,
+            install_signal_hook=False,
+        )
+        guard.backup()
+        assert srv.post_config_calls == 0
+        assert guard.has_temp_rules() is False
+        assert guard.has_orphan_temp_rules() is False
+        assert guard.orphan_cleanup_error == ""
+        assert not temp_file.exists()
+        assert guard.restore() is True
+
+
+def test_orphan_cleanup_403_keeps_manual_hint_and_does_not_set_temp_rule_added(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Preflight must not claim a temp rule was added when only an old orphan was rejected."""
+    monkeypatch.setattr("stress.scenarios.preflight.find_ashgate_pids", lambda: [4242])
+    monkeypatch.setattr(
+        "stress.scenarios.preflight.probe_direct_external_ip",
+        lambda timeout=5.0: "198.51.100.77",
+    )
+
+    cfg, raw_extras = _make_synthetic_config(socks_port=0, kill_switch=True)
+    cfg["rules"].append(
+        {
+            "enabled": True,
+            "process": r"C:\synthetic\orphaned_client.exe",
+            "action": "proxy",
+            "proxy": "vless-xhttp-synth",
+            "children": False,
+            "killSwitch": False,
+        }
+    )
+    runtime_dir = tmp_path / ".runtime"
+    runtime_dir.mkdir(parents=True, exist_ok=True)
+    temp_file = runtime_dir / "temp_rules.json"
+    temp_file.write_text(
+        json.dumps(
+            {"version": 1, "temp_rules": [{"process": r"C:\synthetic\orphaned_client.exe"}]}
+        ),
+        encoding="utf-8",
+    )
+    jsonl_path = tmp_path / "logs" / "ashgate.jsonl"
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    jsonl_path.write_text("", encoding="utf-8")
+
+    with _FakeAshgate0928Server(
+        cfg=cfg,
+        extra_raw_by_proxy=raw_extras,
+        jsonl_path=jsonl_path,
+        reject_writes_after=0,
+    ) as srv:
+        masker = SecretMasker()
+        client = _make_test_token_client(srv, masker)
+        caps = client.probe_capabilities(preferred_proxy="vless-xhttp-synth")
+        guard = ConfigGuard(
+            client,
+            backup_dir=runtime_dir,
+            masker=masker,
+            install_signal_hook=False,
+        )
+        ctx = _make_run_ctx(
+            tmp_path,
+            api_client=client,
+            config_guard=guard,
+            jsonl_path=jsonl_path,
+            masker=masker,
+            worker=_StubWorker(tmp_path),
+            caps=caps,
+        )
+
+        pre_res = PreflightScenario().run(ctx)
+
+        # The orphan from the previous run is not a rule of this run.
+        assert guard.has_temp_rules() is False
+        assert guard.has_orphan_temp_rules() is True
+        assert guard.orphan_cleanup_error
+        hint = guard.format_manual_cleanup_hint()
+        assert "orphaned_client.exe" in hint
+        assert "Приложения / Правила" in hint
+        assert temp_file.exists()
+
+        assert pre_res.status == Status.FAIL
+        assert any(
+            a.kind == "orphaned_temp_rules" and a.severity == "WARN"
+            for a in pre_res.anomalies
+        )
+        assert any(a.kind == "temp_rule_forbidden" for a in pre_res.anomalies)
+        assert pre_res.metrics["temp_rule_added"] is False
+        assert ctx.client_routed_via_proxy is False
 
 
 class _StubChildWorker(_StubWorker):

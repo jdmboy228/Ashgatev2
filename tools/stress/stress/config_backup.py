@@ -74,6 +74,10 @@ class ConfigGuard:
         self._prev_sigint: Any = None
         self._temp_rule_processes: dict[str, str] = {}  # normalized rule key -> raw process path
         self._temp_rule_proxies: dict[str, str] = {}  # normalized rule key -> proxy name
+        # Rules recorded by a previous, unclean run (persisted temp_rules.json).
+        # They are tracked separately so they never look like rules added by this run.
+        self._orphan_rule_processes: dict[str, str] = {}
+        self._orphan_cleanup_error: str = ""
         self._rollback_blocked: bool = False
         self._rollback_error: str = ""
         self._unremovable_rules: list[dict[str, str]] = []
@@ -118,7 +122,11 @@ class ConfigGuard:
             self._prev_sigint = None
 
     def _atexit_restore(self) -> None:
-        if not self._restored and (self._temp_rule_processes or self.temp_rules_path.exists()):
+        if not self._restored and (
+            self._temp_rule_processes
+            or self._orphan_rule_processes
+            or self.temp_rules_path.exists()
+        ):
             try:
                 self.restore(retries=1)
             except Exception:
@@ -148,7 +156,9 @@ class ConfigGuard:
         return loaded
 
     def _save_persisted_temp_rules(self) -> None:
-        if not self._temp_rule_processes:
+        merged = dict(self._orphan_rule_processes)
+        merged.update(self._temp_rule_processes)
+        if not merged:
             self._delete_persisted_temp_rules()
             return
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -156,7 +166,7 @@ class ConfigGuard:
             "version": 1,
             "temp_rules": [
                 {"process": proc}
-                for _, proc in sorted(self._temp_rule_processes.items())
+                for _, proc in sorted(merged.items())
             ],
         }
         self.temp_rules_path.write_text(
@@ -172,7 +182,17 @@ class ConfigGuard:
                 pass
 
     def has_temp_rules(self) -> bool:
-        return bool(self._temp_rule_processes or self._load_persisted_temp_rules())
+        """True only for rules added by THIS run, never for leftover records from old runs."""
+        return bool(self._temp_rule_processes)
+
+    def has_orphan_temp_rules(self) -> bool:
+        """True if temporary rules left by a previous run are still in Ashgate's config."""
+        return bool(self._orphan_rule_processes)
+
+    @property
+    def orphan_cleanup_error(self) -> str:
+        """Non-empty when orphaned rules from previous runs could not be removed at start."""
+        return self._orphan_cleanup_error
 
     @property
     def rollback_blocked(self) -> bool:
@@ -183,8 +203,8 @@ class ConfigGuard:
         return self._rollback_error
 
     def remaining_temp_rules(self) -> list[dict[str, str]]:
-        """Return list of tracked temporary rules that have not yet been removed."""
-        merged = dict(self._load_persisted_temp_rules())
+        """Return temporary rules of this run and orphaned ones that are still present."""
+        merged = dict(self._orphan_rule_processes)
         merged.update(self._temp_rule_processes)
         if self._unremovable_rules:
             by_key = {_rule_key(r.get("process", "")): dict(r) for r in self._unremovable_rules}
@@ -228,14 +248,57 @@ class ConfigGuard:
         self.masker.register_from_config(cfg)
 
         persisted = self._load_persisted_temp_rules()
-        if persisted:
-            for k, v in persisted.items():
-                self._temp_rule_processes.setdefault(k, v)
-            self._restored = False
+        for key, proc in persisted.items():
+            # Entries written by this same run must not be reclassified as orphans.
+            if key not in self._temp_rule_processes:
+                self._orphan_rule_processes.setdefault(key, proc)
 
         self._initialized = True
         self._install_safety_nets()
+        self._cleanup_orphan_rules(cfg)
+        if self._orphan_rule_processes:
+            self._restored = False
         return copy.deepcopy(cfg)
+
+    def _cleanup_orphan_rules(self, cfg: dict[str, Any]) -> None:
+        """Try to remove temporary rules left by previous, unclean runs.
+
+        Orphans are never counted as rules of the current run. When removal is
+        impossible (e.g. HTTP 403 from the test token) they stay tracked and
+        ``orphan_cleanup_error`` plus ``format_manual_cleanup_hint()`` tell the
+        operator what to delete in Ashgate's UI.
+        """
+        if not self._orphan_rule_processes:
+            return
+        rules = list(cfg.get("rules") or [])
+        remaining = [
+            r
+            for r in rules
+            if not (
+                isinstance(r, dict)
+                and _rule_key(str(r.get("process") or "")) in self._orphan_rule_processes
+            )
+        ]
+        if len(remaining) == len(rules):
+            # Orphans are already absent (e.g. removed manually); drop stale records.
+            self._orphan_rule_processes.clear()
+            self._orphan_cleanup_error = ""
+            self._save_persisted_temp_rules()
+            return
+        cleaned = copy.deepcopy(cfg)
+        cleaned["rules"] = remaining
+        try:
+            self.apply_config(cleaned)
+        except Exception as exc:
+            self._orphan_cleanup_error = (
+                "Не удалось удалить осиротевшие временные правила прошлых запусков: "
+                f"{self.masker.mask_text(str(exc))}"
+            )
+            return
+        cfg["rules"] = remaining
+        self._orphan_rule_processes.clear()
+        self._orphan_cleanup_error = ""
+        self._save_persisted_temp_rules()
 
     def current_config(self) -> dict[str, Any]:
         state = self.api.get_state()
@@ -492,6 +555,7 @@ class ConfigGuard:
         HTTP 403 responses from Ashgate's test-token policy.
         """
         targets = dict(self._load_persisted_temp_rules())
+        targets.update(self._orphan_rule_processes)
         targets.update(self._temp_rule_processes)
 
         if not targets:
@@ -523,6 +587,8 @@ class ConfigGuard:
 
                 self._temp_rule_processes.clear()
                 self._temp_rule_proxies.clear()
+                self._orphan_rule_processes.clear()
+                self._orphan_cleanup_error = ""
                 self._unremovable_rules.clear()
                 self._rollback_blocked = False
                 self._rollback_error = ""

@@ -110,6 +110,20 @@ class PreflightScenario(BaseScenario):
         ):
             try:
                 ctx.config_guard.backup()
+                orphan_error = getattr(ctx.config_guard, "orphan_cleanup_error", "")
+                if orphan_error:
+                    hint = ctx.config_guard.format_manual_cleanup_hint()
+                    msg = f"{orphan_error}. {hint}" if hint else orphan_error
+                    ctx.log_action(msg)
+                    anomalies.append(
+                        AnomalyFinding(
+                            scenario=self.name,
+                            kind="orphaned_temp_rules",
+                            severity="WARN",
+                            message=ctx.masker.mask_text(msg),
+                            ts=utc_now_iso(),
+                        )
+                    )
                 ctx.config_guard.add_temp_proxy_rule(
                     str(ctx.client_exe),
                     caps.active_proxy_name,
