@@ -3018,7 +3018,8 @@ async function commitSub(m) {
   renderModal();
   try {
     const res = await post("/api/subscription", { name: p.name, url: p.subUrl });
-    if (modal === m) modal = null;
+    // The state event may already have rendered before the POST returned.
+    if (modal === m) { modal = null; renderModal(); }
     built = "";
     if (!sseConnected) await refresh();
     // The subscription URL is never part of the event.
