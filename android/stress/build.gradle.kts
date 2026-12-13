@@ -13,8 +13,8 @@ android {
         applicationId = "app.ashgate.stress"
         minSdk = 24
         targetSdk = 35
-        versionCode = (System.getenv("ASHGATE_VERSION_CODE")?.takeIf { it.isNotBlank() } ?: "1").toInt()
-        versionName = System.getenv("ASHGATE_STRESS_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.2"
+        versionCode = (System.getenv("ASHGATE_VERSION_CODE")?.takeIf { it.isNotBlank() } ?: "2").toInt()
+        versionName = System.getenv("ASHGATE_STRESS_VERSION_NAME")?.takeIf { it.isNotBlank() } ?: "0.1.3"
     }
 
     val keystore = System.getenv("ANDROID_KEYSTORE_FILE")

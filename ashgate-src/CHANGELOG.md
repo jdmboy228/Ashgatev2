@@ -824,6 +824,14 @@ hit-test родителя до них не доходил. Рамка снова
 
 ## Android
 
+## Android 0.1.11
+
+Структурный рефакторинг S1 (чистые Kotlin-хелперы, Ashgate Stress `0.1.3` и усиление Android CI):
+
+- **Android App (`0.1.11`):** выделены чистые Kotlin-модули без зависимостей от `android.*` — `StoreWriter.kt` и `EncryptedStoreOpener.kt` (из `Store.kt`), `SimpleJson.kt` (из `LogFormatter.kt`), `LogDisplayFormatter.kt` (из `LogsActivity.kt`), `SummaryAccumulator.kt` с декомпозицией `add` (из `LogSummary.kt`). Формат хранилища, логов и привязки `AndroidManifest.xml` не менялись.
+- **Ashgate Stress (`0.1.3`):** декомпозированы `LeakVerdict.kt` (`ProbeObservations`, `NetworkVerdicts`, `DnsAndRuVerdicts`, `WindowAndLoadVerdicts`), `StressService.kt` (`StressStateStore`, `StressSuiteRunner`, `StressNotificationHelper` с вызовом `notifyListeners` строго вне `runLock`/`logLock`), `Endpoints.kt` (`EndpointParsers` и дедупликация GeoIP-проберов), `ReportSanitizer.kt` (`ReportJsonFormatter`, `ReportTextFormatter`), `LoadStressRunner.kt` (`RecoveryTracker`) и `LeakWindowRunner.kt` (`WindowScheduleTracker`). Оптимизации P16: предсортировка `extraSecrets` один раз на отчёт и кольцевой буфер `ArrayDeque(2000)` с ленивым снимком в `StressStateStore`.
+- **Android CI (REPORT #1: A23, A24, N18):** проверки `app-check`/`stress-check` отделены от релизной подписи `apk`/`stress-apk`; отчёты `lintRelease` публикуются до `:app:clean`; проверяются обе ABI (`arm64-v8a` и `x86_64`), подписи и SHA-256 контрольные суммы; включён `-race` для `./mobile/`; `smoke.sh` и `ui.py` проверяют свежесть `ui.xml`, статус `adb`, `logcat -b crash` и завершение `monkey` (покрыто юнит-тестами `android/ci/test_smoke_ci.py`).
+
 ## Android 0.1.10
 
 - Если название приложения не удалось прочитать, в списке видно имя пакета и выбор сохраняется.

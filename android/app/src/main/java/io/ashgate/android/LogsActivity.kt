@@ -15,9 +15,6 @@ import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Locale
-import java.util.TimeZone
 import kotlin.concurrent.thread
 
 /**
@@ -49,13 +46,6 @@ class LogsActivity : Activity() {
     private var generation = 0
 
     private val adapter = Adapter()
-
-    /** The records store UTC; the rows show the phone's time. Main thread only. */
-    private val isoFormat = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
-        timeZone = TimeZone.getTimeZone("UTC")
-        isLenient = false
-    }
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
     /** One rounded background per level, shared by the rows. */
     private val badges = HashMap<LogLevel, GradientDrawable>()
@@ -134,13 +124,12 @@ class LogsActivity : Activity() {
     }
 
     /** «512 Б», «12,0 КБ», «3,4 МБ»: one decimal from a kilobyte up. */
-    private fun formatSize(bytes: Long): String = when {
-        bytes < 1024L -> bytes.toString() + " " + getString(R.string.logs_unit_b)
-        bytes < 1024L * 1024L -> oneDecimal(bytes / 1024.0) + " " + getString(R.string.logs_unit_kb)
-        else -> oneDecimal(bytes / (1024.0 * 1024.0)) + " " + getString(R.string.logs_unit_mb)
-    }
-
-    private fun oneDecimal(value: Double): String = String.format(Locale.ROOT, "%.1f", value)
+    private fun formatSize(bytes: Long): String = LogDisplayFormatter.formatSize(
+        bytes = bytes,
+        unitB = getString(R.string.logs_unit_b),
+        unitKb = getString(R.string.logs_unit_kb),
+        unitMb = getString(R.string.logs_unit_mb),
+    )
 
     /** The stored minimum level; [AppLog.setMinLevel] saves it and records the change. */
     private fun pickLevel() {
@@ -359,7 +348,7 @@ class LogsActivity : Activity() {
         if (record.fields.isNotEmpty()) {
             text.append("\n\n").append(getString(R.string.logs_detail_context))
             for ((key, value) in record.fields) {
-                text.append('\n').append("  ").append(key).append(" = ").append(flatValue(value))
+                text.append('\n').append("  ").append(key).append(" = ").append(LogDisplayFormatter.flatValue(value))
             }
         }
         val hasError = record.errType != null || record.err != null || record.errCode != null ||
@@ -412,55 +401,6 @@ class LogsActivity : Activity() {
         }
     }
 
-    /** `10:20:30.123` in the phone's time zone; the raw value if it cannot be parsed. */
-    private fun formatTime(ts: String): String {
-        val date = try {
-            isoFormat.parse(ts)
-        } catch (_: Exception) {
-            null
-        }
-        return if (date == null) ts else timeFormat.format(date)
-    }
-
-    /**
-     * `HH:mm:ss.SSS` taken out of a `YYYY-MM-DDTHH:MM:SS.SSS±HH:MM` local
-     * timestamp without parsing; null when the value has another shape.
-     */
-    private fun shortLocalTime(tsLocal: String): String? {
-        if (tsLocal.length < 23 || tsLocal[10] != 'T') return null
-        val candidate = tsLocal.substring(11, 23)
-        if (candidate[2] != ':' || candidate[5] != ':' || candidate[8] != '.') return null
-        return candidate
-    }
-
-    /** The local time of a row, or the UTC timestamp as a fallback. */
-    private fun displayTime(record: LogRecord): String =
-        shortLocalTime(record.tsLocal) ?: formatTime(record.ts)
-
-    private fun flatValue(value: Any?): String = value?.toString()
-        ?.replace('\r', ' ')
-        ?.replace('\n', ' ')
-        ?.replace('\t', ' ')
-        ?: "null"
-
-    /** The event, timing, ids, context pairs and error summary of one row. */
-    private fun contextLine(record: LogRecord): String {
-        val parts = ArrayList<String>(record.fields.size + 6)
-        if (record.event.isNotEmpty() && record.event != LogEvents.LOG_MESSAGE) {
-            parts.add("event=" + record.event)
-        }
-        record.durationMs?.let { parts.add("duration_ms=" + it) }
-        record.result?.takeIf { it.isNotEmpty() }?.let { parts.add("result=" + it) }
-        // The row already shows conn_id when present, so op_id is added here
-        // to keep both ids visible.
-        if (record.connId != null) record.opId?.let { parts.add("op_id=" + it) }
-        record.errCode?.takeIf { it.isNotEmpty() }?.let { parts.add("err_code=" + it) }
-        for ((key, value) in record.fields) parts.add(key + "=" + flatValue(value))
-        val error = record.err ?: record.errType
-        if (error != null) parts.add("err=" + error)
-        return parts.joinToString("  ")
-    }
-
     private inner class Adapter : BaseAdapter() {
         override fun getCount() = records.size
 
@@ -473,7 +413,7 @@ class LogsActivity : Activity() {
             val record = records[position]
             view.findViewById<View>(R.id.divider).visibility = if (position == 0) View.GONE else View.VISIBLE
             view.findViewById<TextView>(R.id.time).apply {
-                text = displayTime(record)
+                text = LogDisplayFormatter.displayTime(record)
                 typeface = Fonts.mono(context)
             }
             view.findViewById<TextView>(R.id.level).apply {
@@ -496,7 +436,7 @@ class LogsActivity : Activity() {
                 text = record.msg
                 typeface = Fonts.medium(context)
             }
-            val details = contextLine(record)
+            val details = LogDisplayFormatter.contextLine(record)
             view.findViewById<TextView>(R.id.ctx).apply {
                 text = details
                 visibility = if (details.isEmpty()) View.GONE else View.VISIBLE

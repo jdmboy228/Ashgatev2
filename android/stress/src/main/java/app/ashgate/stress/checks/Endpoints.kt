@@ -4,8 +4,6 @@ import app.ashgate.stress.model.BaselineHash
 import app.ashgate.stress.model.IpObservation
 import app.ashgate.stress.model.ResolverObservation
 import app.ashgate.stress.net.HttpProbeClient
-import org.json.JSONArray
-import org.json.JSONObject
 import java.security.SecureRandom
 
 data class RunController(
@@ -28,9 +26,9 @@ data class FastIpSample(
 )
 
 /**
- * Curated HTTPS, DNS, STUN, QUIC, and RU-routing endpoints plus in-memory parsers.
- * Raw IP addresses extracted from responses are immediately converted to salted hashes
- * and never logged or persisted.
+ * Curated HTTPS, DNS, STUN, QUIC, and RU-routing endpoints plus in-memory probes.
+ * Pure response parsing lives in [EndpointParsers]; raw IP addresses extracted from
+ * responses are immediately converted to salted hashes and never logged or persisted.
  */
 object Endpoints {
 
@@ -59,21 +57,9 @@ object Endpoints {
         DotTarget("common.dot.dns.yandex.net", "common.dot.dns.yandex.net", "Yandex DoT (common.dot.dns.yandex.net)")
     )
 
-    fun dnsTargetLabel(server: String): String = when (server.trim()) {
-        "1.1.1.1", "1.0.0.1" -> "Cloudflare"
-        "8.8.8.8", "8.8.4.4" -> "Google"
-        "9.9.9.9" -> "Quad9"
-        "77.88.8.8", "77.88.8.1" -> "Yandex"
-        else -> "DNS"
-    }
+    fun dnsTargetLabel(server: String): String = EndpointParsers.dnsTargetLabel(server)
 
-    fun dohTargetLabel(url: String): String = when {
-        url.contains("1.1.1.1") -> "Cloudflare DoH"
-        url.contains("dns.google") -> "Google DoH"
-        url.contains("77.88.8.8") -> "Yandex DoH (by IP)"
-        url.contains("dns.yandex") -> "Yandex DoH (dns.yandex)"
-        else -> "DoH"
-    }
+    fun dohTargetLabel(url: String): String = EndpointParsers.dohTargetLabel(url)
 
     data class StunTarget(val host: String, val port: Int) {
         val label: String get() = "$host:$port"
@@ -113,10 +99,6 @@ object Endpoints {
     private const val ASN_UNKNOWN = ""
 
     private val random = SecureRandom()
-    private val mailRuIpRegex = Regex("""IP:\s*(\d{1,3}(?:\.\d{1,3}){3})""")
-    private val nicRuIpRegex = Regex("""class="ip-value"[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})""")
-    private val yandexInternetIpRegex = Regex("""general-info__parameter-value[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})""")
-    private val whatIsMyIpRuRegex = Regex("""title="[^"]*"[^>]*>\s*(\d{1,3}(?:\.\d{1,3}){3})\s*</h1>""")
 
     fun randomNonce(len: Int = 8): String {
         val chars = "abcdefghijklmnopqrstuvwxyz0123456789"
@@ -133,15 +115,14 @@ object Endpoints {
         timeoutMs: Int = 5000
     ): List<IpObservation> {
         val out = mutableListOf<IpObservation>()
-        out += probeIpSb(salt, asnCache, timeoutMs)
-        out += probeIpWhoIs(salt, asnCache, timeoutMs)
-        out += probeIfconfigCo(salt, asnCache, timeoutMs)
+        out += probeGeoIpJson("api.ip.sb", "https://api.ip.sb/geoip", nestedConnection = false, salt, asnCache, timeoutMs)
+        out += probeGeoIpJson("ipwho.is", "https://ipwho.is/", nestedConnection = true, salt, asnCache, timeoutMs)
+        out += probeGeoIpJson("ifconfig.co", "https://ifconfig.co/json", nestedConnection = false, salt, asnCache, timeoutMs)
 
-        val successCount = out.count { it.success }
-        if (successCount < 2) {
+        if (out.count { it.success } < 2) {
             for ((label, url) in FAST_V4_ECHO_URLS) {
                 val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
-                val rawIp = if (resp.statusCode in 200..299) extractIpv4FromResponse(resp.body) else null
+                val rawIp = if (resp.statusCode in 200..299) EndpointParsers.extractIpv4FromResponse(resp.body) else null
                 if (rawIp != null) {
                     val asn = lookupAsnInMemory(rawIp, asnCache)
                     out += buildIpv4Observation(label, rawIp, asn, salt)
@@ -167,7 +148,7 @@ object Endpoints {
         val (label, url) = FAST_V4_ECHO_URLS[index % FAST_V4_ECHO_URLS.size]
         val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
         if (resp.statusCode in 200..299) {
-            val rawIp = extractIpv4FromResponse(resp.body)
+            val rawIp = EndpointParsers.extractIpv4FromResponse(resp.body)
             if (rawIp != null) {
                 val ipHash = BaselineHash.hashIpv4(salt, rawIp)
                 val ipTag = BaselineHash.tagIpv4(salt, rawIp)
@@ -200,7 +181,7 @@ object Endpoints {
             freshConnection = true
         )
         if (resp.statusCode in 200..299) {
-            val rawIp = extractIpv6FromResponse(resp.body)
+            val rawIp = EndpointParsers.extractIpv6FromResponse(resp.body)
             if (rawIp != null) {
                 val prefixHash = BaselineHash.hashIpv6Prefix64(salt, rawIp)
                 val prefixTag = BaselineHash.tagIpv6Prefix64(salt, rawIp)
@@ -231,7 +212,7 @@ object Endpoints {
         val out = mutableListOf<IpObservation>()
         for ((label, url) in IPV6_ECHO_URLS) {
             val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
-            val rawIp = if (resp.statusCode in 200..299) extractIpv6FromResponse(resp.body) else null
+            val rawIp = if (resp.statusCode in 200..299) EndpointParsers.extractIpv6FromResponse(resp.body) else null
             if (rawIp != null) {
                 val ipHash = BaselineHash.saltedHash(salt, "ipv6", rawIp)
                 val prefixHash = BaselineHash.hashIpv6Prefix64(salt, rawIp)
@@ -263,45 +244,34 @@ object Endpoints {
         timeoutMs: Int = 5000
     ): List<IpObservation> {
         val out = mutableListOf<IpObservation>()
-
         // 1. ip.mail.ru (.ru)
-        out += probeRuRegexEndpoint("ip.mail.ru", "https://ip.mail.ru/", mailRuIpRegex, salt, asnCache, timeoutMs)
+        out += probeRuRegexEndpoint("ip.mail.ru", "https://ip.mail.ru/", EndpointParsers.mailRuIpRegex, salt, asnCache, timeoutMs)
         // 2. ip.nic.ru (.ru)
-        out += probeRuRegexEndpoint("ip.nic.ru", "https://ip.nic.ru/", nicRuIpRegex, salt, asnCache, timeoutMs)
+        out += probeRuRegexEndpoint("ip.nic.ru", "https://ip.nic.ru/", EndpointParsers.nicRuIpRegex, salt, asnCache, timeoutMs)
         // 3. yandex.ru/internet/ (.ru)
-        out += probeRuRegexEndpoint("yandex.ru", "https://yandex.ru/internet/", yandexInternetIpRegex, salt, asnCache, timeoutMs)
+        out += probeRuRegexEndpoint("yandex.ru", "https://yandex.ru/internet/", EndpointParsers.yandexInternetIpRegex, salt, asnCache, timeoutMs)
         // 4. yandex.com/internet/ (non-.ru RU ecosystem domain in rubypass — L1)
-        out += probeRuRegexEndpoint("yandex.com", "https://yandex.com/internet/", yandexInternetIpRegex, salt, asnCache, timeoutMs)
+        out += probeRuRegexEndpoint("yandex.com", "https://yandex.com/internet/", EndpointParsers.yandexInternetIpRegex, salt, asnCache, timeoutMs)
 
         // Fallback .ru IP page if primary endpoints failed
         if (out.count { it.success } < 2) {
-            out += probeRuRegexEndpoint("whatismyip.ru", "https://whatismyip.ru/", whatIsMyIpRuRegex, salt, asnCache, timeoutMs)
+            out += probeRuRegexEndpoint("whatismyip.ru", "https://whatismyip.ru/", EndpointParsers.whatIsMyIpRuRegex, salt, asnCache, timeoutMs)
         }
         return out
     }
 
-    internal fun extractRuPublicIpv4(body: String, pattern: Regex): String? {
-        val raw = pattern.find(body)?.groupValues?.getOrNull(1) ?: return null
-        val canon = BaselineHash.canonicalizeIp(raw) ?: return null
-        return canon.takeIf { BaselineHash.isGlobalPublicIpv4(it) }
-    }
+    internal fun extractRuPublicIpv4(body: String, pattern: Regex): String? =
+        EndpointParsers.extractRuPublicIpv4(body, pattern)
+
+    internal fun extractRuPublicIpv4ByName(endpointName: String, body: String): String? =
+        EndpointParsers.extractRuPublicIpv4ByName(endpointName, body)
 
     fun fetchPrimaryForeignIpAndAsnRaw(asnCache: MutableMap<String, String?>, timeoutMs: Int = 5000): Pair<String?, String?> {
         // Used in memory only during BaselineCheck; callers must hash immediately and discard raw strings.
-        run {
-            val resp = HttpProbeClient.getText("https://api.ip.sb/geoip", timeoutMs = timeoutMs, freshConnection = true)
+        for ((url, nested) in listOf("https://api.ip.sb/geoip" to false, "https://ipwho.is/" to true)) {
+            val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
             if (resp.statusCode in 200..299) {
-                val (ip, asn) = parseJsonIpAndAsn(resp.body, nestedConnection = false)
-                if (ip != null) {
-                    if (asn != null) asnCache[ip] = asn
-                    return ip to (asn ?: lookupAsnInMemory(ip, asnCache))
-                }
-            }
-        }
-        run {
-            val resp = HttpProbeClient.getText("https://ipwho.is/", timeoutMs = timeoutMs, freshConnection = true)
-            if (resp.statusCode in 200..299) {
-                val (ip, asn) = parseJsonIpAndAsn(resp.body, nestedConnection = true)
+                val (ip, asn) = EndpointParsers.parseJsonIpAndAsn(resp.body, nestedConnection = nested)
                 if (ip != null) {
                     if (asn != null) asnCache[ip] = asn
                     return ip to (asn ?: lookupAsnInMemory(ip, asnCache))
@@ -311,7 +281,7 @@ object Endpoints {
         for ((_, url) in FAST_V4_ECHO_URLS) {
             val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
             if (resp.statusCode in 200..299) {
-                val ip = extractIpv4FromResponse(resp.body)
+                val ip = EndpointParsers.extractIpv4FromResponse(resp.body)
                 if (ip != null) {
                     return ip to lookupAsnInMemory(ip, asnCache)
                 }
@@ -324,7 +294,7 @@ object Endpoints {
         for ((_, url) in IPV6_ECHO_URLS) {
             val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
             if (resp.statusCode in 200..299) {
-                val ip = extractIpv6FromResponse(resp.body)
+                val ip = EndpointParsers.extractIpv6FromResponse(resp.body)
                 if (ip != null && BaselineHash.isGlobalUnicastIpv6(ip)) return ip
             }
         }
@@ -349,32 +319,23 @@ object Endpoints {
         var asn: String? = null
         val resp1 = HttpProbeClient.getText("https://api.ip.sb/geoip/$canon", timeoutMs = 2500, freshConnection = true)
         if (resp1.statusCode in 200..299) {
-            asn = parseJsonIpAndAsn(resp1.body, nestedConnection = false).second
+            asn = EndpointParsers.parseJsonIpAndAsn(resp1.body, nestedConnection = false).second
         }
         if (asn == null) {
             val resp2 = HttpProbeClient.getText("https://ipwho.is/$canon", timeoutMs = 2500, freshConnection = true)
             if (resp2.statusCode in 200..299) {
-                asn = parseJsonIpAndAsn(resp2.body, nestedConnection = true).second
+                asn = EndpointParsers.parseJsonIpAndAsn(resp2.body, nestedConnection = true).second
             }
         }
         if (asn == null) {
             val resp3 = HttpProbeClient.getText("https://ipinfo.io/$canon/json", timeoutMs = 2500, freshConnection = true)
             if (resp3.statusCode in 200..299) {
-                asn = parseIpInfoAsn(resp3.body)
+                asn = EndpointParsers.parseIpInfoAsn(resp3.body)
             }
         }
         // Store sentinel "" instead of null so ConcurrentHashMap callers never throw NPE.
         asnCache[canon] = asn ?: ASN_UNKNOWN
         return asn
-    }
-
-    private fun parseIpInfoAsn(body: String): String? {
-        return try {
-            val obj = JSONObject(body)
-            BaselineHash.normalizeAsn(obj.optString("org"))
-        } catch (_: Exception) {
-            null
-        }
     }
 
     fun buildIpv4Observation(
@@ -421,8 +382,7 @@ object Endpoints {
     fun fetchBashWsTestId(timeoutMs: Int = 4000): String? {
         val resp = HttpProbeClient.getText("https://bash.ws/id", timeoutMs = timeoutMs, freshConnection = true)
         if (resp.statusCode !in 200..299) return null
-        val id = resp.body.trim()
-        return id.takeIf { it.isNotEmpty() && it.length <= 32 && it.all { ch -> ch.isLetterOrDigit() } }
+        return EndpointParsers.parseBashWsTestId(resp.body)
     }
 
     fun fetchBashWsResolversRaw(testId: String, timeoutMs: Int = 4000): List<Pair<String, String?>> {
@@ -432,96 +392,33 @@ object Endpoints {
             freshConnection = true
         )
         if (resp.statusCode !in 200..299) return emptyList()
-        return try {
-            val arr = JSONArray(resp.body)
-            val list = mutableListOf<Pair<String, String?>>()
-            for (i in 0 until arr.length()) {
-                val obj = arr.optJSONObject(i) ?: continue
-                if (!"dns".equals(obj.optString("type"), ignoreCase = true)) continue
-                val ip = BaselineHash.canonicalizeIp(obj.optString("ip")) ?: continue
-                val asnRaw = obj.optString("asn").takeIf { it.isNotBlank() }
-                val normAsn = BaselineHash.normalizeAsn(asnRaw)
-                list += ip to normAsn
-            }
-            list
-        } catch (_: Exception) {
-            emptyList()
-        }
+        return EndpointParsers.parseBashWsResolvers(resp.body)
     }
 
-    fun parseTxtResolverEcho(txtRecords: List<String>): String? {
-        for (raw in txtRecords) {
-            val trimmed = raw.trim()
-            if (trimmed.contains("edns0", ignoreCase = true)) continue
-            val candidate = when {
-                trimmed.startsWith("ns ", ignoreCase = true) -> trimmed.substring(3).trim()
-                trimmed.startsWith("ip ", ignoreCase = true) -> trimmed.substring(3).trim()
-                else -> trimmed
-            }
-            val canon = BaselineHash.canonicalizeIp(candidate)
-            if (canon != null) return canon
-        }
-        return null
-    }
+    fun parseTxtResolverEcho(txtRecords: List<String>): String? =
+        EndpointParsers.parseTxtResolverEcho(txtRecords)
 
-    fun extractTraceIp(body: String): String? {
-        for (line in body.lineSequence()) {
-            if (line.startsWith("ip=")) {
-                return BaselineHash.canonicalizeIp(line.substring(3).trim())
-            }
-        }
-        return null
-    }
+    fun extractTraceIp(body: String): String? =
+        EndpointParsers.extractTraceIp(body)
 
-    private fun probeIpSb(
+    private fun probeGeoIpJson(
+        source: String,
+        url: String,
+        nestedConnection: Boolean,
         salt: ByteArray,
         asnCache: MutableMap<String, String?>,
         timeoutMs: Int
     ): IpObservation {
-        val resp = HttpProbeClient.getText("https://api.ip.sb/geoip", timeoutMs = timeoutMs, freshConnection = true)
+        val resp = HttpProbeClient.getText(url, timeoutMs = timeoutMs, freshConnection = true)
         if (resp.statusCode !in 200..299) {
-            return IpObservation("api.ip.sb", false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
+            return IpObservation(source, false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
         }
-        val (ip, asn) = parseJsonIpAndAsn(resp.body, nestedConnection = false)
+        val (ip, asn) = EndpointParsers.parseJsonIpAndAsn(resp.body, nestedConnection = nestedConnection)
         if (ip == null) {
-            return IpObservation("api.ip.sb", false, null, null, error = "Некорректный JSON")
+            return IpObservation(source, false, null, null, error = "Некорректный JSON")
         }
         if (asn != null) asnCache[ip] = asn
-        return buildIpv4Observation("api.ip.sb", ip, asn ?: lookupAsnInMemory(ip, asnCache), salt)
-    }
-
-    private fun probeIpWhoIs(
-        salt: ByteArray,
-        asnCache: MutableMap<String, String?>,
-        timeoutMs: Int
-    ): IpObservation {
-        val resp = HttpProbeClient.getText("https://ipwho.is/", timeoutMs = timeoutMs, freshConnection = true)
-        if (resp.statusCode !in 200..299) {
-            return IpObservation("ipwho.is", false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
-        }
-        val (ip, asn) = parseJsonIpAndAsn(resp.body, nestedConnection = true)
-        if (ip == null) {
-            return IpObservation("ipwho.is", false, null, null, error = "Некорректный JSON")
-        }
-        if (asn != null) asnCache[ip] = asn
-        return buildIpv4Observation("ipwho.is", ip, asn ?: lookupAsnInMemory(ip, asnCache), salt)
-    }
-
-    private fun probeIfconfigCo(
-        salt: ByteArray,
-        asnCache: MutableMap<String, String?>,
-        timeoutMs: Int
-    ): IpObservation {
-        val resp = HttpProbeClient.getText("https://ifconfig.co/json", timeoutMs = timeoutMs, freshConnection = true)
-        if (resp.statusCode !in 200..299) {
-            return IpObservation("ifconfig.co", false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
-        }
-        val (ip, asn) = parseJsonIpAndAsn(resp.body, nestedConnection = false)
-        if (ip == null) {
-            return IpObservation("ifconfig.co", false, null, null, error = "Некорректный JSON")
-        }
-        if (asn != null) asnCache[ip] = asn
-        return buildIpv4Observation("ifconfig.co", ip, asn ?: lookupAsnInMemory(ip, asnCache), salt)
+        return buildIpv4Observation(source, ip, asn ?: lookupAsnInMemory(ip, asnCache), salt)
     }
 
     private fun probeRuRegexEndpoint(
@@ -536,47 +433,9 @@ object Endpoints {
         if (resp.statusCode !in 200..299) {
             return IpObservation(label, false, null, null, error = resp.error ?: "HTTP ${resp.statusCode}")
         }
-        val ip = extractRuPublicIpv4(resp.body, pattern)
+        val ip = EndpointParsers.extractRuPublicIpv4(resp.body, pattern)
             ?: return IpObservation(label, false, null, null, error = "Публичный IPv4 не найден в ответе")
         val asn = lookupAsnInMemory(ip, asnCache)
         return buildIpv4Observation(label, ip, asn, salt)
-    }
-
-    internal fun extractRuPublicIpv4ByName(endpointName: String, body: String): String? = when (endpointName) {
-        "ip.mail.ru" -> extractRuPublicIpv4(body, mailRuIpRegex)
-        "ip.nic.ru" -> extractRuPublicIpv4(body, nicRuIpRegex)
-        "yandex.ru", "yandex.com" -> extractRuPublicIpv4(body, yandexInternetIpRegex)
-        "whatismyip.ru" -> extractRuPublicIpv4(body, whatIsMyIpRuRegex)
-        else -> null
-    }
-
-    private fun extractIpv4FromResponse(body: String): String? {
-        val traceIp = extractTraceIp(body)
-        if (traceIp != null && BaselineHash.isLikelyIpv4(traceIp)) return traceIp
-        val firstLine = body.lineSequence().firstOrNull()?.trim().orEmpty()
-        return BaselineHash.canonicalizeIp(firstLine)?.takeIf { BaselineHash.isLikelyIpv4(it) }
-    }
-
-    private fun extractIpv6FromResponse(body: String): String? {
-        val traceIp = extractTraceIp(body)
-        if (traceIp != null && BaselineHash.isLikelyIpv6(traceIp)) return traceIp
-        val firstLine = body.lineSequence().firstOrNull()?.trim().orEmpty()
-        return BaselineHash.canonicalizeIp(firstLine)?.takeIf { BaselineHash.isLikelyIpv6(it) }
-    }
-
-    private fun parseJsonIpAndAsn(body: String, nestedConnection: Boolean): Pair<String?, String?> {
-        return try {
-            val obj = JSONObject(body)
-            val ip = BaselineHash.canonicalizeIp(obj.optString("ip"))
-                ?.takeIf { BaselineHash.isLikelyIpv4(it) }
-            val rawAsn = if (nestedConnection) {
-                obj.optJSONObject("connection")?.opt("asn")?.toString() ?: obj.opt("asn")?.toString()
-            } else {
-                obj.opt("asn")?.toString()
-            }
-            ip to BaselineHash.normalizeAsn(rawAsn)
-        } catch (_: Exception) {
-            null to null
-        }
     }
 }
