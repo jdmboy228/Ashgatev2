@@ -356,6 +356,10 @@ class LeakDetector:
         self.masker = masker or (api_client.masker if api_client else None) or default_masker
         self._bridge_ips: set[str] = set()
         self._deferred_leaks: list[LeakFinding] = []
+        self._redirected_pid_keys: set[tuple[int, str, str]] = set()
+        self._redirected_proc_keys: set[tuple[str, str]] = set()
+        self._redirected_orig_dests: set[str] = set()
+        self._yandex_doh_protected_seen: bool = False
         self.xhttp_rotations: int = 0
         self.xhttp_scales: int = 0
         self.xhttp_rotate_total: int = 0
@@ -1005,13 +1009,34 @@ class LeakDetector:
                 except ValueError:
                     pass
 
-        # Pre-scan dns.redirected events in this window so redirected RU DNS:53 probes are treated as SAFE
+        # Pre-scan dns.redirected events (plus cross-window memory) so redirected RU DNS:53 probes are treated as SAFE
         dns_redirected_count = 0
         redirected_pid_keys: set[tuple[int, str, str]] = set()
         redirected_proc_keys: set[tuple[str, str]] = set()
         redirected_orig_dests: set[str] = set()
         for rec in records:
-            if str(rec.get("event") or "") != "dns.redirected":
+            ev_name = str(rec.get("event") or "")
+            if ev_name == "routing.decision":
+                rec_reason = str(rec.get("reason") or "").lower()
+                if "ru dns redirected" in rec_reason:
+                    r_dest = str(rec.get("dest") or "").strip().lower()
+                    if r_dest:
+                        r_pid = _safe_int(rec.get("process_pid") or rec.get("pid"), 0)
+                        r_proto = str(rec.get("proto") or "").strip().upper()
+                        r_proc = str(rec.get("process") or "").strip().lower()
+                        redirected_orig_dests.add(r_dest)
+                        self._redirected_orig_dests.add(r_dest)
+                        if r_pid > 0:
+                            redirected_pid_keys.add((r_pid, "", r_dest))
+                            self._redirected_pid_keys.add((r_pid, "", r_dest))
+                            if r_proto:
+                                redirected_pid_keys.add((r_pid, r_proto, r_dest))
+                                self._redirected_pid_keys.add((r_pid, r_proto, r_dest))
+                        if r_proc:
+                            redirected_proc_keys.add((r_proc, r_dest))
+                            self._redirected_proc_keys.add((r_proc, r_dest))
+                continue
+            if ev_name != "dns.redirected":
                 continue
             dns_redirected_count += 1
             orig_dest = str(
@@ -1035,12 +1060,16 @@ class LeakDetector:
             r_proc = str(rec.get("process") or "").strip().lower()
             orig_norm = orig_dest.lower()
             redirected_orig_dests.add(orig_norm)
+            self._redirected_orig_dests.add(orig_norm)
             if r_pid > 0:
                 redirected_pid_keys.add((r_pid, "", orig_norm))
+                self._redirected_pid_keys.add((r_pid, "", orig_norm))
                 if r_proto:
                     redirected_pid_keys.add((r_pid, r_proto, orig_norm))
+                    self._redirected_pid_keys.add((r_pid, r_proto, orig_norm))
             if r_proc:
                 redirected_proc_keys.add((r_proc, orig_norm))
+                self._redirected_proc_keys.add((r_proc, orig_norm))
 
         def _is_redirected_dns(
             dest_val: str,
@@ -1048,22 +1077,46 @@ class LeakDetector:
             pid_val: int,
             proc_val: str,
             reason_val: str,
+            *,
+            ev_name: str = "",
         ) -> bool:
-            if "ru dns redirected" in (reason_val or "").lower():
+            r_low = (reason_val or "").lower()
+            if "ru dns redirected" in r_low or "ru_dns_redirect" in r_low:
                 return True
             d_norm = (dest_val or "").strip().lower()
             if not d_norm:
                 return False
             p_norm = (proto_val or "").strip().upper()
-            if pid_val > 0:
-                if p_norm and (pid_val, p_norm, d_norm) in redirected_pid_keys:
-                    return True
-                if (pid_val, "", d_norm) in redirected_pid_keys:
-                    return True
+            for pid_set in (redirected_pid_keys, self._redirected_pid_keys):
+                if pid_val > 0:
+                    if p_norm and (pid_val, p_norm, d_norm) in pid_set:
+                        return True
+                    if (pid_val, "", d_norm) in pid_set:
+                        return True
             proc_norm = (proc_val or "").strip().lower()
-            if proc_norm and (proc_norm, d_norm) in redirected_proc_keys:
+            for proc_set in (redirected_proc_keys, self._redirected_proc_keys):
+                if proc_norm and (proc_norm, d_norm) in proc_set:
+                    return True
+            if d_norm in redirected_orig_dests or d_norm in self._redirected_orig_dests:
                 return True
-            return d_norm in redirected_orig_dests
+            # emitRoutingSummary in Ashgate 0.9.28 omits the "reason" field on
+            # routing.decision.summary, and dns.redirected is rate-limited / may fall
+            # in an earlier window after Yandex DoH block -> DNS:53 fallback.
+            if ev_name == "routing.decision.summary":
+                _, port_str = split_host_port(d_norm)
+                dest_ip_val = _extract_ip_from_dest(d_norm)
+                if (
+                    port_str == "53"
+                    and dest_ip_val
+                    and self.rubypass.is_yandex_dns_ip(dest_ip_val)
+                    and r_low not in ("protection_disabled", "excluded")
+                    and (
+                        self._yandex_doh_protected_seen
+                        or bool(self._redirected_orig_dests)
+                    )
+                ):
+                    return True
+            return False
 
         def _is_zero_bytes(up: int | None, down: int | None) -> bool:
             return up is not None and down is not None and up == 0 and down == 0
@@ -1153,6 +1206,9 @@ class LeakDetector:
         nonzero_pid_keys: set[tuple[int, str, str]] = set()
         nonzero_proc_keys: set[tuple[str, str]] = set()
         nonzero_dests: set[str] = set()
+        zero_pid_keys: set[tuple[int, str, str]] = set()
+        zero_proc_keys: set[tuple[str, str]] = set()
+        zero_dests: set[str] = set()
         raw_blocked_items: list[dict[str, Any]] = []
 
         def _register_key(
@@ -1246,6 +1302,12 @@ class LeakDetector:
             )
             if (bytes_up is not None and bytes_up > 0) or (bytes_down is not None and bytes_down > 0):
                 _register_key(nonzero_pid_keys, nonzero_proc_keys, nonzero_dests, dest, proto, proc_pid, process_name)
+            elif (
+                _is_zero_bytes(bytes_up, bytes_down)
+                and str(rec.get("status") or "").strip().lower() not in ("open", "blocked")
+                and not bool(rec.get("blocked", False))
+            ):
+                _register_key(zero_pid_keys, zero_proc_keys, zero_dests, dest, proto, proc_pid, process_name)
 
             if ev in ("routing.decision", "routing.decision.summary", "routing.ru_via_proxy"):
                 action = str(rec.get("action") or "").lower()
@@ -1260,6 +1322,8 @@ class LeakDetector:
                 )
                 if is_blocked_ev:
                     _register_key(blocked_pid_keys, blocked_proc_keys, blocked_dests, dest, proto, proc_pid, process_name)
+                    if dest_ip and self.rubypass.is_yandex_dns_ip(dest_ip):
+                        self._yandex_doh_protected_seen = True
                     if _is_protection_block_context(dest_ip, eff_domain, reason, err):
                         _record_blocked_item(
                             process_val=process_name,
@@ -1280,6 +1344,7 @@ class LeakDetector:
                     or "yandex doh" in msg.lower()
                     or "blocked" in reason.lower()
                 ):
+                    self._yandex_doh_protected_seen = True
                     _register_key(blocked_pid_keys, blocked_proc_keys, blocked_dests, dest, proto, proc_pid, process_name)
                     _record_blocked_item(
                         process_val=process_name,
@@ -1315,8 +1380,17 @@ class LeakDetector:
                 )
                 if (bytes_up is not None and bytes_up > 0) or (bytes_down is not None and bytes_down > 0):
                     _register_key(nonzero_pid_keys, nonzero_proc_keys, nonzero_dests, dest, proto, proc_pid, process_name)
+                elif (
+                    _is_zero_bytes(bytes_up, bytes_down)
+                    and status not in ("open", "blocked")
+                    and via.lower() not in ("", "direct", "block")
+                    and not blocked_flag
+                ):
+                    _register_key(zero_pid_keys, zero_proc_keys, zero_dests, dest, proto, proc_pid, process_name)
                 if status == "blocked" or via.lower() == "block" or blocked_flag:
                     _register_key(blocked_pid_keys, blocked_proc_keys, blocked_dests, dest, proto, proc_pid, process_name)
+                    if dest_ip and self.rubypass.is_yandex_dns_ip(dest_ip):
+                        self._yandex_doh_protected_seen = True
                     if _is_protection_block_context(dest_ip, eff_domain, reason, err):
                         legacy_ts = str(parsed.get("time") or parsed.get("ts") or utc_now_iso())
                         _record_blocked_item(
@@ -1335,6 +1409,8 @@ class LeakDetector:
                 if ("blocked" in low or "заблокирован" in low) and (
                     "yandex doh" in low or "защит" in low or "ru protection" in low or "ru_protection" in low
                 ):
+                    if "yandex doh" in low:
+                        self._yandex_doh_protected_seen = True
                     _record_blocked_item(
                         process_val="",
                         pid_val=0,
@@ -1351,10 +1427,53 @@ class LeakDetector:
         deferred_leaks: list[LeakFinding] = []
         ambiguous_anomalies: list[AnomalyFinding] = []
         seen_ambiguous_keys: set[tuple[str, str]] = set()
+        no_data_anomalies: list[AnomalyFinding] = []
+        seen_no_data_keys: set[tuple[str, str, str]] = set()
         jsonl_leak_count = 0
         ru_bypassed_count = 0
         excerpt_raw: list[str] = []
         window_start_dt = _parse_iso_ts(before.started_at)
+
+        def _maybe_add_no_data_warn(
+            *,
+            dest_val: str,
+            domain_val: str,
+            proxy_val: str,
+            process_val: str,
+            reason_tag: str,
+            ts_val: str,
+            source_tag: str,
+        ) -> None:
+            nkey = (dest_val.lower(), domain_val.lower(), process_val.lower())
+            if nkey in seen_no_data_keys:
+                return
+            seen_no_data_keys.add(nkey)
+            label = domain_val or dest_val or "unknown"
+            no_data_anomalies.append(
+                self._masked_anomaly(
+                    scenario=scenario,
+                    kind="ru_proxy_route_no_data",
+                    severity="WARN",
+                    message=(
+                        f"Маршрут RU через прокси без данных (соединение не установлено, 0/0 байт): "
+                        f"target={label}, dest={dest_val or '—'}, proxy={proxy_val or '—'}"
+                        + (f", reason={reason_tag}" if reason_tag else "")
+                    ),
+                    ts=ts_val,
+                    seed=seed,
+                    step=step,
+                    event=source_tag,
+                    details={
+                        "target": domain_val,
+                        "dest": dest_val,
+                        "proxy": proxy_val,
+                        "process": process_val,
+                        "reason": reason_tag,
+                        "bytes_up": 0,
+                        "bytes_down": 0,
+                    },
+                )
+            )
 
         def _maybe_add_ambiguous_warn(
             *,
@@ -1407,6 +1526,9 @@ class LeakDetector:
             if ev == "routing.ru_via_proxy":
                 status = str(rec.get("status") or "").strip().lower()
                 blocked_flag = bool(rec.get("blocked", False))
+                dest = str(rec.get("dest") or "")
+                domain = str(rec.get("domain_if_known") or rec.get("domain") or "")
+                process_name = str(rec.get("process") or "")
                 proc_pid = _safe_int(rec.get("process_pid") or rec.get("pid"), 0)
                 proto = str(rec.get("proto") or "").strip().upper()
                 bytes_up = _safe_opt_int(
@@ -1417,16 +1539,45 @@ class LeakDetector:
                     if rec.get("bytesDown") is not None
                     else rec.get("bytes_down")
                 )
-                if status == "blocked" or blocked_flag or (_is_zero_bytes(bytes_up, bytes_down) and status != "open"):
+                if status == "blocked" or blocked_flag:
+                    continue
+                if _is_zero_bytes(bytes_up, bytes_down) and status != "open":
+                    if _matches_conn_key(
+                        blocked_pid_keys,
+                        blocked_proc_keys,
+                        blocked_dests,
+                        dest,
+                        proto,
+                        proc_pid,
+                        process_name,
+                    ) and not _matches_conn_key(
+                        nonzero_pid_keys,
+                        nonzero_proc_keys,
+                        nonzero_dests,
+                        dest,
+                        proto,
+                        proc_pid,
+                        process_name,
+                    ):
+                        continue
+                    _maybe_add_no_data_warn(
+                        dest_val=dest,
+                        domain_val=domain,
+                        proxy_val=str(rec.get("proxy") or ""),
+                        process_val=process_name,
+                        reason_tag=str(rec.get("reason") or "ru_via_proxy"),
+                        ts_val=ts,
+                        source_tag="jsonl:routing.ru_via_proxy",
+                    )
                     continue
                 first_seen = str(rec.get("first_seen") or rec.get("firstSeen") or ts)
                 jsonl_leak_count += 1
                 leaks.append(
                     self._masked_leak(
                         scenario=scenario,
-                        process=str(rec.get("process") or ""),
-                        dest=str(rec.get("dest") or ""),
-                        domain=str(rec.get("domain_if_known") or rec.get("domain") or ""),
+                        process=process_name,
+                        dest=dest,
+                        domain=domain,
                         proxy=str(rec.get("proxy") or ""),
                         reason=str(rec.get("reason") or "ru_via_proxy"),
                         source="jsonl",
@@ -1467,8 +1618,15 @@ class LeakDetector:
                         if rec.get("bytesDown") is not None
                         else rec.get("bytes_down")
                     )
-                    if _is_zero_bytes(bytes_up, bytes_down) and status != "open":
-                        continue
+                    has_nonzero = _matches_conn_key(
+                        nonzero_pid_keys,
+                        nonzero_proc_keys,
+                        nonzero_dests,
+                        dest,
+                        proto,
+                        proc_pid,
+                        process_name,
+                    )
                     if (
                         bytes_up is None
                         and bytes_down is None
@@ -1481,18 +1639,12 @@ class LeakDetector:
                             proc_pid,
                             process_name,
                         )
-                        and not _matches_conn_key(
-                            nonzero_pid_keys,
-                            nonzero_proc_keys,
-                            nonzero_dests,
-                            dest,
-                            proto,
-                            proc_pid,
-                            process_name,
-                        )
+                        and not has_nonzero
                     ):
                         continue
-                    if _is_redirected_dns(dest, proto, proc_pid, process_name, reason):
+                    if _is_redirected_dns(
+                        dest, proto, proc_pid, process_name, reason, ev_name=ev
+                    ):
                         continue
                     mapped_domain = ru_ip_to_domain.get(dest_ip, "") if dest_ip else ""
                     eff_domain = domain or mapped_domain
@@ -1510,6 +1662,33 @@ class LeakDetector:
                                     domain_val=eff_domain,
                                     proxy_val=str(rec.get("proxy") or ""),
                                     reason_tag=ambig_reason,
+                                    ts_val=ts,
+                                    source_tag=f"jsonl:{ev}",
+                                )
+                                continue
+                            is_zero_route = (
+                                _is_zero_bytes(bytes_up, bytes_down) and status != "open"
+                            ) or (
+                                bytes_up is None
+                                and bytes_down is None
+                                and _matches_conn_key(
+                                    zero_pid_keys,
+                                    zero_proc_keys,
+                                    zero_dests,
+                                    dest,
+                                    proto,
+                                    proc_pid,
+                                    process_name,
+                                )
+                                and not has_nonzero
+                            )
+                            if is_zero_route:
+                                _maybe_add_no_data_warn(
+                                    dest_val=dest,
+                                    domain_val=eff_domain,
+                                    proxy_val=str(rec.get("proxy") or ""),
+                                    process_val=process_name,
+                                    reason_tag=reason,
                                     ts_val=ts,
                                     source_tag=f"jsonl:{ev}",
                                 )
@@ -1575,8 +1754,6 @@ class LeakDetector:
                 )
                 if status == "blocked" or via.strip().lower() == "block" or blocked_flag:
                     continue
-                if status in ("closed", "error", "") and _is_zero_bytes(bytes_up, bytes_down):
-                    continue
                 dest_ip = _extract_ip_from_dest(dest)
                 mapped_domain = ru_ip_to_domain.get(dest_ip, "") if dest_ip else ""
                 eff_domain = domain or mapped_domain
@@ -1586,7 +1763,7 @@ class LeakDetector:
                     or (bool(dest_ip) and dest_ip in ru_ip_to_domain)
                 )
                 excluded = _is_excluded_target(dest_ip, eff_domain, excl_domains, excl_prefixes)
-                if _is_redirected_dns(dest, proto, proc_pid, process_name, reason):
+                if _is_redirected_dns(dest, proto, proc_pid, process_name, reason, ev_name="legacy"):
                     continue
                 if ru_via_proxy or (
                     via not in ("", "direct", "block")
@@ -1603,6 +1780,38 @@ class LeakDetector:
                                 domain_val=eff_domain,
                                 proxy_val=via,
                                 reason_tag=ambig_reason,
+                                ts_val=legacy_ts,
+                                source_tag="legacy:ashgate.log",
+                            )
+                            continue
+                    if status in ("closed", "error", "") and _is_zero_bytes(bytes_up, bytes_down):
+                        has_nonzero = _matches_conn_key(
+                            nonzero_pid_keys,
+                            nonzero_proc_keys,
+                            nonzero_dests,
+                            dest,
+                            proto,
+                            proc_pid,
+                            process_name,
+                        )
+                        is_blk = _matches_conn_key(
+                            blocked_pid_keys,
+                            blocked_proc_keys,
+                            blocked_dests,
+                            dest,
+                            proto,
+                            proc_pid,
+                            process_name,
+                        )
+                        if is_blk and not has_nonzero:
+                            continue
+                        if not has_nonzero:
+                            _maybe_add_no_data_warn(
+                                dest_val=dest,
+                                domain_val=eff_domain,
+                                proxy_val=via,
+                                process_val=process_name,
+                                reason_tag=reason or ("ruViaProxy" if ru_via_proxy else "legacy_ru_via_proxy"),
                                 ts_val=legacy_ts,
                                 source_tag="legacy:ashgate.log",
                             )
@@ -1752,6 +1961,7 @@ class LeakDetector:
             expected_bridge_proxies=expected_bridge_proxies,
         )
         anomalies.extend(ambiguous_anomalies)
+        anomalies.extend(no_data_anomalies)
 
         # Deduplicate blocked-by-protection items within this window
         deduped_blocked: list[dict[str, Any]] = []

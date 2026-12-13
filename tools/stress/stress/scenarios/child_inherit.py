@@ -43,6 +43,21 @@ class ChildInheritScenario(BaseScenario):
                 actual="Перехват выключен или отсутствует активный прокси",
                 started_at=started,
             )
+        if ctx.config_guard.rollback_blocked:
+            hint = ctx.config_guard.format_manual_cleanup_hint()
+            msg = (
+                "Откат временных правил уже заблокирован сервером Ashgate (HTTP 403); "
+                "добавление второго временного правила (children=true) отменено во избежание "
+                "накопления мусора в конфигурации." + (f" {hint}" if hint else "")
+            )
+            return make_skip_result(
+                self,
+                what_done="Проверена обратимость временных правил перед добавлением правила браузера.",
+                expected="Обратимое добавление и удаление временных правил.",
+                actual=msg,
+                started_at=started,
+                metrics={"skip_reason": "rollback_blocked"},
+            )
 
         browser_exe = ctx.worker.prepare_browser_sim_exe("chromium.exe")
         child_exe = ctx.worker.prepare_download_child_exe()

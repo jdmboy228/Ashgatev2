@@ -3729,5 +3729,283 @@ def test_load_stress_failure_breakdown_and_cli_concurrency(
     assert "connect_refused: 1" in html_text
 
 
+def test_zero_byte_ru_proxy_routes_warn_while_blocked_passes_and_data_fails(
+    tmp_path: Path,
+) -> None:
+    """0/0 proxy routes (dzen.net, gismeteo.ru) emit WARN without leak FAIL; blocked=PASS; data>0=FAIL."""
+    jsonl_path = tmp_path / "ashgate.jsonl"
+    legacy_path = tmp_path / "ashgate.log"
+    jsonl_path.write_text("", encoding="utf-8")
+    legacy_path.write_text("", encoding="utf-8")
+
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path)
+    detector = LeakDetector(
+        api_client=None,
+        log_watcher=watcher,
+        rubypass_local=RuBypassLocal(),
+        masker=SecretMasker(),
+    )
+    before = detector.begin_window()
+
+    jsonl_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ts": "2026-12-13T11:00:01Z",
+                        "level": "DEBUG",
+                        "event": "routing.decision",
+                        "action": "proxy",
+                        "reason": "rule proxy",
+                        "dest": "78.142.231.22:443",
+                        "domain_if_known": "dzen.net",
+                        "proxy": "vless-main",
+                        "process": "client.exe",
+                        "process_pid": 5001,
+                        "proto": "TCP",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ts": "2026-12-13T11:00:02Z",
+                        "level": "DEBUG",
+                        "event": "routing.decision",
+                        "action": "proxy",
+                        "reason": "rule proxy",
+                        "dest": "77.88.8.8:443",
+                        "domain": "dns.yandex",
+                        "proxy": "vless-main",
+                        "process": "client.exe",
+                        "process_pid": 5001,
+                        "proto": "TCP",
+                        "status": "blocked",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    legacy_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "time": "11:00:01",
+                        "process": "client.exe",
+                        "pid": 5001,
+                        "proto": "TCP",
+                        "dest": "78.142.231.22:443",
+                        "domain": "dzen.net",
+                        "via": "vless-main",
+                        "status": "closed",
+                        "bytesUp": 0,
+                        "bytesDown": 0,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "time": "11:00:02",
+                        "process": "client.exe",
+                        "pid": 5002,
+                        "proto": "TCP",
+                        "dest": "31.172.76.54:443",
+                        "domain": "gismeteo.ru",
+                        "via": "vless-main",
+                        "status": "closed",
+                        "bytesUp": 0,
+                        "bytesDown": 0,
+                        "reason": "legacy_ru_via_proxy",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "time": "11:00:02",
+                        "process": "client.exe",
+                        "pid": 5001,
+                        "proto": "TCP",
+                        "dest": "77.88.8.8:443",
+                        "via": "vless-main",
+                        "status": "blocked",
+                        "bytesUp": 0,
+                        "bytesDown": 0,
+                        "error": "Yandex DoH заблокирован для защиты IP моста (переключение на DNS:53)",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    verdict = detector.inspect_window("ru_traffic", before)
+    assert verdict.leaks == []
+    assert verdict.blocked_by_protection_count == 1
+    no_data_warns = [a for a in verdict.anomalies if a.kind == "ru_proxy_route_no_data"]
+    assert len(no_data_warns) == 2
+    assert all(a.severity == "WARN" for a in no_data_warns)
+    assert all("маршрут ru через прокси без данных" in a.message.lower() for a in no_data_warns)
+
+    # Real data transfer (bytesUp > 0) MUST still be reported as a FAIL leak!
+    before_real = detector.begin_window()
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write(
+            json.dumps(
+                {
+                    "ts": "2026-12-13T11:00:10Z",
+                    "level": "DEBUG",
+                    "event": "routing.decision",
+                    "action": "proxy",
+                    "reason": "rule proxy",
+                    "dest": "77.88.55.66:443",
+                    "domain": "yandex.ru",
+                    "proxy": "vless-main",
+                    "process": "client.exe",
+                    "process_pid": 5003,
+                    "proto": "TCP",
+                    "bytesUp": 806,
+                    "bytesDown": 4749,
+                }
+            )
+            + "\n"
+        )
+    verdict_real = detector.inspect_window("ru_traffic", before_real)
+    assert len(verdict_real.leaks) == 1
+    assert verdict_real.leaks[0].bytes_up == 806
+    assert verdict_real.leaks[0].bytes_down == 4749
+
+
+def test_yandex_dns53_routing_summary_across_windows_and_doh_fallback(
+    tmp_path: Path,
+) -> None:
+    """77.88.8.1:53 routing.decision.summary (no reason field) after DoH block/redirect is safe."""
+    jsonl_path = tmp_path / "ashgate.jsonl"
+    legacy_path = tmp_path / "ashgate.log"
+    jsonl_path.write_text("", encoding="utf-8")
+    legacy_path.write_text("", encoding="utf-8")
+
+    watcher = LogWatcher(jsonl_path=jsonl_path, legacy_path=legacy_path)
+    detector = LeakDetector(
+        api_client=None,
+        log_watcher=watcher,
+        rubypass_local=RuBypassLocal(),
+        masker=SecretMasker(),
+    )
+    before_w1 = detector.begin_window()
+
+    # Window 1: Yandex DoH blocked + dns.redirected for 77.88.8.1:53 -> 1.1.1.1:53
+    jsonl_path.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ts": "2026-12-13T11:05:01Z",
+                        "level": "INFO",
+                        "event": "dns.query.failed",
+                        "reason": "yandex_doh_ru_protection",
+                        "dest": "77.88.8.8:443",
+                        "process": "client.exe",
+                        "process_pid": 6001,
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ts": "2026-12-13T11:05:02Z",
+                        "level": "INFO",
+                        "event": "dns.redirected",
+                        "orig_dest": "77.88.8.1:53",
+                        "new_dest": "1.1.1.1:53",
+                        "process": "client.exe",
+                        "process_pid": 6001,
+                        "proto": "UDP",
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    v1 = detector.inspect_window("ru_traffic", before_w1)
+    assert v1.leaks == []
+    assert v1.blocked_by_protection_count == 1
+    assert v1.dns_redirected_count == 1
+
+    # Window 2: delayed routing.decision.summary (emitRoutingSummary omits reason!)
+    before_w2 = detector.begin_window()
+    with jsonl_path.open("a", encoding="utf-8") as f:
+        f.write(
+            json.dumps(
+                {
+                    "ts": "2026-12-13T11:05:35Z",
+                    "level": "INFO",
+                    "event": "routing.decision.summary",
+                    "action": "proxy",
+                    "dest": "77.88.8.1:53",
+                    "proxy": "vless-main",
+                    "process": "client.exe",
+                    "process_pid": 6001,
+                    "proto": "UDP",
+                    "count": 4,
+                    "first_seen": "2026-12-13T11:05:02Z",
+                    "last_seen": "2026-12-13T11:05:30Z",
+                }
+            )
+            + "\n"
+        )
+    v2 = detector.inspect_window("published_proxy", before_w2)
+    assert v2.leaks == []
+    assert v2.deferred_leaks == []
+    assert not any(a.kind == "ru_proxy_route_no_data" for a in v2.anomalies)
+
+    # Also verify rate-limited dns.redirected: Yandex DoH block alone + 77.88.8.1:53 summary -> safe
+    jsonl2 = tmp_path / "ashgate2.jsonl"
+    legacy2 = tmp_path / "ashgate2.log"
+    jsonl2.write_text("", encoding="utf-8")
+    legacy2.write_text("", encoding="utf-8")
+    watcher2 = LogWatcher(jsonl_path=jsonl2, legacy_path=legacy2)
+    detector2 = LeakDetector(
+        api_client=None,
+        log_watcher=watcher2,
+        rubypass_local=RuBypassLocal(),
+        masker=SecretMasker(),
+    )
+    before_w3 = detector2.begin_window()
+    jsonl2.write_text(
+        "\n".join(
+            [
+                json.dumps(
+                    {
+                        "ts": "2026-12-13T11:10:01Z",
+                        "level": "INFO",
+                        "event": "dns.query.failed",
+                        "reason": "yandex_doh_ru_protection",
+                        "dest": "77.88.8.8:443",
+                        "process": "client.exe",
+                    }
+                ),
+                json.dumps(
+                    {
+                        "ts": "2026-12-13T11:10:05Z",
+                        "level": "INFO",
+                        "event": "routing.decision.summary",
+                        "action": "proxy",
+                        "dest": "77.88.8.1:53",
+                        "proxy": "vless-main",
+                        "process": "client.exe",
+                        "proto": "UDP",
+                        "count": 2,
+                    }
+                ),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    v3 = detector2.inspect_window("ru_traffic", before_w3)
+    assert v3.leaks == []
+    assert v3.deferred_leaks == []
+
+
+
 
 

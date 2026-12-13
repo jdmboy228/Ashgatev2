@@ -313,6 +313,32 @@ def _make_synthetic_config(
                 "username": "synth-user",
                 "password": "synth-socks-password-9999",
             },
+            {
+                "name": "vless-reality-tcp-synth",
+                "type": "vless",
+                "address": "203.0.113.11:443",
+                "link": (
+                    "vless://00000000-0000-4000-8000-000000000002@203.0.113.11:443"
+                    "?encryption=none&flow=xtls-rprx-vision&security=reality&type=tcp"
+                    "&sni=edge.example.test&fp=chrome&pbk=SYNTHETIC_PUBLIC_KEY_TCP_000000000000002"
+                    "&sid=cafe0002&spx=%2F#vless-reality-tcp-synth"
+                ),
+                "socksPort": socks_port,
+                "localUser": local_user,
+                "localPass": local_pass,
+                "vless": {
+                    "uuid": "00000000-0000-4000-8000-000000000002",
+                    "encryption": "none",
+                    "flow": "xtls-rprx-vision",
+                    "network": "tcp",
+                    "security": "reality",
+                    "sni": "edge.example.test",
+                    "fp": "chrome",
+                    "pbk": "SYNTHETIC_PUBLIC_KEY_TCP_000000000000000002",
+                    "sid": "cafe0002",
+                    "spx": "/",
+                },
+            },
         ],
         "rules": [
             {
@@ -340,6 +366,7 @@ class _FakeAshgate0928Server:
         ui_token: str = "ui-token-synthetic-0001",
         test_token: str = "test-token-synthetic-0002",
         force_config_403: bool = False,
+        reject_writes_after: int | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self.cfg = _apply_defaults(cfg)
@@ -349,6 +376,7 @@ class _FakeAshgate0928Server:
         self.ui_token = ui_token
         self.test_token = test_token
         self.force_config_403 = force_config_403
+        self.reject_writes_after = reject_writes_after
         self.post_config_calls = 0
         self.forbidden_calls = 0
         self.rubypass = RuBypassLocal()
@@ -636,7 +664,13 @@ class _FakeAshgate0928Server:
                             srv.forbidden_calls += 1
                             self._send(403, b'{"error":"forbidden"}')
                             return
-                        if auth == "test" and srv.force_config_403:
+                        if auth == "test" and (
+                            srv.force_config_403
+                            or (
+                                srv.reject_writes_after is not None
+                                and srv.post_config_calls > srv.reject_writes_after
+                            )
+                        ):
                             srv.forbidden_calls += 1
                             srv._append_jsonl(
                                 {
@@ -1299,4 +1333,217 @@ def test_orphaned_temp_rules_file_cleaned_up_on_next_restore(tmp_path: Path) -> 
         procs = [r["process"] for r in srv.cfg["rules"]]
         assert r"C:\synthetic\orphaned_client.exe" not in procs
         assert "protected-browser.exe" in procs
+
+
+class _StubChildWorker(_StubWorker):
+    def __init__(self, tmp_path: Path, direct_ip: str = "198.51.100.55") -> None:
+        super().__init__(tmp_path)
+        self._base_dir = Path(tmp_path)
+        self._direct_ip = direct_ip
+
+    def prepare_browser_sim_exe(self, name: str = "chromium.exe") -> Path:
+        p = self._base_dir / "browser_sim" / name
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("stub", encoding="utf-8")
+        return p
+
+    def prepare_download_child_exe(self) -> Path:
+        p = self._base_dir / "temp_child" / "dl_child.exe"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("stub", encoding="utf-8")
+        return p
+
+    def run_job(self, exe_path: Path, job: dict[str, Any], **kwargs: Any) -> dict[str, Any]:
+        if job.get("mode") == "spawn_download_child":
+            return {
+                "external_ip": self._direct_ip,
+                "child_path": job.get("child_exe", ""),
+                "child_pid": 4321,
+            }
+        return super().run_job(exe_path, job, **kwargs)
+
+
+@pytest.mark.parametrize("proxy_name", ["vless-reality-tcp-synth", "sub-3xui-synth"])
+def test_two_consecutive_writes_and_rollback_with_vless_reality_and_3xui(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, proxy_name: str
+) -> None:
+    """Two consecutive temp rule writes (preflight verify + child_inherit) + rollback succeed."""
+    from stress.scenarios import base as sc_base
+
+    monkeypatch.setattr(sc_base, "probe_direct_external_ip", lambda timeout=5.0: "198.51.100.77")
+
+    cfg, raw_extras = _make_synthetic_config(socks_port=0, kill_switch=True)
+    jsonl_path = tmp_path / "logs" / "ashgate.jsonl"
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    jsonl_path.write_text("", encoding="utf-8")
+
+    with _FakeAshgate0928Server(cfg=cfg, extra_raw_by_proxy=raw_extras, jsonl_path=jsonl_path) as srv:
+        masker = SecretMasker()
+        client = _make_test_token_client(srv, masker)
+        caps = client.probe_capabilities(preferred_proxy=proxy_name)
+        guard = ConfigGuard(
+            client,
+            backup_dir=tmp_path / ".runtime",
+            masker=masker,
+            install_signal_hook=False,
+        )
+        ctx = _make_run_ctx(
+            tmp_path,
+            api_client=client,
+            config_guard=guard,
+            jsonl_path=jsonl_path,
+            masker=masker,
+            worker=_StubChildWorker(tmp_path),
+            caps=caps,
+        )
+        ctx.options["proxy"] = proxy_name
+
+        # Write #1 (preflight with verify_removable=True: add -> get_state -> remove -> re-add)
+        pre_res = PreflightScenario().run(ctx)
+        assert pre_res.status == Status.PASS
+        assert ctx.client_routed_via_proxy is True
+        assert client._last_proxies_cache is None  # invalidated after POST /api/config
+        assert guard.rollback_blocked is False
+
+        # Emit child_download_skip event so ChildInheritScenario asserts skip behavior cleanly
+        orig_begin_window = ctx.leak_detector.begin_window
+
+        def _begin_with_skip() -> Any:
+            snap = orig_begin_window()
+            srv._append_jsonl(
+                {
+                    "ts": utc_now_iso(),
+                    "level": "INFO",
+                    "component": "routing",
+                    "event": "routing.rule.child_download_skip",
+                    "process": "dl_child.exe",
+                }
+            )
+            return snap
+
+        monkeypatch.setattr(ctx.leak_detector, "begin_window", _begin_with_skip)
+
+        # Write #2 (child_inherit adds second temp rule chromium.exe); verify cache invalidated on POST
+        cache_after_posts: list[bool] = []
+        orig_post = client.post_config
+
+        def _post_spy(cfg_arg: dict[str, Any], *, autostart: bool | None = None) -> dict[str, Any]:
+            res = orig_post(cfg_arg, autostart=autostart)
+            cache_after_posts.append(client._last_proxies_cache is None)
+            return res
+
+        monkeypatch.setattr(client, "post_config", _post_spy)
+        ch_res = ChildInheritScenario().run(ctx)
+        assert ch_res.status == Status.PASS
+        assert cache_after_posts == [True]
+
+        # Rollback at the end removes BOTH temp rules and deletes .runtime/temp_rules.json
+        assert guard.restore() is True
+        assert srv.forbidden_calls == 0
+        assert not (tmp_path / ".runtime" / "temp_rules.json").exists()
+        remaining_procs = [r["process"] for r in srv.cfg["rules"]]
+        assert remaining_procs == ["protected-browser.exe"]
+
+
+def test_rollback_probe_403_prevents_garbage_and_reports_manual_ui_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """When 2nd write returns 403, preflight detects it, child_inherit skips, UI/report list leftover rule."""
+    from io import StringIO
+    from rich.console import Console
+    from stress.console_ui import ConsoleUI
+    from stress.models import RunMetadata
+    from stress.report_builder import ReportBuilder
+    from stress.scenarios import base as sc_base
+
+    monkeypatch.setattr(sc_base, "probe_direct_external_ip", lambda timeout=5.0: "198.51.100.77")
+
+    cfg, raw_extras = _make_synthetic_config(socks_port=0, kill_switch=True)
+    jsonl_path = tmp_path / "logs" / "ashgate.jsonl"
+    jsonl_path.parent.mkdir(parents=True, exist_ok=True)
+    jsonl_path.write_text("", encoding="utf-8")
+
+    # 1st POST /api/config succeeds (adds ashgate_stress_client.exe), every subsequent POST gets 403
+    with _FakeAshgate0928Server(
+        cfg=cfg,
+        extra_raw_by_proxy=raw_extras,
+        jsonl_path=jsonl_path,
+        reject_writes_after=1,
+    ) as srv:
+        masker = SecretMasker()
+        client = _make_test_token_client(srv, masker)
+        caps = client.probe_capabilities(preferred_proxy="vless-reality-tcp-synth")
+        guard = ConfigGuard(
+            client,
+            backup_dir=tmp_path / ".runtime",
+            masker=masker,
+            install_signal_hook=False,
+        )
+        ctx = _make_run_ctx(
+            tmp_path,
+            api_client=client,
+            config_guard=guard,
+            jsonl_path=jsonl_path,
+            masker=masker,
+            worker=_StubChildWorker(tmp_path),
+            caps=caps,
+        )
+
+        pre_res = PreflightScenario().run(ctx)
+        assert pre_res.status == Status.FAIL
+        assert guard.rollback_blocked is True
+        assert any(a.kind == "temp_rule_rollback_blocked" for a in pre_res.anomalies)
+
+        # child_inherit must NOT attempt adding chromium.exe once rollback_blocked is True
+        calls_before_child = srv.post_config_calls
+        ch_res = ChildInheritScenario().run(ctx)
+        assert ch_res.status == Status.SKIP
+        assert srv.post_config_calls == calls_before_child
+
+        with pytest.raises(ConfigForbiddenError) as exc_info:
+            guard.restore(retries=3)
+        assert "ashgate_stress_client.exe" in str(exc_info.value)
+        assert "Приложения / Правила" in str(exc_info.value)
+
+        leftover = guard.remaining_temp_rules()
+        assert len(leftover) == 1
+        assert "ashgate_stress_client.exe" in leftover[0]["process"]
+
+        meta = RunMetadata(
+            run_id="rollback-403-demo",
+            started_at="2026-12-13T12:00:00Z",
+            finished_at="2026-12-13T12:00:10Z",
+            duration_sec=10.0,
+            mode="run (preflight,child_inherit)",
+            seed=42,
+            replay_cmd="python -m stress run --seed 42",
+            scenarios_requested=["preflight", "child_inherit"],
+            ashgate_version="0.9.28",
+            ashgate_build="synth",
+            capabilities={},
+            verdict="УТЕЧЕК НЕТ, НО ЕСТЬ ПРОВАЛЕННЫЕ СЦЕНАРИИ",
+            total_leaks=0,
+            exit_code=1,
+            unremovable_temp_rules=leftover,
+            config_rollback_error=guard.rollback_error,
+        )
+
+        buf = StringIO()
+        ui = ConsoleUI(console=Console(file=buf, force_terminal=False, width=240), masker=masker)
+        ui.print_summary([pre_res, ch_res], meta)
+        console_out = buf.getvalue()
+        assert "удалите вручную в UI" in console_out
+        assert "ashgate_stress_client.exe" in console_out.replace("\n", "")
+
+        paths = ReportBuilder(tmp_path / "reports", masker).build_report(
+            meta=meta,
+            results=[pre_res, ch_res],
+            perf_samples=[],
+            action_log=[],
+            run_dir_name="rollback-403-html",
+        )
+        html_text = paths["html"].read_text(encoding="utf-8")
+        assert "Требуется ручная очистка в Ashgate UI" in html_text
+        assert "ashgate_stress_client.exe" in html_text
+
 

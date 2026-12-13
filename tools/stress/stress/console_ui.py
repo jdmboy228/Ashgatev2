@@ -601,3 +601,17 @@ class ConsoleUI:
                     style="bold red",
                 )
             self.console.print(rollback_line)
+
+        leftover_rules = list(getattr(meta, "unremovable_temp_rules", None) or [])
+        rollback_err = str(getattr(meta, "config_rollback_error", "") or "").strip()
+        if leftover_rules or rollback_err:
+            self.console.print(
+                "[bold red]ВНИМАНИЕ: Откат временных правил Ashgate отклонён — удалите вручную в UI (Приложения / Правила):[/bold red]"
+            )
+            for item in leftover_rules:
+                proc_txt = self._mask(str(item.get("process") or ""))
+                proxy_txt = self._mask(str(item.get("proxy") or ""))
+                suffix = f" (прокси «{proxy_txt}»)" if proxy_txt else ""
+                self.console.print(f"  [red]• {proc_txt}{suffix}[/red]")
+            if rollback_err:
+                self.console.print(f"  [yellow]Причина: {self._mask(rollback_err)}[/yellow]")

@@ -320,6 +320,37 @@ class ReportBuilder:
                 f"✓ Заблокировано защитой Ashgate: {total_blocked_by_protection} "
                 "(позитивный сигнал, не утечка)</p>"
             )
+        leftover_html = ""
+        leftover_rules = list(getattr(meta, "unremovable_temp_rules", None) or [])
+        rollback_err = str(getattr(meta, "config_rollback_error", "") or "").strip()
+        if leftover_rules or rollback_err:
+            rule_lis = "".join(
+                "<li><span class='mono'>"
+                + self._h(str(r.get("process") or ""))
+                + "</span>"
+                + (
+                    f" (прокси «{self._h(str(r.get('proxy')))}»)"
+                    if r.get("proxy")
+                    else ""
+                )
+                + "</li>"
+                for r in leftover_rules
+            )
+            err_p = (
+                f"<div class='small' style='margin-top:6px;'>{self._h(rollback_err)}</div>"
+                if rollback_err
+                else ""
+            )
+            leftover_html = (
+                '<div style="margin-top: 12px; padding: 12px 14px; border-radius: 10px; '
+                'border: 1px solid var(--fail); background: rgba(239, 68, 68, 0.12);">'
+                '<strong style="color: var(--fail);">'
+                "Требуется ручная очистка в Ashgate UI (Приложения / Правила):"
+                "</strong>"
+                + (f"<ul style='margin:6px 0 0 18px;'>{rule_lis}</ul>" if rule_lis else "")
+                + err_p
+                + "</div>"
+            )
 
         return f"""
 <section class="card">
@@ -374,6 +405,7 @@ class ReportBuilder:
   {caps_html}
   {xhttp_html}
   {blocked_html}
+  {leftover_html}
 </section>
 """.strip()
 

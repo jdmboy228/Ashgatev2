@@ -226,6 +226,8 @@ class RunMetadata(_SerializableMixin):
     incomplete_reason: str = ""
     active_proxy_name: str = ""
     active_proxy_reason: str = ""
+    unremovable_temp_rules: list[dict[str, str]] = field(default_factory=list)
+    config_rollback_error: str = ""
 
 
 __all__ = [
