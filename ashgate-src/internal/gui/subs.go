@@ -652,6 +652,9 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 	}
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
+	if c.updateFrozen {
+		return errUpdateFrozen
+	}
 	c.mu.Lock()
 	g := c.subs[name]
 	idx := -1
@@ -712,6 +715,9 @@ func (c *controller) subApply(name, url string, fresh []subs.Entry, now time.Tim
 func (c *controller) subFailed(name string, err error, now time.Time) {
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
+	if c.updateFrozen {
+		return
+	}
 	c.mu.Lock()
 	g := c.subs[name]
 	idx := -1

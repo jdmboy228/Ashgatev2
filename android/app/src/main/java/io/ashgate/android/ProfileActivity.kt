@@ -200,28 +200,25 @@ class ProfileActivity : Activity() {
                 error.visibility = View.GONE
                 setButtonsEnabled(false)
                 thread {
-                    val wasSelected = try {
-                        Store.selectedId(this) == targetId
-                    } catch (_: Exception) {
-                        false
-                    }
                     val delOp = AppLog.startOp(
                         LogComponent.UI,
                         "ui.profile.delete",
                         "delete profile",
-                        fields = mapOf("profile_id" to targetId.take(8), "was_selected" to wasSelected),
+                        fields = mapOf("profile_id" to targetId.take(8)),
                     )
                     var thrown: Exception? = null
-                    try {
+                    // A queued selection may commit before this deletion.
+                    val selectionChanged = try {
                         Store.delete(this, targetId)
                     } catch (e: Exception) {
                         thrown = e
+                        false
                     }
                     delOp.end(throwable = thrown)
                     runOnUiThread {
                         val err = thrown
                         if (err == null) {
-                            if (wasSelected) reconnect(delOp.id)
+                            if (selectionChanged) reconnect(delOp.id)
                             if (!closed && !isFinishing && !isDestroyed) {
                                 closed = true
                                 finish()

@@ -142,10 +142,10 @@ object Store {
         }
     }
 
-    fun delete(ctx: Context, id: String) {
+    fun delete(ctx: Context, id: String): Boolean {
         val w = openIfNeeded(ctx)
         try {
-            w.delete(id) { res ->
+            return w.delete(id) { res ->
                 if (res.selectionChanged) {
                     AppLog.d(
                         LogComponent.CONFIG,
@@ -166,7 +166,7 @@ object Store {
                     ),
                     result = "ok",
                 )
-            }
+            }.selectionChanged
         } catch (e: Exception) {
             AppLog.e(
                 LogComponent.CONFIG,

@@ -251,10 +251,10 @@ test("one-click update happy path: check -> download -> status polls -> ready ->
   const dom = createFakeRowDOM();
   const calls = [];
   const statusQueue = [
-    { phase: "downloading", received: 0, total: 0 },
-    { phase: "downloading", received: 5 * 1024 * 1024, total: 10 * 1024 * 1024 },
-    { phase: "downloading", received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 },
-    { phase: "ready", received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 },
+    { version: "0.9.35", phase: "downloading", received: 0, total: 0 },
+    { version: "0.9.35", phase: "downloading", received: 5 * 1024 * 1024, total: 10 * 1024 * 1024 },
+    { version: "0.9.35", phase: "downloading", received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 },
+    { version: "0.9.35", phase: "ready", received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 },
   ];
 
   const ctrl = createUpdateController({
@@ -264,8 +264,9 @@ test("one-click update happy path: check -> download -> status polls -> ready ->
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
     post: async (p, ...rest) => {
-      // No endpoint may ever receive a URL or extra payload from the client.
-      assert.equal(rest.length, 0, `${p} must not send extra client args`);
+      // Only the displayed version can be echoed, never a URL or a path.
+      const pinned = p === "/api/update/download" || p === "/api/update/apply";
+      assert.deepEqual(rest, pinned ? [{ version: "0.9.35" }] : []);
       calls.push(p);
       if (p === "/api/update/check") {
         return {
@@ -278,13 +279,13 @@ test("one-click update happy path: check -> download -> status polls -> ready ->
         };
       }
       if (p === "/api/update/download") {
-        return { phase: "downloading", received: 0, total: 10 * 1024 * 1024 };
+        return { version: "0.9.35", phase: "downloading", received: 0, total: 10 * 1024 * 1024 };
       }
       if (p === "/api/update/status") {
         return statusQueue.shift();
       }
       if (p === "/api/update/apply") {
-        return { phase: "applying", received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 };
+        return { version: "0.9.35", phase: "applying", received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 };
       }
       throw new Error("unexpected " + p);
     },
@@ -345,17 +346,34 @@ test("download returning ready immediately triggers automatic apply without stat
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
     post: async (p) => {
+      if (p === "/api/update/check") return { latest: "0.9.35", available: true, installable: true };
       calls.push(p);
-      if (p === "/api/update/download") return { phase: "ready", received: 1024, total: 1024 };
-      if (p === "/api/update/apply") return { phase: "applying", received: 1024, total: 1024 };
+      if (p === "/api/update/download") return { version: "0.9.35", phase: "ready", received: 1024, total: 1024 };
+      if (p === "/api/update/apply") return { version: "0.9.35", phase: "applying", received: 1024, total: 1024 };
       throw new Error("unexpected " + p);
     },
   });
 
+  await ctrl.check();
   await ctrl.download();
   assert.deepEqual(calls, ["/api/update/download", "/api/update/apply"]);
   assert.equal(ctrl.getState().job.phase, "applying");
   assert.equal(timers.pendingCount(), 0);
+});
+
+test("stale ready status cannot install a different version", async () => {
+  const calls = [];
+  const ctrl = createUpdateController({
+    post: async (path) => {
+      calls.push(path);
+      if (path === "/api/update/check") return { latest: "0.9.36", available: true, installable: true };
+      return { version: "0.9.35", phase: "ready" };
+    },
+  });
+  await ctrl.check();
+  await ctrl.download();
+  assert.equal(ctrl.getState().job.phase, "error");
+  assert.deepEqual(calls, ["/api/update/check", "/api/update/download"]);
 });
 
 test("cancel stops polling and ignores stale in-flight ready response (never auto-applies)", async () => {
@@ -375,7 +393,7 @@ test("cancel stops polling and ignores stale in-flight ready response (never aut
         return Promise.resolve({ current: "0.9.34", latest: "0.9.35", available: true, installable: true });
       }
       if (p === "/api/update/download") {
-        return Promise.resolve({ phase: "downloading", received: 100, total: 1000 });
+        return Promise.resolve({ version: "0.9.35", phase: "downloading", received: 100, total: 1000 });
       }
       if (p === "/api/update/status") {
         return inflightStatus.promise;
@@ -399,7 +417,7 @@ test("cancel stops polling and ignores stale in-flight ready response (never aut
   assert.equal(timers.pendingCount(), 0);
 
   // Stale status resolves with "ready" — MUST be ignored and MUST NOT call /api/update/apply!
-  inflightStatus.resolve({ phase: "ready", received: 1000, total: 1000 });
+  inflightStatus.resolve({ version: "0.9.35", phase: "ready", received: 1000, total: 1000 });
   await pollPromise;
   assert.equal(calls.includes("/api/update/apply"), false, "cancelled download must never auto-apply");
 
@@ -431,16 +449,16 @@ test("error phase offers retry and manual open fallback, and retry recovers clea
       }
       if (p === "/api/update/download") {
         attempt++;
-        return { phase: "downloading", received: 0, total: 2048 };
+        return { version: "0.9.35", phase: "downloading", received: 0, total: 2048 };
       }
       if (p === "/api/update/status") {
         if (attempt === 1) {
           return { phase: "error", received: 512, total: 2048, error: "контрольная сумма не совпала" };
         }
-        return { phase: "ready", received: 2048, total: 2048 };
+        return { version: "0.9.35", phase: "ready", received: 2048, total: 2048 };
       }
       if (p === "/api/update/apply") {
-        return { phase: "applying", received: 2048, total: 2048 };
+        return { version: "0.9.35", phase: "applying", received: 2048, total: 2048 };
       }
       throw new Error("unexpected " + p);
     },
@@ -471,7 +489,7 @@ test("apply error transitions cleanly to error state with retry and manual fallb
         return { current: "0.9.34", latest: "0.9.35", available: true, installable: true };
       }
       if (p === "/api/update/download") {
-        return { phase: "ready", received: 1024, total: 1024 };
+        return { version: "0.9.35", phase: "ready", received: 1024, total: 1024 };
       }
       if (p === "/api/update/apply") {
         throw new Error("установка отменена пользователем");
@@ -565,7 +583,7 @@ test("handleAction dispatches known update actions and ignores unknown ones", as
     post: async (p) => {
       calls.push(p);
       if (p === "/api/update/check") return { current: "1.0.0", latest: "1.0.1", available: true, installable: true };
-      if (p === "/api/update/download") return { phase: "downloading", received: 0, total: 10 };
+      if (p === "/api/update/download") return { version: "1.0.1", phase: "downloading", received: 0, total: 10 };
       if (p === "/api/update/cancel") return { phase: "cancelled", received: 0, total: 10 };
       if (p === "/api/update/open") return { ok: true };
       return { phase: "idle", received: 0, total: 0 };

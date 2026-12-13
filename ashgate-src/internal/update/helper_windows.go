@@ -18,6 +18,8 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+var ErrHandoffCancelled = errors.New("передача обновления отменена")
+
 const readyEnv = "ASHGATE_UPDATE_READY"
 
 // Ready signals the inherited event only after the GUI and any requested
@@ -96,12 +98,37 @@ func Prepare(dir, digest, config string, resume, svc bool) error {
 	}
 	cmd := exec.Command(helper, "apply-update", strconv.Itoa(os.Getpid()), digest, config, strconv.FormatBool(resume), strconv.FormatBool(svc))
 	cmd.Dir = dir
-	_, err = launch(cmd, 20*time.Second)
+	return confirmHelper(cmd, dir, digest, 20*time.Second)
+}
+
+func confirmHelper(cmd *exec.Cmd, dir, digest string, timeout time.Duration) error {
+	done, err := launch(cmd, timeout)
+	if err == nil {
+		err = os.WriteFile(filepath.Join(dir, "confirmed"), []byte(digest), 0600)
+	}
+	if done == nil {
+		return err // launch failed or the child has already exited
+	}
 	if err != nil {
+		// Only stop our unconfirmed helper. The installed GUI has its own
+		// graceful shutdown and rollback protocol.
+		if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+			go removeExitedHelper(done, dir)
+			return errors.Join(err, killErr)
+		}
+		<-done // release the mapped image before Job.Apply removes staging
 		return err
 	}
-	// A helper whose handshake timed out must not act on a later normal exit.
-	return os.WriteFile(filepath.Join(dir, "confirmed"), []byte(digest), 0600)
+	// Normally the parent exits first. If it hangs and the helper times out,
+	// the still-running parent can unlink the image once Windows releases it.
+	go removeExitedHelper(done, dir)
+	return nil
+}
+
+func removeExitedHelper(done <-chan struct{}, dir string) {
+	<-done
+	os.Remove(filepath.Join(dir, "apply.exe"))
+	os.Remove(dir) // only if empty
 }
 
 func verifyFile(path, digest string) error {
@@ -171,10 +198,6 @@ func RunHelper(args []string, quit func()) error {
 	if err != nil || svc != (args[4] == "true") {
 		return errors.New("состояние службы Ashgate изменилось")
 	}
-	Ready()
-	if state, e := windows.WaitForSingleObject(ph, 60000); e != nil || state != windows.WAIT_OBJECT_0 {
-		return errors.New("Ashgate не завершился, обновление отменено")
-	}
 	defer func() {
 		for _, p := range []string{staged, filepath.Join(dir, "confirmed"), filepath.Join(dir, "previous.exe"), exe, dir} {
 			if e := os.Remove(p); e != nil && !os.IsNotExist(e) {
@@ -183,8 +206,12 @@ func RunHelper(args []string, quit func()) error {
 			}
 		}
 	}()
+	Ready()
+	if state, e := windows.WaitForSingleObject(ph, 60000); e != nil || state != windows.WAIT_OBJECT_0 {
+		return ErrHandoffCancelled
+	}
 	if confirmation, e := os.ReadFile(filepath.Join(dir, "confirmed")); e != nil || string(confirmation) != args[1] {
-		return errors.New("обновление не было подтверждено")
+		return ErrHandoffCancelled
 	}
 	argv := []string{"gui", "-config", args[2]}
 	if args[3] == "true" {
