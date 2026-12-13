@@ -73,8 +73,10 @@ let errorsOnly = false;
 // through a proxy, the ones that can expose the bridge's IP.
 let ruLeakOnly = false;
 let openErr = "";
-// probing counts the checks in flight per proxy name.
+// probing tracks the latest in-flight check token per proxy name.
 let probing = {};
+let probeSeq = 0;
+const editedProxies = new Set();
 let probeAllBusy = false;
 // powerBusy is set while a Start or Stop request runs.
 let powerBusy = false;
@@ -1879,6 +1881,15 @@ let sseDisconnectedAt = 0;
 let sseInitPromise = null;
 let sseInitResolve = null;
 
+function proxyFingerprint(p, subs) {
+  if (!p) return "";
+  if (p.subscription) {
+    const sub = subs && subs[p.name];
+    return JSON.stringify([p.name, p.type, p.subscription.host || "", sub ? sub.active || "" : ""]);
+  }
+  return JSON.stringify(p);
+}
+
 function applyFullState(next, preserveNullEvents) {
   if (!next) return;
   if (next.eventsSame || (preserveNullEvents && next.events == null)) {
@@ -1889,6 +1900,21 @@ function applyFullState(next, preserveNullEvents) {
   const err = next.error || "";
   next.error = "";
   const keep = state && cfgSaving > 0 ? state.config : null;
+  if (state && Object.keys(probing).length) {
+    const prevProxies = (state.config && state.config.proxies) || [];
+    const nextProxies = ((keep || next.config) && (keep || next.config).proxies) || [];
+    const prevByName = new Map(prevProxies.map((p) => [p.name, p]));
+    const nextByName = new Map(nextProxies.map((p) => [p.name, p]));
+    Object.keys(probing).forEach((name) => {
+      const prevP = prevByName.get(name);
+      const nextP = nextByName.get(name);
+      if (!nextP || proxyFingerprint(prevP, state.subs) !== proxyFingerprint(nextP, next.subs)) {
+        delete probing[name];
+      }
+    });
+  }
+  // A state sent before the save may still refer to the previous card.
+  if (keep && next.checks) editedProxies.forEach((name) => delete next.checks[name]);
   state = next;
   if (keep) state.config = keep;
   if (!paused) frozen = null;
@@ -1930,6 +1956,7 @@ function handleSSEEvent(name, raw) {
   if (!msg || typeof msg !== "object") return;
   switch (name) {
     case "init":
+      refreshSeq++;
       sseSubId = msg.subId || "";
       sseConnected = true;
       sseFails = 0;
@@ -1945,10 +1972,12 @@ function handleSSEEvent(name, raw) {
       }
       break;
     case "resync":
+      refreshSeq++;
       if (msg.subId) sseSubId = msg.subId;
       applyFullState(msg.state, false);
       break;
     case "state":
+      refreshSeq++;
       applyFullState(msg, true);
       break;
     case "log":
@@ -2148,16 +2177,19 @@ window.addEventListener("beforeunload", () => {
   disconnectEvents();
 });
 
-// Single-shot /api/state fallback used only for save error rollbacks or when
-// SSE is not connected.
+let refreshSeq = 0;
+// Single-shot /api/state fallback used for save error rollbacks, confirmed
+// probe state updates, or when SSE is not connected.
 async function refresh() {
   if (DEMO) { render(); return; }
+  const seq = ++refreshSeq;
   try {
     const gen = state && state.events ? state.generation || 0 : 0;
     const signal = AbortSignal.timeout ? AbortSignal.timeout(5000) : undefined;
     const r = await apiFetch("/api/state?gen=" + gen + "&view=" + encodeURIComponent(page), { signal });
     if (!r.ok) throw new Error("HTTP " + r.status);
     const next = await r.json();
+    if (seq !== refreshSeq) return;
     applyFullState(next, false);
   } catch (e) { /* SSE handles reconnect and offline banner */ }
 }
@@ -2226,6 +2258,10 @@ async function saveNow(extra) {
     res = await post("/api/config", body);
   } finally {
     cfgSaving--;
+    if (!cfgSaving && editedProxies.size) {
+      editedProxies.clear();
+      refreshSeq++;
+    }
   }
   // Saved, but a bridge or the engine did not take it all (a busy port):
   // a warning, not a failure, and not repeated on every later save.
@@ -2961,6 +2997,8 @@ async function commitProxy() {
   if (m.index < 0) list.push(proxyPayload(p));
   else list[m.index] = proxyPayload(p);
   if (oldName && oldName !== p.name) renameProxyRefs(oldName, p.name);
+  probeForget(oldName);
+  probeForget(p.name);
   // Only the name and type: the draft still holds the password, link and
   // VLESS keys, and none of them may reach a log record.
   uiLog("ui.proxy.change", m.index < 0 ? "proxy added" : "proxy changed", {
@@ -3323,13 +3361,16 @@ function onClick(e) {
   if (id === "probe-all") {
     if (probeAllBusy) return;
     probeAllBusy = true;
-    const names = (cfg().proxies || []).map((p) => p.name);
-    names.forEach(probeStart);
+    const runs = (cfg().proxies || []).map((p) => [p.name, probeStart(p.name)]);
     fillProxies();
-    const done = () => { probeAllBusy = false; names.forEach(probeEnd); fillProxies(); };
+    const done = () => {
+      probeAllBusy = false;
+      runs.forEach(([name, runId]) => probeEnd(name, runId));
+      fillProxies();
+    };
     if (DEMO) { setTimeout(done, 600); return; }
-    post("/api/probe-all").then((checks) => {
-      if (state && checks) state.checks = Object.assign({}, state.checks, checks);
+    post("/api/probe-all").then(async () => {
+      await refresh();
       done();
     }).catch((err) => { done(); showToast(err.message); });
     return;
@@ -3517,17 +3558,30 @@ function onClick(e) {
     return;
   }
 }
-function probeStart(name) { probing[name] = (probing[name] || 0) + 1; }
-function probeEnd(name) { if (--probing[name] <= 0) delete probing[name]; }
+function probeStart(name) {
+  const id = ++probeSeq;
+  probing[name] = id;
+  return id;
+}
+function probeEnd(name, id) {
+  if (probing[name] === id) delete probing[name];
+}
+function probeForget(name) {
+  if (!name) return;
+  delete probing[name];
+  if (state && state.checks) delete state.checks[name];
+  editedProxies.add(name);
+  refreshSeq++;
+}
 function probeNamed(name) {
-  probeStart(name);
+  const id = probeStart(name);
   if (page === "proxies") fillProxies();
-  if (DEMO) { setTimeout(() => { probeEnd(name); fillProxies(); }, 600); return; }
-  post("/api/probe", { name }).then((rep) => {
-    probeEnd(name);
-    if (state) { state.checks = state.checks || {}; state.checks[name] = rep; }
+  if (DEMO) { setTimeout(() => { probeEnd(name, id); fillProxies(); }, 600); return; }
+  post("/api/probe", { name }).then(async () => {
+    await refresh();
+    probeEnd(name, id);
     fillProxies();
-  }).catch((err) => { probeEnd(name); fillProxies(); showToast(err.message); });
+  }).catch((err) => { probeEnd(name, id); fillProxies(); showToast(err.message); });
 }
 // Text settings are read from the page when they change and saved 400 ms later,
 // whatever page is open by then: leaving by a tab click (its mousedown ends a
@@ -3647,6 +3701,7 @@ function deleteProxy(i) {
     const idx = list.findIndex((x) => x.name === name);
     if (idx < 0) return;
     list.splice(idx, 1);
+    probeForget(name);
     if (sel.proxy >= list.length) sel.proxy = list.length - 1;
     saveConfig().catch((err) => { showToast(err.message); refresh(); });
   });
