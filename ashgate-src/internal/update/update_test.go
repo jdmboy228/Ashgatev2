@@ -52,6 +52,34 @@ func TestCheck(t *testing.T) {
 	}
 }
 
+// TestCheckNoRelease treats GitHub's 404 (no published release) as "nothing
+// newer", while other failure statuses stay errors.
+func TestCheckNoRelease(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	res, err := Check(context.Background(), srv.Client(), srv.URL, "0.9.30")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Available || res.Installable || res.Current != "0.9.30" || res.Latest != "0.9.30" {
+		t.Fatalf("404 must mean no update: %+v", res)
+	}
+}
+
+func TestCheckOtherStatusIsError(t *testing.T) {
+	for _, code := range []int{http.StatusForbidden, http.StatusInternalServerError} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(code)
+		}))
+		if _, err := Check(context.Background(), srv.Client(), srv.URL, "0.9.30"); err == nil {
+			t.Errorf("status %d: got no error", code)
+		}
+		srv.Close()
+	}
+}
+
 func TestRejectsUnsafeLink(t *testing.T) {
 	for _, link := range []string{"", "http://example.com/x", "https://evil.example/x", "file:///C:/Windows/System32/calc.exe", "ms-settings:", "https://user:pw@github.com/"} {
 		if _, err := compare(Manifest{Version: "1.0.0", DownloadURL: link}, "0.1.0"); err == nil {
