@@ -8,6 +8,10 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * Thread-safe, pure-Kotlin state and log store for [StressService].
  *
+ * Uses an O(1) bounded [ArrayDeque] ring buffer ([MAX_LOGS]) with lazy immutable
+ * snapshot materialization so burst logging without active UI listeners does not
+ * copy 2000 elements per log line (P16).
+ *
  * Lock-order invariant: [notifyListeners] is ALWAYS invoked strictly outside
  * both [runLock] and [logLock], preventing deadlocks when a listener triggers
  * reentrant reads or state updates.
@@ -20,11 +24,20 @@ internal class StressStateStore(
     private val logLock = Any()
     private val cancelRequested = AtomicBoolean(false)
     private val listeners = CopyOnWriteArrayList<(StressService.UiState) -> Unit>()
+    private val logBuffer = ArrayDeque<LogEntry>(maxLogs)
 
     @Volatile
     private var state = StressService.UiState()
 
-    fun currentState(): StressService.UiState = state
+    @Volatile
+    private var logsDirty = false
+
+    fun currentState(): StressService.UiState {
+        if (!logsDirty) return state
+        return synchronized(logLock) {
+            materializeStateLocked()
+        }
+    }
 
     fun isCancelRequested(): Boolean = cancelRequested.get()
 
@@ -45,28 +58,30 @@ internal class StressStateStore(
      * a warning log instead. Listeners are notified strictly after releasing locks.
      */
     fun tryBeginRun(alreadyRunningTag: String, alreadyRunningMessage: String): Boolean {
-        val snapshotToNotify: StressService.UiState
+        val snapshotToNotify: StressService.UiState?
         val started: Boolean
         synchronized(runLock) {
             synchronized(logLock) {
                 if (state.isRunning) {
                     started = false
-                    snapshotToNotify = appendLogLocked("W", alreadyRunningTag, alreadyRunningMessage)
+                    appendLogLocked("W", alreadyRunningTag, alreadyRunningMessage)
+                    snapshotToNotify = if (listeners.isNotEmpty()) materializeStateLocked() else null
                 } else {
                     cancelRequested.set(false)
                     started = true
-                    state = state.copy(
+                    val base = if (listeners.isNotEmpty()) materializeStateLocked() else state
+                    state = base.copy(
                         isRunning = true,
                         currentPhase = "Подготовка...",
                         results = emptyMap(),
                         windowSummary = null,
                         loadMetrics = null
                     )
-                    snapshotToNotify = state
+                    snapshotToNotify = if (listeners.isNotEmpty()) state else null
                 }
             }
         }
-        notifyListeners(snapshotToNotify)
+        snapshotToNotify?.let(::notifyListeners)
         return started
     }
 
@@ -78,30 +93,34 @@ internal class StressStateStore(
             tag = tag,
             message = clean
         )
-        val snapshot = synchronized(logLock) {
+        val snapshotToNotify = synchronized(logLock) {
             appendLogEntryLocked(entry)
+            if (listeners.isNotEmpty()) materializeStateLocked() else null
         }
-        notifyListeners(snapshot)
+        snapshotToNotify?.let(::notifyListeners)
     }
 
     fun clearLogs() {
-        val snapshot = synchronized(logLock) {
+        val snapshotToNotify = synchronized(logLock) {
+            logBuffer.clear()
+            logsDirty = false
             state = state.copy(logs = emptyList())
-            state
+            if (listeners.isNotEmpty()) state else null
         }
-        notifyListeners(snapshot)
+        snapshotToNotify?.let(::notifyListeners)
     }
 
     fun logsSnapshot(): List<LogEntry> = synchronized(logLock) {
-        state.logs.toList()
+        materializeStateLocked().logs
     }
 
     fun updateState(transform: StressService.UiState.() -> StressService.UiState) {
-        val snapshot = synchronized(logLock) {
-            state = state.transform()
-            state
+        val snapshotToNotify = synchronized(logLock) {
+            val base = if (listeners.isNotEmpty()) materializeStateLocked() else state
+            state = base.transform()
+            if (listeners.isNotEmpty()) state else null
         }
-        notifyListeners(snapshot)
+        snapshotToNotify?.let(::notifyListeners)
     }
 
     fun markStopRequested(tag: String, logMessage: String, phase: String = "Остановка..."): Boolean {
@@ -112,15 +131,16 @@ internal class StressStateStore(
             wasRunning = state.isRunning
             if (wasRunning) {
                 appendLogLocked("W", tag, logMessage)
-                state = state.copy(currentPhase = phase)
-                snapshotToNotify = state
+                val base = if (listeners.isNotEmpty()) materializeStateLocked() else state
+                state = base.copy(currentPhase = phase)
+                snapshotToNotify = if (listeners.isNotEmpty()) state else null
             }
         }
         snapshotToNotify?.let(::notifyListeners)
         return wasRunning
     }
 
-    private fun appendLogLocked(level: String, tag: String, rawMessage: String): StressService.UiState {
+    private fun appendLogLocked(level: String, tag: String, rawMessage: String) {
         val clean = ReportSanitizer.sanitizeText(rawMessage)
         val entry = LogEntry(
             timestampMs = nowMs(),
@@ -128,18 +148,22 @@ internal class StressStateStore(
             tag = tag,
             message = clean
         )
-        return appendLogEntryLocked(entry)
+        appendLogEntryLocked(entry)
     }
 
-    private fun appendLogEntryLocked(entry: LogEntry): StressService.UiState {
-        val updated = ArrayList<LogEntry>(minOf(state.logs.size + 1, maxLogs))
-        if (state.logs.size >= maxLogs) {
-            updated.addAll(state.logs.subList(state.logs.size - maxLogs + 1, state.logs.size))
-        } else {
-            updated.addAll(state.logs)
+    private fun appendLogEntryLocked(entry: LogEntry) {
+        if (logBuffer.size >= maxLogs) {
+            logBuffer.removeFirst()
         }
-        updated.add(entry)
-        state = state.copy(logs = updated)
+        logBuffer.addLast(entry)
+        logsDirty = true
+    }
+
+    private fun materializeStateLocked(): StressService.UiState {
+        if (logsDirty) {
+            state = state.copy(logs = logBuffer.toList())
+            logsDirty = false
+        }
         return state
     }
 

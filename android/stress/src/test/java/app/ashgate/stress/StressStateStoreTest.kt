@@ -111,4 +111,22 @@ class StressStateStoreTest {
         assertEquals(before + 1, notifications)
         assertEquals("Остановка...", store.currentState().currentPhase)
     }
+
+    @Test
+    fun lazySnapshotMaterializesLatestLogsAfterInterleavedStateUpdates() {
+        var clock = 10_000L
+        val store = StressStateStore(maxLogs = 4, nowMs = { clock++ })
+
+        // Append logs with zero listeners, interleave updateState, then read currentState().
+        store.appendLog("I", "T", "l1")
+        store.appendLog("I", "T", "l2")
+        store.updateState { copy(currentPhase = "phase-a") }
+        store.appendLog("I", "T", "l3")
+        store.appendLog("I", "T", "l4")
+        store.appendLog("I", "T", "l5")
+
+        val snap = store.currentState()
+        assertEquals("phase-a", snap.currentPhase)
+        assertEquals(listOf("l2", "l3", "l4", "l5"), snap.logs.map { it.message })
+    }
 }

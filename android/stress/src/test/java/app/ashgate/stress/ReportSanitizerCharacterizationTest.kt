@@ -76,8 +76,11 @@ class ReportSanitizerCharacterizationTest {
         val sanitizedPrefixCase = ReportSanitizer.sanitizeText(corpus[3], extraSecrets)
         assertEquals("Using [REDACTED_SECRET] and [REDACTED_SECRET] and ab", sanitizedPrefixCase)
 
+        val preparedSecrets = ReportSanitizer.prepareExtraSecrets(extraSecrets)
         for (sample in corpus) {
             val cleaned = ReportSanitizer.sanitizeText(sample, extraSecrets)
+            val cleanedPrepared = ReportSanitizer.sanitizeTextPrepared(sample, preparedSecrets)
+            assertEquals("Prepared secrets path diverged for '$sample'", cleaned, cleanedPrepared)
             val violations = ReportSanitizer.containsRawIpOrSecret(cleaned)
             assertTrue("Violations $violations for input '$sample' -> '$cleaned'", violations.isEmpty())
             assertFalse("Leaked vpn-edge.example.org in '$cleaned'", cleaned.contains("vpn-edge.example.org"))
@@ -166,30 +169,65 @@ class ReportSanitizerCharacterizationTest {
             logs = logs
         )
 
-        // Warmup
+        // Warmup both legacy (per-field extraSecrets sort) and P16 (presorted once per report) paths.
+        val legacyJson = {
+            app.ashgate.stress.security.ReportJsonFormatter.format(
+                report = report,
+                extraSecrets = extraSecrets,
+                sanitize = { raw -> ReportSanitizer.sanitizeText(raw, extraSecrets) },
+                barrier = { rendered -> ReportSanitizer.enforceSanitizationBarrier(rendered, extraSecrets) }
+            )
+        }
+        val legacyText = {
+            app.ashgate.stress.security.ReportTextFormatter.format(
+                report = report,
+                extraSecrets = extraSecrets,
+                sanitize = { raw -> ReportSanitizer.sanitizeText(raw, extraSecrets) },
+                barrier = { rendered -> ReportSanitizer.enforceSanitizationBarrier(rendered, extraSecrets) }
+            )
+        }
+
+        // Verify byte-for-byte equivalence between legacy and P16 outputs.
+        assertEquals(legacyJson(), ReportSanitizer.formatReportJson(report, extraSecrets))
+        assertEquals(legacyText(), ReportSanitizer.formatReportText(report, extraSecrets))
+
         repeat(5) {
+            legacyJson()
             ReportSanitizer.formatReportJson(report, extraSecrets)
+            legacyText()
             ReportSanitizer.formatReportText(report, extraSecrets)
         }
 
         val iters = 20
-        val t0 = System.nanoTime()
-        var jsonLen = 0
+        var beforeJsonNs = 0L
+        var afterJsonNs = 0L
+        var beforeTextNs = 0L
+        var afterTextNs = 0L
+        var sink = 0
+        // Interleave rounds on the same JVM to eliminate runner/JIT drift.
         repeat(iters) {
-            jsonLen += ReportSanitizer.formatReportJson(report, extraSecrets).length
-        }
-        val jsonNs = System.nanoTime() - t0
+            val t0 = System.nanoTime()
+            sink += legacyJson().length
+            beforeJsonNs += System.nanoTime() - t0
 
-        val t1 = System.nanoTime()
-        var txtLen = 0
-        repeat(iters) {
-            txtLen += ReportSanitizer.formatReportText(report, extraSecrets).length
-        }
-        val txtNs = System.nanoTime() - t1
+            val t1 = System.nanoTime()
+            sink += ReportSanitizer.formatReportJson(report, extraSecrets).length
+            afterJsonNs += System.nanoTime() - t1
 
-        assertTrue(jsonLen > 0 && txtLen > 0)
+            val t2 = System.nanoTime()
+            sink += legacyText().length
+            beforeTextNs += System.nanoTime() - t2
+
+            val t3 = System.nanoTime()
+            sink += ReportSanitizer.formatReportText(report, extraSecrets).length
+            afterTextNs += System.nanoTime() - t3
+        }
+
+        assertTrue(sink > 0)
         println(
-            "[BENCH] ReportSanitizer json=${jsonNs / iters / 1_000}us/op text=${txtNs / iters / 1_000}us/op ($iters iters, ${extraSecrets.size} extraSecrets, ${logs.size} logs)"
+            "[BENCH] ReportSanitizer.json before=${beforeJsonNs / iters / 1_000}us/op after=${afterJsonNs / iters / 1_000}us/op | " +
+                "text before=${beforeTextNs / iters / 1_000}us/op after=${afterTextNs / iters / 1_000}us/op " +
+                "($iters interleaved iters, ${extraSecrets.size} extraSecrets, ${logs.size} logs)"
         )
     }
 }

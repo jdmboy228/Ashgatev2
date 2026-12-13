@@ -48,36 +48,88 @@ class StressServiceCharacterizationTest {
 
     @Test
     fun benchmarkStressServiceAppendLog() {
+        val maxLogs = 2_000
+        val iters = 3_000
+
+        // Same-JVM legacy baseline: copies 2000-element ArrayList on every appendLog (pre-P16).
+        val legacyLock = Any()
+        var legacyLogs: List<app.ashgate.stress.model.LogEntry> = emptyList()
+        fun legacyAppend(msg: String) {
+            val clean = app.ashgate.stress.security.ReportSanitizer.sanitizeText(msg)
+            val entry = app.ashgate.stress.model.LogEntry(System.currentTimeMillis(), "I", "Bench", clean)
+            synchronized(legacyLock) {
+                val updated = ArrayList<app.ashgate.stress.model.LogEntry>(minOf(legacyLogs.size + 1, maxLogs))
+                if (legacyLogs.size >= maxLogs) {
+                    updated.addAll(legacyLogs.subList(legacyLogs.size - maxLogs + 1, legacyLogs.size))
+                } else {
+                    updated.addAll(legacyLogs)
+                }
+                updated.add(entry)
+                legacyLogs = updated
+            }
+        }
+
         StressService.clearLogs()
         try {
-            // Fill to cap first so every subsequent append exercises the 2000-entry ring.
-            repeat(2_000) { idx ->
+            // Seed both to cap=2000 so every measured call exercises eviction at cap.
+            repeat(maxLogs) { idx ->
+                legacyAppend("seed-$idx")
                 invokeAppendLog("I", "Bench", "seed-$idx")
             }
 
-            val iters = 3_000
-            val t0 = System.nanoTime()
-            repeat(iters) { idx ->
-                invokeAppendLog("I", "Bench", "msg-$idx")
+            // Warmup
+            repeat(500) { idx ->
+                legacyAppend("warm-$idx")
+                invokeAppendLog("I", "Bench", "warm-$idx")
             }
-            val noListenerNs = System.nanoTime() - t0
 
-            var lastSize = 0
-            val listener: (StressService.UiState) -> Unit = { st -> lastSize = st.logs.size }
-            StressService.addListener(listener)
-            val t1 = System.nanoTime()
-            try {
-                repeat(iters) { idx ->
-                    invokeAppendLog("I", "Bench", "with-listener-$idx")
-                }
-            } finally {
-                StressService.removeListener(listener)
+            var beforeNs = 0L
+            var afterNoListenerNs = 0L
+            val rounds = 3
+            val perRound = iters / rounds
+            repeat(rounds) { r ->
+                val t0 = System.nanoTime()
+                repeat(perRound) { i -> legacyAppend("msg-$r-$i") }
+                beforeNs += System.nanoTime() - t0
+
+                val t1 = System.nanoTime()
+                repeat(perRound) { i -> invokeAppendLog("I", "Bench", "msg-$r-$i") }
+                afterNoListenerNs += System.nanoTime() - t1
             }
-            val withListenerNs = System.nanoTime() - t1
 
-            assertEquals(2000, lastSize)
+            // Also isolate pure ring-buffer storage cost (without regex sanitization) before vs after.
+            val ringEntries = Array(iters) { idx ->
+                app.ashgate.stress.model.LogEntry(idx.toLong(), "I", "Bench", "clean-$idx")
+            }
+            var legacyRing = ArrayList<app.ashgate.stress.model.LogEntry>(maxLogs).apply {
+                repeat(maxLogs) { add(ringEntries[0]) }
+            }
+            val dequeRing = ArrayDeque<app.ashgate.stress.model.LogEntry>(maxLogs).apply {
+                repeat(maxLogs) { addLast(ringEntries[0]) }
+            }
+            val tRing0 = System.nanoTime()
+            for (e in ringEntries) {
+                val next = ArrayList<app.ashgate.stress.model.LogEntry>(maxLogs)
+                next.addAll(legacyRing.subList(1, legacyRing.size))
+                next.add(e)
+                legacyRing = next
+            }
+            val ringBeforeNs = System.nanoTime() - tRing0
+
+            val tRing1 = System.nanoTime()
+            for (e in ringEntries) {
+                if (dequeRing.size >= maxLogs) dequeRing.removeFirst()
+                dequeRing.addLast(e)
+            }
+            val ringAfterNs = System.nanoTime() - tRing1
+
+            assertEquals(maxLogs, legacyLogs.size)
+            assertEquals(maxLogs, StressService.currentState().logs.size)
+            assertEquals(maxLogs, legacyRing.size)
+            assertEquals(maxLogs, dequeRing.size)
             println(
-                "[BENCH] StressService.appendLog noListener=${noListenerNs / iters}ns/op withListener=${withListenerNs / iters}ns/op ($iters iters @ cap=2000)"
+                "[BENCH] StressStateStore.appendLog before=${beforeNs / iters}ns/op after=${afterNoListenerNs / iters}ns/op | " +
+                    "ringOnly before=${ringBeforeNs / iters}ns/op after=${ringAfterNs / iters}ns/op ($iters iters @ cap=$maxLogs)"
             )
         } finally {
             StressService.clearLogs()

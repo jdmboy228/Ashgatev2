@@ -54,18 +54,23 @@ object ReportSanitizer {
         """(?<![0-9.])(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)(?![0-9.])"""
     )
 
-    fun sanitizeText(input: String, extraSecrets: Collection<String> = emptyList()): String {
+    internal fun prepareExtraSecrets(extraSecrets: Collection<String>): List<String> {
+        if (extraSecrets.isEmpty()) return emptyList()
+        return extraSecrets
+            .asSequence()
+            .map { it.trim() }
+            .filter { it.length >= 3 }
+            .distinct()
+            .sortedByDescending { it.length }
+            .toList()
+    }
+
+    internal fun sanitizeTextPrepared(input: String, preparedSecrets: List<String>): String {
         if (input.isEmpty()) return input
         var out = input
 
-        if (extraSecrets.isNotEmpty()) {
-            val sorted = extraSecrets
-                .asSequence()
-                .map { it.trim() }
-                .filter { it.length >= 3 }
-                .distinct()
-                .sortedByDescending { it.length }
-            for (secret in sorted) {
+        if (preparedSecrets.isNotEmpty()) {
+            for (secret in preparedSecrets) {
                 out = out.replace(secret, "[REDACTED_SECRET]")
             }
         }
@@ -91,6 +96,11 @@ object ReportSanitizer {
 
         out = ipv4Regex.replace(out, "[REDACTED_IP4]")
         return out
+    }
+
+    fun sanitizeText(input: String, extraSecrets: Collection<String> = emptyList()): String {
+        if (input.isEmpty()) return input
+        return sanitizeTextPrepared(input, prepareExtraSecrets(extraSecrets))
     }
 
     /**
@@ -126,19 +136,38 @@ object ReportSanitizer {
         return violations
     }
 
-    fun formatReportJson(report: StressReport, extraSecrets: Collection<String> = emptyList()): String =
-        ReportJsonFormatter.format(report, extraSecrets)
+    fun formatReportJson(report: StressReport, extraSecrets: Collection<String> = emptyList()): String {
+        val prepared = prepareExtraSecrets(extraSecrets)
+        return ReportJsonFormatter.format(
+            report = report,
+            extraSecrets = prepared,
+            sanitize = { raw -> sanitizeTextPrepared(raw, prepared) },
+            barrier = { rendered -> enforceSanitizationBarrierPrepared(rendered, prepared) }
+        )
+    }
 
-    fun formatReportText(report: StressReport, extraSecrets: Collection<String> = emptyList()): String =
-        ReportTextFormatter.format(report, extraSecrets)
+    fun formatReportText(report: StressReport, extraSecrets: Collection<String> = emptyList()): String {
+        val prepared = prepareExtraSecrets(extraSecrets)
+        return ReportTextFormatter.format(
+            report = report,
+            extraSecrets = prepared,
+            sanitize = { raw -> sanitizeTextPrepared(raw, prepared) },
+            barrier = { rendered -> enforceSanitizationBarrierPrepared(rendered, prepared) }
+        )
+    }
 
     internal fun enforceSanitizationBarrier(
         rendered: String,
         extraSecrets: Collection<String>
+    ): String = enforceSanitizationBarrierPrepared(rendered, prepareExtraSecrets(extraSecrets))
+
+    internal fun enforceSanitizationBarrierPrepared(
+        rendered: String,
+        preparedSecrets: List<String>
     ): String {
         val firstPassViolations = containsRawIpOrSecret(rendered)
         if (firstPassViolations.isEmpty()) return rendered
-        val reSanitized = sanitizeText(rendered, extraSecrets)
+        val reSanitized = sanitizeTextPrepared(rendered, preparedSecrets)
         val remaining = containsRawIpOrSecret(reSanitized)
         if (remaining.isNotEmpty()) {
             throw IllegalStateException("Sanitization barrier rejected output: ${remaining.joinToString(",")}")
