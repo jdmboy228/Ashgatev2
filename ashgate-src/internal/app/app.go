@@ -100,6 +100,8 @@ func dispatch(args []string) int {
 		cmd, rest = args[0], args[1:]
 	}
 	switch cmd {
+	case "apply-update":
+		return gui.ApplyUpdate(rest)
 	case "help", "-h", "--help", "/?":
 		prepareConsole()
 		fmt.Fprint(os.Stdout, helpText)

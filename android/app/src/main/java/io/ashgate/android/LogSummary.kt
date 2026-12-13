@@ -2,7 +2,6 @@ package io.ashgate.android
 
 import java.io.File
 import java.io.IOException
-import java.util.Locale
 
 /** What produced the log bundle: the app, the device and this run. */
 data class SummaryMeta(
@@ -53,11 +52,6 @@ object LogSummary {
     /** Same cap as the desktop header rows. */
     private const val HEADER_MAX = 300
 
-    private const val UNKNOWN_SERVER = "(unknown)"
-
-    private val FAILOVER_FAILURE_RESULTS = setOf("error", "timeout", "cancelled")
-    private val BAD_EXIT_REASONS = setOf("crash", "crash_native", "anr", "low_memory")
-
     private val ANOMALY_KEYS = listOf(
         "anomaly",
         "dropped_count",
@@ -81,7 +75,7 @@ object LogSummary {
      * instead of failing the export.
      */
     fun generate(filesOldestFirst: List<File>, meta: SummaryMeta): SummaryResult {
-        val acc = SummaryAccumulator()
+        val acc = newAccumulator()
         var filesAnalyzed = 0
         var corruptLines = 0
         for (file in filesOldestFirst) {
@@ -100,7 +94,7 @@ object LogSummary {
                 // The store may rotate or delete a file while it is read.
             }
         }
-        return acc.finish(meta, filesAnalyzed, corruptLines)
+        return render(acc.snapshot(filesAnalyzed, corruptLines), meta)
     }
 
     /**
@@ -113,154 +107,29 @@ object LogSummary {
         filesAnalyzed: Int = 0,
         corruptLines: Int = 0,
     ): SummaryResult {
-        val acc = SummaryAccumulator()
+        val acc = newAccumulator()
         for (record in records) {
             acc.add(record)
         }
-        return acc.finish(meta, filesAnalyzed, corruptLines)
+        return render(acc.snapshot(filesAnalyzed, corruptLines), meta)
     }
 
-    private class SummaryAccumulator {
-        private var totalRecords = 0
-        private var firstTs: String? = null
-        private var lastTs: String? = null
-        private var errorCount = 0
-        private var warnCount = 0
+    private fun newAccumulator(): SummaryAccumulator = SummaryAccumulator(
+        lastErrorsLimit = LAST_ERRORS_LIMIT,
+        lastCrashesLimit = LAST_CRASHES_LIMIT,
+        slowestLimit = SLOWEST_LIMIT,
+    )
 
-        private val eventRows = LinkedHashMap<String, EventCount>()
-        private val lastErrors = ArrayDeque<LogRecord>(LAST_ERRORS_LIMIT + 1)
-        private val failoverRows = LinkedHashMap<String, FailoverCount>()
-        private val seenFailures = HashSet<String>()
-        private val lastCrashes = ArrayDeque<LogRecord>(LAST_CRASHES_LIMIT + 1)
-        private val slowest = ArrayList<Pair<Int, LogRecord>>(SLOWEST_LIMIT + 1)
-        private val anomalyKinds = listOf(
-            LogEvents.WATCHDOG_GOROUTINE_STALLED,
-            LogEvents.LOG_BUFFER_DROPPED,
-            LogEvents.SYS_MEMORY_LOW,
-            LogEvents.SYS_MEMORY_TRIM,
-        )
-        private val anomalyRows = LinkedHashMap<String, AnomalyCount>(anomalyKinds.size).apply {
-            for (kind in anomalyKinds) put(kind, AnomalyCount())
-        }
-
-        fun add(record: LogRecord) {
-            val seq = totalRecords++
-            if (seq == 0) {
-                firstTs = record.ts.takeIf { it.isNotEmpty() }
-            }
-            lastTs = record.ts.takeIf { it.isNotEmpty() }
-
-            // 1. Errors and warnings by event + last N errors.
-            val isError = record.level == LogLevel.ERROR
-            val isWarn = record.level == LogLevel.WARN
-            if (isError) {
-                errorCount++
-                if (lastErrors.size >= LAST_ERRORS_LIMIT) lastErrors.removeFirst()
-                lastErrors.addLast(record)
-            } else if (isWarn) {
-                warnCount++
-            }
-            if (isError || isWarn) {
-                val key = record.event + "\u0000" + record.component
-                val row = eventRows.getOrPut(key) { EventCount(record.event, record.component) }
-                if (isError) row.errors++ else row.warns++
-            }
-
-            // 2. Failover and reconnects by server.
-            val failedByCheck = record.event == LogEvents.FAILOVER_CHECK_END &&
-                (record.result ?: "").lowercase(Locale.ROOT) in FAILOVER_FAILURE_RESULTS
-            val failed = record.event == LogEvents.TUNNEL_CONNECT_FAILED || failedByCheck
-            val attempt = record.event == LogEvents.FAILOVER_RECONNECT_ATTEMPT
-            val switched = record.event == LogEvents.FAILOVER_SERVER_SWITCH
-            val returned = record.event == LogEvents.FAILOVER_SERVER_RETURN
-            val scheduled = attempt &&
-                (stringField(record, "phase") ?: "").lowercase(Locale.ROOT) == "scheduled"
-            if (!scheduled && (failed || attempt || switched || returned)) {
-                val uniqueFailure = failed && seenFailures.add(failureKey(record))
-                if (uniqueFailure || attempt || switched || returned) {
-                    val row = failoverRow(failoverRows, record)
-                    if (uniqueFailure) row.failures++
-                    if (attempt) row.attempts++
-                    if (switched) row.switches++
-                    if (returned) row.returns++
-                }
-            }
-
-            // 3. Panics and abnormal exits (bounded tail of 10).
-            if (record.event == LogEvents.RUNTIME_PANIC ||
-                (
-                    record.event == LogEvents.APP_EXIT_PREVIOUS &&
-                        isBadExitReason(stringField(record, "reason") ?: stringField(record, "exit_reason"))
-                    )
-            ) {
-                if (lastCrashes.size >= LAST_CRASHES_LIMIT) lastCrashes.removeFirst()
-                lastCrashes.addLast(record)
-            }
-
-            // 4. Slowest operations (bounded top 10, stable tie-break by seq).
-            val dur = record.durationMs
-            if (dur != null) {
-                if (slowest.size < SLOWEST_LIMIT) {
-                    slowest.add(seq to record)
-                } else {
-                    var worstIdx = 0
-                    for (i in 1 until slowest.size) {
-                        if (slowestBeats(slowest[worstIdx], slowest[i])) {
-                            worstIdx = i
-                        }
-                    }
-                    val cand = seq to record
-                    if (slowestBeats(cand, slowest[worstIdx])) {
-                        slowest[worstIdx] = cand
-                    }
-                }
-            }
-
-            // 5. Performance and buffer anomalies.
-            val anom = anomalyRows[record.event]
-            if (anom != null &&
-                !(record.event == LogEvents.SYS_MEMORY_TRIM && record.level.priority < LogLevel.WARN.priority)
-            ) {
-                anom.count++
-                anom.latest = record
-            }
-        }
-
-        private fun slowestBeats(a: Pair<Int, LogRecord>, b: Pair<Int, LogRecord>): Boolean {
-            val da = a.second.durationMs ?: 0L
-            val db = b.second.durationMs ?: 0L
-            if (da != db) return da > db
-            return a.first < b.first
-        }
-
-        fun finish(meta: SummaryMeta, filesAnalyzed: Int, corruptLines: Int): SummaryResult {
-            val stats = SummaryStats(
-                totalRecords = totalRecords,
-                filesAnalyzed = filesAnalyzed,
-                corruptLines = corruptLines,
-                firstTs = firstTs,
-                lastTs = lastTs,
-                errorCount = errorCount,
-                warnCount = warnCount,
-            )
-            val out = StringBuilder(4096)
-            writeHeader(out, meta, stats)
-            writeEventTable(out, eventRows)
-            writeLastErrors(out, lastErrors, LAST_ERRORS_LIMIT)
-            writeFailoverTable(out, failoverRows)
-            writePanics(out, lastCrashes)
-            slowest.sortWith { a, b ->
-                val da = a.second.durationMs ?: 0L
-                val db = b.second.durationMs ?: 0L
-                when {
-                    da != db -> db.compareTo(da)
-                    else -> a.first.compareTo(b.first)
-                }
-            }
-            writeSlowest(out, slowest.map { it.second }, SLOWEST_LIMIT)
-            writeAnomalies(out, anomalyKinds, anomalyRows)
-            return SummaryResult(out.toString(), stats)
-        }
+    private fun render(data: AccumulatedSummary, meta: SummaryMeta): SummaryResult {
+        val out = StringBuilder(4096)
+        writeHeader(out, meta, data.stats)
+        writeEventTable(out, data.eventRows)
+        writeLastErrors(out, data.lastErrors, LAST_ERRORS_LIMIT)
+        writeFailoverTable(out, data.failoverRows)
+        writePanics(out, data.lastCrashes)
+        writeSlowest(out, data.slowest, SLOWEST_LIMIT)
+        writeAnomalies(out, data.anomalyKinds, data.anomalyRows)
+        return SummaryResult(out.toString(), data.stats)
     }
 
     private fun writeHeader(out: StringBuilder, meta: SummaryMeta, stats: SummaryStats) {
@@ -300,12 +169,6 @@ object LogSummary {
     // -----------------------------------------------------------------------
     // Errors and warnings
     // -----------------------------------------------------------------------
-
-    private class EventCount(val event: String, val component: String) {
-        var errors = 0
-        var warns = 0
-        val total: Int get() = errors + warns
-    }
 
     private fun writeEventTable(out: StringBuilder, rows: Map<String, EventCount>) {
         out.append("## Errors and warnings by event\n\n")
@@ -357,14 +220,6 @@ object LogSummary {
     // Failover
     // -----------------------------------------------------------------------
 
-    private class FailoverCount(val server: String) {
-        var switches = 0
-        var attempts = 0
-        var failures = 0
-        var returns = 0
-        val total: Int get() = switches + attempts + failures + returns
-    }
-
     private fun writeFailoverTable(out: StringBuilder, rows: Map<String, FailoverCount>) {
         out.append("## Failover and reconnects by server\n\n")
         if (rows.isEmpty()) {
@@ -385,18 +240,6 @@ object LogSummary {
                 .append(" |\n")
         }
         out.append('\n')
-    }
-
-    private fun failoverRow(rows: MutableMap<String, FailoverCount>, record: LogRecord): FailoverCount {
-        val server = serverOf(record)
-        return rows.getOrPut(server) { FailoverCount(server) }
-    }
-
-    /** Identity of one failure: its session, or the record itself without one. */
-    private fun failureKey(record: LogRecord): String {
-        val conn = record.connId
-        if (!conn.isNullOrEmpty()) return "conn:" + conn
-        return record.event + "|" + (record.opId ?: "") + "|" + record.ts
     }
 
     // -----------------------------------------------------------------------
@@ -420,11 +263,6 @@ object LogSummary {
                 .append(" |\n")
         }
         out.append('\n')
-    }
-
-    private fun isBadExitReason(reason: String?): Boolean {
-        if (reason == null) return false
-        return reason.trim().lowercase(Locale.ROOT) in BAD_EXIT_REASONS
     }
 
     // -----------------------------------------------------------------------
@@ -455,11 +293,6 @@ object LogSummary {
     // -----------------------------------------------------------------------
     // Performance keys
     // -----------------------------------------------------------------------
-
-    private class AnomalyCount {
-        var count = 0
-        var latest: LogRecord? = null
-    }
 
     private fun writeAnomalies(
         out: StringBuilder,
@@ -536,18 +369,4 @@ object LogSummary {
     }
 
     private fun orDash(value: String?): String = if (value.isNullOrBlank()) DASH else value
-
-    private fun serverOf(record: LogRecord): String {
-        val raw = stringField(record, "server")
-            ?: stringField(record, "host")
-            ?: stringField(record, "address")
-            ?: return UNKNOWN_SERVER
-        val sanitized = LogSanitizer.sanitizeText(raw).trim()
-        if (sanitized.isEmpty()) return UNKNOWN_SERVER
-        if (sanitized.contains('*') || sanitized.startsWith("[REDACTED")) return sanitized
-        return LogSanitizer.maskServerAddr(sanitized)
-    }
-
-    private fun stringField(record: LogRecord, key: String): String? =
-        record.fields[key]?.toString()?.takeIf { it.isNotBlank() }
 }
