@@ -4,6 +4,8 @@ import time
 import urllib.parse
 from typing import Any
 
+from ..api_client import APIError
+from ..config_backup import PublishedPortUnavailableError
 from ..fixtures import FOREIGN_IP_ECHO_URLS
 from ..metrics import calc_percentiles
 from ..models import AnomalyFinding, ScenarioResult, Status, Target, utc_now_iso
@@ -71,11 +73,47 @@ class PublishedProxyScenario(BaseScenario):
 
         assert caps is not None
         ctx.log_action(
-            f"Подготовка опубликованных портов SOCKS5/HTTP для {caps.active_proxy_name}"
+            f"Проверка опубликованных портов SOCKS5/HTTP для {caps.active_proxy_name}"
         )
         try:
             socks_port, http_port, user, password = ctx.config_guard.ensure_published_socks_port(
                 caps.active_proxy_name
+            )
+        except PublishedPortUnavailableError as exc:
+            ctx.log_action(f"Опубликованный порт: SKIP ({exc.hint})")
+            return make_skip_result(
+                self,
+                what_done="Проверены опубликованные порты SOCKS5 и HTTP у активного прокси.",
+                expected="Включённые опубликованные порты SOCKS5 и HTTP на 127.0.0.1.",
+                actual=exc.hint,
+                started_at=started,
+                metrics={"skip_reason": exc.reason},
+            )
+        except APIError as exc:
+            if exc.is_forbidden:
+                hint = (
+                    "Изменение настроек прокси запрещено тестовому токену (HTTP 403 forbidden); "
+                    "включите опубликованные порты в Ashgate вручную "
+                    "(Прокси → Изменить → Локальный SOCKS5-порт) и повторите прогон."
+                )
+                ctx.log_action(f"Опубликованный порт: SKIP ({hint})")
+                return make_skip_result(
+                    self,
+                    what_done="Проверена доступность опубликованных портов SOCKS5 и HTTP.",
+                    expected="Включённые опубликованные порты SOCKS5 и HTTP на 127.0.0.1.",
+                    actual=hint,
+                    started_at=started,
+                    metrics={"skip_reason": "forbidden", "http_status": exc.status},
+                )
+            return ScenarioResult(
+                name=self.name,
+                title_ru=self.title_ru,
+                status=Status.FAIL,
+                duration_sec=round(max(0.0, time.monotonic() - started), 3),
+                what_done="Проверка опубликованных портов SOCKS5 и HTTP.",
+                expected="Открытые порты SOCKS5 и HTTP на 127.0.0.1.",
+                actual=f"Ошибка API при проверке опубликованного порта: {ctx.masker.mask_text(str(exc))}",
+                errors_count=1,
             )
         except Exception as exc:
             return ScenarioResult(
@@ -83,9 +121,9 @@ class PublishedProxyScenario(BaseScenario):
                 title_ru=self.title_ru,
                 status=Status.FAIL,
                 duration_sec=round(max(0.0, time.monotonic() - started), 3),
-                what_done="Попытка включить/обнаружить опубликованные порты SOCKS5 и HTTP.",
+                what_done="Проверка опубликованных портов SOCKS5 и HTTP.",
                 expected="Открытые порты SOCKS5 и HTTP на 127.0.0.1.",
-                actual=f"Ошибка публикации порта: {ctx.masker.mask_text(str(exc))}",
+                actual=f"Ошибка подготовки опубликованного порта: {ctx.masker.mask_text(str(exc))}",
                 errors_count=1,
             )
 

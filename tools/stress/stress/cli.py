@@ -17,7 +17,7 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
-from .api_client import AshgateAPIClient, verify_debug_policy_cleaned
+from .api_client import APIError, AshgateAPIClient, verify_debug_policy_cleaned
 from .config_backup import ConfigGuard
 from .console_ui import ConsoleUI
 from .fuzz import run_fuzz
@@ -733,9 +733,13 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         if api_client.available:
             try:
                 config_guard.backup()
-                record_action("Создан обратимый бэкап config.json в памяти и .runtime")
+                record_action(
+                    "Инициализирован обратимый контроль временных правил (без копии конфига на диск)"
+                )
             except Exception as exc:
-                record_action(f"Не удалось создать бэкап конфига: {exc}")
+                record_action(
+                    f"Не удалось инициализировать контроль временных правил: {masker.mask_text(str(exc))}"
+                )
 
         bridge_ips = (
             api_client.extract_bridge_ips(
@@ -842,6 +846,35 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                     except KeyboardInterrupt:
                         record_action("Прогон прерван пользователем (Ctrl+C)")
                         raise
+                    except APIError as exc:
+                        if exc.is_forbidden:
+                            msg = (
+                                "Сервер Ashgate отклонил запрос (HTTP 403 forbidden — "
+                                "ограничение тестового токена): "
+                                f"{masker.mask_text(exc.message)}"
+                            )
+                        else:
+                            msg = f"Ошибка API Ashgate: {masker.mask_text(str(exc))}"
+                        record_action(f"Ошибка API в сценарии {sc.name}: {msg}")
+                        res = ScenarioResult(
+                            name=sc.name,
+                            title_ru=sc.title_ru,
+                            status=Status.FAIL,
+                            duration_sec=0.0,
+                            what_done=f"Запуск сценария {sc.name}",
+                            expected="Корректное завершение сценария без ошибок доступа API",
+                            actual=msg,
+                            errors_count=1,
+                            anomalies=[
+                                AnomalyFinding(
+                                    scenario=sc.name,
+                                    kind="api_forbidden" if exc.is_forbidden else "api_error",
+                                    severity="FAIL",
+                                    message=msg,
+                                    ts=utc_now_iso(),
+                                )
+                            ],
+                        )
                     except Exception as exc:
                         record_action(f"Необработанная ошибка в сценарии {sc.name}: {exc}")
                         res = ScenarioResult(
@@ -913,13 +946,24 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         record_action("Выполнение прервано пользователем, выполняется откат...")
     finally:
-        # 1. Restore config guard
+        # 1. Restore config guard (removes only harness temporary rules)
         if config_guard is not None:
+            had_temp_rules = config_guard.has_temp_rules()
             try:
                 config_guard.restore(retries=3)
-                record_action("Исходная конфигурация Ashgate восстановлена")
+                if had_temp_rules:
+                    record_action("Временные правила стенда удалены из конфигурации Ashgate")
+                else:
+                    record_action("Временные правила не добавлялись — откат конфигурации не требуется")
+            except APIError as exc:
+                record_action(
+                    f"Откат временных правил отклонён сервером Ashgate (HTTP {exc.status}): "
+                    f"{masker.mask_text(exc.message)}"
+                )
             except Exception as exc:
-                record_action(f"Предупреждение при откате конфигурации: {exc}")
+                record_action(
+                    f"Предупреждение при откате временных правил: {masker.mask_text(str(exc))}"
+                )
 
         # 2. Cleanup worker processes & temp binaries
         if worker is not None:

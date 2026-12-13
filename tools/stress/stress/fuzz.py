@@ -8,6 +8,7 @@ from collections import Counter
 from pathlib import Path
 from typing import Any, Callable
 
+from .config_backup import PublishedPortUnavailableError
 from .fixtures import (
     FALLBACK_RUNET_DOMAINS,
     FIXED_FOREIGN_CONTROL_DOMAINS,
@@ -399,8 +400,12 @@ def run_fuzz(
                 pub_urls.append(("http", h_url))
             pub_exe = ctx.worker.prepare_client_exe("ashgate_pub_client.exe")
             actions.append("published_proxy")
-        except Exception:
-            pass
+        except PublishedPortUnavailableError as exc:
+            ctx.log_action(f"Фаззинг: действие published_proxy пропущено ({exc.hint})")
+        except Exception as exc:
+            ctx.log_action(
+                f"Фаззинг: действие published_proxy недоступно ({ctx.masker.mask_text(str(exc))})"
+            )
 
     sampler = ResourceSampler(ctx.api_client, interval_sec=1.0)
     all_anomalies: list[AnomalyFinding] = []

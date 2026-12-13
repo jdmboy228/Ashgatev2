@@ -4,6 +4,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+from ..api_client import APIError
 from ..metrics import find_ashgate_pids
 from ..models import AnomalyFinding, ScenarioResult, Status, utc_now_iso
 from ..sanitizer import mask_ip_partial
@@ -120,16 +121,42 @@ class PreflightScenario(BaseScenario):
                     f"Добавлено временное правило проксирования для {ctx.client_exe.name} "
                     f"через {caps.active_proxy_name}"
                 )
+            except APIError as exc:
+                if exc.is_forbidden:
+                    msg = (
+                        "Сервер Ashgate отклонил добавление временного правила "
+                        "(HTTP 403 forbidden — ограничение тестового токена): "
+                        f"{ctx.masker.mask_text(exc.message)}"
+                    )
+                    kind = "temp_rule_forbidden"
+                else:
+                    msg = (
+                        "Не удалось добавить временное правило проксирования: "
+                        f"{ctx.masker.mask_text(str(exc))}"
+                    )
+                    kind = "temp_rule_failed"
+                ctx.log_action(msg)
+                anomalies.append(
+                    AnomalyFinding(
+                        scenario=self.name,
+                        kind=kind,
+                        severity="FAIL",
+                        message=msg,
+                        ts=utc_now_iso(),
+                    )
+                )
             except Exception as exc:
+                msg = (
+                    "Не удалось добавить временное правило проксирования: "
+                    f"{ctx.masker.mask_text(str(exc))}"
+                )
+                ctx.log_action(msg)
                 anomalies.append(
                     AnomalyFinding(
                         scenario=self.name,
                         kind="temp_rule_failed",
                         severity="FAIL",
-                        message=(
-                            "Не удалось добавить временное правило проксирования: "
-                            f"{ctx.masker.mask_text(str(exc))}"
-                        ),
+                        message=msg,
                         ts=utc_now_iso(),
                     )
                 )
@@ -235,6 +262,8 @@ class PreflightScenario(BaseScenario):
                 actual = f"В конфигурации Ashgate не найден активный прокси ({actual})"
             elif any(a.severity == "FAIL" for a in anomalies):
                 status = Status.FAIL
+                fail_msgs = [a.message for a in anomalies if a.severity == "FAIL"]
+                actual = f"{'; '.join(fail_msgs)} ({actual})"
             elif anomalies:
                 status = Status.WARN
         else:
