@@ -47,6 +47,7 @@ import (
 
 // hooks are filled by the Windows host. Nil hooks degrade to a clear error.
 type hooks struct {
+	resumeUpdate bool
 	admin        bool
 	window       func(op string)
 	browse       func() (string, error)
@@ -204,7 +205,9 @@ type controller struct {
 	// updateURL is the download page from the last update check that found
 	// a newer version. /api/update/open opens only this link, never one the
 	// page sends.
-	updateURL string
+	updateURL                   string
+	updateJob                   update.Job
+	updateLeaving, updateResume bool // guarded by ksMu
 
 	// Subscriptions at run time (see subs.go). saveMu serialises
 	// read-modify-write of the config file between the window and
@@ -288,7 +291,8 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 	vless.PortOwner = process.TCPOwner
 	ctx, cancel := context.WithCancel(context.Background())
 	c := &controller{
-		ctx: ctx, cancel: cancel,
+		updateResume: h.resumeUpdate,
+		ctx:          ctx, cancel: cancel,
 		path: path, cfg: cfg, logs: logs, checks: map[string]probe.Report{},
 		bridges: vless.NewManager(), bridgeSt: map[string]vless.Status{}, hooks: h,
 		token: newToken(), testToken: newToken(), done: make(chan struct{}), loopDone: make(chan struct{}),
@@ -484,6 +488,7 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	if c == nil {
 		return
 	}
+	c.updateJob.Cancel()
 	// Mark closed before taking startMu so an in-flight startSession sees it
 	// as soon as it returns and never lifts the kill switch.
 	c.mu.Lock()
@@ -1043,6 +1048,7 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			ctx, op := logging.StartOp(r.Context(), "update", "update.check", "checking for updates")
 			res, err := checkUpdate(ctx, nil, update.URL, version.Version)
 			op.End(err)
+			c.updateJob.Checked(res)
 			if err != nil {
 				return nil, err
 			}
@@ -1054,6 +1060,8 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			c.mu.Unlock()
 			return res, nil
 		})
+	case "/api/update/download", "/api/update/status", "/api/update/cancel", "/api/update/apply":
+		c.updateAction(w, r)
 	case "/api/update/open":
 		c.post(w, r, func() (any, error) {
 			c.mu.Lock()
@@ -1499,12 +1507,12 @@ type stateView struct {
 	Goroutines int `json:"goroutines"`
 	// LogLevel, LogComponents and LogDir are the live structured-logging
 	// settings and destination; they are additive fields.
-	LogLevel      string                  `json:"logLevel"`
-	LogComponents map[string]string       `json:"logComponents,omitempty"`
-	LogDir        string                  `json:"logDir"`
-	SystemDNS     engine.SystemDNSHealth  `json:"systemDNS"`
-	RUStats       engine.RUStats          `json:"ruStats"`
-	RUPreset      ruPresetView            `json:"ruPreset"`
+	LogLevel      string                 `json:"logLevel"`
+	LogComponents map[string]string      `json:"logComponents,omitempty"`
+	LogDir        string                 `json:"logDir"`
+	SystemDNS     engine.SystemDNSHealth `json:"systemDNS"`
+	RUStats       engine.RUStats         `json:"ruStats"`
+	RUPreset      ruPresetView           `json:"ruPreset"`
 }
 
 type ruPresetView struct {

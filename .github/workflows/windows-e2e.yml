@@ -58,6 +58,14 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           go vet -tags e2e ./e2e/...
           if ($LASTEXITCODE) { exit 1 }
+      - name: Update verification and UI tests
+        working-directory: ashgate-src
+        run: |
+          go test -race ./cmd/releasesign ./internal/update
+          if ($LASTEXITCODE) { exit 1 }
+          go test -race ./internal/gui -run '^TestUpdate'
+          if ($LASTEXITCODE) { exit 1 }
+          node --test internal/gui/update_ui_test.mjs
       - name: Inno Setup
         run: |
           $iscc = Get-Command ISCC.exe -ErrorAction SilentlyContinue

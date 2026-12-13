@@ -541,6 +541,11 @@ func (c *controller) syncKill() error {
 	prevMissing := append([]string(nil), c.ksMissing...)
 	prevErr := c.ksErr
 	c.mu.Unlock()
+	// Keep the full set from the outgoing process until capture is ready.
+	// Background sync must not narrow it to permanent kill-switch rules.
+	if c.updateLeaving || (c.updateResume && !running) {
+		return nil
+	}
 	prevBlocked := fw.Blocked()
 	nowWanted := killWanted(nowCfg)
 	c.checkFirewallStatus(nowCfg)
@@ -603,6 +608,9 @@ func (c *controller) syncKill() error {
 		}
 	default:
 		err = c.blockFailClosedLocked(fw, paths)
+	}
+	if running && err == nil && c.ksClean {
+		c.updateResume = false
 	}
 	var retErr error
 	c.mu.Lock()

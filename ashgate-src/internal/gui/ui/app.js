@@ -703,43 +703,9 @@ function aboutRow() {
   const desc = "Текущая сборка Ashgate. Проверить выход новой версии на GitHub Releases можно в строке «Обновления» ниже.";
   return row("info", "Версия", desc, `<span class="mono">${esc(text)}</span><button class="iconbtn" type="button" data-act="copy-text" data-text="${esc(text)}" title="Копировать" aria-label="Копировать">${icon("copy", 14)}</button>`);
 }
-// Update check. The server reads version.json on GitHub and opens the
-// download page itself, so the page never handles the link.
-let updateCheck = { busy: false, res: null, err: "" };
+// One-click update UI lives in update.js (loaded before app.js).
 function updateRow() {
-  const u = updateCheck;
-  let desc = "Сравнить с последней версией на GitHub";
-  let warn = false;
-  let ctl = `<button class="btn sm" type="button" data-act="update-check"${u.busy ? " disabled" : ""}>${icon("refresh")}${u.busy ? "Проверка…" : "Проверить"}</button>`;
-  if (u.busy) desc = "Проверяю…";
-  else if (u.err) { desc = "Не удалось проверить: " + u.err; warn = true; }
-  else if (u.res && u.res.available) {
-    desc = "Доступна версия " + u.res.latest + (u.res.notes ? ". " + u.res.notes : "");
-    ctl = `<button class="btn sm pri" type="button" data-act="update-open">Скачать</button>` + ctl;
-  } else if (u.res) desc = "У вас последняя версия, " + u.res.current;
-  return row("refresh", "Обновления", desc, ctl, warn, "update-row");
-}
-function paintUpdate() {
-  const el = document.getElementById("update-row");
-  if (el) {
-    el.outerHTML = updateRow();
-    const host = document.getElementById("page");
-    if (host && page === "settings") host._html = host.innerHTML;
-  }
-}
-async function checkUpdate() {
-  if (updateCheck.busy) return;
-  updateCheck = { busy: true, res: null, err: "" };
-  paintUpdate();
-  try {
-    const res = DEMO
-      ? { current: state.version, latest: state.version, available: false }
-      : await post("/api/update/check");
-    updateCheck = { busy: false, res, err: "" };
-  } catch (err) {
-    updateCheck = { busy: false, res: null, err: err.message };
-  }
-  paintUpdate();
+  return window.ashgateUpdate ? window.ashgateUpdate.row() : "";
 }
 
 // exportLogs asks the server for a diagnostic ZIP. The server offers a save
@@ -3312,13 +3278,8 @@ function onClick(e) {
     return;
   }
   if (id === "compat-refresh") { loadCompat(true); return; }
-  if (id === "update-check") { checkUpdate(); return; }
+  if (id.startsWith("update-") && window.ashgateUpdate && window.ashgateUpdate.handleAction(id)) return;
   if (id === "export-logs") { exportLogs(); return; }
-  if (id === "update-open") {
-    if (DEMO) return;
-    post("/api/update/open").catch((err) => showToast(err.message));
-    return;
-  }
   if (id === "open-folder") {
     if (DEMO) { showToast(state.path || ""); return; }
     post("/api/reveal").catch((err) => showToast(err.message));
