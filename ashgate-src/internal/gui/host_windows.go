@@ -27,6 +27,7 @@ import (
 	"ashgate/internal/logging"
 	"ashgate/internal/netmon"
 	"ashgate/internal/service"
+	"ashgate/internal/update"
 	"github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -203,6 +204,7 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 	}()
 	notice := retireService(configPath, logs)
 	h.ctrl = newController(configPath, cfg, logs, hooks{
+		resumeUpdate:   startCapture && update.Resuming(),
 		admin:          isAdmin(),
 		window:         h.window,
 		browse:         h.browse,
@@ -362,12 +364,6 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		}
 	})
 	pPostMessage.Call(hwnd, wmTrayUpdate, 0, 0)
-	if startCapture {
-		go func() {
-			defer logging.Recover(context.Background(), "gui.autostart-capture")
-			_ = h.ctrl.start()
-		}()
-	}
 	w.Navigate("http://" + ln.Addr().String() + "/")
 	cmd := uintptr(swShow)
 	if startCapture {
@@ -378,6 +374,18 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		h.ctrl.setWindowVisible(h.onScreen())
 	}
 	logging.Info(context.Background(), "ui", logging.EventUIWindowOpen, "window opened")
+	if startCapture {
+		go func() {
+			defer logging.Recover(context.Background(), "gui.autostart-capture")
+			if err := h.ctrl.start(); err == nil && update.Resuming() {
+				if h.ctrl.updateCaptureReady() {
+					update.Ready()
+				}
+			}
+		}()
+	} else {
+		update.Ready()
+	}
 	w.Run()
 	trayRemove()
 	if h.iconBig != 0 {

@@ -1,5 +1,5 @@
 // Package update asks GitHub whether a newer Ashgate release exists. It
-// reads version.json from the root of the repository.
+// reads version.json published alongside the signed binary.
 package update
 
 import (
@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strconv"
 	"strings"
 	"time"
@@ -19,8 +20,7 @@ import (
 	"ashgate/internal/logging"
 )
 
-// URL is version.json on the main branch.
-const URL = "https://raw.githubusercontent.com/jdmboy228/Ashgatev2/main/version.json"
+const URL = releases + "latest/download/version.json"
 
 // Manifest is the content of version.json.
 type Manifest struct {
@@ -31,10 +31,11 @@ type Manifest struct {
 
 // Result is what the Settings page shows.
 type Result struct {
-	Current   string `json:"current"`
-	Latest    string `json:"latest"`
-	Available bool   `json:"available"`
-	Notes     string `json:"notes,omitempty"`
+	Installable bool   `json:"installable"`
+	Current     string `json:"current"`
+	Latest      string `json:"latest"`
+	Available   bool   `json:"available"`
+	Notes       string `json:"notes,omitempty"`
 	// URL is the download page. It is always https.
 	URL string `json:"url,omitempty"`
 }
@@ -53,7 +54,11 @@ func Check(ctx context.Context, client *http.Client, src, current string) (res R
 		op.End(err, "current", current, "latest", res.Latest, "available", res.Available)
 	}()
 	if client == nil {
+		if src != URL {
+			return Result{}, errors.New("недопустимый источник обновления")
+		}
 		client = defaultClient()
+		defer client.CloseIdleConnections()
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -92,6 +97,7 @@ func compare(m Manifest, current string) (Result, error) {
 	}
 	res := Result{Current: current, Latest: latest, URL: link, Notes: clip(strings.TrimSpace(m.ReleaseNotes), maxNotes)}
 	res.Available = Compare(latest, current) > 0
+	res.Installable = res.Available && runtime.GOOS == "windows" && runtime.GOARCH == "amd64" && enabled(latest)
 	return res, nil
 }
 
@@ -99,14 +105,14 @@ func compare(m Manifest, current string) (Result, error) {
 // the browser from an elevated process; any other scheme or host is refused.
 func safeURL(raw string) (string, error) {
 	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Hostname(), "github.com") || u.User != nil {
+	if err != nil || u.Scheme != "https" || !strings.EqualFold(u.Host, "github.com") || u.User != nil || !strings.HasPrefix(u.String(), releases) {
 		return "", errors.New("в version.json неверная ссылка на загрузку")
 	}
 	return u.String(), nil
 }
 
 func allowedUpdateHost(host string) bool {
-	return strings.EqualFold(host, "raw.githubusercontent.com") || strings.EqualFold(host, "github.com")
+	return strings.EqualFold(host, "release-assets.githubusercontent.com") || strings.EqualFold(host, "github.com")
 }
 
 func defaultClient() *http.Client {
@@ -120,7 +126,7 @@ func defaultClient() *http.Client {
 			if len(via) >= 5 {
 				return errors.New("слишком много перенаправлений")
 			}
-			if req.URL.Scheme != "https" || !allowedUpdateHost(req.URL.Hostname()) {
+			if req.URL.Scheme != "https" || req.URL.User != nil || !allowedUpdateHost(req.URL.Host) {
 				return errors.New("недопустимое перенаправление")
 			}
 			return nil
