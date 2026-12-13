@@ -48,3 +48,48 @@ func TestMatchService(t *testing.T) {
 		}
 	}
 }
+
+func TestRemoveExitedHelperWaitsForExit(t *testing.T) {
+	dir := t.TempDir()
+	image := filepath.Join(dir, "apply.exe")
+	if err := os.WriteFile(image, []byte("synthetic"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	done, cleaned := make(chan struct{}), make(chan struct{})
+	go func() { removeExitedHelper(done, dir); close(cleaned) }()
+	if _, err := os.Stat(image); err != nil {
+		t.Fatal(err)
+	}
+	close(done)
+	<-cleaned
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("staging retained: %v", err)
+	}
+}
+
+// Run only this test in the child. No real helper, service or GUI is started.
+func TestHelperHandshakeFailureReapsChild(t *testing.T) {
+	if Resuming() {
+		if os.Args[len(os.Args)-1] == "confirm" {
+			Ready()
+		}
+		time.Sleep(30 * time.Second)
+		return
+	}
+	for _, mode := range []string{"timeout", "confirm"} {
+		t.Run(mode, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.Mkdir(filepath.Join(dir, "confirmed"), 0700); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(os.Args[0], "-test.run=^TestHelperHandshakeFailureReapsChild$", "--", mode)
+			timeout := 100 * time.Millisecond
+			if mode == "confirm" {
+				timeout = 10 * time.Second
+			}
+			if err := confirmHelper(cmd, dir, "digest", timeout); err == nil || cmd.ProcessState == nil || cmd.ProcessState.Success() {
+				t.Fatalf("unreaped helper: %v %v", cmd.ProcessState, err)
+			}
+		})
+	}
+}

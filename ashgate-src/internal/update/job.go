@@ -13,6 +13,7 @@ import (
 )
 
 type Status struct {
+	Version  string `json:"version,omitempty"`
 	Phase    string `json:"phase"`
 	Received int64  `json:"received"`
 	Total    int64  `json:"total"`
@@ -26,13 +27,20 @@ type Job struct {
 	cancel               context.CancelFunc
 }
 
-func (j *Job) Checked(r Result) {
+func (j *Job) Checked(r Result) error {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if j.status.Phase == "applying" {
+		return errors.New("установка обновления уже началась")
+	}
 	j.version = ""
 	if r.Available && r.Installable {
 		j.version = r.Latest
 	}
+	if j.version != j.status.Version {
+		j.cancelLocked()
+	}
+	return nil
 }
 
 func (j *Job) Status() Status {
@@ -44,15 +52,18 @@ func (j *Job) Status() Status {
 	return j.status
 }
 
-func (j *Job) Start(parent context.Context) (Status, error) {
+func (j *Job) Start(parent context.Context, expected string) (Status, error) {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	if expected == "" || expected != j.version {
+		return Status{}, errVersionChanged
+	}
 	switch j.status.Phase {
 	case "downloading", "ready", "applying":
+		if j.status.Version != expected {
+			return Status{}, errVersionChanged
+		}
 		return j.status, nil
-	}
-	if j.version == "" {
-		return Status{}, errors.New("сначала проверьте доступность подписанного обновления")
 	}
 	dir, err := stageDirectory()
 	if err != nil {
@@ -60,7 +71,7 @@ func (j *Job) Start(parent context.Context) (Status, error) {
 	}
 	ctx, cancel := context.WithTimeout(parent, 10*time.Minute)
 	j.cancel = cancel
-	j.status = Status{Phase: "downloading"}
+	j.status = Status{Phase: "downloading", Version: j.version}
 	go j.fetch(ctx, cancel, dir, j.version)
 	return j.status, nil
 }
@@ -107,18 +118,29 @@ func (j *Job) fetch(ctx context.Context, cancel context.CancelFunc, dir, v strin
 func (j *Job) Cancel() Status {
 	j.mu.Lock()
 	defer j.mu.Unlock()
+	j.cancelLocked()
+	return j.status
+}
+
+func (j *Job) cancelLocked() {
 	if j.cancel != nil {
 		j.cancel()
 	}
 	if j.status.Phase == "ready" {
 		os.RemoveAll(j.dir)
+		j.dir, j.digest = "", ""
 		j.status = Status{Phase: "cancelled"}
 	}
-	return j.status
 }
 
-func (j *Job) Apply(start func(dir, digest string) error) (Status, error) {
+var errVersionChanged = errors.New("версия обновления изменилась, повторите проверку")
+
+func (j *Job) Apply(expected string, start func(dir, digest string) error) (Status, error) {
 	j.mu.Lock()
+	if expected == "" || expected != j.version || expected != j.status.Version {
+		j.mu.Unlock()
+		return Status{}, errVersionChanged
+	}
 	if j.status.Phase != "ready" {
 		j.mu.Unlock()
 		return Status{}, errors.New("обновление ещё не проверено")

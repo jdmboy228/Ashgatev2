@@ -97,6 +97,41 @@ class StoreConcurrencyTest {
     }
 
     @Test
+    fun deletionUsesSelectionCommittedAheadOfItInTheQueue() {
+        for (selectionSucceeds in listOf(true, false)) {
+            val executor = newExecutor()
+            val release = CountDownLatch(1)
+            try {
+                val started = CountDownLatch(1)
+                val backend = FakeBackend(writeSelectedOk = { id ->
+                    if (id == "b") {
+                        started.countDown()
+                        assertTrue(release.await(5, TimeUnit.SECONDS))
+                        selectionSucceeds
+                    } else true
+                })
+                val initial = StoreSnapshot(listOf(StoreProfile("a", "{}"), StoreProfile("b", "{}")), "a")
+                val writer = StoreWriter(initial, backend, executor)
+                writer.select("b")
+                assertTrue(started.await(5, TimeUnit.SECONDS))
+                assertEquals("a", writer.confirmed().selectedId)
+                val deletion = java.util.concurrent.FutureTask { writer.delete("b") }
+                thread { deletion.run() }
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3)
+                while (writer.find("b") != null && System.nanoTime() < deadline) Thread.yield()
+                assertNull(writer.find("b"))
+                release.countDown()
+                val result = deletion.get(5, TimeUnit.SECONDS)
+                assertEquals(selectionSucceeds, result.selectionChanged)
+                assertEquals("a", writer.confirmed().selectedId)
+            } finally {
+                release.countDown()
+                executor.shutdownNow()
+            }
+        }
+    }
+
+    @Test
     fun readsAndUiWritesDoNotBlockDuringSlowDiskWrite() {
         val executor = newExecutor()
         try {

@@ -5,13 +5,13 @@
 // API contract (all POST through existing API conventions, never sending URLs):
 //   POST /api/update/check    -> { current, latest, available, notes?, url?, installable? }
 //   POST /api/update/open     -> opens server-stored download page (fallback)
-//   POST /api/update/download -> starts async download job; returns UpdateStatus
+//   POST /api/update/download { version } -> starts async download job; returns UpdateStatus
 //   POST /api/update/status   -> polls download/apply state; returns UpdateStatus
 //   POST /api/update/cancel   -> cancels in-flight download; returns UpdateStatus
-//   POST /api/update/apply    -> triggered automatically after phase === "ready"; returns UpdateStatus
+//   POST /api/update/apply { version } -> triggered automatically after phase === "ready"; returns UpdateStatus
 //
 // UpdateStatus:
-//   { phase: "idle" | "downloading" | "ready" | "applying" | "error" | "cancelled",
+//   { version?: string, phase: "idle" | "downloading" | "ready" | "applying" | "error" | "cancelled",
 //     received: number, total: number, error?: string }
 
 (function (root) {
@@ -77,9 +77,9 @@
       if ("document" in deps) return deps.document;
       return typeof document !== "undefined" ? document : null;
     }
-    function apiPost(path) {
-      if (deps.post) return deps.post(path);
-      if (typeof post === "function") return post(path);
+    function apiPost(path, ...args) {
+      if (deps.post) return deps.post(path, ...args);
+      if (typeof post === "function") return post(path, ...args);
       return Promise.reject(new Error("API недоступен"));
     }
     function notify(msg) {
@@ -306,6 +306,9 @@
 
     function handleJobStatus(raw, seq, source) {
       const st = normalizeStatus(raw);
+      if (isActivePhase(st.phase) && raw.version !== checkRes.latest) {
+        throw new Error("Версия обновления изменилась, повторите проверку");
+      }
       if (source === "cancel" && st.phase === "ready") {
         // User explicitly cancelled; never freeze in an unapplied ready state.
         job = { phase: "cancelled", received: st.received, total: st.total, error: "" };
@@ -382,14 +385,14 @@
         notify("Демонстрация: обновление выключено");
         return null;
       }
-      if (checking || cancelling || isActivePhase(job.phase)) return null;
+      if (checking || cancelling || isActivePhase(job.phase) || !checkRes || !checkRes.installable) return null;
       clearPoll();
       const seq = ++runSeq;
       applyTriggered = false;
       job = { phase: "downloading", received: 0, total: 0, error: "" };
       paint();
       try {
-        const raw = await apiPost("/api/update/download");
+        const raw = await apiPost("/api/update/download", { version: checkRes.latest });
         if (seq !== runSeq) return null;
         return await handleJobStatus(raw, seq, "download");
       } catch (err) {
@@ -431,7 +434,7 @@
       applyTriggered = true;
       clearPoll();
       try {
-        const raw = await apiPost("/api/update/apply");
+        const raw = await apiPost("/api/update/apply", { version: checkRes.latest });
         if (seq !== runSeq) return null;
         return await handleJobStatus(raw, seq, "apply");
       } catch (err) {

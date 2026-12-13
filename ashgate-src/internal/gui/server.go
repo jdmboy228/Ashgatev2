@@ -221,6 +221,7 @@ type controller struct {
 	subFetching  bool
 	subFetchName string
 	saveMu       sync.Mutex
+	updateFrozen bool // guarded by saveMu, stays set through successful handoff
 	applyMu      sync.Mutex
 	done         chan struct{}
 	doneOnce     sync.Once
@@ -1051,7 +1052,9 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			ctx, op := logging.StartOp(r.Context(), "update", "update.check", "checking for updates")
 			res, err := checkUpdate(ctx, nil, update.URL, version.Version)
 			op.End(err)
-			c.updateJob.Checked(res)
+			if checkErr := c.updateJob.Checked(res); err == nil {
+				err = checkErr
+			}
 			if err != nil {
 				return nil, err
 			}
@@ -2177,6 +2180,9 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 }
 
 func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Config, renamedProxies map[string]string, isTest bool) error {
+	if c.updateFrozen {
+		return errUpdateFrozen
+	}
 	c.mu.Lock()
 	old := c.cfg
 	c.mu.Unlock()

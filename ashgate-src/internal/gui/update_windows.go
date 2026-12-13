@@ -12,6 +12,11 @@ import (
 
 func ApplyUpdate(args []string) int {
 	if err := update.RunHelper(args, func() { Quit(20 * time.Second) }); err != nil {
+		// Before Ready the parent owns error reporting. An abandoned handoff
+		// must never open a delayed modal dialog in the helper.
+		if update.Resuming() || errors.Is(err, update.ErrHandoffCancelled) {
+			return 1
+		}
 		alert("Не удалось обновить Ashgate. " + err.Error())
 		return 1
 	}
@@ -31,8 +36,21 @@ func (c *controller) updateCaptureReady() bool {
 }
 
 func (c *controller) prepareUpdate(dir, digest string) error {
+	return c.prepareUpdateWith(dir, digest, update.ActiveService, update.Prepare)
+}
+
+func (c *controller) prepareUpdateWith(dir, digest string,
+	activeService func(string, string) (bool, error),
+	prepare func(string, string, string, bool, bool) error,
+) (result error) {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
+	c.freezeUpdateConfig()
+	defer func() {
+		if result != nil {
+			c.thawUpdateConfig()
+		}
+	}()
 	c.mu.Lock()
 	cfg := cloneCfg(c.cfg)
 	sess, running := c.currentActiveLocked()
@@ -49,7 +67,7 @@ func (c *controller) prepareUpdate(dir, digest string) error {
 	if err != nil {
 		return err
 	}
-	svc, err := update.ActiveService(exe, path)
+	svc, err := activeService(exe, path)
 	if err != nil {
 		return fmt.Errorf("не удалось проверить службу Ashgate: %w", err)
 	}
@@ -95,7 +113,7 @@ func (c *controller) prepareUpdate(dir, digest string) error {
 		c.updateLeaving = true
 		c.ksMu.Unlock()
 	}
-	if err = update.Prepare(dir, digest, path, running, svc); err != nil {
+	if err = prepare(dir, digest, path, running, svc); err != nil {
 		c.ksMu.Lock()
 		c.updateLeaving = false
 		c.ksMu.Unlock()
