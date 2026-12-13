@@ -1,6 +1,11 @@
 # Builds the Android app (android/) and runs its tests. The Android SDK, NDK
 # and Gradle exist only here, never on the development server.
 #
+# Verification jobs (app-check, stress-check) run without signing secrets so
+# PRs without secrets still get Go, JVM unit test and lint feedback (A23).
+# Release packaging jobs (apk, stress-apk) still fail if the signing key is
+# absent.
+#
 # Runs on main: by hand (workflow_dispatch), on pushes to main, and on pull
 # requests to main filtered by the paths below.
 name: android
@@ -52,11 +57,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  apk:
+  # Verification without release signing secrets: CI script tests, Go tests
+  # (with -race), Go core AAR build, Kotlin JVM unit tests, lintRelease and
+  # timed assembleDebug.
+  app-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
+
+      - name: CI smoke script tests
+        run: python3 -m unittest -v android/ci/test_smoke_ci.py
 
       - uses: actions/setup-go@v5
         with:
@@ -90,7 +101,7 @@ jobs:
         run: |
           go vet ./mobile/ ./internal/mobilecfg/ ./internal/rubypass/ ./internal/logging/ ./internal/vless/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
           go test -race ./internal/mobilecfg/ ./internal/rubypass/ ./internal/logging/ ./internal/subs/ ./internal/bootstrap/ ./cmd/geotrim/
-          go test -v -count=1 ./mobile/
+          go test -race -v -count=1 ./mobile/
           go test ./internal/vless/ -run 'Parse|ClientJSON|Outbound|TLSPinned|Fingerprint|Normalize|UnknownType|TestExplain|TestRunTrackerClosesLiveSockets|TestLogHookMarksTunDead|TestVerifyAndCheckXHTTPReality|TestMask|TestHost|TestObserveDNS|TestObserveGeneral|TestRUGuard|ExtraSanitization|TestExtractProxyServer|TestRunRegistersAndRemovesHandshakeGate|TestIsDiagnosticInfo'
 
       - name: Go core (AAR)
@@ -126,6 +137,70 @@ jobs:
         with:
           gradle-version: "8.10.2"
 
+      - name: Unit tests & lint
+        working-directory: android
+        env:
+          ANDROID_NDK_VERSION: "27.2.12479018"
+          ASHGATE_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          gradle --no-daemon :app:testReleaseUnitTest :app:lintRelease
+          grep -h '\[BENCH\]' app/build/test-results/testReleaseUnitTest/TEST-*.xml || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-lint-report
+          path: android/app/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+
+      - name: Debug APK (timed)
+        working-directory: android
+        env:
+          ANDROID_NDK_VERSION: "27.2.12479018"
+          ASHGATE_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          t0=$(date +%s)
+          gradle --no-daemon :app:assembleDebug
+          t1=$(date +%s)
+          echo "assembleDebug finished in $((t1 - t0))s"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ashgate-app-prereqs
+          retention-days: 1
+          path: |
+            android/app/libs/ashgate.aar
+            android/app/src/main/assets/geosite.dat
+          if-no-files-found: error
+
+  # Release signing and APK packaging (arm64-v8a release + x86_64 smoke).
+  # Must fail if the release signing key secret is absent.
+  apk:
+    needs: app-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: ashgate-app-prereqs
+          path: android/app
+
+      - name: Verify build prerequisites
+        run: |
+          test -s android/app/libs/ashgate.aar
+          test -s android/app/src/main/assets/geosite.dat
+
       # The same key for every build (secrets ANDROID_KEYSTORE_BASE64 and
       # ANDROID_KEYSTORE_PASSWORD), so an update installs over the old app
       # and keeps its profiles.
@@ -143,9 +218,8 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_NDK_VERSION: "27.2.12479018"
           ASHGATE_VERSION_CODE: ${{ github.run_number }}
-        # Сначала JVM-тесты и lintRelease, затем релизный arm64 APK, затем clean и x86_64 APK для эмулятора.
         run: |
-          gradle --no-daemon :app:testReleaseUnitTest :app:lintRelease :app:assembleDebug :app:assembleRelease
+          gradle --no-daemon :app:assembleRelease
           mkdir -p dist
           cp app/build/outputs/apk/release/app-release.apk dist/app-release.apk
           # Убеждаемся, что релизный APK содержит только arm64-v8a libgojni.so.
@@ -155,20 +229,22 @@ jobs:
           fi
           gradle --no-daemon :app:clean :app:assembleRelease -Pashgate.abis=x86_64
           cp app/build/outputs/apk/release/app-release.apk dist/app-smoke-x86_64.apk
-
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-lint-report
-          path: android/app/build/reports/lint-results-release.*
-          if-no-files-found: ignore
+          # Убеждаемся, что smoke APK содержит только x86_64 libgojni.so.
+          unzip -l dist/app-smoke-x86_64.apk | grep -q 'lib/x86_64/libgojni.so'
+          if unzip -l dist/app-smoke-x86_64.apk | grep -E 'lib/(arm64-v8a|armeabi-v7a|x86)/'; then
+            echo "::error::unexpected ABI found in x86_64 smoke APK"; exit 1
+          fi
 
       # The certificate's SHA-256 is public; a different one means a different key.
-      - name: Signature
+      - name: Signature & checksums
         run: |
           apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
-          "$apksigner" verify --print-certs android/dist/app-release.apk | tee certs.txt
-          grep -q "SHA-256 digest: 0a030808a89c00f3db1f73400deae24cb493b6bf9e1c12734f2aec96f24b1ebf" certs.txt
+          expected="SHA-256 digest: 0a030808a89c00f3db1f73400deae24cb493b6bf9e1c12734f2aec96f24b1ebf"
+          for apk in android/dist/app-release.apk android/dist/app-smoke-x86_64.apk; do
+            "$apksigner" verify --print-certs "$apk" | tee certs.txt
+            grep -q "$expected" certs.txt
+          done
+          (cd android/dist && sha256sum app-release.apk app-smoke-x86_64.apk | tee SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
 
       - uses: actions/upload-artifact@v4
         with:
@@ -182,12 +258,49 @@ jobs:
           path: android/dist/app-smoke-x86_64.apk
           if-no-files-found: error
 
-  # Ashgate Stress (android/stress): a standalone, non-root, non-VPN checker
-  # for DNS/IP leaks and load. It has no Go core, so it builds on its own,
-  # in parallel with the main APK.
-  stress-apk:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ashgate-android-checksums
+          path: android/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  # Ashgate Stress (android/stress): verification without release signing secrets.
+  stress-check:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+
+      - name: Unit tests & lint
+        working-directory: android
+        env:
+          ASHGATE_VERSION_CODE: ${{ github.run_number }}
+        run: |
+          gradle --no-daemon :stress:testReleaseUnitTest :stress:lintRelease
+          grep -h '\[BENCH\]' stress/build/test-results/testReleaseUnitTest/TEST-*.xml || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-stress-lint-report
+          path: android/stress/build/reports/lint-results-release.*
+          if-no-files-found: ignore
+
+  # Ashgate Stress (android/stress): signed release APK packaging.
+  # Must fail if the release signing key secret is absent.
+  stress-apk:
+    needs: stress-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 
@@ -210,34 +323,34 @@ jobs:
           printf '%s' "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/ashgate.p12"
           echo "ANDROID_KEYSTORE_FILE=$RUNNER_TEMP/ashgate.p12" >> "$GITHUB_ENV"
 
-      - name: Build & Test Stress APK
+      - name: Build Stress APK
         working-directory: android
         env:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ASHGATE_VERSION_CODE: ${{ github.run_number }}
         run: |
-          gradle --no-daemon :stress:testReleaseUnitTest :stress:lintRelease :stress:assembleRelease
+          gradle --no-daemon :stress:assembleRelease
           mkdir -p dist
           cp stress/build/outputs/apk/release/stress-release.apk dist/ashgate-stress-release.apk
 
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: android-stress-lint-report
-          path: android/stress/build/reports/lint-results-release.*
-          if-no-files-found: ignore
-
       # The certificate's SHA-256 is public; a different one means a different key.
-      - name: Signature
+      - name: Signature & checksums
         run: |
           apksigner="$(ls "$ANDROID_HOME"/build-tools/*/apksigner | sort -V | tail -1)"
           "$apksigner" verify --print-certs android/dist/ashgate-stress-release.apk | tee certs-stress.txt
           grep -q "SHA-256 digest: 0a030808a89c00f3db1f73400deae24cb493b6bf9e1c12734f2aec96f24b1ebf" certs-stress.txt
+          (cd android/dist && sha256sum ashgate-stress-release.apk | tee SHA256SUMS-stress.txt && sha256sum -c SHA256SUMS-stress.txt)
 
       - uses: actions/upload-artifact@v4
         with:
           name: ashgate-stress-apk
           path: android/dist/ashgate-stress-release.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ashgate-stress-checksums
+          path: android/dist/SHA256SUMS-stress.txt
           if-no-files-found: error
 
   # Installs the APK on an emulator and goes through it like a user: adds a
