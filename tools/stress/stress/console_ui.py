@@ -515,6 +515,9 @@ class ConsoleUI:
         incomplete_run = bool(getattr(meta, "incomplete_run", False))
         proxy_route_verified = bool(getattr(meta, "proxy_route_verified", True))
         is_incomplete = incomplete_run or not proxy_route_verified
+        leftover_rules = list(getattr(meta, "unremovable_temp_rules", None) or [])
+        rollback_err = str(getattr(meta, "config_rollback_error", "") or "").strip()
+        has_config_rollback_err = bool(leftover_rules or rollback_err)
 
         if meta.total_leaks > 0:
             code = meta.exit_code if meta.exit_code else 2
@@ -548,17 +551,37 @@ class ConsoleUI:
                         "ПРОГОН НЕПОЛНЫЙ — маршрут клиента через прокси не установлен, "
                         "утечки РФ не проверялись"
                     )
+            if has_config_rollback_err and "ОТКАТ" not in raw_verdict.upper():
+                raw_verdict = f"{raw_verdict} • ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ"
             verdict_head = (
                 raw_verdict
                 if raw_verdict.upper().startswith("ВЕРДИКТ:")
                 else f"ВЕРДИКТ: {raw_verdict}"
             )
+            code = meta.exit_code if meta.exit_code else (1 if has_config_rollback_err else 0)
             verdict_str = self._mask(
-                f"{verdict_head} • Код выхода: {meta.exit_code} • {details}"
+                f"{verdict_head} • Код выхода: {code} • {details}"
             )
             verdict_style = "bold yellow"
             border_style = "bold yellow"
-        elif has_fail:
+        elif has_config_rollback_err:
+            code = meta.exit_code if meta.exit_code else 1
+            head = (
+                "ВЕРДИКТ: УТЕЧЕК НЕТ, НО ЕСТЬ ОШИБКИ СЦЕНАРИЕВ И ОТКАТА ВРЕМЕННЫХ ПРАВИЛ"
+                if has_fail
+                else "ВЕРДИКТ: УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ"
+            )
+            verdict_str = self._mask(f"{head} • Код выхода: {code} • {details}")
+            verdict_style = "bold red"
+            border_style = "bold red"
+        elif meta.policy_rollback_ok is False:
+            code = meta.exit_code if meta.exit_code else 1
+            verdict_str = self._mask(
+                f"ВЕРДИКТ: УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ПОЛИТИКИ HKLM • Код выхода: {code} • {details}"
+            )
+            verdict_style = "bold red"
+            border_style = "bold red"
+        elif has_fail or meta.exit_code != 0:
             code = meta.exit_code if meta.exit_code else 1
             verdict_str = self._mask(
                 f"ВЕРДИКТ: УТЕЧЕК НЕТ, НО ЕСТЬ ОШИБКИ СЦЕНАРИЕВ • Код выхода: {code} • {details}"
@@ -602,11 +625,9 @@ class ConsoleUI:
                 )
             self.console.print(rollback_line)
 
-        leftover_rules = list(getattr(meta, "unremovable_temp_rules", None) or [])
-        rollback_err = str(getattr(meta, "config_rollback_error", "") or "").strip()
         if leftover_rules or rollback_err:
             self.console.print(
-                "[bold red]ВНИМАНИЕ: Откат временных правил Ashgate отклонён — удалите вручную в UI (Приложения / Правила):[/bold red]"
+                "[bold red]ВНИМАНИЕ: Откат временных правил Ashgate не выполнен — удалите вручную в UI (Приложения / Правила):[/bold red]"
             )
             for item in leftover_rules:
                 proc_txt = self._mask(str(item.get("process") or ""))

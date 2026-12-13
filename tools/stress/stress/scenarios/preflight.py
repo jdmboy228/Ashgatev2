@@ -148,7 +148,7 @@ class PreflightScenario(BaseScenario):
                     )
                     kind = (
                         "temp_rule_rollback_blocked"
-                        if ctx.config_guard.rollback_blocked
+                        if (ctx.config_guard.rollback_blocked and ctx.config_guard.has_temp_rules())
                         else "temp_rule_forbidden"
                     )
                 else:

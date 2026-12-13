@@ -198,6 +198,10 @@ class ReportBuilder:
         self, meta: RunMetadata, results: list[ScenarioResult]
     ) -> tuple[str, str]:
         has_fail = any(r.status == Status.FAIL for r in results)
+        has_config_rollback_err = bool(
+            getattr(meta, "unremovable_temp_rules", None)
+            or getattr(meta, "config_rollback_error", "")
+        )
         if meta.total_leaks > 0:
             code = meta.exit_code if meta.exit_code else 2
             return (
@@ -217,9 +221,29 @@ class ReportBuilder:
                         "ПРОГОН НЕПОЛНЫЙ — маршрут клиента через прокси не установлен, "
                         "утечки РФ не проверялись"
                     )
+            if has_config_rollback_err and "ОТКАТ" not in raw_verdict.upper():
+                raw_verdict = f"{raw_verdict} • ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ"
             if raw_verdict.upper().startswith("ВЕРДИКТ:"):
                 raw_verdict = raw_verdict[len("ВЕРДИКТ:") :].strip()
-            return ("warn", f"{raw_verdict} • Код выхода: {meta.exit_code}")
+            code = meta.exit_code if meta.exit_code else (1 if has_config_rollback_err else 0)
+            return ("warn", f"{raw_verdict} • Код выхода: {code}")
+        if has_config_rollback_err:
+            code = meta.exit_code if meta.exit_code else 1
+            if has_fail:
+                return (
+                    "fail",
+                    f"УТЕЧЕК НЕТ, НО ЕСТЬ ОШИБКИ СЦЕНАРИЕВ И ОТКАТА ВРЕМЕННЫХ ПРАВИЛ • Код выхода: {code}",
+                )
+            return (
+                "fail",
+                f"УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ • Код выхода: {code}",
+            )
+        if meta.policy_rollback_ok is False:
+            code = meta.exit_code if meta.exit_code else 1
+            return (
+                "fail",
+                f"УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ПОЛИТИКИ HKLM • Код выхода: {code}",
+            )
         if has_fail or meta.exit_code != 0:
             code = meta.exit_code if meta.exit_code else 1
             return (

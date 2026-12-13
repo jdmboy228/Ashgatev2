@@ -250,11 +250,13 @@ type controller struct {
 	ctx    context.Context
 	cancel context.CancelFunc
 
-	// Local test discovery file (%ProgramData%\Ashgate\test-api.json).
+	// Local test discovery file (%ProgramData%\Ashgate\test-api.json) and
+	// test-token rule ownership registry (test-rule-ownership.json).
 	testAPIMu     sync.Mutex
 	testAPIURL    string
 	testAPIPath   string
 	testAPIActive bool
+	testRules     map[string]testRuleOwnership
 
 	// SSE push hub, window visibility, and throttled tray notifications.
 	hub             *eventHub
@@ -307,6 +309,7 @@ func newController(path string, cfg *config.Config, logs *logbuf.Buffer, h hooks
 	}
 	logging.RegisterRuntimeSecret(c.token)
 	logging.RegisterRuntimeSecret(c.testToken)
+	c.testRules = loadTestRuleOwnership(c.baseCtx(), c.testRuleOwnershipPath(), cfg)
 	c.hub = newEventHub(c)
 	if logs != nil {
 		logs.SetOnChange(func(_ uint64, cleared bool) {
@@ -772,6 +775,8 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			op.End(nil)
 			return savedAnswer(err)
 		})
+	case "/api/test/rules/rollback":
+		c.handleTestRulesRollback(w, r)
 	case "/api/vless/parse":
 		c.post(w, r, func() (any, error) {
 			var body struct {
@@ -2179,6 +2184,7 @@ func (c *controller) replaceLockedCtx(ctx context.Context, next *config.Config) 
 func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Config, renamedProxies map[string]string, isTest bool) error {
 	c.mu.Lock()
 	old := c.cfg
+	prevOwned := cloneTestRuleOwnershipMap(c.testRules)
 	c.mu.Unlock()
 	if next != nil && next.Extra == nil && old != nil {
 		next.Extra = old.Extra
@@ -2192,7 +2198,7 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	cp := cloneCfg(next)
 	restoreMaskedSecrets(cp, old, renamedProxies)
 	cp.ApplyDefaults()
-	if isTest && testTokenWeakensProtection(old, cp) {
+	if isTest && testTokenWeakensProtection(old, cp, prevOwned) {
 		return errForbidden
 	}
 	if err := cp.Validate(); err != nil {
@@ -2201,8 +2207,16 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	if err := cp.CheckDNSServers(); err != nil {
 		return errors.New(ruConfig(err))
 	}
+	nextOwned := updateTestRuleOwnership(prevOwned, old, cp, isTest)
 	if err := config.Save(c.path, cp); err != nil {
 		return err
+	}
+	if !testRuleOwnershipEqual(prevOwned, nextOwned) {
+		if ownPath := c.testRuleOwnershipPath(); ownPath != "" {
+			if err := saveTestRuleOwnership(ownPath, nextOwned); err != nil {
+				logging.Error(ctx, "config", logging.EventConfigSaveEnd, "failed to save test rule ownership", err, "path", ownPath)
+			}
+		}
 	}
 	// The config was saved: apply the logging settings at once and record a
 	// redacted summary of what changed, so a support ZIP explains the state.
@@ -2212,6 +2226,7 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	}
 	c.mu.Lock()
 	c.cfg = cp
+	c.testRules = nextOwned
 	c.cfgGen++
 	c.hintsCache = nil
 	c.hintsAt = time.Time{}
@@ -3462,7 +3477,7 @@ func testTokenAllowed(method, path string) bool {
 	switch path {
 	case "/api/state", "/api/ru/classify", "/api/diagnostics/compat", "/api/direct", "/api/events":
 		return method == http.MethodGet
-	case "/api/start", "/api/config", "/api/events/view":
+	case "/api/start", "/api/config", "/api/events/view", "/api/test/rules/rollback":
 		return method == http.MethodPost
 	default:
 		return false
@@ -3512,11 +3527,11 @@ func validateExportPath(raw string) (string, error) {
 	return clean, nil
 }
 
-func testTokenWeakensProtection(old, next *config.Config) bool {
+func testTokenWeakensProtection(old, next *config.Config, owned map[string]testRuleOwnership) bool {
 	if old == nil || next == nil {
 		return false
 	}
-	if testTokenWeakensKillSwitch(old, next) {
+	if testTokenWeakensKillSwitch(old, next, owned) {
 		return true
 	}
 	oldNorm := cloneCfg(old)
@@ -3548,24 +3563,54 @@ func testTokenWeakensProtection(old, next *config.Config) bool {
 	return false
 }
 
-func testTokenWeakensKillSwitch(old, next *config.Config) bool {
+func testTokenWeakensKillSwitch(old, next *config.Config, owned map[string]testRuleOwnership) bool {
 	if old == nil || next == nil {
 		return false
 	}
 	if old.KillSwitch && !next.KillSwitch {
 		return true
 	}
-	nextEff := next.EffectiveRules()
-	nextByKey := make(map[string]config.Rule, len(nextEff))
-	for _, r := range nextEff {
-		nextByKey[ruleKey(r.Process)] = r
-	}
+	_, oldEffByKey := groupRulesByCanonicalKey(old.EffectiveRules())
+	_, nextEffByKey := groupRulesByCanonicalKey(next.EffectiveRules())
+	_, oldRawByKey := groupRulesByCanonicalKey(old.Rules)
+	_, nextRawByKey := groupRulesByCanonicalKey(next.Rules)
+
+	checked := make(map[string]bool)
 	for _, r := range old.EffectiveRules() {
 		if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {
 			continue
 		}
-		nr, ok := nextByKey[ruleKey(r.Process)]
-		if !ok || !nr.IsEnabled() || nr.Action != "proxy" || !nr.RuleKillSwitch() {
+		k := canonicalRuleKey(r.Process)
+		if checked[k] {
+			continue
+		}
+		checked[k] = true
+
+		if entry, isOwned := owned[k]; isOwned {
+			if !entry.HadOriginal {
+				continue
+			}
+			nextEff := nextEffByKey[k]
+			stillProtected := len(nextEff) > 0
+			for _, nr := range nextEff {
+				if !nr.IsEnabled() || nr.Action != "proxy" || !nr.RuleKillSwitch() {
+					stillProtected = false
+					break
+				}
+			}
+			if stillProtected {
+				continue
+			}
+			if rulesSliceEqual(nextRawByKey[k], entry.Originals, true) {
+				continue
+			}
+			return true
+		}
+
+		if !rulesSliceEqual(oldEffByKey[k], nextEffByKey[k], false) {
+			return true
+		}
+		if !rulesSliceEqual(oldRawByKey[k], nextRawByKey[k], false) {
 			return true
 		}
 	}
