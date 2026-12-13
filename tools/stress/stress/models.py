@@ -187,6 +187,7 @@ class ScenarioResult(_SerializableMixin):
     p99_ms: float | None = None
     errors_count: int = 0
     probe_noise_count: int = 0
+    blocked_by_protection_count: int = 0
     quic_fallback_used: bool = False
     xhttp_rotations: int = 0
     xhttp_scales: int = 0

@@ -65,6 +65,8 @@ class WindowVerdict:
     xhttp_scales: int = 0
     xhttp_rotate_total: int = 0
     deferred_leaks: list[LeakFinding] = field(default_factory=list)
+    blocked_by_protection: list[dict[str, Any]] = field(default_factory=list)
+    blocked_by_protection_count: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -82,6 +84,8 @@ class WindowVerdict:
             "xhttp_scales": self.xhttp_scales,
             "xhttp_rotate_total": self.xhttp_rotate_total,
             "deferred_leaks": [lk.to_dict() for lk in self.deferred_leaks],
+            "blocked_by_protection": list(self.blocked_by_protection),
+            "blocked_by_protection_count": self.blocked_by_protection_count,
         }
 
 
@@ -1061,12 +1065,332 @@ class LeakDetector:
                 return True
             return d_norm in redirected_orig_dests
 
+        def _is_zero_bytes(up: int | None, down: int | None) -> bool:
+            return up is not None and down is not None and up == 0 and down == 0
+
+        def _is_protection_block_context(
+            dest_ip_val: str,
+            eff_dom_val: str,
+            reason_val: str,
+            error_val: str = "",
+        ) -> bool:
+            if dest_ip_val and (
+                self.rubypass.is_yandex_dns_ip(dest_ip_val)
+                or self.rubypass.is_russian_ip(dest_ip_val)
+                or dest_ip_val in ru_ip_to_domain
+            ):
+                return True
+            if eff_dom_val and self.rubypass.is_russian_domain(eff_dom_val):
+                return True
+            blob = f"{reason_val} {error_val}".lower()
+            return any(
+                marker in blob
+                for marker in (
+                    "ru protection",
+                    "yandex doh",
+                    "yandex_doh",
+                    "ru_protection",
+                    "защит",
+                )
+            )
+
+        # Pre-scan ambiguous CDN/anycast targets (routing.ru_ip_conflict and API-disagreed visits)
+        conflict_ips: set[str] = set()
+        conflict_domains: set[str] = set()
+        for rec in records:
+            if str(rec.get("event") or "") != "routing.ru_ip_conflict":
+                continue
+            c_ip = str(rec.get("ip") or "").strip().strip("[]").split("%", 1)[0]
+            if c_ip:
+                conflict_ips.add(c_ip.lower())
+            c_dom = str(rec.get("ru_domain") or rec.get("domain") or "").strip().rstrip(".").lower()
+            if c_dom:
+                conflict_domains.add(c_dom)
+
+        ambiguous_domains: set[str] = set()
+        ambiguous_ips: set[str] = set()
+        for v in visits or []:
+            if v.expected_ru and v.api_ru is False:
+                v_dom = str(v.target or "").strip().rstrip(".").lower()
+                if v_dom and not _extract_ip_from_dest(v_dom):
+                    ambiguous_domains.add(v_dom)
+                v_ip = str(getattr(v, "resolved_ip", "") or "").strip().strip("[]").split("%", 1)[0]
+                if not v_ip:
+                    v_ip = _extract_ip_from_dest(v.ip_masked or "")
+                if v_ip:
+                    ambiguous_ips.add(v_ip.lower())
+
+        def _is_ambiguous_target(dest_ip_val: str, eff_dom_val: str) -> tuple[bool, str]:
+            d_clean = (eff_dom_val or "").strip().rstrip(".").lower()
+            ip_clean = (dest_ip_val or "").strip().strip("[]").split("%", 1)[0].lower()
+            if d_clean and d_clean in conflict_domains:
+                return True, "ru_ip_conflict"
+            if ip_clean and (
+                ip_clean in conflict_ips or mask_ip_partial(ip_clean).lower() in conflict_ips
+            ):
+                return True, "ru_ip_conflict"
+            if d_clean and d_clean in ambiguous_domains:
+                return True, "api_classified_non_ru"
+            if ip_clean and ip_clean in ambiguous_ips:
+                return True, "api_classified_non_ru"
+            return False, ""
+
+        # Pre-scan legacy lines once and index blocked connections + nonzero-byte transfers
+        parsed_legacy: list[tuple[str, dict[str, Any] | None]] = []
+        for ln in raw_legacy_lines:
+            parsed_obj: dict[str, Any] | None = None
+            try:
+                cand = json.loads(ln)
+                if isinstance(cand, dict):
+                    parsed_obj = cand
+            except json.JSONDecodeError:
+                parsed_obj = None
+            parsed_legacy.append((ln, parsed_obj))
+
+        blocked_pid_keys: set[tuple[int, str, str]] = set()
+        blocked_proc_keys: set[tuple[str, str]] = set()
+        blocked_dests: set[str] = set()
+        nonzero_pid_keys: set[tuple[int, str, str]] = set()
+        nonzero_proc_keys: set[tuple[str, str]] = set()
+        nonzero_dests: set[str] = set()
+        raw_blocked_items: list[dict[str, Any]] = []
+
+        def _register_key(
+            pid_s: set[tuple[int, str, str]],
+            proc_s: set[tuple[str, str]],
+            dest_s: set[str],
+            dest_val: str,
+            proto_val: str,
+            pid_val: int,
+            proc_val: str,
+        ) -> None:
+            d_norm = (dest_val or "").strip().lower()
+            if not d_norm:
+                return
+            p_norm = (proto_val or "").strip().upper()
+            dest_s.add(d_norm)
+            if pid_val > 0:
+                pid_s.add((pid_val, "", d_norm))
+                if p_norm:
+                    pid_s.add((pid_val, p_norm, d_norm))
+            proc_norm = (proc_val or "").strip().lower()
+            if proc_norm:
+                proc_s.add((proc_norm, d_norm))
+
+        def _matches_conn_key(
+            pid_s: set[tuple[int, str, str]],
+            proc_s: set[tuple[str, str]],
+            dest_s: set[str],
+            dest_val: str,
+            proto_val: str,
+            pid_val: int,
+            proc_val: str,
+        ) -> bool:
+            d_norm = (dest_val or "").strip().lower()
+            if not d_norm:
+                return False
+            p_norm = (proto_val or "").strip().upper()
+            if pid_val > 0:
+                if p_norm and (pid_val, p_norm, d_norm) in pid_s:
+                    return True
+                if (pid_val, "", d_norm) in pid_s:
+                    return True
+            proc_norm = (proc_val or "").strip().lower()
+            if proc_norm and (proc_norm, d_norm) in proc_s:
+                return True
+            return d_norm in dest_s
+
+        def _record_blocked_item(
+            *,
+            process_val: str,
+            pid_val: int,
+            proto_val: str,
+            dest_val: str,
+            domain_val: str,
+            proxy_val: str,
+            reason_val: str,
+            source_tag: str,
+            ts_val: str,
+        ) -> None:
+            m = self.masker.mask_text
+            raw_blocked_items.append(
+                {
+                    "process": m(process_val),
+                    "process_pid": pid_val,
+                    "proto": m(proto_val).upper(),
+                    "dest": m(dest_val),
+                    "domain": m(domain_val),
+                    "proxy": m(proxy_val),
+                    "reason": m(reason_val),
+                    "sources": [m(source_tag)],
+                    "ts": m(ts_val),
+                    "count": 1,
+                }
+            )
+
+        for rec, _ in parsed_jsonl:
+            ev = str(rec.get("event") or "")
+            ts = str(rec.get("ts") or utc_now_iso())
+            dest = str(rec.get("dest") or "").strip()
+            dest_ip = _extract_ip_from_dest(dest)
+            domain = str(rec.get("domain_if_known") or rec.get("domain") or "").strip()
+            eff_domain = domain or (ru_ip_to_domain.get(dest_ip, "") if dest_ip else "")
+            process_name = str(rec.get("process") or "").strip()
+            proc_pid = _safe_int(rec.get("process_pid") or rec.get("pid"), 0)
+            proto = str(rec.get("proto") or "").strip().upper()
+            bytes_up = _safe_opt_int(
+                rec.get("bytesUp") if rec.get("bytesUp") is not None else rec.get("bytes_up")
+            )
+            bytes_down = _safe_opt_int(
+                rec.get("bytesDown") if rec.get("bytesDown") is not None else rec.get("bytes_down")
+            )
+            if (bytes_up is not None and bytes_up > 0) or (bytes_down is not None and bytes_down > 0):
+                _register_key(nonzero_pid_keys, nonzero_proc_keys, nonzero_dests, dest, proto, proc_pid, process_name)
+
+            if ev in ("routing.decision", "routing.decision.summary", "routing.ru_via_proxy"):
+                action = str(rec.get("action") or "").lower()
+                status = str(rec.get("status") or "").lower()
+                blocked_flag = bool(rec.get("blocked", False))
+                reason = str(rec.get("reason") or "").strip()
+                err = str(rec.get("error") or rec.get("err") or "").strip()
+                is_blocked_ev = (
+                    action in ("block", "drop")
+                    or status == "blocked"
+                    or blocked_flag
+                )
+                if is_blocked_ev:
+                    _register_key(blocked_pid_keys, blocked_proc_keys, blocked_dests, dest, proto, proc_pid, process_name)
+                    if _is_protection_block_context(dest_ip, eff_domain, reason, err):
+                        _record_blocked_item(
+                            process_val=process_name,
+                            pid_val=proc_pid,
+                            proto_val=proto,
+                            dest_val=dest,
+                            domain_val=eff_domain,
+                            proxy_val=str(rec.get("proxy") or ""),
+                            reason_val=reason or err or "blocked_by_protection",
+                            source_tag=f"jsonl:{ev}",
+                            ts_val=ts,
+                        )
+            elif ev == "dns.query.failed":
+                reason = str(rec.get("reason") or "").strip()
+                msg = str(rec.get("msg") or "").strip()
+                if (
+                    reason.lower() == "yandex_doh_ru_protection"
+                    or "yandex doh" in msg.lower()
+                    or "blocked" in reason.lower()
+                ):
+                    _register_key(blocked_pid_keys, blocked_proc_keys, blocked_dests, dest, proto, proc_pid, process_name)
+                    _record_blocked_item(
+                        process_val=process_name,
+                        pid_val=proc_pid,
+                        proto_val=proto,
+                        dest_val=dest,
+                        domain_val=eff_domain,
+                        proxy_val=str(rec.get("proxy") or ""),
+                        reason_val=msg or reason or "yandex_doh_ru_protection",
+                        source_tag="jsonl:dns.query.failed",
+                        ts_val=ts,
+                    )
+
+        for ln, parsed in parsed_legacy:
+            if parsed is not None:
+                dest = str(parsed.get("dest") or "").strip()
+                dest_ip = _extract_ip_from_dest(dest)
+                domain = str(parsed.get("domain") or "").strip()
+                eff_domain = domain or (ru_ip_to_domain.get(dest_ip, "") if dest_ip else "")
+                process_name = str(parsed.get("process") or "").strip()
+                proc_pid = _safe_int(parsed.get("pid") or parsed.get("process_pid"), 0)
+                proto = str(parsed.get("proto") or "").strip().upper()
+                via = str(parsed.get("via") or "").strip()
+                status = str(parsed.get("status") or "").strip().lower()
+                blocked_flag = bool(parsed.get("blocked", False))
+                reason = str(parsed.get("reason") or "").strip()
+                err = str(parsed.get("error") or "").strip()
+                bytes_up = _safe_opt_int(
+                    parsed.get("bytesUp") if parsed.get("bytesUp") is not None else parsed.get("bytes_up")
+                )
+                bytes_down = _safe_opt_int(
+                    parsed.get("bytesDown") if parsed.get("bytesDown") is not None else parsed.get("bytes_down")
+                )
+                if (bytes_up is not None and bytes_up > 0) or (bytes_down is not None and bytes_down > 0):
+                    _register_key(nonzero_pid_keys, nonzero_proc_keys, nonzero_dests, dest, proto, proc_pid, process_name)
+                if status == "blocked" or via.lower() == "block" or blocked_flag:
+                    _register_key(blocked_pid_keys, blocked_proc_keys, blocked_dests, dest, proto, proc_pid, process_name)
+                    if _is_protection_block_context(dest_ip, eff_domain, reason, err):
+                        legacy_ts = str(parsed.get("time") or parsed.get("ts") or utc_now_iso())
+                        _record_blocked_item(
+                            process_val=process_name,
+                            pid_val=proc_pid,
+                            proto_val=proto,
+                            dest_val=dest,
+                            domain_val=eff_domain,
+                            proxy_val=via,
+                            reason_val=err or reason or "blocked_by_protection",
+                            source_tag="legacy:ashgate.log",
+                            ts_val=legacy_ts,
+                        )
+            else:
+                low = ln.lower()
+                if ("blocked" in low or "заблокирован" in low) and (
+                    "yandex doh" in low or "защит" in low or "ru protection" in low or "ru_protection" in low
+                ):
+                    _record_blocked_item(
+                        process_val="",
+                        pid_val=0,
+                        proto_val="",
+                        dest_val="",
+                        domain_val="",
+                        proxy_val="",
+                        reason_val="blocked_by_protection",
+                        source_tag="legacy:ashgate.log",
+                        ts_val=utc_now_iso(),
+                    )
+
         leaks: list[LeakFinding] = []
         deferred_leaks: list[LeakFinding] = []
+        ambiguous_anomalies: list[AnomalyFinding] = []
+        seen_ambiguous_keys: set[tuple[str, str]] = set()
         jsonl_leak_count = 0
         ru_bypassed_count = 0
         excerpt_raw: list[str] = []
         window_start_dt = _parse_iso_ts(before.started_at)
+
+        def _maybe_add_ambiguous_warn(
+            *,
+            dest_val: str,
+            domain_val: str,
+            proxy_val: str,
+            reason_tag: str,
+            ts_val: str,
+            source_tag: str,
+        ) -> None:
+            akey = (dest_val.lower(), domain_val.lower())
+            if akey in seen_ambiguous_keys:
+                return
+            seen_ambiguous_keys.add(akey)
+            label = domain_val or dest_val or "unknown"
+            ambiguous_anomalies.append(
+                self._masked_anomaly(
+                    scenario=scenario,
+                    kind="ambiguous_ru_target",
+                    severity="WARN",
+                    message=(
+                        f"Неоднозначная цель пошла через прокси ({reason_tag}): "
+                        f"target={label}, dest={dest_val or '—'}, proxy={proxy_val or '—'}"
+                    ),
+                    ts=ts_val,
+                    seed=seed,
+                    step=step,
+                    event=source_tag,
+                    details={
+                        "target": domain_val,
+                        "dest": dest_val,
+                        "proxy": proxy_val,
+                        "reason": reason_tag,
+                    },
+                )
+            )
 
         # Layer 1a: Structured JSONL
         for rec, raw_ln in parsed_jsonl:
@@ -1077,10 +1401,12 @@ class LeakDetector:
                 ru_bypassed_count += 1
                 continue
 
-            if ev == "dns.redirected":
+            if ev in ("dns.redirected", "dns.query.failed", "routing.ru_ip_conflict"):
                 continue
 
             if ev == "routing.ru_via_proxy":
+                status = str(rec.get("status") or "").strip().lower()
+                blocked_flag = bool(rec.get("blocked", False))
                 proc_pid = _safe_int(rec.get("process_pid") or rec.get("pid"), 0)
                 proto = str(rec.get("proto") or "").strip().upper()
                 bytes_up = _safe_opt_int(
@@ -1091,6 +1417,8 @@ class LeakDetector:
                     if rec.get("bytesDown") is not None
                     else rec.get("bytes_down")
                 )
+                if status == "blocked" or blocked_flag or (_is_zero_bytes(bytes_up, bytes_down) and status != "open"):
+                    continue
                 first_seen = str(rec.get("first_seen") or rec.get("firstSeen") or ts)
                 jsonl_leak_count += 1
                 leaks.append(
@@ -1119,7 +1447,9 @@ class LeakDetector:
 
             if ev in ("routing.decision", "routing.decision.summary"):
                 action = str(rec.get("action") or "").lower()
-                if action == "proxy":
+                status = str(rec.get("status") or "").strip().lower()
+                blocked_flag = bool(rec.get("blocked", False))
+                if action == "proxy" and status != "blocked" and not blocked_flag:
                     dest = str(rec.get("dest") or "")
                     dest_ip = _extract_ip_from_dest(dest)
                     domain = str(rec.get("domain_if_known") or rec.get("domain") or "")
@@ -1127,6 +1457,41 @@ class LeakDetector:
                     proc_pid = _safe_int(rec.get("process_pid") or rec.get("pid"), 0)
                     proto = str(rec.get("proto") or "").strip().upper()
                     reason = str(rec.get("reason") or f"{ev}:proxy_on_ru")
+                    bytes_up = _safe_opt_int(
+                        rec.get("bytesUp")
+                        if rec.get("bytesUp") is not None
+                        else rec.get("bytes_up")
+                    )
+                    bytes_down = _safe_opt_int(
+                        rec.get("bytesDown")
+                        if rec.get("bytesDown") is not None
+                        else rec.get("bytes_down")
+                    )
+                    if _is_zero_bytes(bytes_up, bytes_down) and status != "open":
+                        continue
+                    if (
+                        bytes_up is None
+                        and bytes_down is None
+                        and _matches_conn_key(
+                            blocked_pid_keys,
+                            blocked_proc_keys,
+                            blocked_dests,
+                            dest,
+                            proto,
+                            proc_pid,
+                            process_name,
+                        )
+                        and not _matches_conn_key(
+                            nonzero_pid_keys,
+                            nonzero_proc_keys,
+                            nonzero_dests,
+                            dest,
+                            proto,
+                            proc_pid,
+                            process_name,
+                        )
+                    ):
+                        continue
                     if _is_redirected_dns(dest, proto, proc_pid, process_name, reason):
                         continue
                     mapped_domain = ru_ip_to_domain.get(dest_ip, "") if dest_ip else ""
@@ -1138,16 +1503,17 @@ class LeakDetector:
                             or (bool(dest_ip) and dest_ip in ru_ip_to_domain)
                         )
                         if is_ru:
-                            bytes_up = _safe_opt_int(
-                                rec.get("bytesUp")
-                                if rec.get("bytesUp") is not None
-                                else rec.get("bytes_up")
-                            )
-                            bytes_down = _safe_opt_int(
-                                rec.get("bytesDown")
-                                if rec.get("bytesDown") is not None
-                                else rec.get("bytes_down")
-                            )
+                            is_ambig, ambig_reason = _is_ambiguous_target(dest_ip, eff_domain)
+                            if is_ambig:
+                                _maybe_add_ambiguous_warn(
+                                    dest_val=dest,
+                                    domain_val=eff_domain,
+                                    proxy_val=str(rec.get("proxy") or ""),
+                                    reason_tag=ambig_reason,
+                                    ts_val=ts,
+                                    source_tag=f"jsonl:{ev}",
+                                )
+                                continue
                             first_seen_str = str(
                                 rec.get("first_seen") or rec.get("firstSeen") or ""
                             ).strip()
@@ -1184,17 +1550,11 @@ class LeakDetector:
                             excerpt_raw.append(raw_ln)
 
         # Layer 1b: Legacy ashgate.log (JSON-lines logbuf.Event or plain text)
-        for ln in raw_legacy_lines:
-            parsed: dict[str, Any] | None = None
-            try:
-                cand = json.loads(ln)
-                if isinstance(cand, dict):
-                    parsed = cand
-            except json.JSONDecodeError:
-                parsed = None
-
+        for ln, parsed in parsed_legacy:
             if parsed is not None:
                 via = str(parsed.get("via") or "")
+                status = str(parsed.get("status") or "").strip().lower()
+                blocked_flag = bool(parsed.get("blocked", False))
                 dest = str(parsed.get("dest") or "")
                 domain = str(parsed.get("domain") or "")
                 process_name = str(parsed.get("process") or "")
@@ -1203,6 +1563,20 @@ class LeakDetector:
                 reason = str(parsed.get("reason") or "")
                 ru_via_proxy = bool(parsed.get("ruViaProxy", False))
                 ru_bypassed = bool(parsed.get("ruBypassed", False))
+                bytes_up = _safe_opt_int(
+                    parsed.get("bytesUp")
+                    if parsed.get("bytesUp") is not None
+                    else parsed.get("bytes_up")
+                )
+                bytes_down = _safe_opt_int(
+                    parsed.get("bytesDown")
+                    if parsed.get("bytesDown") is not None
+                    else parsed.get("bytes_down")
+                )
+                if status == "blocked" or via.strip().lower() == "block" or blocked_flag:
+                    continue
+                if status in ("closed", "error", "") and _is_zero_bytes(bytes_up, bytes_down):
+                    continue
                 dest_ip = _extract_ip_from_dest(dest)
                 mapped_domain = ru_ip_to_domain.get(dest_ip, "") if dest_ip else ""
                 eff_domain = domain or mapped_domain
@@ -1220,17 +1594,19 @@ class LeakDetector:
                     and not ru_bypassed
                     and not excluded
                 ):
-                    bytes_up = _safe_opt_int(
-                        parsed.get("bytesUp")
-                        if parsed.get("bytesUp") is not None
-                        else parsed.get("bytes_up")
-                    )
-                    bytes_down = _safe_opt_int(
-                        parsed.get("bytesDown")
-                        if parsed.get("bytesDown") is not None
-                        else parsed.get("bytes_down")
-                    )
                     legacy_ts = str(parsed.get("time") or parsed.get("ts") or utc_now_iso())
+                    if not ru_via_proxy:
+                        is_ambig, ambig_reason = _is_ambiguous_target(dest_ip, eff_domain)
+                        if is_ambig:
+                            _maybe_add_ambiguous_warn(
+                                dest_val=dest,
+                                domain_val=eff_domain,
+                                proxy_val=via,
+                                reason_tag=ambig_reason,
+                                ts_val=legacy_ts,
+                                source_tag="legacy:ashgate.log",
+                            )
+                            continue
                     leaks.append(
                         self._masked_leak(
                             scenario=scenario,
@@ -1254,7 +1630,7 @@ class LeakDetector:
                     excerpt_raw.append(ln)
             else:
                 low = ln.lower()
-                if "ru dns redirected" in low:
+                if "ru dns redirected" in low or "blocked" in low or "заблокирован" in low:
                     continue
                 if "ru_via_proxy" in low or "ruviaproxy" in low or "russian ip or domain routed through a proxy" in low:
                     now_ts = utc_now_iso()
@@ -1366,7 +1742,7 @@ class LeakDetector:
         deduped_deferred = deduplicate_leaks(deferred_leaks, window_sec=15.0)
         self._deferred_leaks.extend(deduped_deferred)
 
-        # General log anomalies + classification discrepancies
+        # General log anomalies + classification discrepancies + ambiguous warnings
         anomalies = self.scan_log_anomalies(
             scenario,
             records,
@@ -1375,6 +1751,50 @@ class LeakDetector:
             step=step,
             expected_bridge_proxies=expected_bridge_proxies,
         )
+        anomalies.extend(ambiguous_anomalies)
+
+        # Deduplicate blocked-by-protection items within this window
+        deduped_blocked: list[dict[str, Any]] = []
+        for item in raw_blocked_items:
+            matched_b: dict[str, Any] | None = None
+            i_dest = str(item.get("dest") or "").strip().lower()
+            i_pid = _safe_int(item.get("process_pid"), 0)
+            i_proc = str(item.get("process") or "").strip().lower()
+            i_proto = str(item.get("proto") or "").strip().upper()
+            for existing in deduped_blocked:
+                e_dest = str(existing.get("dest") or "").strip().lower()
+                if i_dest != e_dest:
+                    continue
+                e_pid = _safe_int(existing.get("process_pid"), 0)
+                e_proc = str(existing.get("process") or "").strip().lower()
+                if i_pid > 0 and e_pid > 0 and i_pid != e_pid:
+                    continue
+                if (i_pid == 0 or e_pid == 0) and i_proc and e_proc and i_proc != e_proc:
+                    continue
+                e_proto = str(existing.get("proto") or "").strip().upper()
+                if i_proto and e_proto and i_proto != e_proto:
+                    continue
+                matched_b = existing
+                break
+            if matched_b is None:
+                deduped_blocked.append(item)
+            else:
+                if not matched_b.get("process") and item.get("process"):
+                    matched_b["process"] = item["process"]
+                if not matched_b.get("process_pid") and item.get("process_pid"):
+                    matched_b["process_pid"] = item["process_pid"]
+                if not matched_b.get("proto") and item.get("proto"):
+                    matched_b["proto"] = item["proto"]
+                if not matched_b.get("domain") and item.get("domain"):
+                    matched_b["domain"] = item["domain"]
+                if not matched_b.get("proxy") and item.get("proxy"):
+                    matched_b["proxy"] = item["proxy"]
+                if len(str(item.get("reason") or "")) > len(str(matched_b.get("reason") or "")):
+                    matched_b["reason"] = item["reason"]
+                for s in item.get("sources") or []:
+                    if s not in matched_b["sources"]:
+                        matched_b["sources"].append(s)
+                matched_b["count"] = max(int(matched_b.get("count") or 1), len(matched_b["sources"]))
 
         for v in visits or []:
             has_cls_diff = (
@@ -1437,6 +1857,8 @@ class LeakDetector:
             xhttp_scales=xhttp_stats["xhttp_scales"],
             xhttp_rotate_total=xhttp_stats["xhttp_rotate_total"],
             deferred_leaks=deduped_deferred,
+            blocked_by_protection=deduped_blocked,
+            blocked_by_protection_count=len(deduped_blocked),
         )
 
 

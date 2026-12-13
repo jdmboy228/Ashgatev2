@@ -73,6 +73,12 @@ def _build_replay_cmd(args: argparse.Namespace, seed: int) -> str:
             parts.append("--no-shuffle")
         if getattr(args, "killswitch", False):
             parts.append("--killswitch")
+    if getattr(args, "concurrency", 120) != 120:
+        parts.append(f"--concurrency {int(args.concurrency)}")
+    if getattr(args, "long_conns", 15) != 15:
+        parts.append(f"--long-conns {int(args.long_conns)}")
+    if getattr(args, "reconnects", 40) != 40:
+        parts.append(f"--reconnects {int(args.reconnects)}")
     if getattr(args, "launch", False):
         parts.append("--launch")
     if getattr(args, "log_only", False):

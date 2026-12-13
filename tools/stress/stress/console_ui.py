@@ -383,12 +383,27 @@ class ConsoleUI:
         self.console.print(line)
 
     def _format_metrics_cell(self, result: ScenarioResult) -> str:
-        skip_keys = {"conn_snapshots_sample", "growth_summary", "errors_sample", "echo_checks"}
+        skip_keys = {
+            "conn_snapshots_sample",
+            "growth_summary",
+            "errors_sample",
+            "echo_checks",
+            "blocked_by_protection",
+            "blocked_by_protection_count",
+            "failure_breakdown",
+        }
         parts: list[str] = []
         if result.apply_ms is not None:
             parts.append(f"apply={result.apply_ms} мс")
         if getattr(result, "probe_noise_count", 0) > 0:
             parts.append(f"шум={result.probe_noise_count}")
+        blocked_n = int(
+            getattr(result, "blocked_by_protection_count", 0)
+            or (result.metrics.get("blocked_by_protection_count") if isinstance(result.metrics, dict) else 0)
+            or 0
+        )
+        if blocked_n > 0:
+            parts.append(f"заблокировано={blocked_n}")
         if getattr(result, "quic_fallback_used", False):
             parts.append("QUIC=fallback")
         if result.metrics:
@@ -479,10 +494,20 @@ class ConsoleUI:
         failed = sum(1 for r in results if r.status == Status.FAIL)
         skipped = sum(1 for r in results if r.status == Status.SKIP)
         total_protected = sum(r.protected_delta for r in results)
+        total_blocked = sum(
+            int(
+                getattr(r, "blocked_by_protection_count", 0)
+                or (r.metrics.get("blocked_by_protection_count") if isinstance(r.metrics, dict) else 0)
+                or 0
+            )
+            for r in results
+        )
 
+        blocked_part = f" • заблокировано защитой: {total_blocked}" if total_blocked > 0 else ""
         details = (
             f"Сценарии: {passed} PASS, {warned} WARN, {failed} FAIL, {skipped} SKIP"
             f" • protected Δ: {total_protected:+d}"
+            f"{blocked_part}"
             f" • Время: {meta.duration_sec:.1f} с"
             f" • Seed: {meta.seed}"
         )

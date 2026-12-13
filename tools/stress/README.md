@@ -47,6 +47,7 @@ pip install -r requirements.txt
 | `python -m stress list-scenarios` | Список всех сценариев с описаниями |
 | `python -m stress run --scenarios all` | Полный прогон (автоподключение через `test-api.json`, резерв — CDP 9222) |
 | `python -m stress run --scenarios preflight,ru_traffic,ru_classify` | Выбранные сценарии |
+| `python -m stress run --scenarios load_stress --concurrency 30 --long-conns 5 --reconnects 15` | Мягкий нагрузочный прогон с пониженной параллельностью |
 | `python -m stress run --scenarios all --seed <число>` | Точное воспроизведение прогона (порядок, цели) |
 | `python -m stress run --scenarios all --proxy <имя>` | Явный выбор прокси из конфигурации Ashgate для тестовых правил |
 | `python -m stress run --scenarios all --test-api-file <путь>` | Явный путь к `test-api.json` |
@@ -68,8 +69,14 @@ pip install -r requirements.txt
 | `published_proxy` | РФ-защита через **уже включённые** опубликованные SOCKS5 / HTTP порты (если не включены — `SKIP`) |
 | `child_inherit` | Наследование правил: дочерние процессы из Downloads/Temp (0.9.19+) |
 | `ru_classify` | `/api/ru/classify` (`?process=`, `?domain=`, `?ip=`) и однофамильцы |
-| `load_stress` | Параллельные, долгие и быстрые переподключения; CPU/RAM/handles |
+| `load_stress` | Параллельные, долгие и быстрые переподключения; CPU/RAM/handles; разбивка сбоев по типу цели (`RU напрямую` / `зарубежные через мост`) и типу ошибки (`timeout`, `connect_refused`, `reset`, `dns`, `other`). Для более мягкой нагрузки передавайте `--concurrency` (по умолчанию `120`), `--long-conns` (`15`), `--reconnects` (`40`) |
 | `killswitch` | WFP и сторожевой процесс (только с `--killswitch`) |
+
+### Статусы и интерпретация результатов
+
+- **Утечка (`FAIL`):** подтверждённое обращение к РФ-цели через прокси-мост с передачей данных (или срабатывание `routing.ru_via_proxy` / рост `ruStats.ruViaProxy` / совпадение внешнего IP с IP моста).
+- **Заблокировано защитой (`blocked`, позитивный сигнал):** соединения, которые Ashgate заблокировал до передачи данных (`status="blocked"` в `ashgate.log`, `action="block"` / `dns.query.failed` `yandex_doh_ru_protection` в `ashgate.jsonl`, например при блокировке Yandex DoH `77.88.8.8:443` / `77.88.8.1:443` или закрытии с `0/0` байт). Не считаются утечкой, выводятся в отчёте отдельным зелёным блоком и не портят вердикт.
+- **Неоднозначная цель (`WARN`):** спорные CDN/anycast-цели, по которым зафиксирован конфликт `routing.ru_ip_conflict` или расхождение классификации (`api_ru=False` без срабатывания `ru_via_proxy`). Отмечаются предупреждением `ambiguous_ru_target` / `classification_discrepancy`, а не утечкой `FAIL`.
 
 ### Способы подключения к локальному API
 

@@ -57,6 +57,9 @@ _SUMMARY_SKIP_METRIC_KEYS = frozenset(
         "xhttp_rotations",
         "xhttp_scales",
         "xhttp_rotate_total",
+        "blocked_by_protection",
+        "blocked_by_protection_count",
+        "failure_breakdown",
     }
 )
 
@@ -257,6 +260,7 @@ class ReportBuilder:
         results: list[ScenarioResult],
         total_protected_delta: int,
         xhttp_stats: dict[str, int] | None = None,
+        total_blocked_by_protection: int = 0,
     ) -> str:
         verdict_cls, verdict_title = self._verdict_banner(meta, results)
         if meta.policy_rollback_ok is True:
@@ -308,6 +312,13 @@ class ReportBuilder:
                 f"XHTTP-ротации (vless.xhttp.rotate): всего {int(xhttp_stats['xhttp_rotate_total'])} "
                 f"(rotate={int(xhttp_stats.get('xhttp_rotations') or 0)}, "
                 f"scale={int(xhttp_stats.get('xhttp_scales') or 0)})</p>"
+            )
+        blocked_html = ""
+        if total_blocked_by_protection > 0:
+            blocked_html = (
+                '<p class="small" style="margin: 6px 0 0; color: var(--pass);">'
+                f"✓ Заблокировано защитой Ashgate: {total_blocked_by_protection} "
+                "(позитивный сигнал, не утечка)</p>"
             )
 
         return f"""
@@ -362,6 +373,7 @@ class ReportBuilder:
   </div>
   {caps_html}
   {xhttp_html}
+  {blocked_html}
 </section>
 """.strip()
 
@@ -388,6 +400,13 @@ class ReportBuilder:
             parts.append(f"apply={result.apply_ms} мс")
         if getattr(result, "probe_noise_count", 0) > 0:
             parts.append(f"шум проб={result.probe_noise_count}")
+        blocked_n = int(
+            getattr(result, "blocked_by_protection_count", 0)
+            or result.metrics.get("blocked_by_protection_count")
+            or 0
+        )
+        if blocked_n > 0:
+            parts.append(f"заблокировано защитой={blocked_n}")
         if getattr(result, "quic_fallback_used", False):
             parts.append("QUIC=fallback")
         x_rot, x_scl, x_tot = _scenario_xhttp_stats(result)
@@ -551,6 +570,58 @@ class ReportBuilder:
 </section>
 """.strip()
 
+    def _render_blocked_section(self, blocked_items: list[dict[str, Any]]) -> str:
+        if not blocked_items:
+            return ""
+        rows: list[str] = []
+        for item in blocked_items:
+            dest_s = str(item.get("dest") or item.get("domain") or "—")
+            proc_s = str(item.get("process") or "—")
+            pid_v = int(item.get("process_pid") or 0)
+            pid_s = str(pid_v) if pid_v > 0 else "—"
+            proto_s = str(item.get("proto") or "—")
+            reason_s = str(item.get("reason") or "—")
+            srcs = [str(s) for s in (item.get("sources") or []) if s]
+            src_s = ", ".join(srcs) if srcs else "—"
+            ts_s = str(item.get("ts") or "—")
+            rows.append(
+                "<tr>"
+                f'<td class="mono small">{self._h(item.get("scenario") or "ru_traffic")}</td>'
+                f'<td class="mono small">{self._h(dest_s)}</td>'
+                f'<td class="mono small">{self._h(proc_s)} (PID {self._h(pid_s)})</td>'
+                f'<td class="mono small">{self._h(proto_s)}</td>'
+                f"<td>{self._h(reason_s)}</td>"
+                f'<td class="mono small">{self._h(src_s)}</td>'
+                f'<td class="mono small">{self._h(ts_s)}</td>'
+                "</tr>"
+            )
+        return f"""
+<section class="card" style="border-color: rgba(46, 160, 67, 0.55);">
+  <h2>Заблокировано защитой ({len(blocked_items)})</h2>
+  <div class="verdict pass verdict-pass" style="margin-bottom: 12px;">
+    ✓ Защита Ashgate заблокировала нежелательные соединения (0 Б передано через мост) — это позитивный сигнал, не утечка.
+  </div>
+  <div style="overflow-x: auto;">
+    <table>
+      <thead>
+        <tr>
+          <th>Сценарий</th>
+          <th>Назначение</th>
+          <th>Процесс</th>
+          <th>Протокол</th>
+          <th>Причина / статус</th>
+          <th>Источники</th>
+          <th>Время (UTC)</th>
+        </tr>
+      </thead>
+      <tbody>
+        {"".join(rows)}
+      </tbody>
+    </table>
+  </div>
+</section>
+""".strip()
+
     def _render_anomalies_section(self, anomalies: list[AnomalyFinding]) -> str:
         if not anomalies:
             return """
@@ -657,6 +728,15 @@ class ReportBuilder:
             noise_n = int(getattr(r, "probe_noise_count", 0) or 0)
             if noise_n > 0:
                 pills.append(f'<span class="pill skip">Шум проб: {noise_n}</span>')
+            blocked_n = int(
+                getattr(r, "blocked_by_protection_count", 0)
+                or r.metrics.get("blocked_by_protection_count")
+                or 0
+            )
+            if blocked_n > 0:
+                pills.append(
+                    f'<span class="pill pass">Заблокировано защитой: {blocked_n}</span>'
+                )
             if getattr(r, "quic_fallback_used", False):
                 pills.append('<span class="pill warn">QUIC: fallback (без aioquic)</span>')
             x_rot, x_scl, x_tot = _scenario_xhttp_stats(r)
@@ -672,17 +752,61 @@ class ReportBuilder:
             if r.apply_ms is not None:
                 pills.append(f'<span class="pill skip">apply_ms: {r.apply_ms} мс</span>')
             for mk, mv in r.metrics.items():
-                if mk in (
-                    "probe_noise_count",
-                    "quic_fallback_used",
-                    "xhttp_rotations",
-                    "xhttp_scales",
-                    "xhttp_rotate_total",
-                ):
+                if mk in _SUMMARY_SKIP_METRIC_KEYS or mk in ("probe_noise_count", "quic_fallback_used"):
                     continue
                 if mv is None or mv == "" or mv == []:
                     continue
                 pills.append(f'<span class="pill skip">{self._h(mk)}: {self._h(_fmt_metric_value(mv))}</span>')
+
+            breakdown_block = ""
+            fb = r.metrics.get("failure_breakdown") if isinstance(r.metrics, dict) else None
+            if isinstance(fb, dict):
+                by_tgt = fb.get("by_target_type") or {}
+                by_kind = fb.get("errors_by_kind") or {}
+                tgt_rows: list[str] = []
+                for key, label in (
+                    ("ru_direct", "RU напрямую"),
+                    ("foreign_bridge", "Зарубежные через мост"),
+                ):
+                    tb = by_tgt.get(key)
+                    if isinstance(tb, dict):
+                        ek = tb.get("errors_by_kind") or {}
+                        ek_s = ", ".join(
+                            f"{k}={int(v)}" for k, v in ek.items() if int(v or 0) > 0
+                        ) or "—"
+                        tgt_rows.append(
+                            "<tr>"
+                            f"<td>{self._h(label)}</td>"
+                            f'<td class="mono">{int(tb.get("ok") or 0)}</td>'
+                            f'<td class="mono">{int(tb.get("error") or 0)}</td>'
+                            f'<td class="mono">{int(tb.get("timeout") or 0)}</td>'
+                            f'<td class="mono">{float(tb.get("error_rate_pct") or 0.0):.1f}%</td>'
+                            f'<td class="mono small">{self._h(ek_s)}</td>'
+                            "</tr>"
+                        )
+                kind_pills = " ".join(
+                    f'<span class="pill {"warn" if int(v or 0) > 0 else "skip"}">'
+                    f'{self._h(k)}: {int(v or 0)}</span>'
+                    for k, v in by_kind.items()
+                )
+                if tgt_rows or kind_pills:
+                    tgt_table = ""
+                    if tgt_rows:
+                        tgt_table = (
+                            '<div style="overflow-x: auto; margin-top: 8px;">'
+                            "<table><thead><tr>"
+                            "<th>Тип цели</th><th>OK</th><th>Сбои</th><th>Timeout</th><th>Доля сбоев</th><th>По типам ошибок</th>"
+                            "</tr></thead><tbody>"
+                            + "".join(tgt_rows)
+                            + "</tbody></table></div>"
+                        )
+                    breakdown_block = (
+                        '<div style="margin-top: 12px;">'
+                        '<div class="muted small" style="margin-bottom: 6px;">Разбивка сбоев нагрузки:</div>'
+                        f'<div style="display: flex; flex-wrap: wrap; gap: 6px;">{kind_pills}</div>'
+                        f"{tgt_table}"
+                        "</div>"
+                    )
 
             log_block = ""
             if is_issue or r.log_excerpt:
@@ -714,6 +838,7 @@ class ReportBuilder:
                 f"<p><strong>Что ожидали:</strong> {self._h(r.expected)}</p>"
                 f"<p><strong>Что получили:</strong> {self._h(r.actual)}</p>"
                 f'<div style="display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px;">{"".join(pills)}</div>'
+                f"{breakdown_block}"
                 f"{log_block}"
                 "</div>"
                 "</details>"
@@ -741,7 +866,13 @@ class ReportBuilder:
             if v.ip_masked:
                 target_label += f' <span class="muted mono small">({self._h(v.ip_masked)})</span>'
             if v.error:
-                if getattr(v, "is_noise", False):
+                if v.actual_route == "blocked":
+                    target_label += (
+                        f'<div class="small" style="color: var(--pass);">'
+                        f'<span class="pill pass">заблокировано защитой</span> '
+                        f'{self._h(v.error)}</div>'
+                    )
+                elif getattr(v, "is_noise", False):
                     reason_tag = f" ({self._h(v.noise_reason)})" if getattr(v, "noise_reason", "") else ""
                     target_label += (
                         f'<div class="small muted"><span class="pill skip">шум</span> '
@@ -810,15 +941,29 @@ class ReportBuilder:
         perf_samples: list[PerfSample],
         visits: list[tuple[str, VisitRecord]],
         xhttp_stats: dict[str, int] | None = None,
+        blocked_items: list[dict[str, Any]] | None = None,
     ) -> str:
         total_protected_delta = sum(r.protected_delta for r in results)
+        total_blocked = len(blocked_items or []) or sum(
+            int(
+                getattr(r, "blocked_by_protection_count", 0)
+                or (r.metrics.get("blocked_by_protection_count") if isinstance(r.metrics, dict) else 0)
+                or 0
+            )
+            for r in results
+        )
         sections = [
             self._render_header_card(
-                meta, results, total_protected_delta, xhttp_stats=xhttp_stats
+                meta,
+                results,
+                total_protected_delta,
+                xhttp_stats=xhttp_stats,
+                total_blocked_by_protection=total_blocked,
             ),
             self._render_incomplete_alert(meta),
             self._render_scenarios_table(results),
             self._render_leaks_section(leaks, meta=meta),
+            self._render_blocked_section(blocked_items or []),
             self._render_anomalies_section(anomalies),
             self._render_charts_section(results, perf_samples),
             self._render_scenario_cards(results),
@@ -862,6 +1007,14 @@ class ReportBuilder:
         out_dir.mkdir(parents=True, exist_ok=True)
 
         all_leaks = [lk for r in results for lk in r.leaks]
+        all_blocked: list[dict[str, Any]] = []
+        for r in results:
+            if isinstance(r.metrics, dict):
+                for b_item in r.metrics.get("blocked_by_protection") or []:
+                    if isinstance(b_item, dict):
+                        entry = dict(b_item)
+                        entry.setdefault("scenario", r.name)
+                        all_blocked.append(entry)
         all_anomalies = self._collect_anomalies(results, fuzz_anomalies)
         all_visits = [(r.title_ru or r.name, v) for r in results for v in r.visits]
 
@@ -887,6 +1040,7 @@ class ReportBuilder:
             perf_samples=perf_samples,
             visits=all_visits,
             xhttp_stats=xhttp_stats,
+            blocked_items=all_blocked,
         )
         html_path.write_text(html_content, encoding="utf-8")
 
@@ -915,6 +1069,7 @@ class ReportBuilder:
             "meta": meta.to_dict(),
             "scenarios": [r.to_dict() for r in results],
             "leaks": [lk.to_dict() for lk in all_leaks],
+            "blocked_by_protection": all_blocked,
             "anomalies": [an.to_dict() for an in all_anomalies],
             "perf_samples": [ps.to_dict() for ps in perf_samples],
             "visits": [v.to_dict() for _, v in all_visits],

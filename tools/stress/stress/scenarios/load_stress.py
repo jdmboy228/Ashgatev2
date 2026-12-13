@@ -116,10 +116,54 @@ class LoadStressScenario(BaseScenario):
         ok_count = int(job_res.get("ok_count") or 0)
         error_count = int(job_res.get("error_count") or 0)
         timeout_count = int(job_res.get("timeout_count") or 0)
-        total_ops = ok_count + error_count + timeout_count
-        fail_ops = error_count + timeout_count
+        total_ops = ok_count + max(error_count, timeout_count)
+        fail_ops = max(error_count, timeout_count)
         error_rate = (fail_ops / total_ops) if total_ops > 0 else (0.0 if timed_out else 1.0)
         p50, p95, p99 = calc_percentiles(latencies)
+
+        raw_by_kind = job_res.get("errors_by_kind")
+        if isinstance(raw_by_kind, dict) and raw_by_kind:
+            errors_by_kind = {
+                "timeout": int(raw_by_kind.get("timeout") or 0),
+                "connect_refused": int(raw_by_kind.get("connect_refused") or 0),
+                "reset": int(raw_by_kind.get("reset") or 0),
+                "dns": int(raw_by_kind.get("dns") or 0),
+                "other": int(raw_by_kind.get("other") or 0),
+            }
+        else:
+            errors_by_kind = {
+                "timeout": timeout_count,
+                "connect_refused": 0,
+                "reset": 0,
+                "dns": 0,
+                "other": max(0, error_count - timeout_count),
+            }
+
+        raw_by_target = job_res.get("by_target_type")
+        by_target_type: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_by_target, dict):
+            for key in ("ru_direct", "foreign_bridge"):
+                src_b = raw_by_target.get(key)
+                if isinstance(src_b, dict):
+                    b_ok = int(src_b.get("ok") or 0)
+                    b_err = int(src_b.get("error") or 0)
+                    b_tot = b_ok + b_err
+                    b_kinds = src_b.get("errors_by_kind")
+                    by_target_type[key] = {
+                        "ok": b_ok,
+                        "error": b_err,
+                        "timeout": int(src_b.get("timeout") or 0),
+                        "total": b_tot,
+                        "error_rate_pct": round((b_err / b_tot) * 100.0, 2) if b_tot > 0 else 0.0,
+                        "errors_by_kind": {
+                            k: int((b_kinds or {}).get(k) or 0)
+                            for k in ("timeout", "connect_refused", "reset", "dns", "other")
+                        },
+                    }
+        failure_breakdown = {
+            "by_target_type": by_target_type,
+            "errors_by_kind": errors_by_kind,
+        }
 
         anomalies: list[AnomalyFinding] = list(verdict.anomalies)
         if timed_out:
@@ -206,9 +250,24 @@ class LoadStressScenario(BaseScenario):
             "Отсутствуют утечки РФ (ΔruViaProxy == 0), паники и зависания горутин; "
             "ошибки ≤5%, после cooldown нет утечки памяти/дескрипторов."
         )
+        breakdown_parts: list[str] = []
+        if by_target_type:
+            tgt_labels = {"ru_direct": "RU напрямую", "foreign_bridge": "зарубежные через мост"}
+            t_parts: list[str] = []
+            for tk, tlabel in tgt_labels.items():
+                if tk in by_target_type:
+                    tb = by_target_type[tk]
+                    t_parts.append(f"{tlabel}: err={tb['error']}/{tb['total']} (ok={tb['ok']})")
+            if t_parts:
+                breakdown_parts.append("по целям: " + ", ".join(t_parts))
+        nonzero_kinds = [f"{k}={v}" for k, v in errors_by_kind.items() if v > 0]
+        if nonzero_kinds:
+            breakdown_parts.append("типы ошибок: " + ", ".join(nonzero_kinds))
+        breakdown_suffix = f" ({'; '.join(breakdown_parts)})" if breakdown_parts else ""
+
         actual = (
             f"Операций: ok={ok_count}, err={error_count}, timeout={timeout_count} "
-            f"(доля сбоев {error_rate * 100:.1f}%); "
+            f"(доля сбоев {error_rate * 100:.1f}%){breakdown_suffix}; "
             f"p50/p95/p99={p50}/{p95}/{p99} мс; "
             f"ΔRSS={rss_delta_mb:+.1f} МБ, Δhandles={handles_delta:+d}, Δgoroutines={goroutines_delta:+d}; "
             f"ΔruViaProxy={verdict.ru_via_proxy_delta}, ru_bypassed={verdict.ru_bypassed_count}, "
@@ -230,6 +289,7 @@ class LoadStressScenario(BaseScenario):
             p95_ms=p95,
             p99_ms=p99,
             errors_count=fail_ops,
+            blocked_by_protection_count=verdict.blocked_by_protection_count,
             leaks=verdict.leaks,
             anomalies=anomalies,
             log_excerpt=verdict.log_excerpt,
@@ -242,11 +302,13 @@ class LoadStressScenario(BaseScenario):
                 "error_count": error_count,
                 "timeout_count": timeout_count,
                 "error_rate_pct": round(error_rate * 100.0, 2),
+                "failure_breakdown": failure_breakdown,
                 "rss_delta_mb": rss_delta_mb,
                 "handles_delta": handles_delta,
                 "goroutines_delta": goroutines_delta,
                 "growth_summary": growth,
                 "ru_bypassed_count": verdict.ru_bypassed_count,
+                "blocked_by_protection_count": verdict.blocked_by_protection_count,
                 "timed_out": timed_out,
                 "errors_sample": [
                     ctx.masker.mask_text(str(e)) for e in (job_res.get("errors_sample") or [])[:10]
