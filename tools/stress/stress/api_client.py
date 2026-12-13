@@ -55,11 +55,13 @@ class APIError(RuntimeError):
         *,
         path: str = "",
         method: str = "",
+        data: dict[str, Any] | None = None,
     ) -> None:
         self.status = status
         self.message = message
         self.path = path
         self.method = method
+        self.data = data
         super().__init__(f"api {status}: {message}")
 
     @property
@@ -766,6 +768,9 @@ class AshgateAPIClient:
         self._token: str = ""
         self.mechanism: str = "none"
         self.test_api_info: dict[str, Any] | None = None
+        self.test_api_file_path: Path | None = (
+            Path(test_api_file) if test_api_file is not None else None
+        )
         self.bridge_ips: list[str] = []
         self._preferred_proxy: str | None = None
         self.launched_exe: Path | None = None
@@ -774,6 +779,8 @@ class AshgateAPIClient:
         self._closed = False
         self.policy_rollback_ok: bool | None = None
         self.policy_rollback_detail: str = ""
+        self._proxies_cache_lock = threading.RLock()
+        self._proxies_cache_seq: int = 0
         self._last_proxies_cache: tuple[Any, str] | None = None
 
         if log_only:
@@ -1020,10 +1027,13 @@ class AshgateAPIClient:
             if allow_404 and exc.code == 404:
                 return 404, None, raw
             err_msg = raw.strip()
+            err_data: dict[str, Any] | None = None
             try:
                 err_obj = json.loads(raw)
-                if isinstance(err_obj, dict) and err_obj.get("error"):
-                    err_msg = str(err_obj["error"])
+                if isinstance(err_obj, dict):
+                    err_data = err_obj
+                    if err_obj.get("error"):
+                        err_msg = str(err_obj["error"])
             except Exception:
                 pass
             raise APIError(
@@ -1031,6 +1041,7 @@ class AshgateAPIClient:
                 self.masker.mask_text(err_msg),
                 path=path,
                 method=method,
+                data=err_data,
             ) from exc
 
     def _request(
@@ -1054,13 +1065,20 @@ class AshgateAPIClient:
         return status, parsed
 
     def get_state(self, gen: int = 0) -> dict[str, Any]:
+        with self._proxies_cache_lock:
+            start_seq = self._proxies_cache_seq
         _, data, raw = self._request_raw("GET", f"/api/state?gen={int(gen)}")
         if not isinstance(data, dict):
             raise RuntimeError("Unexpected non-object /api/state response")
         raw_proxies = _extract_json_member_raw(raw, ("config", "proxies"))
         cfg = data.get("config")
         if raw_proxies is not None and isinstance(cfg, dict) and "proxies" in cfg:
-            self._last_proxies_cache = (json.loads(raw_proxies), raw_proxies)
+            parsed_proxies = json.loads(raw_proxies)
+            with self._proxies_cache_lock:
+                # Avoid overwriting/re-seeding cache with a stale pre-POST snapshot
+                # if post_config ran concurrently while this GET was in flight.
+                if self._proxies_cache_seq == start_seq:
+                    self._last_proxies_cache = (parsed_proxies, raw_proxies)
         self.masker.register_from_state(data)
         self.extract_bridge_ips(data)
         return data
@@ -1069,25 +1087,37 @@ class AshgateAPIClient:
         self, cfg: dict[str, Any], *, autostart: bool | None = None
     ) -> dict[str, Any]:
         self.masker.register_from_config(cfg)
-        raw_proxies: str | None = None
-        cache = self._last_proxies_cache
-        if (
-            cache is not None
-            and "proxies" in cfg
-            and cfg.get("proxies") == cache[0]
-        ):
-            raw_proxies = cache[1]
-        raw_body = _serialize_config_payload(
-            cfg,
-            autostart=autostart,
-            raw_proxies_json=raw_proxies,
-        )
+        with self._proxies_cache_lock:
+            self._proxies_cache_seq += 1
+            raw_proxies: str | None = None
+            cache = self._last_proxies_cache
+            if (
+                cache is not None
+                and "proxies" in cfg
+                and cfg.get("proxies") == cache[0]
+            ):
+                raw_proxies = cache[1]
+            raw_body = _serialize_config_payload(
+                cfg,
+                autostart=autostart,
+                raw_proxies_json=raw_proxies,
+            )
         try:
             _, data = self._request("POST", "/api/config", raw_body=raw_body)
         finally:
             # Server now holds a newly saved/validated config; drop pre-POST proxy bytes cache
             # so subsequent writes always anchor against a fresh GET /api/state snapshot.
-            self._last_proxies_cache = None
+            with self._proxies_cache_lock:
+                self._last_proxies_cache = None
+                self._proxies_cache_seq += 1
+        return data if isinstance(data, dict) else {"ok": True}
+
+    def rollback_test_rules(self, processes: list[str] | None = None) -> dict[str, Any]:
+        """Rollback test-token-owned temporary rules via POST /api/test/rules/rollback."""
+        payload: dict[str, Any] = {}
+        if processes is not None:
+            payload["processes"] = [str(p) for p in processes]
+        _, data = self._request("POST", "/api/test/rules/rollback", payload)
         return data if isinstance(data, dict) else {"ok": True}
 
     def start_capture(

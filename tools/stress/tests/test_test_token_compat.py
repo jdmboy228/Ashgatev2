@@ -379,6 +379,7 @@ class _FakeAshgate0928Server:
         self.reject_writes_after = reject_writes_after
         self.post_config_calls = 0
         self.forbidden_calls = 0
+        self.rollback_probe_403_calls = 0
         self.rubypass = RuBypassLocal()
         self._httpd: ThreadingHTTPServer | None = None
         self._thread: threading.Thread | None = None
@@ -645,7 +646,10 @@ class _FakeAshgate0928Server:
                 path = parsed.path
                 auth = self._auth()
                 if auth == "none" or (auth == "test" and not _test_token_allowed("POST", path)):
-                    srv.forbidden_calls += 1
+                    if auth == "test" and path == "/api/test/rules/rollback":
+                        srv.rollback_probe_403_calls += 1
+                    else:
+                        srv.forbidden_calls += 1
                     self._send(403, b"forbidden\n", "text/plain; charset=utf-8")
                     return
                 length = int(self.headers.get("Content-Length") or "0")

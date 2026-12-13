@@ -169,6 +169,7 @@ def _compute_verdict(
     proxy_route_verified: bool = True,
     incomplete_run: bool = False,
     incomplete_reason: str = "",
+    config_rollback_ok: bool = True,
 ) -> tuple[str, int, int]:
     all_leaks: list[LeakFinding] = list(extra_leaks or [])
     for r in results:
@@ -178,8 +179,20 @@ def _compute_verdict(
 
     if total_leaks > 0:
         return f"НАЙДЕНО УТЕЧЕК: {total_leaks}", total_leaks, 2
+    if policy_rollback_ok is False and not config_rollback_ok:
+        return "УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ПРАВИЛ И ПОЛИТИКИ HKLM", 0, 1
     if policy_rollback_ok is False:
         return "УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ПОЛИТИКИ HKLM", 0, 1
+    if not config_rollback_ok:
+        if incomplete_run or not proxy_route_verified:
+            return "ПРОГОН НЕПОЛНЫЙ И ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ", 0, 1
+        if has_fail:
+            return (
+                "УТЕЧЕК НЕТ, НО ЕСТЬ ПРОВАЛЕННЫЕ СЦЕНАРИИ И ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ",
+                0,
+                1,
+            )
+        return "УТЕЧЕК НЕТ, НО ОШИБКА ОТКАТА ВРЕМЕННЫХ ПРАВИЛ", 0, 1
     if has_fail:
         if incomplete_run:
             return "ПРОГОН НЕПОЛНЫЙ, ЕСТЬ ПРОВАЛЕННЫЕ СЦЕНАРИИ", 0, 1
@@ -956,13 +969,103 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         unremovable_temp_rules: list[dict[str, str]] = []
         config_rollback_error = ""
         if config_guard is not None:
+            prev_restore_res = getattr(config_guard, "last_restore_result", None)
+            ever_added = bool(getattr(config_guard, "ever_added_temp_rules", False))
             had_temp_rules = config_guard.has_temp_rules() or config_guard.has_orphan_temp_rules()
+            restore_detailed_fn = getattr(config_guard, "restore_detailed", None)
             try:
-                config_guard.restore(retries=3)
-                if had_temp_rules:
-                    record_action("Временные правила стенда удалены из конфигурации Ashgate")
+                if callable(restore_detailed_fn):
+                    res = restore_detailed_fn(retries=3)
+                    if res.ok:
+                        if res.had_rules or had_temp_rules:
+                            if res.restored_prior:
+                                restored_list = ", ".join(
+                                    masker.mask_text(str(item.get("process") or ""))
+                                    for item in res.restored_prior
+                                    if item.get("process")
+                                )
+                                record_action(
+                                    "Временные правила стенда удалены из конфигурации Ashgate"
+                                    + (
+                                        f"; восстановлены исходные правила: {restored_list}"
+                                        if restored_list
+                                        else ""
+                                    )
+                                )
+                            else:
+                                record_action(
+                                    "Временные правила стенда удалены из конфигурации Ashgate"
+                                )
+                        elif ever_added or (
+                            prev_restore_res is not None and prev_restore_res.had_rules
+                        ):
+                            if prev_restore_res is not None and not prev_restore_res.ok:
+                                unremovable_temp_rules = (
+                                    list(prev_restore_res.remaining)
+                                    or config_guard.remaining_temp_rules()
+                                )
+                                config_rollback_error = masker.mask_text(
+                                    prev_restore_res.error
+                                    or config_guard.rollback_error
+                                    or "Предыдущий откат временных правил завершился с ошибкой"
+                                )
+                                record_action(
+                                    f"ОШИБКА отката временных правил: {config_rollback_error}"
+                                )
+                                ui.console.print(
+                                    f"[bold red]ОШИБКА отката временных правил:[/bold red] {config_rollback_error}"
+                                )
+                            else:
+                                record_action(
+                                    "Временные правила стенда уже были откачены ранее в этом запуске"
+                                )
+                        else:
+                            record_action(
+                                "Временные правила не добавлялись — откат конфигурации не требуется"
+                            )
+                    else:
+                        unremovable_temp_rules = (
+                            list(res.remaining) or config_guard.remaining_temp_rules()
+                        )
+                        config_rollback_error = masker.mask_text(
+                            res.error
+                            or config_guard.rollback_error
+                            or "Откат временных правил не подтверждён"
+                        )
+                        leftover_str = ", ".join(
+                            masker.mask_text(str(item.get("process") or ""))
+                            for item in unremovable_temp_rules
+                            if item.get("process")
+                        )
+                        record_action(
+                            f"ОШИБКА отката временных правил: {config_rollback_error}"
+                            + (f" (остались: {leftover_str})" if leftover_str else "")
+                        )
+                        ui.console.print(
+                            f"[bold red]ОШИБКА отката временных правил:[/bold red] {config_rollback_error}"
+                        )
                 else:
-                    record_action("Временные правила не добавлялись — откат конфигурации не требуется")
+                    ok = bool(config_guard.restore(retries=3))
+                    if not ok:
+                        unremovable_temp_rules = config_guard.remaining_temp_rules()
+                        config_rollback_error = masker.mask_text(
+                            config_guard.rollback_error
+                            or "Откат временных правил вернул False"
+                        )
+                        record_action(
+                            f"ОШИБКА отката временных правил: {config_rollback_error}"
+                        )
+                        ui.console.print(
+                            f"[bold red]ОШИБКА отката временных правил:[/bold red] {config_rollback_error}"
+                        )
+                    elif had_temp_rules or ever_added:
+                        record_action(
+                            "Временные правила стенда удалены из конфигурации Ashgate"
+                        )
+                    else:
+                        record_action(
+                            "Временные правила не добавлялись — откат конфигурации не требуется"
+                        )
             except APIError as exc:
                 unremovable_temp_rules = config_guard.remaining_temp_rules()
                 config_rollback_error = masker.mask_text(
@@ -972,13 +1075,19 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                     f"Откат временных правил отклонён сервером Ashgate (HTTP {exc.status}): "
                     f"{config_rollback_error}"
                 )
+                ui.console.print(
+                    f"[bold red]ОШИБКА отката временных правил (HTTP {exc.status}):[/bold red] {config_rollback_error}"
+                )
             except Exception as exc:
                 unremovable_temp_rules = config_guard.remaining_temp_rules()
                 config_rollback_error = masker.mask_text(
                     config_guard.rollback_error or str(exc)
                 )
                 record_action(
-                    f"Предупреждение при откате временных правил: {config_rollback_error}"
+                    f"Ошибка при откате временных правил: {config_rollback_error}"
+                )
+                ui.console.print(
+                    f"[bold red]ОШИБКА отката временных правил:[/bold red] {config_rollback_error}"
                 )
 
         # 2. Cleanup worker processes & temp binaries
@@ -1034,6 +1143,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         incomplete_run = False
         incomplete_reason = ""
 
+    config_rollback_ok = not (bool(unremovable_temp_rules) or bool(config_rollback_error))
     verdict, total_leaks, exit_code = _compute_verdict(
         results,
         extra_leaks=fuzz_leaks,
@@ -1041,6 +1151,7 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         proxy_route_verified=proxy_route_verified,
         incomplete_run=incomplete_run,
         incomplete_reason=incomplete_reason,
+        config_rollback_ok=config_rollback_ok,
     )
 
     meta = RunMetadata(

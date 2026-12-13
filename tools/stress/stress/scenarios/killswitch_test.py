@@ -6,7 +6,14 @@ import time
 from pathlib import Path
 from typing import Any
 
-from ..api_client import APIError, DEBUG_ENV_VAR, discover_via_cdp, find_ashgate_exe, is_admin
+from ..api_client import (
+    APIError,
+    DEBUG_ENV_VAR,
+    discover_via_cdp,
+    discover_via_test_api_file,
+    find_ashgate_exe,
+    is_admin,
+)
 from ..fixtures import FOREIGN_IP_ECHO_URLS
 from ..models import AnomalyFinding, ScenarioResult, Status, utc_now_iso
 from ..sanitizer import mask_ip_partial
@@ -289,9 +296,34 @@ class KillSwitchScenario(BaseScenario):
                     if ctx.api_client._launched_proc is not None:
                         ctx.api_client._launched_proc = proc
 
+                    test_api_path: Path | None = getattr(
+                        ctx.api_client, "test_api_file_path", None
+                    )
+                    if test_api_path is None and isinstance(
+                        getattr(ctx.api_client, "test_api_info", None), dict
+                    ):
+                        raw_path = ctx.api_client.test_api_info.get("path")
+                        if raw_path:
+                            test_api_path = Path(str(raw_path))
+
                     reconn_deadline = time.monotonic() + 25.0
                     reconnected = False
                     while time.monotonic() < reconn_deadline:
+                        try:
+                            base_url, tok, info = discover_via_test_api_file(
+                                path=test_api_path,
+                                timeout=2.0,
+                                masker=ctx.masker,
+                            )
+                            ctx.api_client.base_url = base_url.rstrip("/")
+                            ctx.api_client._token = tok
+                            ctx.api_client.test_api_info = info
+                            ctx.api_client.available = True
+                            reconnected = True
+                            break
+                        except Exception:
+                            pass
+
                         if ctx.api_client.mechanism == "explicit":
                             try:
                                 ctx.api_client.get_state()
@@ -316,18 +348,35 @@ class KillSwitchScenario(BaseScenario):
                         time.sleep(0.4)
 
                     if reconnected:
-                        try:
-                            ctx.config_guard.restore()
-                            recovery_ok = True
-                        except APIError as exc:
-                            if exc.is_forbidden:
-                                recovery_err = (
-                                    "HTTP 403 forbidden при снятии временного правила с killSwitch=true "
-                                    "(ограничение тестового токена — удалите временное правило в Ashgate вручную)"
-                                )
+                        restore_detailed_fn = getattr(
+                            ctx.config_guard, "restore_detailed", None
+                        )
+                        if callable(restore_detailed_fn):
+                            res = restore_detailed_fn(retries=3)
+                            if res.ok:
+                                recovery_ok = True
                             else:
-                                recovery_err = ctx.masker.mask_text(str(exc))
+                                recovery_err = ctx.masker.mask_text(
+                                    res.error
+                                    or "Не удалось откатить временное правило после Kill Switch"
+                                )
+                        else:
+                            try:
+                                recovery_ok = bool(ctx.config_guard.restore())
+                                if not recovery_ok:
+                                    recovery_err = (
+                                        "Откат временного правила после Kill Switch вернул False"
+                                    )
+                            except APIError as exc:
+                                if exc.is_forbidden:
+                                    recovery_err = (
+                                        "HTTP 403 forbidden при снятии временного правила с killSwitch=true "
+                                        "(ограничение тестового токена — удалите временное правило в Ashgate вручную)"
+                                    )
+                                else:
+                                    recovery_err = ctx.masker.mask_text(str(exc))
                     else:
+                        ctx.api_client.available = False
                         recovery_err = "Не удалось переподключиться к API Ashgate после перезапуска"
                 except Exception as exc:
                     recovery_err = ctx.masker.mask_text(str(exc))
