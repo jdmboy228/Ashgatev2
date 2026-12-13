@@ -197,11 +197,14 @@ class ProfileActivity : Activity() {
                     mapOf("dialog" to "delete_profile", "profile_id" to targetId.take(8)),
                     result = "confirmed",
                 )
-                closed = true
-                save.isEnabled = false
-                delete.isEnabled = false
+                error.visibility = View.GONE
+                setButtonsEnabled(false)
                 thread {
-                    val wasSelected = Store.selectedId(this) == targetId
+                    val wasSelected = try {
+                        Store.selectedId(this) == targetId
+                    } catch (_: Exception) {
+                        false
+                    }
                     val delOp = AppLog.startOp(
                         LogComponent.UI,
                         "ui.profile.delete",
@@ -216,8 +219,18 @@ class ProfileActivity : Activity() {
                     }
                     delOp.end(throwable = thrown)
                     runOnUiThread {
-                        if (wasSelected) reconnect(delOp.id)
-                        if (!isFinishing && !isDestroyed) finish()
+                        val err = thrown
+                        if (err == null) {
+                            if (wasSelected) reconnect(delOp.id)
+                            if (!closed && !isFinishing && !isDestroyed) {
+                                closed = true
+                                finish()
+                            }
+                        } else if (!closed && !isFinishing && !isDestroyed) {
+                            setButtonsEnabled(true)
+                            error.text = errorMessage(err)
+                            error.visibility = View.VISIBLE
+                        }
                     }
                 }
             }
@@ -258,12 +271,21 @@ class ProfileActivity : Activity() {
 
     private fun text(id: Int): String = field(id).text.toString()
 
+    private fun setButtonsEnabled(enabled: Boolean) {
+        save.isEnabled = enabled
+        scanQr.isEnabled = enabled
+        showQr.isEnabled = enabled
+        delete.isEnabled = enabled
+    }
+
+    private fun errorMessage(e: Exception): String = when (e) {
+        is Store.Unavailable -> getString(R.string.store_unavailable)
+        else -> e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.store_save_failed)
+    }
+
     private fun save() {
         error.visibility = View.GONE
-        save.isEnabled = false
-        scanQr.isEnabled = false
-        showQr.isEnabled = false
-        delete.isEnabled = false
+        setButtonsEnabled(false)
         val vless = kind.checkedRadioButtonId == R.id.kind_vless
         val pasted = link.text.toString().trim()
         val proxyKind = if (kind.checkedRadioButtonId == R.id.kind_http) "http" else "socks5"
@@ -296,7 +318,7 @@ class ProfileActivity : Activity() {
                 )
             } catch (e: Exception) {
                 thrown = e
-                failure = e.message ?: e.javaClass.simpleName
+                failure = errorMessage(e)
             }
             // The pasted link and the password never reach the log; the op records only the outcome.
             op.end(throwable = thrown)
@@ -306,10 +328,7 @@ class ProfileActivity : Activity() {
                 if (message == null) {
                     finish()
                 } else {
-                    save.isEnabled = true
-                    scanQr.isEnabled = true
-                    showQr.isEnabled = true
-                    delete.isEnabled = true
+                    setButtonsEnabled(true)
                     error.text = message
                     error.visibility = View.VISIBLE
                 }
@@ -320,10 +339,11 @@ class ProfileActivity : Activity() {
     /** A running tunnel picks up the changed profile, or stops when none are left. */
     private fun reconnect(opId: String? = null) {
         if (TunnelService.state == State.OFF) return
-        if (Store.selectedId(this) == null) {
-            TunnelService.disconnect(this, opId, TunnelLogRules.PROFILE_SWITCH)
+        val appCtx = applicationContext
+        if (Store.selectedId(appCtx) == null) {
+            TunnelService.disconnect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
         } else {
-            TunnelService.connect(this, opId, TunnelLogRules.PROFILE_SWITCH)
+            TunnelService.connect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
         }
     }
 }

@@ -16,6 +16,7 @@ import android.widget.EditText
 import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
+import android.widget.Toast
 import io.ashgate.android.TunnelService.State
 import java.util.Locale
 import java.util.concurrent.Executors
@@ -25,6 +26,14 @@ import kotlin.concurrent.thread
 class AppsActivity : Activity() {
     /** null до загрузки списка, чтобы ранний onPause() не принял начальные приложения за изменение. */
     private var before: Set<String>? = null
+
+    /** Last app set confirmed committed to Store; drives tunnel updates in onPause. */
+    private var committedApps: Set<String>? = null
+
+    /** Pending async saveApps calls that have not yet finished on the store queue. */
+    private var inFlightSaves = 0
+    private var saveSeq = 0L
+    private var paused = false
 
     /** The text in the search box; kept until the list is loaded. */
     private var query = ""
@@ -130,7 +139,9 @@ class AppsActivity : Activity() {
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 before = initial
-                val rows = Adapter(apps, chosen)
+                committedApps = initial
+                val displayed = initial.toMutableSet()
+                val rows = Adapter(apps, displayed)
                 rows.setQuery(query)
                 adapter = rows
                 list.adapter = rows
@@ -140,28 +151,81 @@ class AppsActivity : Activity() {
                 list.setOnItemClickListener { _, row, position, _ ->
                     val app = rows.getItem(position) as? App ?: return@setOnItemClickListener
                     selection.toggle(app.pkg)
-                    val isOn = app.pkg in chosen
+                    val target = chosen.toSet()
+                    val isOn = app.pkg in target
                     val uid = try {
                         app.info.activityInfo.applicationInfo.uid
                     } catch (_: Exception) {
                         -1
                     }
-                    AppLog.i(
-                        LogComponent.UI,
-                        LogEvents.UI_RULE_CHANGE,
-                        "app rule toggled",
-                        mapOf(
-                            "action" to if (isOn) "enable" else "disable",
-                            "process" to app.pkg,
-                            "uid" to uid,
-                            "enabled" to isOn,
-                            "selected_count" to chosen.size,
-                        ),
-                        opId = AppLog.newId(),
-                    )
-                    Store.saveApps(this, chosen.toSet())
-                    rows.notifyDataSetChanged()
-                    pop(row.findViewById(R.id.check))
+                    val opId = AppLog.newId()
+                    val appCtx = applicationContext
+                    val seq = ++saveSeq
+                    inFlightSaves++
+                    val handleFailure: (Throwable?) -> Unit = { err ->
+                        runOnUiThread {
+                            inFlightSaves = (inFlightSaves - 1).coerceAtLeast(0)
+                            val committed = committedApps ?: initial
+                            if (seq == saveSeq) {
+                                chosen.clear()
+                                chosen.addAll(committed)
+                            }
+                            val msg = if (err is Store.Unavailable) {
+                                R.string.store_unavailable
+                            } else {
+                                R.string.store_save_failed
+                            }
+                            Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+                            if (!isFinishing && !isDestroyed) {
+                                rows.notifyDataSetChanged()
+                            }
+                            if (paused && inFlightSaves == 0) applyRoutingChanges(appCtx)
+                        }
+                    }
+                    try {
+                        Store.saveApps(appCtx, target) { ok, err ->
+                            if (!ok) {
+                                handleFailure(err)
+                                return@saveApps
+                            }
+                            runOnUiThread {
+                                inFlightSaves = (inFlightSaves - 1).coerceAtLeast(0)
+                                committedApps = target
+                                displayed.clear()
+                                displayed.addAll(target)
+                                AppLog.i(
+                                    LogComponent.UI,
+                                    LogEvents.UI_RULE_CHANGE,
+                                    "app rule toggled",
+                                    mapOf(
+                                        "action" to if (isOn) "enable" else "disable",
+                                        "process" to app.pkg,
+                                        "uid" to uid,
+                                        "enabled" to isOn,
+                                        "selected_count" to target.size,
+                                    ),
+                                    opId = opId,
+                                )
+                                if (!isFinishing && !isDestroyed) {
+                                    rows.notifyDataSetChanged()
+                                    if (row.findViewById<View>(R.id.icon)?.tag == app.pkg) {
+                                        pop(row.findViewById(R.id.check))
+                                    }
+                                }
+                                if (paused && inFlightSaves == 0) applyRoutingChanges(appCtx)
+                            }
+                        }
+                    } catch (e: Exception) {
+                        AppLog.e(
+                            LogComponent.CONFIG,
+                            LogEvents.CONFIG_SAVE_END,
+                            "apps save failed",
+                            mapOf("apps_count" to target.size),
+                            throwable = e,
+                            result = "error",
+                        )
+                        handleFailure(e)
+                    }
                 }
             }
         }
@@ -210,11 +274,20 @@ class AppsActivity : Activity() {
             .setInterpolator(android.view.animation.OvershootInterpolator(2f)).start()
     }
 
+    override fun onResume() {
+        super.onResume()
+        paused = false
+    }
+
     override fun onPause() {
+        paused = true
         super.onPause()
+        if (inFlightSaves == 0) applyRoutingChanges(applicationContext)
+    }
+
+    private fun applyRoutingChanges(ctx: Context) {
         val initial = before ?: return
-        if (!Store.isOpen) return
-        val now = Store.apps(this)
+        val now = committedApps ?: return
         if (now == initial) return
         val tunnelOff = TunnelService.state == State.OFF
         val action = when {
@@ -239,9 +312,9 @@ class AppsActivity : Activity() {
         // Пересобираем запущенный туннель с новым списком приложений.
         if (!tunnelOff) {
             if (now.isEmpty()) {
-                TunnelService.disconnect(this, opId, TunnelLogRules.RULES_CHANGED)
+                TunnelService.disconnect(ctx, opId, TunnelLogRules.RULES_CHANGED)
             } else {
-                TunnelService.connect(this, opId, TunnelLogRules.RULES_CHANGED)
+                TunnelService.connect(ctx, opId, TunnelLogRules.RULES_CHANGED)
             }
         }
     }
