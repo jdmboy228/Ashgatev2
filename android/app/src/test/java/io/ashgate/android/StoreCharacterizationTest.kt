@@ -230,9 +230,7 @@ class StoreCharacterizationTest {
 
     @Test
     fun cryptoFileFailureClassificationMatchesCurrentContract() {
-        val method = Store::class.java.getDeclaredMethod("isCryptoFileFailure", Throwable::class.java)
-        method.isAccessible = true
-        fun classify(t: Throwable?): Boolean = method.invoke(Store, t) as Boolean
+        fun classify(t: Throwable?): Boolean = EncryptedStoreOpener.isCryptoFileFailure(t)
 
         assertFalse(classify(null))
         assertFalse(classify(IOException("disk busy")))

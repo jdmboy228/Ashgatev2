@@ -15,14 +15,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 class StressServiceCharacterizationTest {
 
     private fun invokeAppendLog(level: String, tag: String, rawMessage: String) {
-        val m = StressService.Companion::class.java.getDeclaredMethod(
-            "appendLog",
-            String::class.java,
-            String::class.java,
-            String::class.java
-        )
-        m.isAccessible = true
-        m.invoke(StressService.Companion, level, tag, rawMessage)
+        StressService.stateStore.appendLog(level, tag, rawMessage)
     }
 
     @Test
