@@ -81,7 +81,8 @@ func hookGuardAction(t *testing.T) *int {
 	var calls int
 	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error {
+	guardBlock = func(_ string, _ []string, stats *blockStats) error {
+		stats.activeAt = time.Now()
 		calls++
 		return nil
 	}
@@ -290,7 +291,7 @@ func TestTriggerGuardLogsTriggered(t *testing.T) {
 	}
 	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error { return nil }
+	guardBlock = func(_ string, _ []string, stats *blockStats) error { stats.activeAt = time.Now(); return nil }
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
 		guardBlock = oldBlock
@@ -337,7 +338,7 @@ func TestTriggerGuardLogsError(t *testing.T) {
 	blockErr := errors.New("wfp failed")
 	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error { return blockErr }
+	guardBlock = func(_ string, _ []string, stats *blockStats) error { return blockErr }
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
 		guardBlock = oldBlock
@@ -355,6 +356,9 @@ func TestTriggerGuardLogsError(t *testing.T) {
 	rec := recs[0]
 	if rec["result"] != "error" {
 		t.Errorf("result = %v, want error", rec["result"])
+	}
+	if rec["apply_ms"] != float64(-1) {
+		t.Fatalf("failed block reported activation: %v", rec)
 	}
 	if rec["err"] != blockErr.Error() {
 		t.Errorf("err = %v, want %q", rec["err"], blockErr.Error())
@@ -423,7 +427,7 @@ func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
 	}
 	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error { return nil }
+	guardBlock = func(_ string, _ []string, stats *blockStats) error { stats.activeAt = time.Now(); return nil }
 	guardStopDriver = func() error {
 		time.Sleep(180 * time.Millisecond)
 		return nil
@@ -447,5 +451,74 @@ func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
 	}
 	if driverStopMS < 150 {
 		t.Errorf("driver_stop_ms = %.0f, want >= 150", driverStopMS)
+	}
+}
+
+func TestGuardActivationBoundary(t *testing.T) {
+	dir := initGuardLogging(t)
+	oldBlock, oldStop := guardBlock, guardStopDriver
+	t.Cleanup(func() { guardBlock, guardStopDriver = oldBlock, oldStop })
+	guardStopDriver = func() error { return nil }
+	guardBlock = func(_ string, _ []string, s *blockStats) error {
+		err := finishSync(true, func() error { time.Sleep(15 * time.Millisecond); return nil }, s)
+		// Simulate engine close, state persistence and legacy cleanup after commit.
+		time.Sleep(30 * time.Millisecond)
+		return err
+	}
+	if err := triggerGuard(1, filepath.Join(t.TempDir(), "state")); err != nil {
+		t.Fatal(err)
+	}
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 {
+		t.Fatalf("events = %d", len(recs))
+	}
+	rec := recs[0]
+	for _, field := range []string{"apply_ms", "block_total_ms",
+		"targets_load_us", "prepare_us", "appid_us", "engine_open_us",
+		"txn_begin_us", "metadata_us", "enum_us", "filter_add_us", "filter_delete_us",
+		"commit_us", "engine_close_us", "state_save_us", "legacy_cleanup_us",
+		"filters_added", "filters_reused", "filters_deleted", "rename_retries"} {
+		if _, ok := rec[field].(float64); !ok {
+			t.Fatalf("missing numeric %s", field)
+		}
+	}
+	apply, total := rec["apply_ms"].(float64), rec["block_total_ms"].(float64)
+	if apply < 15 || total-apply < 29 || rec["commit_us"].(float64) < 15000 {
+		t.Fatalf("wrong commit boundary: %v", rec)
+	}
+}
+
+func TestFinishSyncFailureAndNoChange(t *testing.T) {
+	var s blockStats
+	failed := errors.New("commit failed")
+	if err := finishSync(true, func() error { return failed }, &s); !errors.Is(err, failed) || !s.activeAt.IsZero() {
+		t.Fatalf("failed commit: %v, %v", err, s.activeAt)
+	}
+	s = blockStats{}
+	if err := finishSync(false, func() error { t.Fatal("unexpected commit"); return nil }, &s); err != nil || s.activeAt.IsZero() {
+		t.Fatalf("no change: %v, %v", err, s.activeAt)
+	}
+}
+
+func TestGuardSaveFailureAfterActivation(t *testing.T) {
+	dir := initGuardLogging(t)
+	oldBlock, oldStop := guardBlock, guardStopDriver
+	t.Cleanup(func() { guardBlock, guardStopDriver = oldBlock, oldStop })
+	guardStopDriver = func() error { return nil }
+	guardBlock = func(state string, targets []string, s *blockStats) error {
+		backend := &mockBackend{filterSync: func(paths []string) ([]string, error) { s.activeAt = time.Now(); return paths, nil }}
+		fw := Firewall{state: state, backend: backend, stats: s}
+		return fw.Block(targets)
+	}
+	file := filepath.Join(t.TempDir(), "private-name")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := triggerGuard(1, filepath.Join(file, "state")); err == nil {
+		t.Fatal("missing save error")
+	}
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 || recs[0]["result"] != "error" || recs[0]["apply_ms"].(float64) < 0 || strings.Contains(fmt.Sprint(recs), "private-name") {
+		t.Fatalf("save failure: %v", recs)
 	}
 }
