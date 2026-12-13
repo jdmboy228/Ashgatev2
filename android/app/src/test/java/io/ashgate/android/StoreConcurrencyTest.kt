@@ -828,6 +828,113 @@ class StoreConcurrencyTest {
         }
     }
 
+    private fun editDuplicate(
+        writer: StoreWriter,
+        active: Boolean = true,
+        incoming: List<String> = listOf("b"),
+        copies: List<String> = listOf("B"),
+        reconnect: () -> Unit,
+    ) {
+        ProfileInput.saveAndReconnect(
+            mapOf("a" to listOf("A"), "b" to copies, "c" to listOf("C")),
+            incoming, "A",
+            persist = { assigned, duplicate ->
+                val entries = assigned.mapIndexed { i, id -> StoreProfile(id ?: "new", incoming[i]) }
+                writer.putAll(entries, duplicate)
+                entries.map { it.id }.toSet()
+            },
+            activeSelection = { if (active) writer.confirmed().selectedId else null },
+            reconnect = reconnect,
+        )
+    }
+
+    @Test
+    fun editingProfileToSelectedDuplicateTransfersSelectionAndReconnectsOnceForBothOrders() {
+        val executor = newExecutor()
+        try {
+            for (order in listOf(listOf("C", "A", "B"), listOf("C", "B", "A"))) {
+                val backend = FakeBackend()
+                val initial = StoreSnapshot(order.map { StoreProfile(it, it.lowercase()) }, "B")
+                val writer = StoreWriter(initial, backend, executor)
+                var reconnects = 0
+                editDuplicate(writer) {
+                    assertEquals("A", backend.lastSelected)
+                    reconnects++
+                }
+                assertEquals(listOf("profiles+selected:C,A:A"), backend.events)
+                assertEquals(listOf("C", "A"), writer.confirmed().profiles.map { it.id })
+                assertEquals("b", writer.find("A"))
+                assertEquals("A", writer.confirmed().selectedId)
+                assertEquals(1, reconnects)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun editingDuplicateDoesNotReconnectInactiveOrUnrelatedTunnel() {
+        val executor = newExecutor()
+        try {
+            val profiles = listOf("C", "A", "B").map { StoreProfile(it, it.lowercase()) }
+            for (selected in listOf("B", "C")) {
+                val writer = StoreWriter(StoreSnapshot(profiles, selected), FakeBackend(), executor)
+                editDuplicate(writer, active = selected == "C") { fail("unexpected reconnect") }
+                assertEquals(if (selected == "B") "A" else "C", writer.confirmed().selectedId)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun failedMergeKeepsSelectionAndCanBeRetried() {
+        val executor = newExecutor()
+        try {
+            var attempts = 0
+            val backend = FakeBackend(writeSelectedOk = {
+                when (++attempts) {
+                    1 -> false
+                    2 -> error("write failed")
+                    else -> true
+                }
+            })
+            val initial = StoreSnapshot(listOf("C", "A", "B").map { StoreProfile(it, it.lowercase()) }, "B")
+            val writer = StoreWriter(initial, backend, executor)
+            var reconnects = 0
+            for (failure in listOf(StoreWriteException::class.java, IllegalStateException::class.java)) {
+                val error = runCatching { editDuplicate(writer) { reconnects++ } }.exceptionOrNull()
+                assertEquals(failure, error?.javaClass)
+                assertEquals(initial, writer.confirmed())
+                assertEquals(0, reconnects)
+            }
+            editDuplicate(writer) { reconnects++ }
+            assertEquals("A", writer.confirmed().selectedId)
+            assertEquals(1, reconnects)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    @Test
+    fun mergeRemovesOnlyOneUnusedCopyAndKeepsRowsReusedByMultilineEdit() {
+        val executor = newExecutor()
+        try {
+            val profiles = listOf("B", "B2", "A").map { StoreProfile(it, it.lowercase()) }
+            val writer = StoreWriter(StoreSnapshot(profiles, "B"), FakeBackend(), executor)
+            var reconnects = 0
+            editDuplicate(writer, copies = listOf("B", "B2")) { reconnects++ }
+            assertEquals(listOf("B2", "A"), writer.confirmed().profiles.map { it.id })
+            assertEquals("A", writer.confirmed().selectedId)
+            editDuplicate(writer, incoming = listOf("b", "b", "d"), copies = listOf("B2")) { reconnects++ }
+            assertEquals(listOf("B2", "A", "new"), writer.confirmed().profiles.map { it.id })
+            assertEquals("b", writer.find("B2"))
+            assertEquals(2, reconnects)
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
     private inline fun measureMillis(block: () -> Unit): Long {
         val start = System.nanoTime()
         block()

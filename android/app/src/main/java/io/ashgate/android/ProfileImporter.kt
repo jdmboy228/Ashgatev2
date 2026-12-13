@@ -171,21 +171,17 @@ object ProfileImporter {
             val k = p.optString("kind").ifEmpty { "vless" }
             ProfileQr.profileKey(k, p.optString("link"), p.optString("host"), p.optInt("port"), p.optString("user"))
         }
-        val ids = ProfileInput.ids(saved, incomingKeys, editedId)
-        found.forEachIndexed { i, p -> ids[i]?.let { p.put("id", it) } }
-        Store.putAll(ctx, found)
-        if (editedId != null) {
-            ProfileInput.duplicateOnEdit(saved, incomingKeys, ids, editedId)?.let { Store.delete(ctx, it) }
-        }
-        val changedIds = found.map { it.getString("id") }.toSet()
-        reconnectIfNeeded(ctx, changedIds, opId)
+        val changedIds = ProfileInput.saveAndReconnect(
+            saved, incomingKeys, editedId,
+            persist = { assigned, duplicate ->
+                found.forEachIndexed { i, p -> assigned[i]?.let { p.put("id", it) } }
+                Store.putAll(ctx, found, duplicate)
+                found.map { it.getString("id") }.toSet()
+            },
+            activeSelection = { if (TunnelService.state == TunnelService.State.OFF) null else Store.selectedId(ctx) },
+            reconnect = { TunnelService.connect(ctx, opId, TunnelLogRules.PROFILE_SWITCH) },
+        )
         return ImportResult(found.size, found.first().optString("name"), changedIds)
-    }
-
-    fun reconnectIfNeeded(ctx: Context, changedIds: Set<String>, opId: String? = null) {
-        if (TunnelService.state != TunnelService.State.OFF && Store.selectedId(ctx)?.let { it in changedIds } == true) {
-            TunnelService.connect(ctx, opId, TunnelLogRules.PROFILE_SWITCH)
-        }
     }
 
     private fun download(ctx: Context, address: String, parentOp: AppLog.LogOp?): ByteArray {

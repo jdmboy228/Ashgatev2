@@ -118,10 +118,12 @@ internal class StoreWriter(
         val added: Int,
         val total: Int,
         val autoSelectedId: String?,
+        val oldSelected: String? = null,
     )
 
     fun putAll(
         incoming: List<StoreProfile>,
+        removeDuplicateId: String? = null,
         onSuccess: ((PutResult) -> Unit)? = null,
     ): PutResult {
         if (incoming.isEmpty()) {
@@ -133,7 +135,7 @@ internal class StoreWriter(
         val entries = incoming.toList()
         return submitWrite(
             async = isMainThread(),
-            prepare = { base -> applyPutAll(base, entries) },
+            prepare = { base -> applyPutAll(base, entries, removeDuplicateId) },
             persist = { next, res ->
                 if (res.autoSelectedId != null) backend.writeProfilesAndSelected(next.profiles, next.selectedId)
                 else backend.writeProfiles(next.profiles)
@@ -164,24 +166,26 @@ internal class StoreWriter(
         )
     }
 
-    private fun applyPutAll(base: StoreSnapshot, incoming: List<StoreProfile>): Pair<StoreSnapshot, PutResult> {
+    private fun applyPutAll(
+        base: StoreSnapshot,
+        incoming: List<StoreProfile>,
+        removeDuplicateId: String?,
+    ): Pair<StoreSnapshot, PutResult> {
         val list = base.profiles.toMutableList()
         val before = list.size
         for (profile in incoming) {
             val at = list.indexOfFirst { it.id == profile.id }
             if (at >= 0) list[at] = profile else list.add(profile)
         }
-        val updated = list.toList()
-        val added = updated.size - before
-        val total = updated.size
-        val needAutoSelect = base.selectedId == null
-        val autoSelectedId = if (needAutoSelect) incoming.first().id else null
-        val next = if (needAutoSelect) {
-            base.copy(profiles = updated, selectedId = autoSelectedId)
-        } else {
-            base.copy(profiles = updated)
-        }
-        return next to PutResult(added = added, total = total, autoSelectedId = autoSelectedId)
+        val added = list.size - before
+        // The first incoming profile keeps the edited id. A later row of a
+        // multi-line import can still use the other copy, in which case it stays.
+        val removed = removeDuplicateId != null && incoming.none { it.id == removeDuplicateId } &&
+            list.removeAll { it.id == removeDuplicateId }
+        val transfer = removed && base.selectedId == removeDuplicateId
+        val autoSelectedId = if (base.selectedId == null || transfer) incoming.first().id else null
+        val next = base.copy(profiles = list.toList(), selectedId = autoSelectedId ?: base.selectedId)
+        return next to PutResult(added, list.size, autoSelectedId, base.selectedId)
     }
 
     private fun applyDelete(base: StoreSnapshot, id: String): Pair<StoreSnapshot, DeleteResult> {
@@ -534,7 +538,7 @@ object Store {
     }
 
     /** Adds or replaces several profiles in one encrypted write. */
-    fun putAll(ctx: Context, incoming: List<JSONObject>) {
+    fun putAll(ctx: Context, incoming: List<JSONObject>, removeDuplicateId: String? = null) {
         if (incoming.isEmpty()) return
         val w = openIfNeeded(ctx)
         val entries = incoming.map { profile ->
@@ -542,7 +546,7 @@ object Store {
             StoreProfile(profile.getString("id"), profile.toString())
         }
         try {
-            w.putAll(entries) { res ->
+            w.putAll(entries, removeDuplicateId) { res ->
                 AppLog.d(
                     LogComponent.CONFIG,
                     LogEvents.CONFIG_SAVE_END,
@@ -559,7 +563,7 @@ object Store {
                         LogComponent.CONFIG,
                         LogEvents.CONFIG_SAVE_END,
                         "selection stored",
-                        mapOf("old_selected" to null, "new_selected" to res.autoSelectedId.take(8)),
+                        mapOf("old_selected" to res.oldSelected?.take(8), "new_selected" to res.autoSelectedId.take(8)),
                         result = "ok",
                     )
                 }
