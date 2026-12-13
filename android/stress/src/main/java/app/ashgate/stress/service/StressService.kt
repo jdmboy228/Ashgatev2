@@ -150,9 +150,9 @@ class StressService : Service() {
     private fun readAppVersion(): String {
         return try {
             val info = packageManager.getPackageInfo(packageName, 0)
-            info.versionName ?: "0.1.2"
+            info.versionName ?: "0.1.3"
         } catch (_: Exception) {
-            "0.1.2"
+            "0.1.3"
         }
     }
 
