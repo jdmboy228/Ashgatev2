@@ -73,6 +73,14 @@ class ConfigGuard:
         self._install_signal_hook = install_signal_hook
         self._prev_sigint: Any = None
         self._temp_rule_processes: dict[str, str] = {}  # normalized rule key -> raw process path
+        self._temp_rule_proxies: dict[str, str] = {}  # normalized rule key -> proxy name
+        # Rules recorded by a previous, unclean run (persisted temp_rules.json).
+        # They are tracked separately so they never look like rules added by this run.
+        self._orphan_rule_processes: dict[str, str] = {}
+        self._orphan_cleanup_error: str = ""
+        self._rollback_blocked: bool = False
+        self._rollback_error: str = ""
+        self._unremovable_rules: list[dict[str, str]] = []
 
     def __enter__(self) -> ConfigGuard:
         self.backup()
@@ -114,7 +122,11 @@ class ConfigGuard:
             self._prev_sigint = None
 
     def _atexit_restore(self) -> None:
-        if not self._restored and (self._temp_rule_processes or self.temp_rules_path.exists()):
+        if not self._restored and (
+            self._temp_rule_processes
+            or self._orphan_rule_processes
+            or self.temp_rules_path.exists()
+        ):
             try:
                 self.restore(retries=1)
             except Exception:
@@ -144,7 +156,9 @@ class ConfigGuard:
         return loaded
 
     def _save_persisted_temp_rules(self) -> None:
-        if not self._temp_rule_processes:
+        merged = dict(self._orphan_rule_processes)
+        merged.update(self._temp_rule_processes)
+        if not merged:
             self._delete_persisted_temp_rules()
             return
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
@@ -152,7 +166,7 @@ class ConfigGuard:
             "version": 1,
             "temp_rules": [
                 {"process": proc}
-                for _, proc in sorted(self._temp_rule_processes.items())
+                for _, proc in sorted(merged.items())
             ],
         }
         self.temp_rules_path.write_text(
@@ -168,7 +182,57 @@ class ConfigGuard:
                 pass
 
     def has_temp_rules(self) -> bool:
-        return bool(self._temp_rule_processes or self._load_persisted_temp_rules())
+        """True only for rules added by THIS run, never for leftover records from old runs."""
+        return bool(self._temp_rule_processes)
+
+    def has_orphan_temp_rules(self) -> bool:
+        """True if temporary rules left by a previous run are still in Ashgate's config."""
+        return bool(self._orphan_rule_processes)
+
+    @property
+    def orphan_cleanup_error(self) -> str:
+        """Non-empty when orphaned rules from previous runs could not be removed at start."""
+        return self._orphan_cleanup_error
+
+    @property
+    def rollback_blocked(self) -> bool:
+        return self._rollback_blocked
+
+    @property
+    def rollback_error(self) -> str:
+        return self._rollback_error
+
+    def remaining_temp_rules(self) -> list[dict[str, str]]:
+        """Return temporary rules of this run and orphaned ones that are still present."""
+        merged = dict(self._orphan_rule_processes)
+        merged.update(self._temp_rule_processes)
+        if self._unremovable_rules:
+            by_key = {_rule_key(r.get("process", "")): dict(r) for r in self._unremovable_rules}
+        else:
+            by_key = {}
+        out: list[dict[str, str]] = []
+        for k, proc in sorted(merged.items()):
+            entry = dict(by_key.get(k) or {"process": proc})
+            entry.setdefault("process", proc)
+            proxy_name = entry.get("proxy") or self._temp_rule_proxies.get(k, "")
+            if proxy_name:
+                entry["proxy"] = proxy_name
+            out.append(entry)
+        return out
+
+    def format_manual_cleanup_hint(self) -> str:
+        """Human-readable instructions for removing leftover temporary rules in Ashgate UI."""
+        rules = self.remaining_temp_rules()
+        if not rules:
+            return ""
+        items = ", ".join(
+            f"{r['process']}" + (f" (прокси «{r['proxy']}»)" if r.get("proxy") else "")
+            for r in rules
+        )
+        return (
+            f"Удалите вручную в Ashgate UI (Приложения / Правила) оставшиеся временные правила: {items}. "
+            f"Файл отслеживания сохранён: {self.temp_rules_path}"
+        )
 
     def backup(self) -> dict[str, Any]:
         """Verify live API access, register secrets in memory, and install rollback hooks.
@@ -184,14 +248,57 @@ class ConfigGuard:
         self.masker.register_from_config(cfg)
 
         persisted = self._load_persisted_temp_rules()
-        if persisted:
-            for k, v in persisted.items():
-                self._temp_rule_processes.setdefault(k, v)
-            self._restored = False
+        for key, proc in persisted.items():
+            # Entries written by this same run must not be reclassified as orphans.
+            if key not in self._temp_rule_processes:
+                self._orphan_rule_processes.setdefault(key, proc)
 
         self._initialized = True
         self._install_safety_nets()
+        self._cleanup_orphan_rules(cfg)
+        if self._orphan_rule_processes:
+            self._restored = False
         return copy.deepcopy(cfg)
+
+    def _cleanup_orphan_rules(self, cfg: dict[str, Any]) -> None:
+        """Try to remove temporary rules left by previous, unclean runs.
+
+        Orphans are never counted as rules of the current run. When removal is
+        impossible (e.g. HTTP 403 from the test token) they stay tracked and
+        ``orphan_cleanup_error`` plus ``format_manual_cleanup_hint()`` tell the
+        operator what to delete in Ashgate's UI.
+        """
+        if not self._orphan_rule_processes:
+            return
+        rules = list(cfg.get("rules") or [])
+        remaining = [
+            r
+            for r in rules
+            if not (
+                isinstance(r, dict)
+                and _rule_key(str(r.get("process") or "")) in self._orphan_rule_processes
+            )
+        ]
+        if len(remaining) == len(rules):
+            # Orphans are already absent (e.g. removed manually); drop stale records.
+            self._orphan_rule_processes.clear()
+            self._orphan_cleanup_error = ""
+            self._save_persisted_temp_rules()
+            return
+        cleaned = copy.deepcopy(cfg)
+        cleaned["rules"] = remaining
+        try:
+            self.apply_config(cleaned)
+        except Exception as exc:
+            self._orphan_cleanup_error = (
+                "Не удалось удалить осиротевшие временные правила прошлых запусков: "
+                f"{self.masker.mask_text(str(exc))}"
+            )
+            return
+        cfg["rules"] = remaining
+        self._orphan_rule_processes.clear()
+        self._orphan_cleanup_error = ""
+        self._save_persisted_temp_rules()
 
     def current_config(self) -> dict[str, Any]:
         state = self.api.get_state()
@@ -213,6 +320,19 @@ class ConfigGuard:
                 ) from exc
             raise
 
+    def _remove_target_from_live_config(self, norm_target: str) -> dict[str, Any]:
+        cfg = self.current_config()
+        rules = list(cfg.get("rules") or [])
+        remaining = [
+            r
+            for r in rules
+            if not (isinstance(r, dict) and _rule_key(str(r.get("process") or "")) == norm_target)
+        ]
+        if len(remaining) != len(rules):
+            cfg["rules"] = remaining
+            return self.apply_config(cfg)
+        return {"ok": True}
+
     def add_temp_proxy_rule(
         self,
         exe_path: str,
@@ -222,9 +342,25 @@ class ConfigGuard:
         kill_switch: bool = False,
         label: str = "stress-temp",
         tcp_only: bool = False,
+        verify_removable: bool = False,
     ) -> dict[str, Any]:
-        """Append a temporary enabled proxy rule for exe_path without touching non-rule sections."""
+        """Append a temporary enabled proxy rule for exe_path without touching non-rule sections.
+
+        When ``verify_removable=True``, performs a round-trip removability check immediately
+        after the first write: re-reads /api/state, removes the temporary rule (returning
+        Ashgate's config to clean state), and re-applies it. If removal is rejected (HTTP 403),
+        records the leftover rule in ``remaining_temp_rules()`` with manual UI cleanup guidance.
+        """
         del label  # kept for backwards-compatible signature
+        if self._rollback_blocked:
+            hint = self.format_manual_cleanup_hint()
+            raise ConfigForbiddenError(
+                "Откат предыдущего временного правила уже был отклонён сервером (HTTP 403); "
+                "добавление новых временных правил заблокировано во избежание накопления мусора. "
+                + hint,
+                path="/api/config",
+                method="POST",
+            )
         self._install_safety_nets()
         cfg = self.current_config()
         rules = list(cfg.get("rules") or [])
@@ -232,31 +368,88 @@ class ConfigGuard:
         if not norm_target:
             raise ValueError("exe_path must not be empty")
 
-        # Preserve all unrelated rules verbatim; replace only a prior rule for norm_target.
-        filtered_rules: list[Any] = []
-        for r in rules:
-            if isinstance(r, dict) and _rule_key(str(r.get("process") or "")) == norm_target:
-                continue
-            filtered_rules.append(r)
+        had_prior_rule = any(
+            isinstance(r, dict) and _rule_key(str(r.get("process") or "")) == norm_target
+            for r in rules
+        )
 
-        new_rule: dict[str, Any] = {
-            "enabled": True,
-            "process": exe_path,
-            "action": "proxy",
-            "proxy": proxy_name,
-            "children": bool(children),
-            "killSwitch": bool(kill_switch),
-        }
-        if tcp_only:
-            new_rule["tcpOnly"] = True
-        filtered_rules.append(new_rule)
-        cfg["rules"] = filtered_rules
+        def _build_rules_with_temp(base_rules: list[Any]) -> list[Any]:
+            filtered: list[Any] = []
+            for r in base_rules:
+                if isinstance(r, dict) and _rule_key(str(r.get("process") or "")) == norm_target:
+                    continue
+                filtered.append(r)
+            new_rule: dict[str, Any] = {
+                "enabled": True,
+                "process": exe_path,
+                "action": "proxy",
+                "proxy": proxy_name,
+                "children": bool(children),
+                "killSwitch": bool(kill_switch),
+            }
+            if tcp_only:
+                new_rule["tcpOnly"] = True
+            filtered.append(new_rule)
+            return filtered
 
+        cfg["rules"] = _build_rules_with_temp(rules)
         result = self.apply_config(cfg)
         # Record temp rule ONLY after the server accepted POST /api/config.
         self._temp_rule_processes[norm_target] = exe_path
+        self._temp_rule_proxies[norm_target] = proxy_name
         self._restored = False
         self._save_persisted_temp_rules()
+
+        if verify_removable and not had_prior_rule:
+            # Verify immediately that we can read fresh state and remove this exact rule.
+            try:
+                self._remove_target_from_live_config(norm_target)
+            except APIError as exc:
+                if exc.is_forbidden:
+                    self._rollback_blocked = True
+                    self._unremovable_rules = self.remaining_temp_rules()
+                    hint = self.format_manual_cleanup_hint()
+                    msg = (
+                        "Проверка обратимости не пройдена: сервер Ashgate отклонил удаление "
+                        "только что добавленного временного правила (HTTP 403 forbidden). "
+                        f"Детали: {self.masker.mask_text(exc.message)}. {hint}"
+                    )
+                    self._rollback_error = msg
+                    raise ConfigForbiddenError(
+                        msg,
+                        path=exc.path or "/api/config",
+                        method=exc.method or "POST",
+                    ) from exc
+                raise
+
+            # Removal succeeded — rule is NOT in Ashgate right now; re-apply for the run.
+            self._temp_rule_processes.pop(norm_target, None)
+            self._temp_rule_proxies.pop(norm_target, None)
+            if not self._temp_rule_processes:
+                self._restored = True
+            self._save_persisted_temp_rules()
+
+            try:
+                cfg2 = self.current_config()
+                cfg2["rules"] = _build_rules_with_temp(list(cfg2.get("rules") or []))
+                result = self.apply_config(cfg2)
+            except APIError as exc:
+                if exc.is_forbidden:
+                    # Rule was already removed above, so Ashgate config stays clean!
+                    raise ConfigForbiddenError(
+                        "Проверка обратимости выявила отказ при повторной записи правила после отката "
+                        "(HTTP 403 forbidden — правило не оставлено в конфиге Ashgate). "
+                        f"Детали: {self.masker.mask_text(exc.message)}",
+                        path=exc.path or "/api/config",
+                        method=exc.method or "POST",
+                    ) from exc
+                raise
+
+            self._temp_rule_processes[norm_target] = exe_path
+            self._temp_rule_proxies[norm_target] = proxy_name
+            self._restored = False
+            self._save_persisted_temp_rules()
+
         return result
 
     def ensure_published_socks_port(
@@ -362,6 +555,7 @@ class ConfigGuard:
         HTTP 403 responses from Ashgate's test-token policy.
         """
         targets = dict(self._load_persisted_temp_rules())
+        targets.update(self._orphan_rule_processes)
         targets.update(self._temp_rule_processes)
 
         if not targets:
@@ -392,6 +586,12 @@ class ConfigGuard:
                     self.apply_config(cfg)
 
                 self._temp_rule_processes.clear()
+                self._temp_rule_proxies.clear()
+                self._orphan_rule_processes.clear()
+                self._orphan_cleanup_error = ""
+                self._unremovable_rules.clear()
+                self._rollback_blocked = False
+                self._rollback_error = ""
                 self._restored = True
                 self._delete_persisted_temp_rules()
                 self._restore_sigint_handler()
@@ -399,11 +599,20 @@ class ConfigGuard:
             except APIError as exc:
                 if exc.is_forbidden:
                     # Do NOT blindly retry HTTP 403 — it is a deterministic policy rejection.
+                    self._rollback_blocked = True
+                    self._unremovable_rules = self.remaining_temp_rules()
+                    hint = self.format_manual_cleanup_hint()
+                    msg = (
+                        "Откат временных правил отклонён сервером Ashgate (HTTP 403 forbidden: "
+                        "ограничение тестового токена, например попытка удалить правило с killSwitch=true "
+                        "или отказ при повторной записи). "
+                        f"Детали: {self.masker.mask_text(exc.message)}"
+                        + (f". {hint}" if hint else "")
+                    )
+                    self._rollback_error = msg
                     self._restore_sigint_handler()
                     raise ConfigForbiddenError(
-                        "Откат временных правил отклонён сервером Ashgate (HTTP 403 forbidden: "
-                        "ограничение тестового токена, например попытка удалить правило с killSwitch=true). "
-                        f"Детали: {self.masker.mask_text(exc.message)}",
+                        msg,
                         path=exc.path or "/api/config",
                         method=exc.method or "POST",
                     ) from exc
@@ -416,10 +625,15 @@ class ConfigGuard:
                     time.sleep(0.5 * (attempt + 1))
 
         if last_err is not None:
-            raise RuntimeError(
+            self._unremovable_rules = self.remaining_temp_rules()
+            hint = self.format_manual_cleanup_hint()
+            msg = (
                 f"Не удалось удалить временные правила стенда после {attempts} попыток: "
                 f"{self.masker.mask_text(str(last_err))}"
-            ) from last_err
+                + (f". {hint}" if hint else "")
+            )
+            self._rollback_error = msg
+            raise RuntimeError(msg) from last_err
         return False
 
 

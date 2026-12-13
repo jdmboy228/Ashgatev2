@@ -765,17 +765,48 @@ def _normalize_stress_url(item: Any) -> str:
     return "https://ya.ru/"
 
 
+def _classify_load_error(exc: Exception) -> str:
+    """Classify a load_stress exception into timeout / connect_refused / reset / dns / other."""
+    if isinstance(exc, (httpx.TimeoutException, TimeoutError, socket.timeout)):
+        return "timeout"
+    msg = f"{type(exc).__name__}: {exc}".lower()
+    if any(tok in msg for tok in ("timeout", "timed out", "10060")):
+        return "timeout"
+    if any(tok in msg for tok in ("refused", "10061", "connectionrefused")):
+        return "connect_refused"
+    if any(tok in msg for tok in ("getaddrinfo", "nxdomain", "name or service not known", "no such host", "11001", "11004")):
+        return "dns"
+    if any(tok in msg for tok in ("reset", "10054", "connectionreset", "remoteprotocolerror", "broken pipe", "eof", "closed")):
+        return "reset"
+    return "other"
+
+
+def _stress_target_entry(item: Any) -> tuple[str, str]:
+    """Return (url, target_type) where target_type is 'ru_direct' or 'foreign_bridge'."""
+    url = _normalize_stress_url(item)
+    if isinstance(item, dict) and "expected_ru" in item:
+        return url, ("ru_direct" if bool(item.get("expected_ru")) else "foreign_bridge")
+    host = ""
+    if isinstance(item, dict):
+        host = str(item.get("host") or "").strip().lower()
+    elif isinstance(item, str):
+        host = urllib.parse.urlparse(url).hostname or item.strip().lower()
+    if host in FIXED_RU_CONTROL_DOMAINS or host.endswith((".ru", ".su", ".xn--p1ai")):
+        return url, "ru_direct"
+    return url, "foreign_bridge"
+
+
 def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, Any]:
     raw_targets = job.get("targets") or list(FIXED_RU_CONTROL_DOMAINS)
-    urls = [_normalize_stress_url(t) for t in raw_targets if t]
-    if not urls:
-        urls = ["https://ya.ru/"]
+    target_entries = [_stress_target_entry(t) for t in raw_targets if t]
+    if not target_entries:
+        target_entries = [("https://ya.ru/", "ru_direct")]
 
     concurrency = max(1, int(job.get("concurrency") or 8))
     total_requests = max(1, int(job.get("total_requests") or (concurrency * 2)))
-    long_conns = max(0, int(job.get("long_conns") or 2))
-    hold_sec = max(0.0, float(job.get("hold_sec") or 2.0))
-    reconnects = max(0, int(job.get("reconnects") or 4))
+    long_conns = max(0, int(job["long_conns"]) if job.get("long_conns") is not None else 2)
+    hold_sec = max(0.0, float(job["hold_sec"]) if job.get("hold_sec") is not None else 2.0)
+    reconnects = max(0, int(job["reconnects"]) if job.get("reconnects") is not None else 4)
     timeout = float(job.get("timeout") or 8.0)
     proxy_url = job.get("proxy_url")
 
@@ -785,22 +816,55 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
     timeout_count = 0
     errors_sample: list[str] = []
     completed_ops = 0
+    errors_by_kind: dict[str, int] = {
+        "timeout": 0,
+        "connect_refused": 0,
+        "reset": 0,
+        "dns": 0,
+        "other": 0,
+    }
+    by_target_type: dict[str, dict[str, Any]] = {
+        "ru_direct": {
+            "ok": 0,
+            "error": 0,
+            "timeout": 0,
+            "errors_by_kind": {"timeout": 0, "connect_refused": 0, "reset": 0, "dns": 0, "other": 0},
+        },
+        "foreign_bridge": {
+            "ok": 0,
+            "error": 0,
+            "timeout": 0,
+            "errors_by_kind": {"timeout": 0, "connect_refused": 0, "reset": 0, "dns": 0, "other": 0},
+        },
+    }
+    stats_lock = threading.Lock()
     progress_file = job.get("progress_file")
 
     def _emit_progress(phase: str, *, force: bool = False) -> None:
         if not progress_file:
             return
-        if not force and (completed_ops == 0 or completed_ops % 10 != 0):
-            return
-        payload = {
-            "type": "load_progress",
-            "latencies_ms": list(latencies_ms),
-            "ok_count": ok_count,
-            "error_count": error_count,
-            "timeout_count": timeout_count,
-            "errors_sample": list(errors_sample),
-            "phase": phase,
-        }
+        with stats_lock:
+            if not force and (completed_ops == 0 or completed_ops % 10 != 0):
+                return
+            payload = {
+                "type": "load_progress",
+                "latencies_ms": list(latencies_ms),
+                "ok_count": ok_count,
+                "error_count": error_count,
+                "timeout_count": timeout_count,
+                "errors_by_kind": dict(errors_by_kind),
+                "by_target_type": {
+                    k: {
+                        "ok": v["ok"],
+                        "error": v["error"],
+                        "timeout": v["timeout"],
+                        "errors_by_kind": dict(v["errors_by_kind"]),
+                    }
+                    for k, v in by_target_type.items()
+                },
+                "errors_sample": list(errors_sample),
+                "phase": phase,
+            }
         line = masker.mask_json(payload) + "\n"
         try:
             with open(progress_file, "a", encoding="utf-8") as pf:
@@ -809,13 +873,34 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
         except OSError:
             pass
 
-    def _record_err(exc: Exception) -> None:
-        nonlocal error_count, timeout_count
-        error_count += 1
-        if isinstance(exc, (httpx.TimeoutException, TimeoutError, socket.timeout)):
-            timeout_count += 1
-        if len(errors_sample) < 20:
-            errors_sample.append(masker.mask_text(f"{type(exc).__name__}: {exc}"))
+    def _record_outcome(target_type: str, ok: bool, lat: float, exc: Exception | None) -> None:
+        nonlocal ok_count, error_count, timeout_count, completed_ops
+        with stats_lock:
+            latencies_ms.append(lat)
+            bucket = by_target_type.setdefault(
+                target_type,
+                {
+                    "ok": 0,
+                    "error": 0,
+                    "timeout": 0,
+                    "errors_by_kind": {"timeout": 0, "connect_refused": 0, "reset": 0, "dns": 0, "other": 0},
+                },
+            )
+            if ok:
+                ok_count += 1
+                bucket["ok"] += 1
+            elif exc is not None:
+                error_count += 1
+                bucket["error"] += 1
+                kind = _classify_load_error(exc)
+                errors_by_kind[kind] = errors_by_kind.get(kind, 0) + 1
+                bucket["errors_by_kind"][kind] = bucket["errors_by_kind"].get(kind, 0) + 1
+                if kind == "timeout":
+                    timeout_count += 1
+                    bucket["timeout"] += 1
+                if len(errors_sample) < 20:
+                    errors_sample.append(masker.mask_text(f"{type(exc).__name__}: {exc}"))
+            completed_ops += 1
 
     def _short_probe(url: str) -> tuple[bool, float, Exception | None]:
         t0 = time.perf_counter()
@@ -842,15 +927,16 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
 
     # 1) Parallel short-lived requests
     with ThreadPoolExecutor(max_workers=concurrency) as pool:
-        futs = [pool.submit(_short_probe, urls[i % len(urls)]) for i in range(total_requests)]
+        futs = {
+            pool.submit(_short_probe, target_entries[i % len(target_entries)][0]): target_entries[
+                i % len(target_entries)
+            ][1]
+            for i in range(total_requests)
+        }
         for fut in as_completed(futs):
+            t_type = futs[fut]
             ok, lat, exc = fut.result()
-            latencies_ms.append(lat)
-            if ok:
-                ok_count += 1
-            elif exc is not None:
-                _record_err(exc)
-            completed_ops += 1
+            _record_outcome(t_type, ok, lat, exc)
             _emit_progress("parallel_burst")
     _emit_progress("parallel_burst", force=True)
 
@@ -890,29 +976,25 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
             return outcomes
 
         with ThreadPoolExecutor(max_workers=long_conns) as pool:
-            futs = [pool.submit(_long_conn_worker, urls[i % len(urls)]) for i in range(long_conns)]
+            futs = {
+                pool.submit(_long_conn_worker, target_entries[i % len(target_entries)][0]): target_entries[
+                    i % len(target_entries)
+                ][1]
+                for i in range(long_conns)
+            }
             for fut in as_completed(futs):
+                t_type = futs[fut]
                 for ok, lat, exc in fut.result():
-                    latencies_ms.append(lat)
-                    if ok:
-                        ok_count += 1
-                    elif exc is not None:
-                        _record_err(exc)
-                    completed_ops += 1
+                    _record_outcome(t_type, ok, lat, exc)
                     _emit_progress("long_conns")
         _emit_progress("long_conns", force=True)
 
     # 3) Rapid connect/close reconnect cycles
     if reconnects > 0:
         for i in range(reconnects):
-            url = urls[i % len(urls)]
+            url, t_type = target_entries[i % len(target_entries)]
             ok, lat, exc = _short_probe(url)
-            latencies_ms.append(lat)
-            if ok:
-                ok_count += 1
-            elif exc is not None:
-                _record_err(exc)
-            completed_ops += 1
+            _record_outcome(t_type, ok, lat, exc)
             _emit_progress("reconnects")
         _emit_progress("reconnects", force=True)
 
@@ -923,6 +1005,8 @@ def _handle_load_stress(job: dict[str, Any], masker: SecretMasker) -> dict[str, 
         "ok_count": ok_count,
         "error_count": error_count,
         "timeout_count": timeout_count,
+        "errors_by_kind": errors_by_kind,
+        "by_target_type": by_target_type,
         "errors_sample": errors_sample,
     }
 

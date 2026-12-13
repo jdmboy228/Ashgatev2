@@ -346,6 +346,45 @@ def _classify_probe_noise(
     return False, ""
 
 
+def reconcile_blocked_visits(
+    visits: list[VisitRecord],
+    blocked_items: list[dict[str, Any]],
+) -> int:
+    """Mark errored visits whose destination was blocked by Ashgate protection as actual_route='blocked'."""
+    if not visits or not blocked_items:
+        return 0
+    blocked_hosts: set[str] = set()
+    blocked_domains: set[str] = set()
+    for item in blocked_items:
+        dest_val = str(item.get("dest") or "").strip()
+        if dest_val:
+            host, _ = split_host_port(dest_val)
+            clean_h = host.strip("[]").strip().lower()
+            if clean_h:
+                blocked_hosts.add(clean_h)
+        dom_val = str(item.get("domain") or "").strip().rstrip(".").lower()
+        if dom_val:
+            blocked_domains.add(dom_val)
+
+    marked = 0
+    for v in visits:
+        if v.actual_route != "error" or v.status_code is not None:
+            continue
+        v_dom = (v.target or "").strip().rstrip(".").lower()
+        v_ip_r = (v.resolved_ip or "").strip().lower()
+        v_ip_m = (v.ip_masked or "").strip().lower()
+        if (
+            (v_dom and (v_dom in blocked_hosts or v_dom in blocked_domains))
+            or (v_ip_r and (v_ip_r in blocked_hosts or mask_ip_partial(v_ip_r).lower() in blocked_hosts))
+            or (v_ip_m and v_ip_m in blocked_hosts)
+        ):
+            v.actual_route = "blocked"
+            v.is_noise = False
+            v.noise_reason = ""
+            marked += 1
+    return marked
+
+
 def reconcile_visit_noise(
     visits: list[VisitRecord],
     leaks: list[LeakFinding],
@@ -379,7 +418,9 @@ def reconcile_visit_noise(
                 v.noise_reason = ""
 
     real_err_count = sum(
-        1 for v in visits if v.status_code is None and v.error and not v.is_noise
+        1
+        for v in visits
+        if v.status_code is None and v.error and not v.is_noise and v.actual_route != "blocked"
     )
     noise_count = sum(1 for v in visits if v.is_noise)
     return real_err_count, noise_count
@@ -514,6 +555,7 @@ __all__ = [
     "make_skip_result",
     "parse_ip_from_text",
     "probe_direct_external_ip",
+    "reconcile_blocked_visits",
     "reconcile_visit_noise",
     "results_to_visits",
 ]

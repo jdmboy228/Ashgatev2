@@ -243,6 +243,8 @@ class WorkerClient:
                 "ok_count": int(last_prog.get("ok_count") or 0),
                 "error_count": int(last_prog.get("error_count") or 0),
                 "timeout_count": int(last_prog.get("timeout_count") or 0),
+                "errors_by_kind": dict(last_prog.get("errors_by_kind") or {}),
+                "by_target_type": dict(last_prog.get("by_target_type") or {}),
                 "errors_sample": list(
                     self.masker.mask_value(last_prog.get("errors_sample") or [])
                 ),

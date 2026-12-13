@@ -110,25 +110,47 @@ class PreflightScenario(BaseScenario):
         ):
             try:
                 ctx.config_guard.backup()
+                orphan_error = getattr(ctx.config_guard, "orphan_cleanup_error", "")
+                if orphan_error:
+                    hint = ctx.config_guard.format_manual_cleanup_hint()
+                    msg = f"{orphan_error}. {hint}" if hint else orphan_error
+                    ctx.log_action(msg)
+                    anomalies.append(
+                        AnomalyFinding(
+                            scenario=self.name,
+                            kind="orphaned_temp_rules",
+                            severity="WARN",
+                            message=ctx.masker.mask_text(msg),
+                            ts=utc_now_iso(),
+                        )
+                    )
                 ctx.config_guard.add_temp_proxy_rule(
                     str(ctx.client_exe),
                     caps.active_proxy_name,
                     children=False,
                     kill_switch=False,
+                    verify_removable=True,
                 )
                 temp_rule_added = True
                 ctx.log_action(
                     f"Добавлено временное правило проксирования для {ctx.client_exe.name} "
-                    f"через {caps.active_proxy_name}"
+                    f"(обратимость отката проверена) через {caps.active_proxy_name}"
                 )
             except APIError as exc:
+                if ctx.config_guard.has_temp_rules():
+                    # First write succeeded, then removal probe was rejected by Ashgate.
+                    temp_rule_added = True
                 if exc.is_forbidden:
                     msg = (
-                        "Сервер Ashgate отклонил добавление временного правила "
+                        "Сервер Ashgate отклонил операцию с временным правилом "
                         "(HTTP 403 forbidden — ограничение тестового токена): "
                         f"{ctx.masker.mask_text(exc.message)}"
                     )
-                    kind = "temp_rule_forbidden"
+                    kind = (
+                        "temp_rule_rollback_blocked"
+                        if ctx.config_guard.rollback_blocked
+                        else "temp_rule_forbidden"
+                    )
                 else:
                     msg = (
                         "Не удалось добавить временное правило проксирования: "

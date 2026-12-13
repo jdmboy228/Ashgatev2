@@ -13,6 +13,7 @@ from .base import (
     build_request_spec,
     ensure_client_exe,
     make_skip_result,
+    reconcile_blocked_visits,
     reconcile_visit_noise,
     results_to_visits,
 )
@@ -288,15 +289,21 @@ class RuTrafficScenario(BaseScenario):
             )
 
         p50, p95, p99 = calc_percentiles(latencies)
+        blocked_visits_count = reconcile_blocked_visits(visits, verdict.blocked_by_protection)
         err_count, noise_count = reconcile_visit_noise(visits, verdict.leaks)
         quic_fallback_used = any(bool(r.get("quic_fallback")) for r in raw_results)
-        ok_count = max(0, len(visits) - err_count - noise_count)
+        ok_count = max(0, len(visits) - err_count - noise_count - blocked_visits_count)
         protocols_tested = sorted({t.protocol for t in targets})
 
         has_fail_anomaly = any(a.severity == "FAIL" for a in anomalies)
         if verdict.leaks or verdict.ru_via_proxy_delta > 0 or has_fail_anomaly:
             status = Status.FAIL
-        elif ok_count == 0 and len(visits) > 0 and verdict.dns_redirected_count == 0:
+        elif (
+            ok_count == 0
+            and len(visits) > 0
+            and verdict.dns_redirected_count == 0
+            and verdict.blocked_by_protection_count == 0
+        ):
             status = Status.WARN
             anomalies.append(
                 AnomalyFinding(
@@ -327,6 +334,7 @@ class RuTrafficScenario(BaseScenario):
             f"ΔruViaProxy={verdict.ru_via_proxy_delta}, Δprotected={verdict.protected_delta}, "
             f"ru_bypassed={verdict.ru_bypassed_count}, "
             f"dns_redirected={verdict.dns_redirected_count}, "
+            f"заблокировано защитой={verdict.blocked_by_protection_count}, "
             f"утечек={len(verdict.leaks)}, аномалий={len(anomalies)}."
         )
         ctx.log_action(f"Сценарий {self.name}: {status.value} ({actual})")
@@ -346,6 +354,7 @@ class RuTrafficScenario(BaseScenario):
             p99_ms=p99,
             errors_count=err_count,
             probe_noise_count=noise_count,
+            blocked_by_protection_count=verdict.blocked_by_protection_count,
             quic_fallback_used=quic_fallback_used,
             leaks=verdict.leaks,
             anomalies=anomalies,
@@ -359,6 +368,8 @@ class RuTrafficScenario(BaseScenario):
                 "conn_snapshots_sample": conn_snapshots[:15],
                 "ru_bypassed_count": verdict.ru_bypassed_count,
                 "dns_redirected_count": verdict.dns_redirected_count,
+                "blocked_by_protection_count": verdict.blocked_by_protection_count,
+                "blocked_by_protection": verdict.blocked_by_protection,
                 "probe_noise_count": noise_count,
                 "quic_fallback_used": quic_fallback_used,
                 "timed_out": timed_out,

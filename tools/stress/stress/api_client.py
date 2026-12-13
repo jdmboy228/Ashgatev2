@@ -1082,7 +1082,12 @@ class AshgateAPIClient:
             autostart=autostart,
             raw_proxies_json=raw_proxies,
         )
-        _, data = self._request("POST", "/api/config", raw_body=raw_body)
+        try:
+            _, data = self._request("POST", "/api/config", raw_body=raw_body)
+        finally:
+            # Server now holds a newly saved/validated config; drop pre-POST proxy bytes cache
+            # so subsequent writes always anchor against a fresh GET /api/state snapshot.
+            self._last_proxies_cache = None
         return data if isinstance(data, dict) else {"ok": True}
 
     def start_capture(

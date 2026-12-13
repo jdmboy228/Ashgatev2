@@ -73,6 +73,12 @@ def _build_replay_cmd(args: argparse.Namespace, seed: int) -> str:
             parts.append("--no-shuffle")
         if getattr(args, "killswitch", False):
             parts.append("--killswitch")
+    if getattr(args, "concurrency", 120) != 120:
+        parts.append(f"--concurrency {int(args.concurrency)}")
+    if getattr(args, "long_conns", 15) != 15:
+        parts.append(f"--long-conns {int(args.long_conns)}")
+    if getattr(args, "reconnects", 40) != 40:
+        parts.append(f"--reconnects {int(args.reconnects)}")
     if getattr(args, "launch", False):
         parts.append("--launch")
     if getattr(args, "log_only", False):
@@ -947,8 +953,10 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         record_action("Выполнение прервано пользователем, выполняется откат...")
     finally:
         # 1. Restore config guard (removes only harness temporary rules)
+        unremovable_temp_rules: list[dict[str, str]] = []
+        config_rollback_error = ""
         if config_guard is not None:
-            had_temp_rules = config_guard.has_temp_rules()
+            had_temp_rules = config_guard.has_temp_rules() or config_guard.has_orphan_temp_rules()
             try:
                 config_guard.restore(retries=3)
                 if had_temp_rules:
@@ -956,13 +964,21 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
                 else:
                     record_action("Временные правила не добавлялись — откат конфигурации не требуется")
             except APIError as exc:
+                unremovable_temp_rules = config_guard.remaining_temp_rules()
+                config_rollback_error = masker.mask_text(
+                    config_guard.rollback_error or str(exc)
+                )
                 record_action(
                     f"Откат временных правил отклонён сервером Ashgate (HTTP {exc.status}): "
-                    f"{masker.mask_text(exc.message)}"
+                    f"{config_rollback_error}"
                 )
             except Exception as exc:
+                unremovable_temp_rules = config_guard.remaining_temp_rules()
+                config_rollback_error = masker.mask_text(
+                    config_guard.rollback_error or str(exc)
+                )
                 record_action(
-                    f"Предупреждение при откате временных правил: {masker.mask_text(str(exc))}"
+                    f"Предупреждение при откате временных правил: {config_rollback_error}"
                 )
 
         # 2. Cleanup worker processes & temp binaries
@@ -1050,6 +1066,8 @@ def _execute_run_or_fuzz(args: argparse.Namespace) -> int:
         incomplete_reason=incomplete_reason,
         active_proxy_name=(caps.active_proxy_name if caps else ""),
         active_proxy_reason=(caps.active_proxy_reason if caps else ""),
+        unremovable_temp_rules=unremovable_temp_rules,
+        config_rollback_error=config_rollback_error,
     )
 
     builder = ReportBuilder(reports_root=reports_dir, masker=masker)
