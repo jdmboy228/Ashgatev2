@@ -120,6 +120,9 @@ type controller struct {
 	// applySession applies config to a running session; tests replace it.
 	// Nil means (*rt.Session).Apply.
 	applySession func(*rt.Session, *config.Config) error
+	// detectCompat runs the compatibility scan; tests replace it. Nil means
+	// process.DetectCompat.
+	detectCompat func() process.CompatReport
 	// autoBusy is set while a background autostart read runs.
 	autoBusy bool
 	// alive says, per rule key, whether the rule's app is running; see alive.go.
@@ -1154,7 +1157,11 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 			http.Error(w, "method", http.StatusMethodNotAllowed)
 			return
 		}
-		writeJSON(w, http.StatusOK, process.DetectCompat())
+		detect := c.detectCompat
+		if detect == nil {
+			detect = process.DetectCompat
+		}
+		writeJSON(w, http.StatusOK, detect())
 	case "/api/debug/pprof/heap":
 		c.heapProfile(w, r)
 	case "/api/window":

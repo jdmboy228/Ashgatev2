@@ -679,7 +679,7 @@ function loadCompat(force) {
   compatState.loading = true;
   compatState.err = "";
   paintCompat();
-  getJSON("/api/diagnostics/compat").then((res) => {
+  getJSON("/api/diagnostics/compat", { cache: "no-store" }).then((res) => {
     compatState = {
       loading: false,
       loaded: true,
@@ -1824,8 +1824,8 @@ async function post(path, body) {
   return data;
 }
 // getJSON reads a GET endpoint; an error answer throws with its text.
-async function getJSON(path) {
-  const r = await apiFetch(path);
+async function getJSON(path, opts) {
+  const r = await apiFetch(path, opts);
   const data = await r.json().catch(() => null);
   if (!r.ok) throw new Error((data && data.error) || "ошибка");
   return data;

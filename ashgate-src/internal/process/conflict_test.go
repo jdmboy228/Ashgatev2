@@ -153,6 +153,126 @@ func TestBuildCompatReportDeduplication(t *testing.T) {
 	}
 }
 
+func TestFilterConflictProcessesExcludesOwnAndChildTree(t *testing.T) {
+	self := selfProcessInfo{pid: 1000, started: 100}
+	procs := []processEntry{
+		{name: "explorer.exe", pid: 500, ppid: 1, path: `c:\windows\explorer.exe`, started: 10},
+		// Current Ashgate process.
+		{name: "ashgate.exe", pid: 1000, ppid: 500, path: `c:\program files\ashgate\ashgate.exe`, started: 100},
+		// Direct child process (e.g. killswitch-guard) with the same binary path.
+		{name: "ashgate.exe", pid: 1001, ppid: 1000, path: `c:\program files\ashgate\ashgate.exe`, started: 105},
+		// Direct child helper with a conflicting rule name (must still be excluded by PID tree).
+		{name: "sing-box.exe", pid: 1002, ppid: 1000, path: `c:\program files\ashgate\helpers\sing-box.exe`, started: 106},
+		// Multi-hop descendant (grandchild through a non-conflicting wrapper).
+		{name: "wrapper.exe", pid: 1003, ppid: 1000, path: `c:\program files\ashgate\wrapper.exe`, started: 107},
+		{name: "winws.exe", pid: 1004, ppid: 1003, path: `c:\program files\ashgate\winws.exe`, started: 108},
+		// Independent second Ashgate instance (same exe path, unrelated parent): MUST be reported.
+		{name: "ashgate.exe", pid: 2000, ppid: 500, path: `c:\program files\ashgate\ashgate.exe`, started: 95},
+		// Unrelated third-party conflicting program: MUST be reported.
+		{name: "v2rayN.exe", pid: 3000, ppid: 500, path: `d:\tools\v2rayn\v2rayn.exe`, started: 110},
+		// Reused-PID case: ppid equals self.pid, but started BEFORE self -> NOT our child, MUST be reported.
+		{name: "Proxifier.exe", pid: 4000, ppid: 1000, path: `d:\tools\proxifier\proxifier.exe`, started: 50},
+		// Cyclic PPID entries: must terminate without looping and still report.
+		{name: "zapret.exe", pid: 5001, ppid: 5002, started: 120},
+		{name: "helper.exe", pid: 5002, ppid: 5001, started: 115},
+	}
+
+	detector := compatDetector{
+		self:     func() selfProcessInfo { return self },
+		procs:    func() []processEntry { return procs },
+		services: func() []serviceEntry { return nil },
+		hvci:     func() *bool { return nil },
+	}
+
+	report := detector.DetectCompat()
+	want := []struct {
+		name  string
+		pid   uint32
+		label string
+	}{
+		{"ashgate.exe", 2000, "Другой экземпляр Ashgate"},
+		{"v2rayN.exe", 3000, "v2rayN"},
+		{"Proxifier.exe", 4000, "Proxifier"},
+		{"zapret.exe", 5001, "WinDivert / DPI-фильтр"},
+	}
+	if len(report.Conflicts) != len(want) {
+		t.Fatalf("DetectCompat().Conflicts = %+v, want %d items", report.Conflicts, len(want))
+	}
+	for i, w := range want {
+		got := report.Conflicts[i]
+		if got.Name != w.name || got.PID != w.pid || got.Label != w.label {
+			t.Errorf("Conflicts[%d] = %+v, want name=%q pid=%d label=%q", i, got, w.name, w.pid, w.label)
+		}
+	}
+
+	gotList := detector.Conflicts()
+	wantList := []string{
+		"ashgate.exe (PID 2000)",
+		"v2rayN.exe (PID 3000)",
+		"Proxifier.exe (PID 4000)",
+		"zapret.exe (PID 5001)",
+	}
+	if len(gotList) != len(wantList) {
+		t.Fatalf("Conflicts() = %v, want %v", gotList, wantList)
+	}
+	for i := range wantList {
+		if gotList[i] != wantList[i] {
+			t.Errorf("Conflicts()[%d] = %q, want %q", i, gotList[i], wantList[i])
+		}
+	}
+}
+
+func TestCompatDetectorRescansWithoutCaching(t *testing.T) {
+	self := selfProcessInfo{pid: 1000, started: 100}
+	snapshots := [][]processEntry{
+		{
+			{name: "ashgate.exe", pid: 1000, ppid: 500, started: 100},
+			{name: "ashgate.exe", pid: 1001, ppid: 1000, started: 105}, // own child (killswitch-guard)
+			{name: "v2rayN.exe", pid: 3000, ppid: 500, started: 110},
+		},
+		{
+			{name: "ashgate.exe", pid: 1000, ppid: 500, started: 100},
+			{name: "ashgate.exe", pid: 1001, ppid: 1000, started: 105}, // only own child remains
+		},
+		{
+			{name: "ashgate.exe", pid: 1000, ppid: 500, started: 100},
+			{name: "ashgate.exe", pid: 1001, ppid: 1000, started: 105},
+			{name: "ashgate.exe", pid: 2500, ppid: 500, started: 120}, // real second instance
+		},
+	}
+
+	calls := 0
+	detector := compatDetector{
+		self: func() selfProcessInfo { return self },
+		procs: func() []processEntry {
+			idx := calls
+			calls++
+			return snapshots[idx]
+		},
+		services: func() []serviceEntry { return nil },
+		hvci:     func() *bool { return nil },
+	}
+
+	r1 := detector.DetectCompat()
+	if len(r1.Conflicts) != 1 || r1.Conflicts[0].Name != "v2rayN.exe" || r1.Conflicts[0].PID != 3000 {
+		t.Fatalf("scan 1: got %+v, want single v2rayN.exe PID 3000", r1.Conflicts)
+	}
+
+	r2 := detector.DetectCompat()
+	if len(r2.Conflicts) != 0 {
+		t.Fatalf("scan 2: got %+v, want 0 conflicts when only Ashgate and its child run", r2.Conflicts)
+	}
+
+	r3 := detector.DetectCompat()
+	if len(r3.Conflicts) != 1 || r3.Conflicts[0].Name != "ashgate.exe" || r3.Conflicts[0].PID != 2500 {
+		t.Fatalf("scan 3: got %+v, want second ashgate.exe PID 2500", r3.Conflicts)
+	}
+
+	if calls != 3 {
+		t.Fatalf("snapshot calls = %d, want 3", calls)
+	}
+}
+
 func TestDetectCompatSmoke(t *testing.T) {
 	report := DetectCompat()
 	if report.Conflicts == nil || report.AntiCheats == nil {

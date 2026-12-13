@@ -2709,6 +2709,75 @@ func TestStateSystemDNSAndCompatEndpoint(t *testing.T) {
 	}
 }
 
+func TestCompatEndpointRescansOnEveryRequest(t *testing.T) {
+	cfg := config.Default()
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, nil, hooks{})
+	defer c.shutdown()
+
+	hvciOff := false
+	reports := []process.CompatReport{
+		{
+			Conflicts: []process.ConflictItem{
+				{Name: "v2rayN.exe", PID: 4321, Category: "vpn_proxy", Label: "v2rayN", Source: "process"},
+			},
+			AntiCheats:  []process.ConflictItem{},
+			HVCIEnabled: &hvciOff,
+		},
+		{
+			Conflicts:   []process.ConflictItem{},
+			AntiCheats:  []process.ConflictItem{},
+			HVCIEnabled: &hvciOff,
+		},
+	}
+	calls := 0
+	c.detectCompat = func() process.CompatReport {
+		r := reports[calls]
+		calls++
+		return r
+	}
+
+	getCompat := func() process.CompatReport {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/diagnostics/compat", nil)
+		req.Host = "127.0.0.1:5000"
+		req.Header.Set(tokenHeader, c.token)
+		rr := httptest.NewRecorder()
+		c.Handler().ServeHTTP(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("GET /api/diagnostics/compat: %d %s", rr.Code, rr.Body.String())
+		}
+		if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("Cache-Control = %q, want no-store", cc)
+		}
+		var out process.CompatReport
+		if err := json.Unmarshal(rr.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal compat: %v", err)
+		}
+		return out
+	}
+
+	first := getCompat()
+	if len(first.Conflicts) != 1 || first.Conflicts[0].Name != "v2rayN.exe" || first.Conflicts[0].PID != 4321 {
+		t.Fatalf("first scan = %+v, want 1 conflict (v2rayN.exe PID 4321)", first.Conflicts)
+	}
+
+	second := getCompat()
+	if len(second.Conflicts) != 0 {
+		t.Fatalf("second scan = %+v, want 0 conflicts after rescan", second.Conflicts)
+	}
+	if calls != 2 {
+		t.Fatalf("detectCompat called %d times, want 2", calls)
+	}
+
+	// Verify UI requests /api/diagnostics/compat with explicit cache: "no-store".
+	jsRR := httptest.NewRecorder()
+	c.Handler().ServeHTTP(jsRR, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	js := jsRR.Body.String()
+	if !strings.Contains(js, `getJSON("/api/diagnostics/compat", { cache: "no-store" })`) {
+		t.Fatalf("/app.js must fetch /api/diagnostics/compat with cache: no-store")
+	}
+}
+
 func TestStateHidesBridgePassAndSubscriptionSealed(t *testing.T) {
 	const (
 		bridgePass = "live-auto-bridge-pass-987"
