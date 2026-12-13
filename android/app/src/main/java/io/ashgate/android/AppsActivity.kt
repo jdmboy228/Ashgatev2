@@ -96,7 +96,8 @@ class AppsActivity : Activity() {
                 return@thread
             }
             val initial = Store.apps(this)
-            val chosen = initial.toMutableSet()
+            val selection = AppSelection(initial)
+            val chosen = selection.chosen
             val found = try {
                 launcherApps(this)
             } catch (e: Exception) {
@@ -110,25 +111,22 @@ class AppsActivity : Activity() {
                 emptyList<ResolveInfo>()
             }
             val apps = found
-                .mapNotNull {
-                    try {
-                        App(it.activityInfo.packageName, labelOf(packageManager, it), it)
-                    } catch (e: Exception) {
-                        // Приложение удаляется в данный момент.
+                .map {
+                    val pkg = it.activityInfo.packageName
+                    val label = selection.addInstalled(pkg, { labelOf(packageManager, it) }) { e ->
                         AppLog.d(
                             LogComponent.UI,
                             LogEvents.UI_ERROR_UNHANDLED,
                             "app label read failed",
-                            mapOf("process" to it.activityInfo.packageName),
+                            mapOf("process" to pkg),
                             throwable = e,
                             rateLimitKey = "app_label",
                         )
-                        null
                     }
+                    App(pkg, label, it)
                 }
                 // Сначала выбранные, затем по имени без зависимости от локали.
                 .sortedWith(compareBy({ it.pkg !in chosen }, { it.label.lowercase(Locale.ROOT) }))
-            val installedPkgs = apps.mapTo(HashSet()) { it.pkg }
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
                 before = initial
@@ -141,8 +139,7 @@ class AppsActivity : Activity() {
                 list.animate().alpha(1f).setDuration(200).start()
                 list.setOnItemClickListener { _, row, position, _ ->
                     val app = rows.getItem(position) as? App ?: return@setOnItemClickListener
-                    chosen.retainAll(installedPkgs)
-                    if (!chosen.remove(app.pkg)) chosen.add(app.pkg)
+                    selection.toggle(app.pkg)
                     val isOn = app.pkg in chosen
                     val uid = try {
                         app.info.activityInfo.applicationInfo.uid
