@@ -809,6 +809,16 @@ func TestLeaks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("pktmon: %v", err)
 		}
+		targetHost, targetPortStr, _ := net.SplitHostPort(harness.TargetTCP)
+		targetPort, _ := strconv.Atoi(targetPortStr)
+		targetIP := net.ParseIP(targetHost)
+		preKillTCP := map[int]int{}
+		for _, sk := range harness.Sockets() {
+			if sk.Proto == "tcp" && sk.Remote != nil && targetIP != nil && sk.Remote.Equal(targetIP) && sk.RPort == targetPort {
+				preKillTCP[sk.LPort] = sk.State
+			}
+		}
+		killUTC := time.Now().UTC()
 		if out, err := harness.Run("taskkill", "/F", "/PID", strconv.Itoa(a2.PID)); err != nil {
 			_, _ = cap.Stop() // release pktmon before the next attempt
 			t.Fatalf("taskkill: %v: %s", err, out)
@@ -826,6 +836,7 @@ func TestLeaks(t *testing.T) {
 			exe string
 			res harness.ClientResult
 		}
+		probeUTC := time.Now().UTC()
 		var tries []blockedAttempt
 		for i := 0; i < 3; i++ {
 			tries = append(tries, blockedAttempt{
@@ -840,6 +851,7 @@ func TestLeaks(t *testing.T) {
 			})
 		}
 		// Loopback exception must remain open for all blocked executables.
+		loopUTC := time.Now().UTC()
 		var loopTries []blockedAttempt
 		for _, exe := range append([]string{s.Client}, extraClients...) {
 			loopTries = append(loopTries, blockedAttempt{
@@ -871,6 +883,33 @@ func TestLeaks(t *testing.T) {
 		}
 		if leak := harness.Filter(pkts, harness.ToTestNet(directHost())); len(leak) > 0 {
 			t.Errorf("packets left after the main process was killed:%s", harness.Brief(leak, 10))
+			t.Logf("guard sample %d utc: taskkill=%s probes=%s loopback=%s pre_kill_target_tcp=%d",
+				guardAttempt,
+				killUTC.Format(time.RFC3339Nano),
+				probeUTC.Format(time.RFC3339Nano),
+				loopUTC.Format(time.RFC3339Nano),
+				len(preKillTCP),
+			)
+			shown := 0
+			for _, p := range leak {
+				dstIP := p.DstIP()
+				if p.Proto != "tcp" || p.DstPort != targetPort || targetIP == nil || dstIP == nil || !targetIP.Equal(dstIP) {
+					continue
+				}
+				state, inSnap := preKillTCP[p.SrcPort]
+				t.Logf("guard sample %d targetTCP[%d]: utc=%s sport=%d in_snap=%v state=%d",
+					guardAttempt,
+					shown,
+					p.Time.UTC().Format(time.RFC3339Nano),
+					p.SrcPort,
+					inSnap,
+					state,
+				)
+				shown++
+				if shown == 10 {
+					break
+				}
+			}
 		}
 		if err := waitDriverGone(20 * time.Second); err != nil {
 			t.Errorf("the guard did not stop WinDivert: %v", err)
