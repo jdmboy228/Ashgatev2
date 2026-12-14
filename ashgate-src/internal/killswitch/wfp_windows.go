@@ -22,12 +22,10 @@ import (
 
 // Fixed WFP provider and sublayer identities owned by Ashgate.
 //
-// All Ashgate kill-switch filters live under AshgateProviderGUID and
-// AshgateSubLayerGUID (weight 0xFFFF). Using a dedicated persistent sublayer
-// with maximum weight together with FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT and
-// maximum filter weight guarantees that our hard-block verdict is evaluated
-// first in WFP arbitration and cannot be overridden by permit rules in other
-// sublayers (Windows Firewall, third-party firewalls, or antivirus products).
+// Request the highest sublayer priority. BFE can return a different weight
+// (e.g. 0xffeb on Windows Server). It orders sublayers, not the filters within
+// Ashgate's sublayer. Validate ownership and persistence, and always check
+// the exact 64-bit filter weights for emergency, permit and standby rules.
 var (
 	// AshgateProviderGUID identifies Ashgate as a WFP provider.
 	// {9A7E4B21-6C3D-4F18-A2B5-8E1D4C7F9031}
@@ -377,21 +375,22 @@ func fwpmSubLayerAdd0(engine uintptr, sl *fwpmSubLayer0) error {
 	return wfpErr("FwpmSubLayerAdd0", r1)
 }
 
-func fwpmSubLayerGetByKey0(engine uintptr, key *windows.GUID) (bool, error) {
-	exists, _, _, err := fwpmSubLayerGetSpec0(engine, key)
-	return exists, err
+func ownedSubLayer(sl *fwpmSubLayer0) bool {
+	return sl != nil && sl.subLayerKey == AshgateSubLayerGUID &&
+		sl.providerKey != nil && *sl.providerKey == AshgateProviderGUID
 }
 
 func fwpmSubLayerGetSpec0(engine uintptr, key *windows.GUID) (exists, persistent bool, weight uint16, err error) {
 	var sl *fwpmSubLayer0
 	r1, _, _ := procFwpmSubLayerGetByKey0.Call(engine, uintptr(unsafe.Pointer(key)), uintptr(unsafe.Pointer(&sl)))
 	if sl != nil {
-		persistent = (sl.flags & fwpmSubLayerFlagPersistent) != 0
-		weight = sl.weight
-		fwpmFreeMemory0(unsafe.Pointer(&sl))
+		defer fwpmFreeMemory0(unsafe.Pointer(&sl))
 	}
 	if r1 == 0 {
-		return true, persistent, weight, nil
+		if !ownedSubLayer(sl) {
+			return false, false, 0, errors.New("wfp: unexpected kill switch sublayer owner")
+		}
+		return true, sl.flags&fwpmSubLayerFlagPersistent != 0, sl.weight, nil
 	}
 	if syscall.Errno(r1) == fwpESubLayerNotFound {
 		return false, false, 0, nil
@@ -1216,7 +1215,7 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 		return created, err
 	}
 	if hasSL {
-		if !slPersistent || slWeight != wfpMaxSubLayerWeight {
+		if !slPersistent || slWeight == 0 {
 			return created, fmt.Errorf("wfp: kill switch sublayer spec mismatch (persistent=%v weight=0x%04x)", slPersistent, slWeight)
 		}
 		return created, nil
@@ -1500,7 +1499,7 @@ func checkMetadataOK(engine uintptr) (hasProv, hasSL, slPersistent bool, slWeigh
 // AshgateSubLayerGUID with process-scoped dynamic soft permits (max-1).
 //
 // Sequence (make-before-break, fail-closed):
-//  0. Ensure persistent provider + sublayer (weight 0xFFFF) exist.
+//  0. Ensure persistent provider + sublayer (request weight 0xFFFF) exist.
 //  1. Open/reuse dynamic session and add missing dynamic soft permits (keeping
 //     any previous dynamic permits temporarily so active apps are not disrupted
 //     while standby filters transition).
@@ -1537,7 +1536,7 @@ func (b *wfpBackend) Arm(paths []string, beforeLift func() error) ([]string, err
 			b.closeDynamicLocked()
 		} else if existing, enumErr := enumProviderFilters(b.dynEngine, AshgateProviderGUID); enumErr != nil {
 			b.closeDynamicLocked()
-		} else if hasProv && hasSL && slPersistent && slWeight == wfpMaxSubLayerWeight &&
+		} else if hasProv && hasSL && slPersistent && slWeight != 0 &&
 			isExactArmedState(existing, b.dynFilterIDs, chunks) {
 			if beforeLift != nil {
 				if err := beforeLift(); err != nil {
@@ -1563,7 +1562,7 @@ func (b *wfpBackend) Arm(paths []string, beforeLift func() error) ([]string, err
 		b.closeDynamicLocked()
 		return nil, err
 	}
-	if hasSL && (!slPersistent || slWeight != wfpMaxSubLayerWeight) {
+	if hasSL && (!slPersistent || slWeight == 0) {
 		b.closeDynamicLocked()
 		return nil, fmt.Errorf("wfp: kill switch sublayer spec mismatch (persistent=%v weight=0x%04x)", slPersistent, slWeight)
 	}
@@ -1838,11 +1837,11 @@ func (b *wfpBackend) syncGuard(paths []string) ([]string, error) {
 		stats.metadata = time.Since(start)
 		return nil, err
 	}
-	if hasSL && (!slPersistent || slWeight != wfpMaxSubLayerWeight) {
+	if hasSL && (!slPersistent || slWeight == 0) {
 		stats.metadata = time.Since(start)
 		return nil, fmt.Errorf("wfp guard: kill switch sublayer spec mismatch (persistent=%v weight=0x%04x)", slPersistent, slWeight)
 	}
-	metaOK := hasProv && hasSL && slPersistent && slWeight == wfpMaxSubLayerWeight
+	metaOK := hasProv && hasSL && slPersistent && slWeight != 0
 	stats.metadata = time.Since(start)
 
 	start = time.Now()
@@ -2252,6 +2251,9 @@ func (s WFPState) EffectivelyBlocked(program string) bool {
 // four ALE layers: covered by valid standby persistent hard blocks AND valid
 // dynamic soft permits, with no effective block shadowing it.
 func (s WFPState) ArmedFor(program string) bool {
+	if !s.HasProvider || !s.HasSubLayer || !s.SubLayerPersistent || s.SubLayerWeight == 0 {
+		return false
+	}
 	standby := map[string]bool{}
 	permit := map[string]bool{}
 	for _, f := range s.Filters {
@@ -2384,7 +2386,7 @@ func evaluateWFPState(hasProv, hasTransferProv, hasSL, slPersistent bool, slWeig
 		st.Filters = append(st.Filters, expandWFPFilterInfo(e)...)
 	}
 
-	slValid := hasSL && slPersistent && slWeight == wfpMaxSubLayerWeight
+	slValid := hasSL && slPersistent && slWeight != 0
 	if !slValid {
 		return st
 	}

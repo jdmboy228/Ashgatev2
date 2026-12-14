@@ -874,13 +874,27 @@ func TestEvaluateWFPStateArbitration(t *testing.T) {
 	transfer := makeExistingEntriesWith(400, chunks, fwpmFilterFlagPersistent|fwpmFilterFlagClearActionRight, fwpActionBlock, wfpMaxFilterWeight, transferProvider)
 
 	// Invalid sublayer -> never effectively blocked.
-	stBadSL := evaluateWFPState(true, false, true, true, wfpMaxSubLayerWeight-1, standby)
+	stBadSL := evaluateWFPState(true, false, true, true, 0, standby)
 	if stBadSL.HasEffectiveBlocks() || stBadSL.EffectivelyBlocked(prog) {
 		t.Fatalf("invalid sublayer weight must not report effective blocks: %+v", stBadSL)
 	}
 	stMissingSL := evaluateWFPState(true, false, false, false, 0, standby)
 	if stMissingSL.HasEffectiveBlocks() || stMissingSL.EffectivelyBlocked(prog) {
 		t.Fatalf("missing sublayer must not report effective blocks: %+v", stMissingSL)
+	}
+
+	// The relative order of filters within the sublayer is independent of
+	// the sublayer priority assigned by BFE on the Windows runner.
+	for _, weight := range []uint16{0xffeb, 0xfffe} {
+		blocked := evaluateWFPState(true, false, true, true, weight, standby)
+		armed := evaluateWFPState(true, false, true, true, weight, append(slices.Clone(standby), permits...))
+		if !blocked.EffectivelyBlocked(prog) || !armed.ArmedFor(prog) || armed.HasEffectiveBlocks() {
+			t.Fatalf("incorrect arbitration for assigned sublayer weight %#x", weight)
+		}
+	}
+	nonPersistent := evaluateWFPState(true, false, true, false, 0xffeb, append(slices.Clone(standby), permits...))
+	if nonPersistent.ArmedFor(prog) || nonPersistent.HasEffectiveBlocks() {
+		t.Fatal("accepted a non-persistent sublayer")
 	}
 
 	// Standby alone -> effectively blocked on all 4 layers, not armed.
@@ -943,5 +957,25 @@ func TestEvaluateWFPStateArbitration(t *testing.T) {
 	stWildcard := evaluateWFPState(true, false, true, true, wfpMaxSubLayerWeight, append(slices.Clone(emergency), wildcard))
 	if stWildcard.EffectivelyBlocked(prog) {
 		t.Fatalf("wildcard override on CONNECT_V4 must clear EffectivelyBlocked: %+v", stWildcard)
+	}
+}
+
+func TestOwnedSubLayer(t *testing.T) {
+	sl := fwpmSubLayer0{subLayerKey: AshgateSubLayerGUID, providerKey: &AshgateProviderGUID, weight: 0xffeb}
+	if !ownedSubLayer(&sl) {
+		t.Fatal("rejected Ashgate sublayer")
+	}
+	sl.providerKey = &transferProvider
+	if ownedSubLayer(&sl) {
+		t.Fatal("accepted another provider")
+	}
+	sl.providerKey = nil
+	if ownedSubLayer(&sl) || ownedSubLayer(nil) {
+		t.Fatal("accepted missing owner or sublayer")
+	}
+	sl.providerKey = &AshgateProviderGUID
+	sl.subLayerKey = transferProvider
+	if ownedSubLayer(&sl) {
+		t.Fatal("accepted unrelated sublayer")
 	}
 }

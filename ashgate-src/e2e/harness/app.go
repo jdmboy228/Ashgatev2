@@ -21,6 +21,7 @@ import (
 	"golang.org/x/sys/windows/registry"
 
 	"ashgate/internal/config"
+	"ashgate/internal/killswitch"
 )
 
 // The WebView2 policy key the harness falls back to when the environment
@@ -426,7 +427,10 @@ func (a *App) StartCapture() error {
 	if err := a.Post("/api/start", nil, nil); err != nil {
 		return err
 	}
-	return Eventually(30*time.Second, 300*time.Millisecond, func() error {
+	var blocked int
+	var reason string
+	err := Eventually(30*time.Second, 300*time.Millisecond, func() error {
+		blocked = 0
 		s, err := a.State()
 		if err != nil {
 			return err
@@ -440,10 +444,23 @@ func (a *App) StartCapture() error {
 		// Versions before 0.9.1 report running before the kill-switch
 		// firewall block is lifted.
 		if len(s.KillSwitch.Blocked) > 0 {
+			blocked = len(s.KillSwitch.Blocked)
+			reason = s.KillSwitch.Error
 			return errors.New("kill-switch firewall block not lifted yet")
 		}
 		return nil
 	})
+	if err == nil || blocked == 0 {
+		return err
+	}
+	// Diagnose only a timed-out start. Never log the list of application paths.
+	if reason != "" && (!strings.HasPrefix(reason, "wfp") || strings.ContainsAny(reason, "\r\n\\/")) {
+		reason = "non-WFP error"
+	}
+	st, inspectErr := killswitch.InspectWFP()
+	return fmt.Errorf("%w (blocked=%d error=%q inspect=%v sublayer=%v persistent=%v weight=%#x emergency=%v standby=%v permits=%v effective=%v transfer=%v)",
+		err, blocked, reason, inspectErr, st.HasSubLayer, st.SubLayerPersistent, st.SubLayerWeight,
+		st.HasEmergencyBlocks(), st.HasStandbyBlocks(), st.HasDynamicPermits(), st.HasEffectiveBlocks(), st.HasTransferProvider)
 }
 
 // StopCapture presses Stop and waits until capture ends.

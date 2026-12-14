@@ -1138,7 +1138,7 @@ func killSwitchTargetsFromConfig(c *config.Config) []string {
 
 func verifyWFPStateAfterKill(t *testing.T, attempt int, st killswitch.WFPState, expectedTargets []string) {
 	t.Helper()
-	if !st.HasProvider || !st.HasSubLayer || !st.SubLayerPersistent || st.SubLayerWeight != 0xFFFF {
+	if !st.HasProvider || !st.HasSubLayer || !st.SubLayerPersistent || st.SubLayerWeight == 0 {
 		t.Errorf("WFP metadata after kill: provider=%v sublayer=%v persistent=%v weight=0x%04x",
 			st.HasProvider, st.HasSubLayer, st.SubLayerPersistent, st.SubLayerWeight)
 	}
@@ -1234,7 +1234,7 @@ func waitArmedKillRules(baseTargets []string, timeout time.Duration) (killswitch
 			return err
 		}
 		last = st
-		if !st.HasProvider || !st.HasSubLayer || !st.SubLayerPersistent || st.SubLayerWeight != 0xFFFF {
+		if !st.HasProvider || !st.HasSubLayer || !st.SubLayerPersistent || st.SubLayerWeight == 0 {
 			return fmt.Errorf("WFP metadata not ready (prov=%v sl=%v persistent=%v weight=0x%04x)",
 				st.HasProvider, st.HasSubLayer, st.SubLayerPersistent, st.SubLayerWeight)
 		}
