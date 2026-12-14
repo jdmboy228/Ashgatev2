@@ -21,10 +21,20 @@ import (
 	"ashgate/internal/windivert"
 )
 
-// guardBlock blocks the saved targets when the parent dies.
-// Tests override it to avoid touching WFP.
-var guardBlock = func(state string, targets []string) error {
-	return New(state).Block(targets)
+// Tests supply an in-memory backend instead of changing WFP.
+var newGuardBackend = newDefaultBackend
+
+// Firewall.Block also persists the UI snapshot and cleans up old firewall
+// rules. Record the end of the actual WFP operation before either can stall.
+type guardBackend struct {
+	Backend
+	syncEnd time.Time
+}
+
+func (b *guardBackend) Sync(paths []string) ([]string, error) {
+	applied, err := b.Backend.Sync(paths)
+	b.syncEnd = time.Now()
+	return applied, err
 }
 
 // guardStopDriver unloads WinDivert after the targets are blocked.
@@ -110,13 +120,16 @@ func StartGuardWatch(state string, onUnexpectedExit func(pid int, err error)) (s
 // gone, so no other process holds the logs. When a logger already exists (a
 // test with its own directory) it is used and left open.
 func triggerGuard(parentPID uint32, state string) error {
+	start := time.Now()
 	targets := LoadTargets(state)
 	targetsCount := len(targets)
-	// Block first, unload driver and log after: milliseconds must not pass
-	// before the traffic is cut off.
-	start := time.Now()
-	err := guardBlock(state, targets)
-	applyMS := time.Since(start).Milliseconds()
+	// Sync reconciles against live WFP filters. The old UI snapshot is not
+	// needed by a one-shot guard and must not delay emergency protection.
+	backend := &guardBackend{Backend: newGuardBackend()}
+	fw := &Firewall{state: state, backend: backend}
+	err := fw.Block(targets)
+	applyMS := backend.syncEnd.Sub(start).Milliseconds()
+	postMS := time.Since(backend.syncEnd).Milliseconds()
 
 	stopStart := time.Now()
 	_ = guardStopDriver()
@@ -138,6 +151,7 @@ func triggerGuard(parentPID uint32, state string) error {
 			"parent_pid", parentPID,
 			"targets_count", targetsCount,
 			"apply_ms", applyMS,
+			"post_apply_ms", postMS,
 			"driver_stop_ms", driverStopMS,
 			"result", result,
 			"err", err)

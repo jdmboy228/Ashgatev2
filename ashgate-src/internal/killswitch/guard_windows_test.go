@@ -79,15 +79,14 @@ func spawnGuardTestHelper(t *testing.T, mode string, extraEnv []string, inherit 
 func hookGuardAction(t *testing.T) *int {
 	t.Helper()
 	var calls int
-	oldBlock := guardBlock
+	oldBackend := newGuardBackend
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error {
-		calls++
-		return nil
+	newGuardBackend = func() Backend {
+		return &mockBackend{filterSync: func(paths []string) ([]string, error) { calls++; return paths, nil }}
 	}
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
-		guardBlock = oldBlock
+		newGuardBackend = oldBackend
 		guardStopDriver = oldStop
 	})
 	return &calls
@@ -288,12 +287,12 @@ func TestTriggerGuardLogsTriggered(t *testing.T) {
 	if err := SaveTargets(state, targets); err != nil {
 		t.Fatal(err)
 	}
-	oldBlock := guardBlock
+	oldBackend := newGuardBackend
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error { return nil }
+	newGuardBackend = func() Backend { return &mockBackend{} }
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
-		guardBlock = oldBlock
+		newGuardBackend = oldBackend
 		guardStopDriver = oldStop
 	})
 
@@ -335,12 +334,12 @@ func TestTriggerGuardLogsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockErr := errors.New("wfp failed")
-	oldBlock := guardBlock
+	oldBackend := newGuardBackend
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error { return blockErr }
+	newGuardBackend = func() Backend { return &mockBackend{syncErr: blockErr} }
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
-		guardBlock = oldBlock
+		newGuardBackend = oldBackend
 		guardStopDriver = oldStop
 	})
 
@@ -421,15 +420,15 @@ func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
 	if err := SaveTargets(state, []string{`C:\Apps\one.exe`}); err != nil {
 		t.Fatal(err)
 	}
-	oldBlock := guardBlock
+	oldBackend := newGuardBackend
 	oldStop := guardStopDriver
-	guardBlock = func(string, []string) error { return nil }
+	newGuardBackend = func() Backend { return &mockBackend{} }
 	guardStopDriver = func() error {
 		time.Sleep(180 * time.Millisecond)
 		return nil
 	}
 	t.Cleanup(func() {
-		guardBlock = oldBlock
+		newGuardBackend = oldBackend
 		guardStopDriver = oldStop
 	})
 
@@ -447,5 +446,45 @@ func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
 	}
 	if driverStopMS < 150 {
 		t.Errorf("driver_stop_ms = %.0f, want >= 150", driverStopMS)
+	}
+}
+
+type slowGuardCleanup struct{ mockBackend }
+
+func (b *slowGuardCleanup) CleanLegacy() error {
+	time.Sleep(250 * time.Millisecond)
+	return b.mockBackend.CleanLegacy()
+}
+
+func TestGuardTimesSyncSeparatelyFromPersistenceAndCleanup(t *testing.T) {
+	dir := initGuardLogging(t)
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	target := `C:\Apps\one.exe`
+	if err := SaveTargets(state, []string{target}); err != nil {
+		t.Fatal(err)
+	}
+	oldBackend, oldStop := newGuardBackend, guardStopDriver
+	defer func() { newGuardBackend, guardStopDriver = oldBackend, oldStop }()
+	b := &slowGuardCleanup{}
+	b.filterSync = func(paths []string) ([]string, error) {
+		time.Sleep(30 * time.Millisecond)
+		return paths, nil
+	}
+	newGuardBackend = func() Backend { return b }
+	guardStopDriver = func() error { return nil }
+	if err := triggerGuard(1, state); err != nil {
+		t.Fatal(err)
+	}
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 {
+		t.Fatal("missing guard record")
+	}
+	apply, _ := recs[0]["apply_ms"].(float64)
+	post, _ := recs[0]["post_apply_ms"].(float64)
+	if apply < 30 || apply >= 250 || post < 250 {
+		t.Fatalf("apply=%v post=%v", apply, post)
+	}
+	if got := NewWithBackend(state, b).Blocked(); len(got) != 1 || got[0] != target || b.legacyCalls != 1 {
+		t.Fatalf("persisted=%v cleanup=%d", got, b.legacyCalls)
 	}
 }
