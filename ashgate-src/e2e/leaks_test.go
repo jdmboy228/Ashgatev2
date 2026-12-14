@@ -753,21 +753,7 @@ func TestLeaks(t *testing.T) {
 					KillSwitch: harness.Bool(true),
 				})
 			}
-			seen := map[string]bool{}
-			for _, r := range c.EffectiveRules() {
-				if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {
-					continue
-				}
-				p := strings.Trim(strings.TrimSpace(r.Process), `"`)
-				if p == "" {
-					continue
-				}
-				if low := strings.ToLower(p); !seen[low] {
-					seen[low] = true
-					expectedTargets = append(expectedTargets, p)
-				}
-			}
-			slices.Sort(expectedTargets)
+			expectedTargets = killSwitchTargetsFromConfig(c)
 		}); err != nil {
 			t.Fatalf("add kill-switch rules: %v", err)
 		}
@@ -916,6 +902,8 @@ func TestLeaks(t *testing.T) {
 		}
 		var gotApplyMS float64
 		var gotTargets float64
+		var gotPermitsSeen float64
+		var gotGuardPath string
 		if err := harness.Eventually(5*time.Second, 250*time.Millisecond, func() error {
 			recs, err := diag.Query(diag.QueryFilter{
 				Dirs:  []string{logging.DefaultLogDir()},
@@ -933,6 +921,14 @@ func TestLeaks(t *testing.T) {
 				targets, _ := rec.Fields["targets_count"].(float64)
 				applyMS, hasApply := rec.Fields["apply_ms"].(float64)
 				if uint32(parentPID) == mainPID && targets >= float64(len(expectedTargets)) && hasApply && applyMS >= 0 {
+					permitsSeen, okPermits := rec.Fields["permits_seen"].(float64)
+					if !okPermits || permitsSeen < 0 {
+						return fmt.Errorf("invalid/missing guard telemetry permits_seen: %v", rec.Fields["permits_seen"])
+					}
+					guardPath, okPath := rec.Fields["guard_path"].(string)
+					if !okPath || (guardPath != "standby_noop" && guardPath != "emergency_noop" && guardPath != "emergency_commit") {
+						return fmt.Errorf("invalid/missing guard telemetry guard_path: %v", rec.Fields["guard_path"])
+					}
 					var fields []string
 					for _, key := range []string{
 						"targets_load_us", "prepare_us", "appid_us", "engine_open_us",
@@ -945,9 +941,12 @@ func TestLeaks(t *testing.T) {
 						}
 						fields = append(fields, fmt.Sprintf("%s=%.0f", key, value))
 					}
-					t.Logf("guard sample %d targets=%.0f apply_ms=%.0f %s", guardAttempt, targets, applyMS, strings.Join(fields, " "))
+					t.Logf("guard sample %d targets=%.0f apply_ms=%.0f guard_path=%s permits_seen=%.0f %s",
+						guardAttempt, targets, applyMS, guardPath, permitsSeen, strings.Join(fields, " "))
 					gotApplyMS = applyMS
 					gotTargets = targets
+					gotPermitsSeen = permitsSeen
+					gotGuardPath = guardPath
 					return nil
 				}
 			}
@@ -957,31 +956,45 @@ func TestLeaks(t *testing.T) {
 			t.Error(err)
 		} else {
 			guardSamples = append(guardSamples, gotApplyMS)
-			t.Logf("guard triggered: targets=%.0f apply_ms=%.0f", gotTargets, gotApplyMS)
+			t.Logf("guard triggered: targets=%.0f apply_ms=%.0f guard_path=%s permits_seen=%.0f",
+				gotTargets, gotApplyMS, gotGuardPath, gotPermitsSeen)
 			if gotApplyMS > 200 {
 				t.Errorf("kill switch guard apply_ms = %.0f ms (targets=%.0f), want <= 200 ms", gotApplyMS, gotTargets)
 			}
 		}
 
-		// Restart Ashgate and resume capture: WFP block must be completely
-		// lifted with zero leftover filters and zero legacy firewall rules.
+		// Restart Ashgate and resume capture: pre-armed standby hard blocks +
+		// dynamic soft permits must be active ONLY for baseTargets, with zero
+		// residual dummy, emergency, transfer, or foreign rules, and traffic
+		// must flow through the tunnel.
 		a3 := harness.Launch(t, env, env.Exe, harness.LaunchOpts{})
+		var baseTargets []string
 		if err := a3.UpdateConfig(func(c *config.Config) {
 			c.Rules = slices.Clone(baseRules)
+			baseTargets = killSwitchTargetsFromConfig(c)
 		}); err != nil {
 			t.Errorf("restore rules: %v", err)
+		}
+		if len(baseTargets) == 0 {
+			t.Errorf("expected non-empty base kill-switch targets after restore")
 		}
 		if err := a3.StartCapture(); err != nil {
 			t.Fatalf("restart capture after guard block: %v", err)
 		}
-		if err := waitNoKillRules(10 * time.Second); err != nil {
-			t.Errorf("after restart WFP filters were not cleared: %v", err)
+		if st, err := waitArmedKillRules(baseTargets, 10*time.Second); err != nil {
+			t.Errorf("after restart WFP pre-arm verification failed: %v", err)
+		} else {
+			t.Logf("guard sample %d restart armed: base_targets=%d total_entries=%d",
+				guardAttempt, len(baseTargets), len(st.Filters))
 		}
 		if legacy, _ := harness.FirewallRules("Ashgate kill switch"); len(legacy) > 0 {
 			t.Errorf("after restart %d legacy Windows Firewall rules remained", len(legacy))
 		}
+		restartSince := time.Now()
 		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
 			t.Errorf("after restart proxied app still blocked: %s", r)
+		} else if len(s.Fx.AccessSince(restartSince, harness.TargetTCP)) == 0 {
+			t.Errorf("after restart proxied app traffic did not reach fixture through tunnel")
 		}
 	}
 	runs := 1
@@ -1103,67 +1116,194 @@ var killSwitchWFPLayers = []string{
 	"ALE_AUTH_RECV_ACCEPT_V6",
 }
 
+func killSwitchTargetsFromConfig(c *config.Config) []string {
+	var out []string
+	seen := map[string]bool{}
+	for _, r := range c.EffectiveRules() {
+		if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {
+			continue
+		}
+		p := strings.Trim(strings.TrimSpace(r.Process), `"`)
+		if p == "" {
+			continue
+		}
+		if low := strings.ToLower(p); !seen[low] {
+			seen[low] = true
+			out = append(out, p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func verifyWFPStateAfterKill(t *testing.T, attempt int, st killswitch.WFPState, expectedTargets []string) {
 	t.Helper()
-	if !st.HasProvider || !st.HasSubLayer {
-		t.Errorf("WFP provider=%v sublayer=%v after kill, want both true", st.HasProvider, st.HasSubLayer)
+	if !st.HasProvider || !st.HasSubLayer || !st.SubLayerPersistent || st.SubLayerWeight != 0xFFFF {
+		t.Errorf("WFP metadata after kill: provider=%v sublayer=%v persistent=%v weight=0x%04x",
+			st.HasProvider, st.HasSubLayer, st.SubLayerPersistent, st.SubLayerWeight)
 	}
 	physicalIDs := map[uint64]struct{}{}
+	standbyIDs := map[uint64]struct{}{}
+	emergencyIDs := map[uint64]struct{}{}
+	permitIDs := map[uint64]struct{}{}
 	physicalByLayer := map[string]map[uint64]struct{}{}
 	for _, layer := range killSwitchWFPLayers {
 		physicalByLayer[layer] = map[uint64]struct{}{}
 	}
+	logicalHardBlocks := 0
 	for _, f := range st.Filters {
-		if f.FilterID == 0 || !f.HardBlock || !f.Persistent || !f.ClearActionRight || !f.LoopbackExcluded {
-			t.Errorf("invalid WFP filter entry id=%d layer=%s program=%q hard=%v persistent=%v clearRight=%v loopbackExcl=%v",
-				f.FilterID, f.Layer, f.Program, f.HardBlock, f.Persistent, f.ClearActionRight, f.LoopbackExcluded)
+		if f.HardBlock {
+			if f.FilterID == 0 || !f.Persistent || !f.ClearActionRight || !f.LoopbackExcluded ||
+				!f.EffectiveBlocked || f.Provider != "ashgate" ||
+				(f.Kind != killswitch.WFPFilterStandbyHardBlock && f.Kind != killswitch.WFPFilterEmergencyHardBlock) {
+				t.Errorf("invalid WFP hard-block entry id=%d layer=%s prov=%q kind=%s program=%q persistent=%v clearRight=%v loopbackExcl=%v effective=%v",
+					f.FilterID, f.Layer, f.Provider, f.Kind, f.Program, f.Persistent, f.ClearActionRight, f.LoopbackExcluded, f.EffectiveBlocked)
+			}
+			logicalHardBlocks++
+			if f.FilterID != 0 {
+				physicalIDs[f.FilterID] = struct{}{}
+				if f.StandbyHardBlock {
+					standbyIDs[f.FilterID] = struct{}{}
+				}
+				if f.EmergencyHardBlock {
+					emergencyIDs[f.FilterID] = struct{}{}
+				}
+				if m, ok := physicalByLayer[f.Layer]; ok {
+					m[f.FilterID] = struct{}{}
+				}
+			}
+			continue
+		}
+		if f.Kind != killswitch.WFPFilterDynamicSoftPermit || f.EffectiveWeight >= ^uint64(0) {
+			t.Errorf("unexpected non-hard-block WFP filter after kill: id=%d layer=%s prov=%q kind=%s action=%s program=%q effWeight=%d",
+				f.FilterID, f.Layer, f.Provider, f.Kind, f.Action, f.Program, f.EffectiveWeight)
 		}
 		if f.FilterID != 0 {
-			physicalIDs[f.FilterID] = struct{}{}
-			if m, ok := physicalByLayer[f.Layer]; ok {
-				m[f.FilterID] = struct{}{}
-			}
+			permitIDs[f.FilterID] = struct{}{}
 		}
 	}
 
 	physicalCount := len(physicalIDs)
-	logicalCount := len(st.Filters)
-	t.Logf("guard sample %d wfp: physical_filters=%d logical_entries=%d expected_targets=%d layers={c4:%d c6:%d r4:%d r6:%d}",
-		attempt, physicalCount, logicalCount, len(expectedTargets),
+	t.Logf("guard sample %d wfp: physical_hard_blocks=%d logical_hard_blocks=%d expected_targets=%d standby=%d emergency=%d permits=%d layers={c4:%d c6:%d r4:%d r6:%d}",
+		attempt, physicalCount, logicalHardBlocks, len(expectedTargets),
+		len(standbyIDs), len(emergencyIDs), len(permitIDs),
 		len(physicalByLayer["ALE_AUTH_CONNECT_V4"]),
 		len(physicalByLayer["ALE_AUTH_CONNECT_V6"]),
 		len(physicalByLayer["ALE_AUTH_RECV_ACCEPT_V4"]),
 		len(physicalByLayer["ALE_AUTH_RECV_ACCEPT_V6"]))
 
 	wantLogical := len(expectedTargets) * len(killSwitchWFPLayers)
-	if logicalCount < wantLogical {
-		t.Errorf("WFP logical_entries after kill = %d, want >= %d (physical_filters=%d)", logicalCount, wantLogical, physicalCount)
+	if logicalHardBlocks < wantLogical {
+		t.Errorf("WFP logical_hard_blocks after kill = %d, want >= %d (physical_hard_blocks=%d)", logicalHardBlocks, wantLogical, physicalCount)
 	}
 	wantChunks := (len(expectedTargets) + 63) / 64
 	wantPhysical := wantChunks * len(killSwitchWFPLayers)
 	if physicalCount != wantPhysical {
-		t.Errorf("WFP physical_filters after kill = %d, want %d (logical_entries=%d)", physicalCount, wantPhysical, logicalCount)
+		t.Errorf("WFP physical_hard_blocks after kill = %d, want %d (logical_hard_blocks=%d)", physicalCount, wantPhysical, logicalHardBlocks)
 	}
 	for _, layer := range killSwitchWFPLayers {
 		if got := len(physicalByLayer[layer]); got != wantChunks {
-			t.Errorf("WFP physical_filters on layer %s = %d, want %d", layer, got, wantChunks)
+			t.Errorf("WFP physical_hard_blocks on layer %s = %d, want %d", layer, got, wantChunks)
 		}
 	}
 
 	for _, target := range expectedTargets {
+		if !st.EffectivelyBlocked(target) {
+			t.Errorf("target %s is not effectively blocked across all 4 ALE layers after kill", target)
+		}
 		covered := map[string]bool{}
 		for _, f := range st.Filters {
 			if killswitch.MatchesAppPath(f, target) &&
-				f.HardBlock && f.Persistent && f.ClearActionRight && f.LoopbackExcluded {
+				f.HardBlock && f.Persistent && f.ClearActionRight && f.LoopbackExcluded && f.EffectiveBlocked {
 				covered[f.Layer] = true
 			}
 		}
 		for _, layer := range killSwitchWFPLayers {
 			if !covered[layer] {
-				t.Errorf("target %s missing valid hard-block+loopback WFP rule on layer %s", target, layer)
+				t.Errorf("target %s missing effective hard-block+loopback WFP rule on layer %s", target, layer)
 			}
 		}
 	}
+}
+
+func waitArmedKillRules(baseTargets []string, timeout time.Duration) (killswitch.WFPState, error) {
+	var last killswitch.WFPState
+	err := harness.Eventually(timeout, 50*time.Millisecond, func() error {
+		st, err := killswitch.InspectWFP()
+		if err != nil {
+			return err
+		}
+		last = st
+		if !st.HasProvider || !st.HasSubLayer || !st.SubLayerPersistent || st.SubLayerWeight != 0xFFFF {
+			return fmt.Errorf("WFP metadata not ready (prov=%v sl=%v persistent=%v weight=0x%04x)",
+				st.HasProvider, st.HasSubLayer, st.SubLayerPersistent, st.SubLayerWeight)
+		}
+		if st.HasTransferProvider {
+			return fmt.Errorf("residual transfer WFP provider still present")
+		}
+		if st.HasEmergencyBlocks() {
+			return fmt.Errorf("emergency hard-block WFP filters still present")
+		}
+		if st.HasEffectiveBlocks() {
+			return fmt.Errorf("effective hard-block WFP filters still active during live capture")
+		}
+		standbyByLayer := map[string]map[uint64]struct{}{}
+		permitByLayer := map[string]map[uint64]struct{}{}
+		for _, layer := range killSwitchWFPLayers {
+			standbyByLayer[layer] = map[uint64]struct{}{}
+			permitByLayer[layer] = map[uint64]struct{}{}
+		}
+		for _, f := range st.Filters {
+			if f.FilterID == 0 || f.Provider != "ashgate" || !f.LoopbackExcluded {
+				return fmt.Errorf("unexpected WFP filter attribute: id=%d prov=%q kind=%s loopback=%v program=%q",
+					f.FilterID, f.Provider, f.Kind, f.LoopbackExcluded, f.Program)
+			}
+			switch f.Kind {
+			case killswitch.WFPFilterStandbyHardBlock:
+				if !f.Persistent || f.Dynamic || !f.ClearActionRight {
+					return fmt.Errorf("invalid standby filter flags: id=%d", f.FilterID)
+				}
+				if m, ok := standbyByLayer[f.Layer]; ok {
+					m[f.FilterID] = struct{}{}
+				}
+			case killswitch.WFPFilterDynamicSoftPermit:
+				if !f.Dynamic || f.Persistent || f.ClearActionRight {
+					return fmt.Errorf("invalid dynamic permit flags: id=%d", f.FilterID)
+				}
+				if m, ok := permitByLayer[f.Layer]; ok {
+					m[f.FilterID] = struct{}{}
+				}
+			default:
+				return fmt.Errorf("unexpected WFP filter kind %s for %q (id=%d)", f.Kind, f.Program, f.FilterID)
+			}
+			matchedBase := false
+			for _, bt := range baseTargets {
+				if killswitch.MatchesAppPath(f, bt) {
+					matchedBase = true
+					break
+				}
+			}
+			if !matchedBase {
+				return fmt.Errorf("residual/foreign WFP rule for %q (%s on %s)", f.Program, f.Kind, f.Layer)
+			}
+		}
+		for _, bt := range baseTargets {
+			if !st.ArmedFor(bt) {
+				return fmt.Errorf("target %s not pre-armed across all 4 ALE layers", bt)
+			}
+		}
+		wantChunks := (len(baseTargets) + 63) / 64
+		for _, layer := range killSwitchWFPLayers {
+			if got := len(standbyByLayer[layer]); got != wantChunks {
+				return fmt.Errorf("standby filters on %s = %d, want %d", layer, got, wantChunks)
+			}
+			if got := len(permitByLayer[layer]); got != wantChunks {
+				return fmt.Errorf("dynamic permit filters on %s = %d, want %d", layer, got, wantChunks)
+			}
+		}
+		return nil
+	})
+	return last, err
 }
 
 func longWindowsPath(p string) string {

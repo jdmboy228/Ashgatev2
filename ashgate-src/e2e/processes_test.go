@@ -457,13 +457,13 @@ func waitKillRules(program string, timeout time.Duration) error {
 		}
 		layers := map[string]bool{}
 		for _, f := range st.Filters {
-			if killswitch.MatchesAppPath(f, program) && f.HardBlock {
+			if killswitch.MatchesAppPath(f, program) && f.EffectiveBlocked {
 				layers[f.Layer] = true
 			}
 		}
 		if !layers["ALE_AUTH_CONNECT_V4"] || !layers["ALE_AUTH_CONNECT_V6"] ||
 			!layers["ALE_AUTH_RECV_ACCEPT_V4"] || !layers["ALE_AUTH_RECV_ACCEPT_V6"] {
-			return fmt.Errorf("missing WFP hard-block filters for %s (got layers %v, total filters %d)",
+			return fmt.Errorf("missing effective WFP hard-block filters for %s (got layers %v, total filters %d)",
 				program, layers, len(st.Filters))
 		}
 		return nil

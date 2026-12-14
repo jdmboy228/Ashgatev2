@@ -265,3 +265,164 @@ func TestCleanupRemovesExistingStateFile(t *testing.T) {
 		t.Fatalf("Blocked() after Cleanup = %v", f.Blocked())
 	}
 }
+
+type mockPrearmBackend struct {
+	mockBackend
+	armCalls    [][]string
+	disarmCalls int
+	armErr      error
+	disarmErr   error
+	dynPermits  bool
+	order       []string
+}
+
+func (m *mockPrearmBackend) CleanLegacy() error {
+	m.order = append(m.order, "clean_legacy")
+	return m.mockBackend.CleanLegacy()
+}
+
+func (m *mockPrearmBackend) Sync(paths []string) ([]string, error) {
+	m.order = append(m.order, "sync")
+	applied, err := m.mockBackend.Sync(paths)
+	if err == nil {
+		m.dynPermits = false
+	}
+	return applied, err
+}
+
+func (m *mockPrearmBackend) Clear() error {
+	m.order = append(m.order, "clear")
+	if err := m.mockBackend.Clear(); err != nil {
+		return err
+	}
+	m.dynPermits = false
+	return nil
+}
+
+func (m *mockPrearmBackend) Cleanup() error {
+	m.order = append(m.order, "cleanup")
+	if err := m.mockBackend.Cleanup(); err != nil {
+		return err
+	}
+	m.dynPermits = false
+	return nil
+}
+
+func (m *mockPrearmBackend) Arm(paths []string, beforeLift func() error) ([]string, error) {
+	m.order = append(m.order, "arm")
+	cp := append([]string(nil), paths...)
+	m.armCalls = append(m.armCalls, cp)
+	if beforeLift != nil {
+		if err := beforeLift(); err != nil {
+			m.dynPermits = false
+			return nil, err
+		}
+	}
+	if m.armErr != nil {
+		return nil, m.armErr
+	}
+	m.dynPermits = len(cp) > 0
+	return cp, nil
+}
+
+func (m *mockPrearmBackend) Disarm() error {
+	m.order = append(m.order, "disarm")
+	m.disarmCalls++
+	if m.disarmErr != nil {
+		return m.disarmErr
+	}
+	m.dynPermits = false
+	return nil
+}
+
+func (m *mockPrearmBackend) HasDynamicPermits() bool {
+	return m.dynPermits
+}
+
+func TestFirewallArmDisarmAndState(t *testing.T) {
+	// Non-prearm backend reports SupportsPrearm=false and Arm returns ErrUnsupported.
+	plain := NewWithBackend(filepath.Join(t.TempDir(), "ks1.json"), &mockBackend{})
+	if plain.SupportsPrearm() || plain.Armed() {
+		t.Fatalf("plain backend SupportsPrearm=%v Armed=%v", plain.SupportsPrearm(), plain.Armed())
+	}
+	if err := plain.Arm([]string{`C:\Apps\app.exe`}, nil); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("plain Arm err = %v, want ErrUnsupported", err)
+	}
+
+	state := filepath.Join(t.TempDir(), "killswitch.json")
+	b := &mockPrearmBackend{}
+	f := NewWithBackend(state, b)
+	if !f.SupportsPrearm() || f.Armed() {
+		t.Fatalf("prearm backend SupportsPrearm=%v Armed=%v", f.SupportsPrearm(), f.Armed())
+	}
+
+	// Legacy cleanup failure aborts Arm BEFORE opening dynamic soft permits.
+	b.legacyErr = errors.New("netsh failed")
+	if err := f.Arm([]string{`C:\Apps\app.exe`}, nil); err == nil {
+		t.Fatal("expected Arm error on legacy cleanup failure")
+	}
+	if len(b.armCalls) != 0 {
+		t.Fatalf("pb.Arm called %d times after CleanLegacy failure", len(b.armCalls))
+	}
+	b.legacyErr = nil
+
+	// Block first, then Arm: CleanLegacy runs before Arm, Blocked() and killswitch.json are cleared, Armed=true.
+	if err := f.Block([]string{`C:\Apps\app.exe`}); err != nil {
+		t.Fatal(err)
+	}
+	b.order = nil
+	if err := f.Arm([]string{`C:\Apps\app.exe`, "relative.exe"}, nil); err != nil {
+		t.Fatalf("Arm: %v", err)
+	}
+	if !f.Armed() || len(f.Blocked()) != 0 {
+		t.Fatalf("after Arm: Armed=%v Blocked=%v", f.Armed(), f.Blocked())
+	}
+	if got := NewWithBackend(state, &mockPrearmBackend{}).Blocked(); len(got) != 0 {
+		t.Fatalf("state file not cleared after Arm: %v", got)
+	}
+	if len(b.armCalls) != 1 || !slices.Equal(b.armCalls[0], []string{`C:\Apps\app.exe`}) {
+		t.Fatalf("armCalls = %v", b.armCalls)
+	}
+
+	// Disarm clears Armed().
+	if err := f.Disarm(); err != nil {
+		t.Fatalf("Disarm: %v", err)
+	}
+	if f.Armed() || b.disarmCalls != 1 {
+		t.Fatalf("after Disarm: Armed=%v disarmCalls=%d", f.Armed(), b.disarmCalls)
+	}
+
+	// DynamicArmError helper preserves wrapped error identity.
+	if NewDynamicArmError(nil) != nil {
+		t.Fatal("NewDynamicArmError(nil) must return nil")
+	}
+	inner := errors.New("dyn session failed")
+	derr := NewDynamicArmError(inner)
+	if !IsDynamicArmError(derr) || !errors.Is(derr, inner) || IsDynamicArmError(inner) {
+		t.Fatalf("IsDynamicArmError/Unwrap mismatch for %v", derr)
+	}
+
+	// Arm failure syncs Armed with HasDynamicPermits and preserves existing Blocked state.
+	if err := f.Block([]string{`C:\Apps\app.exe`}); err != nil {
+		t.Fatal(err)
+	}
+	b.armErr = derr
+	if err := f.Arm([]string{`C:\Apps\app.exe`}, nil); !IsDynamicArmError(err) {
+		t.Fatalf("Arm err = %v, want dynamicArmError", err)
+	}
+	if f.Armed() || !slices.Equal(f.Blocked(), []string{`C:\Apps\app.exe`}) {
+		t.Fatalf("failed Arm corrupted state: Armed=%v Blocked=%v", f.Armed(), f.Blocked())
+	}
+	b.armErr = nil
+
+	// Block, Unblock, Cleanup all clear Armed.
+	if err := f.Arm([]string{`C:\Apps\app.exe`}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Cleanup(); err != nil {
+		t.Fatal(err)
+	}
+	if f.Armed() {
+		t.Fatal("Armed still true after Cleanup")
+	}
+}

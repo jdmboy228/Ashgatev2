@@ -69,6 +69,9 @@ func (c *controller) ksNeedsPoll() bool {
 	if cfg != nil && killWanted(cfg) {
 		return true
 	}
+	if c.hooks.firewall != nil && c.hooks.firewall.Armed() {
+		return true
+	}
 	return !clean || ksErr != "" || fwWarn != ""
 }
 
@@ -463,6 +466,23 @@ func (c *controller) flushDiscoveredTargets() {
 	if err := c.saveTargetsLocked(merged); err != nil {
 		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
 			"kill switch target flush failed", "err", err)
+		return
+	}
+	fw := c.hooks.firewall
+	if fw != nil && fw.SupportsPrearm() && c.ksClean && c.guardStop != nil && !c.updateLeaving && !c.updateResume {
+		c.mu.Lock()
+		stillActive := c.captureActiveLocked(sess) && killWanted(c.cfg)
+		c.mu.Unlock()
+		if stillActive {
+			if aerr := c.armOrFallbackLocked(fw, sess, merged); aerr != nil && !errors.Is(aerr, killswitch.ErrUnsupported) {
+				logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+					"kill switch standby re-arm on discovered target failed", "err", aerr)
+				c.mu.Lock()
+				c.ksErr = aerr.Error()
+				c.mu.Unlock()
+				c.notifyState()
+			}
+		}
 	}
 }
 
@@ -511,8 +531,111 @@ func (c *controller) blockFailClosedLocked(fw *killswitch.Firewall, paths []stri
 	return err
 }
 
-// syncKill applies the kill switch for the current state: rules absent
-// while capture runs (they would block the proxy too), present otherwise.
+var errArmAborted = errors.New("kill switch: capture state changed before arm")
+
+// armOrFallbackLocked pre-arms standby persistent hard blocks shadowed by
+// process-scoped dynamic soft permits while capture is confirmed active.
+//
+// Failure handling:
+//   - If capture stopped or KS was disabled before lifting hard blocks, fails
+//     closed (or unblocks if KS was disabled) without ever lifting protection
+//     for an inactive capture.
+//   - If dynamic soft-permit setup specifically failed (zero permits active and
+//     persistent blocks untouched) and capture + external guard are confirmed
+//     alive, safely falls back to the classic guard-only Unblock() mechanism
+//     without permits.
+//   - On any persistent WFP failure or unconfirmed capture/guard, closes any
+//     dynamic session (fail closed) and returns the error.
+//
+// Callers hold c.ksMu.
+func (c *controller) armOrFallbackLocked(fw *killswitch.Firewall, sess *rt.Session, paths []string) error {
+	if len(paths) == 0 {
+		if !c.ksClean || len(fw.Blocked()) > 0 || fw.Armed() {
+			if err := fw.Unblock(); err != nil {
+				return err
+			}
+			c.ksClean = true
+		}
+		return nil
+	}
+
+	beforeLift := func() error {
+		c.mu.Lock()
+		ok := c.captureActiveLocked(sess) && killWanted(c.cfg)
+		c.mu.Unlock()
+		if !ok {
+			return errArmAborted
+		}
+		return nil
+	}
+
+	err := fw.Arm(paths, beforeLift)
+	if err == nil {
+		c.ksClean = true
+		return nil
+	}
+
+	if errors.Is(err, errArmAborted) {
+		c.mu.Lock()
+		stillRunning := c.captureActiveLocked(sess)
+		stillCfg := cloneCfg(c.cfg)
+		c.mu.Unlock()
+		stillWanted := killWanted(stillCfg)
+		switch {
+		case !stillRunning && !stillWanted:
+			if !c.ksClean || len(fw.Blocked()) > 0 || fw.Armed() {
+				if uerr := fw.Unblock(); uerr != nil {
+					return uerr
+				}
+				c.ksClean = true
+			}
+			c.stopGuardLocked()
+			return nil
+		case !stillRunning && stillWanted:
+			nextPaths, _ := c.resolveKillTargets(stillCfg)
+			return c.blockFailClosedLocked(fw, nextPaths)
+		default:
+			// Capture still running but KS was disabled concurrently.
+			if !stillWanted {
+				if !c.ksClean || len(fw.Blocked()) > 0 || fw.Armed() {
+					if uerr := fw.Unblock(); uerr != nil {
+						return uerr
+					}
+					c.ksClean = true
+				}
+				c.stopGuardLocked()
+			}
+			return nil
+		}
+	}
+
+	if killswitch.IsDynamicArmError(err) {
+		c.mu.Lock()
+		stillRunning := c.captureActiveLocked(sess) && killWanted(c.cfg)
+		c.mu.Unlock()
+		if stillRunning && c.guardStop != nil {
+			logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
+				"kill switch pre-arm dynamic permit failed; falling back to classic guard mode without permits",
+				"err", err)
+			if uerr := fw.Unblock(); uerr != nil {
+				c.ksClean = false
+				return errors.Join(err, uerr)
+			}
+			c.ksClean = true
+			return nil
+		}
+	}
+
+	_ = fw.Disarm()
+	c.ksClean = false
+	return err
+}
+
+// syncKill applies the kill switch for the current state: while capture runs
+// with KS enabled, Windows pre-arms standby persistent hard blocks shadowed by
+// process-scoped dynamic soft permits (falling back to classic guard-only
+// Unblock if pre-arming is unsupported or dynamic permits fail); otherwise
+// persistent max-weight hard blocks stay installed.
 func (c *controller) syncKill() error {
 	fw := c.hooks.firewall
 	if fw == nil {
@@ -558,7 +681,7 @@ func (c *controller) syncKill() error {
 	switch {
 	case !nowWanted:
 		missing = nil
-		if !c.ksClean || len(fw.Blocked()) > 0 {
+		if !c.ksClean || len(fw.Blocked()) > 0 || fw.Armed() {
 			err = fw.Unblock()
 			if err == nil {
 				c.ksClean = true
@@ -575,9 +698,9 @@ func (c *controller) syncKill() error {
 		if fn := c.beforeUnblockHook(); fn != nil {
 			fn()
 		}
-		// Re-check capture liveness immediately before Unblock(): if capture
-		// failed, stopped, or began shutting down during target scan/guard
-		// startup, fail closed and never lift firewall rules.
+		// Re-check capture liveness immediately before arming/unblocking: if
+		// capture failed, stopped, or began shutting down during target scan /
+		// guard startup, fail closed and never lift firewall rules.
 		c.mu.Lock()
 		stillRunning := c.captureActiveLocked(sess)
 		stillCfg := cloneCfg(c.cfg)
@@ -586,7 +709,7 @@ func (c *controller) syncKill() error {
 		switch {
 		case !stillRunning && !stillWanted:
 			missing = nil
-			if !c.ksClean || len(fw.Blocked()) > 0 {
+			if !c.ksClean || len(fw.Blocked()) > 0 || fw.Armed() {
 				uerr := fw.Unblock()
 				err = joinKillErr(err, uerr)
 				if uerr == nil {
@@ -599,6 +722,25 @@ func (c *controller) syncKill() error {
 				paths, missing = c.resolveKillTargets(stillCfg)
 			}
 			err = joinKillErr(err, c.blockFailClosedLocked(fw, paths))
+		case !stillWanted:
+			missing = nil
+			if !c.ksClean || len(fw.Blocked()) > 0 || fw.Armed() {
+				uerr := fw.Unblock()
+				err = joinKillErr(err, uerr)
+				if uerr == nil {
+					c.ksClean = true
+				}
+			}
+			c.stopGuardLocked()
+		case guardOK && fw.SupportsPrearm():
+			if !sameKillRules(nowCfg, stillCfg) {
+				paths, missing = c.resolveKillTargets(stillCfg)
+				if serr := c.saveTargetsLocked(paths); serr != nil {
+					err = joinKillErr(err, serr)
+					break
+				}
+			}
+			err = joinKillErr(err, c.armOrFallbackLocked(fw, sess, paths))
 		case guardOK && (!c.ksClean || len(fw.Blocked()) > 0):
 			if uerr := fw.Unblock(); uerr != nil {
 				err = joinKillErr(err, uerr)
@@ -652,6 +794,10 @@ func (c *controller) blockNow() {
 	c.ksMu.Lock()
 	defer c.ksMu.Unlock()
 	c.ksClean = false
+	// Close process-scoped dynamic soft permits first so any pre-armed standby
+	// persistent hard blocks cut off traffic immediately before Block() commits
+	// max-weight filters.
+	_ = fw.Disarm()
 	saved := loadTargets(c.ksState())
 	blocked := fw.Blocked()
 	targets := make([]string, 0, len(saved)+len(blocked))
@@ -687,8 +833,11 @@ func (c *controller) blockFast() error {
 	if !killWanted(cfg) {
 		// Nothing is blocked when the kill switch is off, so the guard must
 		// not outlive this process and trigger on the saved targets after the
-		// user turned the switch off.
+		// user turned the switch off. Also clear any pre-armed standby rules.
 		c.ksMu.Lock()
+		if fw.Armed() {
+			_ = fw.Unblock()
+		}
 		c.stopGuardLocked()
 		c.ksMu.Unlock()
 		return nil
@@ -703,6 +852,9 @@ func (c *controller) blockFast() error {
 	}
 	c.ksMu.Lock()
 	defer c.ksMu.Unlock()
+	// Drop dynamic soft permits immediately so standby persistent hard blocks
+	// enforce even if Windows terminates the process before Block() commits.
+	_ = fw.Disarm()
 	err := c.blockFailClosedLocked(fw, targets)
 	var retErr error
 	c.mu.Lock()

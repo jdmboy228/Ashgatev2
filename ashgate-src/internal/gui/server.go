@@ -538,6 +538,11 @@ func (c *controller) shutdownUntil(deadline time.Time) {
 	if c.done != nil {
 		c.doneOnce.Do(func() { close(c.done) })
 	}
+	if c.hooks.firewall != nil {
+		c.ksMu.Lock()
+		_ = c.hooks.firewall.Disarm()
+		c.ksMu.Unlock()
+	}
 	if c.hub != nil {
 		c.hub.Close()
 	}

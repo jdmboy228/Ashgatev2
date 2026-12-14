@@ -461,6 +461,8 @@ func TestGuardActivationBoundary(t *testing.T) {
 	t.Cleanup(func() { guardBlock, guardStopDriver = oldBlock, oldStop })
 	guardStopDriver = func() error { return nil }
 	guardBlock = func(_ string, _ []string, s *blockStats) error {
+		s.guardPath = "standby_noop"
+		s.permitsSeen = 0
 		err := finishSync(true, func() error { time.Sleep(15 * time.Millisecond); return nil }, s)
 		// Simulate engine close, state persistence and legacy cleanup after commit.
 		time.Sleep(30 * time.Millisecond)
@@ -478,10 +480,13 @@ func TestGuardActivationBoundary(t *testing.T) {
 		"targets_load_us", "prepare_us", "appid_us", "engine_open_us",
 		"txn_begin_us", "metadata_us", "enum_us", "filter_add_us", "filter_delete_us",
 		"commit_us", "engine_close_us", "state_save_us", "legacy_cleanup_us",
-		"filters_added", "filters_reused", "filters_deleted", "rename_retries"} {
+		"filters_added", "filters_reused", "filters_deleted", "permits_seen", "rename_retries"} {
 		if _, ok := rec[field].(float64); !ok {
 			t.Fatalf("missing numeric %s", field)
 		}
+	}
+	if rec["guard_path"] != "standby_noop" {
+		t.Fatalf("guard_path = %v, want standby_noop", rec["guard_path"])
 	}
 	apply, total := rec["apply_ms"].(float64), rec["block_total_ms"].(float64)
 	if apply < 15 || total-apply < 29 || rec["commit_us"].(float64) < 15000 {

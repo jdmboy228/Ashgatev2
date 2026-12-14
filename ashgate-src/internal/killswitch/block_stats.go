@@ -13,4 +13,6 @@ type blockStats struct {
 	save, legacy                time.Duration
 
 	added, reused, deleted, renameRetries int
+	permitsSeen                           int
+	guardPath                             string
 }

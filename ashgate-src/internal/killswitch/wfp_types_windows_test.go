@@ -45,6 +45,15 @@ func TestWFPStructLayouts(t *testing.T) {
 	checkOffset("fwpmFilterCondition0.matchType", unsafe.Offsetof(fwpmFilterCondition0{}.matchType), 16)
 	checkOffset("fwpmFilterCondition0.conditionValue", unsafe.Offsetof(fwpmFilterCondition0{}.conditionValue), 24)
 
+	checkSize("fwpmSession0", unsafe.Sizeof(fwpmSession0{}), 72)
+	checkOffset("fwpmSession0.displayData", unsafe.Offsetof(fwpmSession0{}.displayData), 16)
+	checkOffset("fwpmSession0.flags", unsafe.Offsetof(fwpmSession0{}.flags), 32)
+	checkOffset("fwpmSession0.txnWaitTimeoutInMSec", unsafe.Offsetof(fwpmSession0{}.txnWaitTimeoutInMSec), 36)
+	checkOffset("fwpmSession0.processID", unsafe.Offsetof(fwpmSession0{}.processID), 40)
+	checkOffset("fwpmSession0.sid", unsafe.Offsetof(fwpmSession0{}.sid), 48)
+	checkOffset("fwpmSession0.username", unsafe.Offsetof(fwpmSession0{}.username), 56)
+	checkOffset("fwpmSession0.kernelMode", unsafe.Offsetof(fwpmSession0{}.kernelMode), 64)
+
 	checkSize("fwpmProvider0", unsafe.Sizeof(fwpmProvider0{}), 64)
 	checkOffset("fwpmProvider0.displayData", unsafe.Offsetof(fwpmProvider0{}.displayData), 16)
 	checkOffset("fwpmProvider0.flags", unsafe.Offsetof(fwpmProvider0{}.flags), 32)
