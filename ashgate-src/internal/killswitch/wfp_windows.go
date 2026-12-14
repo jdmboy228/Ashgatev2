@@ -3,12 +3,15 @@
 package killswitch
 
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -117,13 +120,29 @@ const (
 	fwpFilterEnumFullyContained = 0
 
 	// WFP HRESULT / Win32 error codes returned by Fwpm* APIs.
-	fwpEFilterNotFound   syscall.Errno = 0x80320003
-	fwpEProviderNotFound syscall.Errno = 0x80320005
-	fwpESubLayerNotFound syscall.Errno = 0x80320007
-	fwpEAlreadyExists    syscall.Errno = 0x80320009
+	fwpEFilterNotFound     syscall.Errno = 0x80320003
+	fwpEProviderNotFound   syscall.Errno = 0x80320005
+	fwpESubLayerNotFound   syscall.Errno = 0x80320007
+	fwpEAlreadyExists      syscall.Errno = 0x80320009
+	fwpEDuplicateCondition syscall.Errno = 0x8032002A
 
 	wfpMaxSubLayerWeight uint16 = 0xFFFF
 	wfpMaxFilterWeight   uint64 = ^uint64(0)
+
+	// wfpMaxAppsPerFilter caps how many consecutive FWPM_CONDITION_ALE_APP_ID
+	// OR-conditions are packed into one persistent ALE block filter.
+	//
+	// Starting in Windows 7 / Server 2008 R2 (Ashgate requires Windows 10+),
+	// WFP evaluates consecutive conditions sharing the same fieldKey with OR
+	// semantics (FWPS_FILTER_FLAG_OR_CONDITIONS), AND-ed with distinct fields
+	// (FWPM_CONDITION_FLAGS loopback exclusion). Grouping typical rule sets
+	// (24+ apps) into 1 persistent filter per ALE layer (4 filters total)
+	// cuts FwpmTransactionCommit0 persistent registry writes by an order of
+	// magnitude while keeping filter size and classification cost bounded for
+	// large target lists.
+	wfpMaxAppsPerFilter = 64
+
+	wfpProviderPathsHeader = "ashgate-paths-v1\n"
 )
 
 // WFP C struct layouts for 64-bit Windows (amd64 / arm64).
@@ -414,22 +433,216 @@ func encodeAppIDUTF16(ntPath string) []byte {
 	return out
 }
 
+// decodeAppIDUTF16 decodes a UTF-16LE NUL-terminated ALE_APP_ID byte blob into
+// a readable NT device path for diagnostic fallback when providerData is absent.
+func decodeAppIDUTF16(blob []byte) string {
+	if len(blob) < 2 {
+		return ""
+	}
+	n := len(blob) / 2
+	u := make([]uint16, n)
+	for i := range n {
+		u[i] = binary.LittleEndian.Uint16(blob[i*2:])
+	}
+	return windows.UTF16ToString(u)
+}
+
+type appTarget struct {
+	path  string
+	appID []byte
+}
+
+// prepareAppTargetChunks deduplicates targets by raw ALE_APP_ID bytes, sorts
+// them deterministically by ALE_APP_ID, and partitions them into bounded chunks
+// for multi-AppID OR filters.
+func prepareAppTargetChunks(targets []appTarget, maxPerFilter int) [][]appTarget {
+	if len(targets) == 0 {
+		return nil
+	}
+	if maxPerFilter <= 0 {
+		maxPerFilter = wfpMaxAppsPerFilter
+	}
+	seen := make(map[string]struct{}, len(targets))
+	unique := make([]appTarget, 0, len(targets))
+	for _, t := range targets {
+		if len(t.appID) == 0 {
+			continue
+		}
+		k := string(t.appID)
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		unique = append(unique, t)
+	}
+	if len(unique) == 0 {
+		return nil
+	}
+	slices.SortFunc(unique, func(a, b appTarget) int {
+		return bytes.Compare(a.appID, b.appID)
+	})
+	chunks := make([][]appTarget, 0, (len(unique)+maxPerFilter-1)/maxPerFilter)
+	for i := 0; i < len(unique); i += maxPerFilter {
+		end := min(i+maxPerFilter, len(unique))
+		chunks = append(chunks, unique[i:end])
+	}
+	return chunks
+}
+
+// canonicalAppIDSet returns an order-independent, length-prefixed canonical key
+// for a set of ALE_APP_ID byte blobs so existing single- or multi-AppID filters
+// can be matched and reused without write churn.
+func canonicalAppIDSet(appIDs [][]byte) string {
+	if len(appIDs) == 0 {
+		return ""
+	}
+	sorted := make([][]byte, len(appIDs))
+	copy(sorted, appIDs)
+	if len(sorted) > 1 {
+		slices.SortFunc(sorted, bytes.Compare)
+	}
+	var total int
+	for _, id := range sorted {
+		total += 4 + len(id)
+	}
+	buf := make([]byte, 0, total)
+	var lenBuf [4]byte
+	for _, id := range sorted {
+		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(id)))
+		buf = append(buf, lenBuf[:]...)
+		buf = append(buf, id...)
+	}
+	return string(buf)
+}
+
+func canonicalTargetsKey(targets []appTarget) string {
+	ids := make([][]byte, len(targets))
+	for i, t := range targets {
+		ids[i] = t.appID
+	}
+	return canonicalAppIDSet(ids)
+}
+
+// encodeProviderPaths packs the original Windows paths for a multi-AppID filter
+// into FWPM_FILTER0.providerData in the same sorted-by-AppID order as the
+// filter conditions so InspectWFP can report each covered program path.
+// Single-app filters keep providerData empty (their path lives in description).
+func encodeProviderPaths(targets []appTarget) []byte {
+	if len(targets) <= 1 {
+		return nil
+	}
+	var b strings.Builder
+	b.WriteString(wfpProviderPathsHeader)
+	for i, t := range targets {
+		if i > 0 {
+			b.WriteByte('\n')
+		}
+		b.WriteString(t.path)
+	}
+	return []byte(b.String())
+}
+
+func decodeProviderPaths(data []byte) []string {
+	if !bytes.HasPrefix(data, []byte(wfpProviderPathsHeader)) {
+		return nil
+	}
+	rest := string(data[len(wfpProviderPathsHeader):])
+	if rest == "" {
+		return nil
+	}
+	return strings.Split(rest, "\n")
+}
+
 type wfpFilterEntry struct {
-	id          uint64
-	layerKey    windows.GUID
-	subLayerKey windows.GUID
-	flags       uint32
-	action      uint32
-	weightType  uint32
-	weightVal   uint64
-	appID       []byte
-	hasLoopback bool
-	description string
+	id              uint64
+	layerKey        windows.GUID
+	subLayerKey     windows.GUID
+	flags           uint32
+	action          uint32
+	weightType      uint32
+	weightVal       uint64
+	appIDs          [][]byte
+	programs        []string
+	hasLoopback     bool
+	validConditions bool
+	description     string
 }
 
 type wfpFilterKey struct {
-	layer windows.GUID
-	appID string // raw bytes of ALE_APP_ID
+	layer  windows.GUID
+	appIDs string // canonicalAppIDSet of ALE_APP_ID blobs
+}
+
+type wfpDesiredFilter struct {
+	layer   windows.GUID
+	targets []appTarget
+	key     wfpFilterKey
+}
+
+// planWFPSync computes which desired filters must be added and which existing
+// filters must be deleted, reusing every existing filter that already matches
+// the exact spec and desired AppID set.
+func planWFPSync(existing []wfpFilterEntry, chunks [][]appTarget) (toAdd []wfpDesiredFilter, toDelete []uint64, reused int) {
+	wantKeys := make(map[wfpFilterKey]struct{}, len(chunks)*len(wfpBlockLayers))
+	desired := make([]wfpDesiredFilter, 0, len(chunks)*len(wfpBlockLayers))
+	for _, chunk := range chunks {
+		ck := canonicalTargetsKey(chunk)
+		for _, layer := range wfpBlockLayers {
+			k := wfpFilterKey{layer: layer, appIDs: ck}
+			wantKeys[k] = struct{}{}
+			desired = append(desired, wfpDesiredFilter{layer: layer, targets: chunk, key: k})
+		}
+	}
+
+	present := make(map[wfpFilterKey]bool, len(existing))
+	for _, f := range existing {
+		if f.matchesSpec() {
+			k := wfpFilterKey{layer: f.layerKey, appIDs: canonicalAppIDSet(f.appIDs)}
+			if !present[k] {
+				if _, wanted := wantKeys[k]; wanted {
+					present[k] = true
+					continue
+				}
+			}
+		}
+		toDelete = append(toDelete, f.id)
+	}
+
+	for _, d := range desired {
+		if present[d.key] {
+			continue
+		}
+		present[d.key] = true
+		toAdd = append(toAdd, d)
+	}
+	reused = len(wantKeys) - len(toAdd)
+	return toAdd, toDelete, reused
+}
+
+// addDesiredFilters installs desired grouped filters and transparently falls
+// back to per-app filters inside the same atomic transaction if BFE rejects
+// multiple ALE_APP_ID conditions with FWP_E_DUPLICATE_CONDITION.
+func addDesiredFilters(toAdd []wfpDesiredFilter, addGroup func(windows.GUID, []appTarget) error) (added int, usedFallback bool, err error) {
+	for _, d := range toAdd {
+		if !usedFallback && len(d.targets) > 1 {
+			err := addGroup(d.layer, d.targets)
+			if err == nil {
+				added++
+				continue
+			}
+			if !errors.Is(err, fwpEDuplicateCondition) {
+				return added, usedFallback, err
+			}
+			usedFallback = true
+		}
+		for _, t := range d.targets {
+			if err := addGroup(d.layer, []appTarget{t}); err != nil {
+				return added, usedFallback, err
+			}
+			added++
+		}
+	}
+	return added, usedFallback, nil
 }
 
 // enumAshgateFilters lists every filter in BFE owned by AshgateProviderGUID
@@ -516,23 +729,62 @@ func parseWFPFilter(f *fwpmFilter0) wfpFilterEntry {
 	if f.displayData.description != nil {
 		e.description = windows.UTF16PtrToString(f.displayData.description)
 	}
+	if f.providerData.size > 0 && f.providerData.data != nil {
+		e.programs = decodeProviderPaths(unsafe.Slice(f.providerData.data, f.providerData.size))
+	}
 	if f.weight.typ == fwpUint64 && f.weight.value != 0 {
 		e.weightVal = *(*uint64)(cPtr(&f.weight.value))
 	}
 	if f.numFilterConditions > 0 && f.filterCondition != nil {
+		var seenAppID map[string]struct{}
+		inAppRun := false
+		appRunEnded := false
+		unexpectedCond := false
+		nonConsecutive := false
+		dupAppID := false
+		loopbackCount := 0
 		conds := unsafe.Slice(f.filterCondition, f.numFilterConditions)
 		for i := range conds {
 			c := &conds[i]
 			switch {
 			case c.fieldKey == fwpmConditionALEAppID && c.matchType == fwpMatchEqual && c.conditionValue.typ == fwpByteBlobType && c.conditionValue.value != 0:
 				blob := (*fwpByteBlob)(cPtr(&c.conditionValue.value))
-				if blob.size > 0 && blob.data != nil {
-					e.appID = append([]byte(nil), unsafe.Slice(blob.data, blob.size)...)
+				if blob.size == 0 || blob.data == nil {
+					if inAppRun {
+						appRunEnded = true
+					}
+					unexpectedCond = true
+					continue
 				}
+				if appRunEnded {
+					nonConsecutive = true
+				}
+				inAppRun = true
+				raw := append([]byte(nil), unsafe.Slice(blob.data, blob.size)...)
+				if seenAppID == nil {
+					seenAppID = make(map[string]struct{}, f.numFilterConditions)
+				}
+				key := string(raw)
+				if _, dup := seenAppID[key]; dup {
+					dupAppID = true
+				} else {
+					seenAppID[key] = struct{}{}
+				}
+				e.appIDs = append(e.appIDs, raw)
 			case c.fieldKey == fwpmConditionFlags && c.matchType == fwpMatchFlagsNoneSet && c.conditionValue.typ == fwpUint32 && uint32(c.conditionValue.value) == fwpConditionFlagIsLoopback:
+				if inAppRun {
+					appRunEnded = true
+				}
 				e.hasLoopback = true
+				loopbackCount++
+			default:
+				if inAppRun {
+					appRunEnded = true
+				}
+				unexpectedCond = true
 			}
 		}
+		e.validConditions = !unexpectedCond && !nonConsecutive && !dupAppID && loopbackCount == 1 && len(e.appIDs) > 0
 	}
 	return e
 }
@@ -543,8 +795,8 @@ func (e wfpFilterEntry) matchesSpec() bool {
 		(e.flags&wantFlags) == wantFlags &&
 		e.action == fwpActionBlock &&
 		e.weightType == fwpUint64 && e.weightVal == wfpMaxFilterWeight &&
-		len(e.appID) > 0 &&
-		e.hasLoopback
+		e.hasLoopback &&
+		e.validConditions
 }
 
 func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
@@ -607,37 +859,56 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 	return created, nil
 }
 
-func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byte) error {
+// addBlockFilterGroup adds one persistent hard-block ALE filter covering all
+// targets in the chunk. All FWPM_CONDITION_ALE_APP_ID conditions are placed
+// consecutively so WFP evaluates them with OR semantics, AND-ed with the
+// trailing FWPM_CONDITION_FLAGS loopback exclusion.
+func addBlockFilterGroup(engine uintptr, layer windows.GUID, targets []appTarget) error {
+	if len(targets) == 0 {
+		return nil
+	}
 	name16, err := windows.UTF16PtrFromString(RuleName)
 	if err != nil {
 		return err
 	}
-	desc16, err := windows.UTF16PtrFromString(path)
+	desc := targets[0].path
+	if len(targets) > 1 {
+		desc = fmt.Sprintf("%s (%d)", RuleName, len(targets))
+	}
+	desc16, err := windows.UTF16PtrFromString(desc)
 	if err != nil {
 		return err
 	}
-	appBlob := fwpByteBlob{
-		size: uint32(len(appID)),
-		data: &appID[0],
-	}
-	conds := [2]fwpmFilterCondition0{
-		{
+	provData := encodeProviderPaths(targets)
+
+	appBlobs := make([]fwpByteBlob, len(targets))
+	conds := make([]fwpmFilterCondition0, len(targets)+1)
+	for i, t := range targets {
+		if len(t.appID) == 0 {
+			return errors.New("wfp: empty ALE_APP_ID")
+		}
+		appBlobs[i] = fwpByteBlob{
+			size: uint32(len(t.appID)),
+			data: &t.appID[0],
+		}
+		conds[i] = fwpmFilterCondition0{
 			fieldKey:  fwpmConditionALEAppID,
 			matchType: fwpMatchEqual,
 			conditionValue: fwpValue0{
 				typ:   fwpByteBlobType,
-				value: uintptr(unsafe.Pointer(&appBlob)),
+				value: uintptr(unsafe.Pointer(&appBlobs[i])),
 			},
-		},
-		{
-			fieldKey:  fwpmConditionFlags,
-			matchType: fwpMatchFlagsNoneSet,
-			conditionValue: fwpValue0{
-				typ:   fwpUint32,
-				value: uintptr(fwpConditionFlagIsLoopback),
-			},
+		}
+	}
+	conds[len(targets)] = fwpmFilterCondition0{
+		fieldKey:  fwpmConditionFlags,
+		matchType: fwpMatchFlagsNoneSet,
+		conditionValue: fwpValue0{
+			typ:   fwpUint32,
+			value: uintptr(fwpConditionFlagIsLoopback),
 		},
 	}
+
 	provKey := AshgateProviderGUID
 	maxW := wfpMaxFilterWeight
 	filter := fwpmFilter0{
@@ -651,17 +922,29 @@ func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byt
 		filterCondition:     &conds[0],
 		action:              fwpmAction0{typ: fwpActionBlock},
 	}
+	if len(provData) > 0 {
+		filter.providerData = fwpByteBlob{
+			size: uint32(len(provData)),
+			data: &provData[0],
+		}
+	}
 	_, err = fwpmFilterAdd0(engine, &filter)
 	runtime.KeepAlive(name16)
 	runtime.KeepAlive(desc16)
-	runtime.KeepAlive(appID)
-	runtime.KeepAlive(&appBlob)
-	runtime.KeepAlive(&conds)
+	runtime.KeepAlive(provData)
+	runtime.KeepAlive(targets)
+	runtime.KeepAlive(appBlobs)
+	runtime.KeepAlive(conds)
 	runtime.KeepAlive(&provKey)
 	runtime.KeepAlive(&maxW)
 	runtime.KeepAlive(&filter)
 	return err
 }
+
+// wfpORUnsupported is set if the local BFE ever rejects multi-AppID OR
+// conditions with FWP_E_DUPLICATE_CONDITION, so subsequent Sync calls reuse
+// single-app filters without write churn.
+var wfpORUnsupported atomic.Bool
 
 // wfpBackend is the production Windows Backend backed directly by WFP
 // (fwpuclnt.dll). Every Sync/Clear/Cleanup runs inside a single WFP transaction.
@@ -718,12 +1001,7 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 		stats = &blockStats{}
 	}
 	start := time.Now()
-	type appTarget struct {
-		path  string
-		appID []byte
-	}
 	targets := make([]appTarget, 0, len(paths))
-	wantKeys := make(map[wfpFilterKey]appTarget, len(paths)*len(wfpBlockLayers))
 	var applied []string
 
 	var resolved []appIDResult
@@ -749,13 +1027,14 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		t := appTarget{path: p, appID: appID}
-		targets = append(targets, t)
+		targets = append(targets, appTarget{path: p, appID: appID})
 		applied = append(applied, p)
-		for _, layer := range wfpBlockLayers {
-			wantKeys[wfpFilterKey{layer: layer, appID: string(appID)}] = t
-		}
 	}
+	maxPerFilter := wfpMaxAppsPerFilter
+	if wfpORUnsupported.Load() {
+		maxPerFilter = 1
+	}
+	chunks := prepareAppTargetChunks(targets, maxPerFilter)
 
 	stats.appID = time.Since(start)
 	start = time.Now()
@@ -785,7 +1064,7 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 
 	start = time.Now()
 	var createdMeta bool
-	if len(targets) > 0 {
+	if len(chunks) > 0 {
 		createdMeta, err = ensureProviderAndSubLayer(engine)
 		stats.metadata = time.Since(start)
 		if err != nil {
@@ -800,39 +1079,24 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 		return nil, err
 	}
 
-	present := make(map[wfpFilterKey]bool, len(existing))
-	var toDelete []uint64
-	for _, f := range existing {
-		k := wfpFilterKey{layer: f.layerKey, appID: string(f.appID)}
-		if f.matchesSpec() && !present[k] {
-			if _, wanted := wantKeys[k]; wanted {
-				present[k] = true
-				continue
-			}
-		}
-		toDelete = append(toDelete, f.id)
-	}
+	toAdd, toDelete, reused := planWFPSync(existing, chunks)
 
 	// Add missing filters BEFORE deleting stale ones so there is no gap
 	// without protection even if the target list changes.
-	stats.reused = len(present)
+	stats.reused = reused
 	start = time.Now()
-	for _, t := range targets {
-		for _, layer := range wfpBlockLayers {
-			k := wfpFilterKey{layer: layer, appID: string(t.appID)}
-			if present[k] {
-				continue
-			}
-			if err := addBlockFilter(engine, layer, t.path, t.appID); err != nil {
-				stats.add = time.Since(start)
-				return nil, err
-			}
-			present[k] = true
-			stats.added++
-		}
+	added, usedFallback, err := addDesiredFilters(toAdd, func(layer windows.GUID, group []appTarget) error {
+		return addBlockFilterGroup(engine, layer, group)
+	})
+	stats.added = added
+	stats.add = time.Since(start)
+	if err != nil {
+		return nil, err
+	}
+	if usedFallback {
+		wfpORUnsupported.Store(true)
 	}
 
-	stats.add = time.Since(start)
 	start = time.Now()
 	for _, id := range toDelete {
 		if err := fwpmFilterDeleteById0(engine, id); err != nil {
@@ -930,8 +1194,8 @@ func (wfpBackend) CleanLegacy() error {
 	return cleanLegacyFirewallRules()
 }
 
-// WFPFilterInfo describes one active Ashgate WFP filter for diagnostics and E2E
-// verification.
+// WFPFilterInfo describes one covered (filter, program) entry in Ashgate's WFP
+// state for diagnostics and E2E verification.
 type WFPFilterInfo struct {
 	FilterID         uint64
 	Layer            string
@@ -940,6 +1204,7 @@ type WFPFilterInfo struct {
 	ClearActionRight bool
 	LoopbackExcluded bool
 	HardBlock        bool
+	appID            []byte
 }
 
 // WFPState is a read-only snapshot of Ashgate's WFP provider, sublayer, and
@@ -948,6 +1213,54 @@ type WFPState struct {
 	HasProvider bool
 	HasSubLayer bool
 	Filters     []WFPFilterInfo
+}
+
+// expandWFPFilterInfo turns one enumerated WFP filter into one WFPFilterInfo
+// per covered ALE_APP_ID condition (or one entry with HardBlock=false when the
+// filter carries no ALE_APP_ID condition, so stray filters remain visible).
+func expandWFPFilterInfo(e wfpFilterEntry) []WFPFilterInfo {
+	base := WFPFilterInfo{
+		FilterID:         e.id,
+		Layer:            layerName(e.layerKey),
+		Persistent:       (e.flags & fwpmFilterFlagPersistent) != 0,
+		ClearActionRight: (e.flags & fwpmFilterFlagClearActionRight) != 0,
+		LoopbackExcluded: e.hasLoopback,
+		HardBlock:        e.matchesSpec(),
+	}
+	if len(e.appIDs) == 0 {
+		base.Program = e.description
+		base.HardBlock = false
+		return []WFPFilterInfo{base}
+	}
+	if len(e.appIDs) == 1 {
+		prog := e.description
+		if len(e.programs) == 1 && e.programs[0] != "" {
+			prog = e.programs[0]
+		}
+		if prog == "" {
+			prog = decodeAppIDUTF16(e.appIDs[0])
+		}
+		base.Program = prog
+		base.appID = e.appIDs[0]
+		return []WFPFilterInfo{base}
+	}
+	sortedIDs := make([][]byte, len(e.appIDs))
+	copy(sortedIDs, e.appIDs)
+	slices.SortFunc(sortedIDs, bytes.Compare)
+	havePaths := len(e.programs) == len(sortedIDs)
+	out := make([]WFPFilterInfo, 0, len(sortedIDs))
+	for i, id := range sortedIDs {
+		item := base
+		if havePaths {
+			item.Program = e.programs[i]
+		}
+		if item.Program == "" {
+			item.Program = decodeAppIDUTF16(id)
+		}
+		item.appID = id
+		out = append(out, item)
+	}
+	return out
 }
 
 // InspectWFP reads the current Ashgate WFP state without modifying anything.
@@ -978,15 +1291,7 @@ func InspectWFP() (WFPState, error) {
 		Filters:     make([]WFPFilterInfo, 0, len(entries)),
 	}
 	for _, e := range entries {
-		st.Filters = append(st.Filters, WFPFilterInfo{
-			FilterID:         e.id,
-			Layer:            layerName(e.layerKey),
-			Program:          e.description,
-			Persistent:       (e.flags & fwpmFilterFlagPersistent) != 0,
-			ClearActionRight: (e.flags & fwpmFilterFlagClearActionRight) != 0,
-			LoopbackExcluded: e.hasLoopback,
-			HardBlock:        e.matchesSpec(),
-		})
+		st.Filters = append(st.Filters, expandWFPFilterInfo(e)...)
 	}
 	return st, nil
 }
@@ -995,10 +1300,16 @@ func InspectWFP() (WFPState, error) {
 // ALE_APP_ID against the resolved AppID of program, or falling back to its
 // description when resolution is unavailable).
 func MatchesAppPath(info WFPFilterInfo, program string) bool {
-	if strings.EqualFold(normalizePath(info.Program), normalizePath(program)) {
-		return true
+	norm := normalizePath(program)
+	if norm == "" {
+		return false
 	}
-	return false
+	if len(info.appID) > 0 {
+		if wantID, err := appIDFromPath(norm); err == nil {
+			return bytes.Equal(info.appID, wantID)
+		}
+	}
+	return info.Program != "" && strings.EqualFold(normalizePath(info.Program), norm)
 }
 
 func layerName(g windows.GUID) string {
