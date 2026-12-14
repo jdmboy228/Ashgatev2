@@ -1840,6 +1840,41 @@ func newPrearmTestController(t *testing.T, b killswitch.Backend) (*controller, *
 	return c, fw, &guardStarts, &guardStops
 }
 
+func TestPrearmStopFailureKeepsCaptureOrDisarmsBeforeShutdown(t *testing.T) {
+	b := &fakePrearmKSBackend{}
+	c, fw, _, guardStops := newPrearmTestController(t, b)
+	defer c.shutdown()
+	done := make(chan struct{})
+	var once sync.Once
+	sess := rt.NewFakeSession(func() {
+		once.Do(func() {
+			if b.HasDynamicPermits() || fw.Armed() {
+				t.Error("capture stopped before removing dynamic permits")
+			}
+			close(done)
+		})
+	}, done)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	b.setSyncErr(errors.New("failed to commit emergency filters"))
+	if err := c.stop(); err == nil || !sess.Running() || !b.HasDynamicPermits() {
+		t.Fatalf("ordinary stop: err=%v running=%v ops=%v", err, sess.Running(), b.snapshotOps())
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.startMu.Lock()
+	err := c.stopLocked()
+	c.startMu.Unlock()
+	if err != nil || sess.Running() || guardStops.Load() != 0 {
+		t.Fatalf("shutdown: err=%v running=%v guard stops=%d", err, sess.Running(), guardStops.Load())
+	}
+}
+
 func TestPrearmStartArmStopAndDisable(t *testing.T) {
 	b := &fakePrearmKSBackend{}
 	c, fw, guardStarts, guardStops := newPrearmTestController(t, b)

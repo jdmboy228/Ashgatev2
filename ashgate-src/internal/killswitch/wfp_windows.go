@@ -1525,11 +1525,7 @@ func (b *wfpBackend) Arm(paths []string, beforeLift func() error) ([]string, err
 	defer b.mu.Unlock()
 
 	if len(chunks) == 0 {
-		b.closeDynamicLocked()
-		if err := clearProvider(AshgateProviderGUID, nil); err != nil {
-			return nil, err
-		}
-		return nil, nil
+		return nil, b.clearLocked()
 	}
 
 	// Fast steady-state path: probe our existing dynamic session and verify
@@ -1612,52 +1608,9 @@ func (b *wfpBackend) Arm(paths []string, beforeLift func() error) ([]string, err
 
 	// Step 3: single atomic persistent transaction installing standby hard
 	// blocks (max-2) before deleting max-weight or stale persistent filters.
-	if err := fwpmTransactionBegin0(persistEngine); err != nil {
+	if err := installStandbyBlocks(persistEngine, chunks); err != nil {
 		b.closeDynamicLocked()
 		return nil, err
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			fwpmTransactionAbort0(persistEngine)
-		}
-	}()
-
-	createdMeta, err := ensureProviderAndSubLayer(persistEngine)
-	if err != nil {
-		b.closeDynamicLocked()
-		return nil, err
-	}
-	existing, err := enumProviderFilters(persistEngine, AshgateProviderGUID)
-	if err != nil {
-		b.closeDynamicLocked()
-		return nil, err
-	}
-	toAdd, toDelete, _ := planStandbyWFPSync(existing, chunks)
-	added, usedFallback, err := addDesiredFilters(toAdd, func(layer windows.GUID, group []appTarget) error {
-		return addStandbyBlockFilterGroup(persistEngine, AshgateProviderGUID, layer, group)
-	})
-	if err != nil {
-		b.closeDynamicLocked()
-		return nil, err
-	}
-	if usedFallback {
-		wfpORUnsupported.Store(true)
-	}
-	deleted := 0
-	for _, id := range toDelete {
-		if err := fwpmFilterDeleteById0(persistEngine, id); err != nil {
-			b.closeDynamicLocked()
-			return nil, err
-		}
-		deleted++
-	}
-	if createdMeta || added != 0 || deleted != 0 {
-		if err := fwpmTransactionCommit0(persistEngine); err != nil {
-			b.closeDynamicLocked()
-			return nil, err
-		}
-		committed = true
 	}
 
 	// Step 4: delete stale owned dynamic permits now that old standby filters
@@ -1676,6 +1629,53 @@ func (b *wfpBackend) Arm(paths []string, beforeLift func() error) ([]string, err
 	}
 
 	return applied, nil
+}
+
+// Release the BFE write lock before touching the dynamic session, including
+// on a no-op or a failed commit. Closing that session also needs the lock.
+func installStandbyBlocks(persistEngine uintptr, chunks [][]appTarget) error {
+	if err := fwpmTransactionBegin0(persistEngine); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			fwpmTransactionAbort0(persistEngine)
+		}
+	}()
+
+	createdMeta, err := ensureProviderAndSubLayer(persistEngine)
+	if err != nil {
+		return err
+	}
+	existing, err := enumProviderFilters(persistEngine, AshgateProviderGUID)
+	if err != nil {
+		return err
+	}
+	toAdd, toDelete, _ := planStandbyWFPSync(existing, chunks)
+	added, usedFallback, err := addDesiredFilters(toAdd, func(layer windows.GUID, group []appTarget) error {
+		return addStandbyBlockFilterGroup(persistEngine, AshgateProviderGUID, layer, group)
+	})
+	if err != nil {
+		return err
+	}
+	if usedFallback {
+		wfpORUnsupported.Store(true)
+	}
+	deleted := 0
+	for _, id := range toDelete {
+		if err := fwpmFilterDeleteById0(persistEngine, id); err != nil {
+			return err
+		}
+		deleted++
+	}
+	if createdMeta || added != 0 || deleted != 0 {
+		if err := fwpmTransactionCommit0(persistEngine); err != nil {
+			return err
+		}
+		committed = true
+	}
+	return nil
 }
 
 func (b *wfpBackend) addDynamicPermitsLocked(chunks [][]appTarget) (staleOwned, addedIDs []uint64, usedFallback bool, err error) {
@@ -2004,8 +2004,17 @@ func (b *wfpBackend) syncProviderLocked(paths []string, provider windows.GUID) (
 func (b *wfpBackend) Clear() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.clearLocked()
+}
+
+// Keep permits in place while disabling protection on a live tunnel. A failed
+// persistent delete must not unexpectedly activate the standby blocks.
+func (b *wfpBackend) clearLocked() error {
+	if err := clearProvider(AshgateProviderGUID, nil); err != nil {
+		return err
+	}
 	b.closeDynamicLocked()
-	return clearProvider(AshgateProviderGUID, nil)
+	return nil
 }
 
 // Check ownership inside the WFP write transaction. An outgoing GUI's
@@ -2043,6 +2052,10 @@ func clearProvider(provider windows.GUID, outgoing func() bool) error {
 		return err
 	}
 	for _, f := range existing {
+		// Only the owning dynamic session can delete its permits.
+		if provider == AshgateProviderGUID && f.isDynamic() {
+			continue
+		}
 		if err := fwpmFilterDeleteById0(engine, f.id); err != nil {
 			return err
 		}

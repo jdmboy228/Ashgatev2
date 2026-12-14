@@ -2126,9 +2126,17 @@ func (c *controller) stopLocked() error {
 	if err := c.stopBlock(); err != nil {
 		c.mu.Lock()
 		closing := c.closed
+		wanted := c.cfg != nil && killWanted(c.cfg)
 		c.mu.Unlock()
 		if !closing {
 			return fmt.Errorf("не удалось включить kill switch (%w) — перехват остаётся активным, чтобы избежать утечки трафика", err)
+		}
+		// Shutdown cannot keep capture running. Drop the permits before
+		// stopping WinDivert even if installing emergency blocks failed.
+		if wanted && c.hooks.firewall != nil {
+			c.ksMu.Lock()
+			_ = c.hooks.firewall.Disarm()
+			c.ksMu.Unlock()
 		}
 		logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
 			"kill switch failed during shutdown; stopping capture anyway", "err", err)

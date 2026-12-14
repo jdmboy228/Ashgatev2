@@ -339,6 +339,18 @@ func (m *mockPrearmBackend) HasDynamicPermits() bool {
 	return m.dynPermits
 }
 
+func TestFailedUnblockKeepsStandbyPermits(t *testing.T) {
+	b := &mockPrearmBackend{}
+	f := NewWithBackend("", b)
+	if err := f.Arm([]string{`C:\Apps\app.exe`}, nil); err != nil {
+		t.Fatal(err)
+	}
+	b.clearErr = errors.New("delete failed")
+	if err := f.Unblock(); !errors.Is(err, b.clearErr) || !f.Armed() || !b.HasDynamicPermits() {
+		t.Fatalf("failed clear: err=%v armed=%v permits=%v", err, f.Armed(), b.HasDynamicPermits())
+	}
+}
+
 func TestFirewallArmDisarmAndState(t *testing.T) {
 	// Non-prearm backend reports SupportsPrearm=false and Arm returns ErrUnsupported.
 	plain := NewWithBackend(filepath.Join(t.TempDir(), "ks1.json"), &mockBackend{})
