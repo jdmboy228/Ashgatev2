@@ -26,11 +26,21 @@ func SaveTargets(state string, paths []string) error {
 // LoadTargets is the list SaveTargets wrote last. The window blocks it the
 // moment capture fails, before it has the time to look for programs again.
 func LoadTargets(state string) []string {
-	var list []string
-	if data, err := os.ReadFile(targetsFile(state)); err == nil {
-		_ = json.Unmarshal(data, &list)
-	}
+	list, _ := loadTargets(state)
 	return list
+}
+
+func loadTargets(state string) ([]string, error) {
+	data, err := os.ReadFile(targetsFile(state))
+	if err != nil {
+		return nil, err
+	}
+	var list []string
+	if err := json.Unmarshal(data, &list); err != nil {
+		// A type error can leave a partially decoded list.
+		return nil, err
+	}
+	return list, nil
 }
 
 // StatePath is the file that records the installed firewall rules, next to

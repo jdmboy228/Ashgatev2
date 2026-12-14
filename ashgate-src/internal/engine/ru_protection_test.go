@@ -1299,3 +1299,138 @@ func TestProxiedAppYandexEncryptedDNSBlocked(t *testing.T) {
 		t.Fatalf("after Apply(ruProtection=true) Yandex DoQ = %v, want ActionDrop", r.Action)
 	}
 }
+
+type ks06NoopInjector struct{}
+
+func (ks06NoopInjector) InjectInbound([]byte, uint32, uint32) error { return nil }
+
+func TestKS06RUResolvedIsolationAndSharedForeignCDN(t *testing.T) {
+	ksTrue := true
+	ruOn := true
+	appA := rules.Process{PID: 701, Name: "appa.exe", Path: `C:\Apps\appa.exe`}
+	appB := rules.Process{PID: 702, Name: "appb.exe", Path: `C:\Apps\appb.exe`}
+
+	newKS06Config := func() *config.Config {
+		return &config.Config{
+			Proxies: []config.Proxy{{Name: "p1", Type: "socks5", Address: "127.0.0.1:1080"}},
+			Rules: []config.Rule{
+				{Process: appA.Path, Action: "proxy", Proxy: "p1", KillSwitch: &ksTrue},
+				{Process: appB.Path, Action: "proxy", Proxy: "p1", KillSwitch: &ksTrue},
+			},
+			DNS:          config.DNS{Mode: "proxy", Servers: []string{"1.1.1.1:53"}},
+			RUProtection: &ruOn,
+		}
+	}
+
+	t.Run("CrossProcessDirectDNSIsolation", func(t *testing.T) {
+		cfg := newKS06Config()
+		near, far := net.Pipe()
+		pd := &pipeDial{next: make(chan net.Conn, 1)}
+		pd.next <- near
+
+		res := newMapResolver()
+		e, _ := newEngine(t, cfg, res, pd, nil)
+		t.Cleanup(e.Close)
+		e.SetInjector(ks06NoopInjector{})
+
+		targetIP := netip.MustParseAddr("185.53.177.50")
+		respPayload := buildDNSAnswerPacketWithTTL(1, "wbbasket.net", 300, []netip.Addr{targetIP})
+		go func() {
+			defer far.Close()
+			var hdr [2]byte
+			if _, err := io.ReadFull(far, hdr[:]); err != nil {
+				return
+			}
+			qbuf := make([]byte, int(binary.BigEndian.Uint16(hdr[:])))
+			if _, err := io.ReadFull(far, qbuf); err != nil {
+				return
+			}
+			var out [2]byte
+			binary.BigEndian.PutUint16(out[:], uint16(len(respPayload)))
+			_, _ = far.Write(out[:])
+			_, _ = far.Write(respPayload)
+		}()
+
+		appADNS := packet.V4(10, 0, 0, 10, 53000)
+		flow := &udpFlow{
+			app:   appADNS,
+			orig:  packet.V4(1, 1, 1, 1, 53),
+			relay: packet.V4(1, 1, 1, 1, 53),
+			proxy: cfg.Proxies[0],
+			proc:  appA,
+			sys:   false,
+			stat:  &ruleStat{},
+		}
+		if err := e.forwardDNSTCP(context.Background(), flow, dnsQuery(1, "wbbasket.net", 1)); err != nil {
+			t.Fatalf("forwardDNSTCP: %v", err)
+		}
+
+		dst := packet.V4(185, 53, 177, 50, 443)
+
+		// appA itself resolved wbbasket.net directly -> RU protection bypasses it.
+		appATCP := packet.V4(10, 0, 0, 10, 53001)
+		appAUDP := packet.V4(10, 0, 0, 10, 53002)
+		res.set(appATCP, appA)
+		res.set(appAUDP, appA)
+
+		synA, _ := packet.BuildTCP(appATCP, dst, 0x02)
+		if r := e.HandlePacket(synA, Meta{}, true); r.Action != ActionPass {
+			t.Fatalf("appA TCP to own resolved RU IP = %v, want ActionPass", r.Action)
+		}
+		udpA, _ := packet.BuildUDP(appAUDP, dst, []byte("quic"))
+		if r := e.HandlePacket(udpA, Meta{}, true); r.Action != ActionPass {
+			t.Fatalf("appA UDP to own resolved RU IP = %v, want ActionPass", r.Action)
+		}
+
+		// appB never resolved wbbasket.net via DNS:53 -> must NOT inherit appA's bypass!
+		appBTCP := packet.V4(10, 0, 0, 11, 53003)
+		appBUDP := packet.V4(10, 0, 0, 11, 53004)
+		res.set(appBTCP, appB)
+		res.set(appBUDP, appB)
+
+		synB, _ := packet.BuildTCP(appBTCP, dst, 0x02)
+		if r := e.HandlePacket(synB, Meta{}, true); r.Action != ActionModified {
+			t.Fatalf("appB TCP to appA-resolved IP = %v, want ActionModified (via proxy)", r.Action)
+		}
+		udpB, _ := packet.BuildUDP(appBUDP, dst, []byte("quic"))
+		if r := e.HandlePacket(udpB, Meta{}, true); r.Action != ActionUDP {
+			t.Fatalf("appB UDP to appA-resolved IP = %v, want ActionUDP (via proxy)", r.Action)
+		}
+	})
+
+	t.Run("SharedForeignAnycastCDNNotBypassedEvenViaSystemDNS", func(t *testing.T) {
+		cfg := newKS06Config()
+		res := newMapResolver()
+		e, _ := newEngine(t, cfg, res, &fakeDial{}, nil)
+		t.Cleanup(e.Close)
+
+		cfIP := netip.MustParseAddr("104.16.10.10")
+		fastlyIP := netip.MustParseAddr("151.101.1.69")
+		e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(10, "wbbasket.net", 300, []netip.Addr{cfIP}))
+		e.noteDNSAnswer(buildDNSAnswerPacketWithTTL(11, "wbbasket.net", 300, []netip.Addr{fastlyIP}))
+
+		cases := []struct {
+			name string
+			dst  packet.Addr
+			port uint16
+		}{
+			{"cloudflare", packet.V4(104, 16, 10, 10, 443), 53100},
+			{"fastly", packet.V4(151, 101, 1, 69, 443), 53110},
+		}
+		for _, tc := range cases {
+			srcTCP := packet.V4(10, 0, 0, 12, tc.port)
+			srcUDP := packet.V4(10, 0, 0, 12, tc.port+1)
+			res.set(srcTCP, appB)
+			res.set(srcUDP, appB)
+
+			syn, _ := packet.BuildTCP(srcTCP, tc.dst, 0x02)
+			if r := e.HandlePacket(syn, Meta{}, true); r.Action != ActionModified {
+				t.Fatalf("appB TCP to %s (%s) = %v, want ActionModified (via proxy)", tc.name, tc.dst, r.Action)
+			}
+			udpPkt, _ := packet.BuildUDP(srcUDP, tc.dst, []byte("quic"))
+			if r := e.HandlePacket(udpPkt, Meta{}, true); r.Action != ActionUDP {
+				t.Fatalf("appB UDP to %s (%s) = %v, want ActionUDP (via proxy)", tc.name, tc.dst, r.Action)
+			}
+		}
+	})
+}

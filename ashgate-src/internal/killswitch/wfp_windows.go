@@ -811,6 +811,66 @@ type guardSyncPlan struct {
 	err         error
 }
 
+// Without authoritative targets, keep every installed hard block. A state
+// snapshot may be older than the standby filters, so it can only add coverage.
+func planGuardRecovery(existing []wfpFilterEntry, chunks [][]appTarget, metaOK bool, permitsSeen int) guardSyncPlan {
+	plan := guardSyncPlan{path: "emergency_noop", permitsSeen: permitsSeen}
+	promote := !metaOK || permitsSeen != 0
+	covered := make(map[wfpFilterKey]bool)
+	for _, f := range existing {
+		if f.isDynamic() {
+			continue
+		}
+		standby := !promote && f.matchesStandbySpec()
+		if f.matchesSpec() || standby {
+			covered[wfpFilterKey{layer: f.layerKey, appIDs: canonicalAppIDSet(f.appIDs)}] = true
+			plan.reused++
+			if standby {
+				plan.path = "standby_noop"
+			}
+		} else if promote {
+			plan.toDelete = append(plan.toDelete, f.id)
+		}
+	}
+
+	_, desired := buildDesiredFilters(chunks)
+	for _, d := range desired {
+		if !covered[d.key] {
+			plan.toAdd = append(plan.toAdd, d)
+			covered[d.key] = true
+		}
+	}
+	if promote {
+		// Check all max-weight keys first, regardless of enumeration order.
+		for _, f := range existing {
+			if !f.matchesStandbySpec() {
+				continue
+			}
+			k := wfpFilterKey{layer: f.layerKey, appIDs: canonicalAppIDSet(f.appIDs)}
+			if covered[k] {
+				continue
+			}
+			var targets []appTarget
+			for _, info := range expandWFPFilterInfo(f) {
+				path := info.Program
+				if path == "" || strings.ContainsAny(path, "\x00\r\n") {
+					path = RuleName
+				}
+				targets = append(targets, appTarget{path: path, appID: info.appID})
+			}
+			plan.toAdd = append(plan.toAdd, wfpDesiredFilter{layer: k.layer, targets: targets, key: k})
+			covered[k] = true
+		}
+	}
+	if len(covered) == 0 {
+		// No known replacement coverage. Leave even unrecognized filters alone.
+		plan.toDelete = nil
+	} else if len(plan.toAdd) != 0 || len(plan.toDelete) != 0 || !metaOK {
+		plan.path = "emergency_commit"
+	}
+	return plan
+}
+
 // planGuardWFPSync decides inside one WFP transaction whether pre-armed
 // persistent hard-block filters already enforce full protection with zero
 // overlapping permits (verified no-op), or whether max-weight persistent hard
@@ -820,8 +880,8 @@ type guardSyncPlan struct {
 //   - Never schedules deletion of non-persistent/dynamic filters (foreign
 //     dynamic sessions return FWP_E_WRONG_SESSION; guard must never wait for
 //     RPC rundown).
-//   - Only returns a verified no-op when metaOK is true, zero dynamic/non-block
-//     filters exist, every desired (layer, chunk) is covered by a valid
+//   - With authoritative targets, a verified no-op requires valid metadata,
+//     zero dynamic/non-block filters, every desired (layer, chunk) covered by a valid
 //     persistent hard-block filter (max or max-2), and zero extraneous
 //     persistent filters exist.
 //   - On any lingering dynamic permit, missing/changed target, missing
@@ -829,8 +889,10 @@ type guardSyncPlan struct {
 //     hard blocks over any dynamic permit and removes stale/standby persistent
 //     filters in the same transaction.
 func planGuardWFPSync(existing []wfpFilterEntry, chunks [][]appTarget, metaOK bool) guardSyncPlan {
-	wantKeys, _ := buildDesiredFilters(chunks)
+	return planGuardSync(existing, chunks, metaOK, false)
+}
 
+func planGuardSync(existing []wfpFilterEntry, chunks [][]appTarget, metaOK, targetsFallback bool) guardSyncPlan {
 	hasPermitOrUncertain := false
 	permitsSeen := 0
 	for _, f := range existing {
@@ -849,10 +911,15 @@ func planGuardWFPSync(existing []wfpFilterEntry, chunks [][]appTarget, metaOK bo
 		}
 	}
 
+	if len(chunks) == 0 || targetsFallback {
+		return planGuardRecovery(existing, chunks, metaOK, permitsSeen)
+	}
+
 	// Fast path: verified no-op when metadata is valid, zero permits or dynamic
 	// filters are present, and existing persistent hard blocks (max or standby)
 	// match the exact desired set with zero extras or duplicates.
 	if metaOK && !hasPermitOrUncertain {
+		wantKeys, _ := buildDesiredFilters(chunks)
 		present := make(map[wfpFilterKey]bool, len(wantKeys))
 		allValid := true
 		usedStandby := false
@@ -890,7 +957,7 @@ func planGuardWFPSync(existing []wfpFilterEntry, chunks [][]appTarget, metaOK bo
 	// dynamic filters here (planWFPSync skips them).
 	toAdd, toDelete, reused := planWFPSync(existing, chunks)
 	path := "emergency_commit"
-	if len(toAdd) == 0 && len(toDelete) == 0 && (metaOK || len(chunks) == 0) {
+	if len(toAdd) == 0 && len(toDelete) == 0 && metaOK {
 		path = "emergency_noop"
 	}
 	return guardSyncPlan{
@@ -1851,7 +1918,7 @@ func (b *wfpBackend) syncGuard(paths []string) ([]string, error) {
 		return nil, err
 	}
 
-	plan := planGuardWFPSync(existing, chunks, metaOK)
+	plan := planGuardSync(existing, chunks, metaOK, stats.targetsFallback)
 	stats.reused = plan.reused
 	stats.permitsSeen = plan.permitsSeen
 	stats.guardPath = plan.path
@@ -1860,7 +1927,7 @@ func (b *wfpBackend) syncGuard(paths []string) ([]string, error) {
 	}
 
 	var createdMeta bool
-	if len(chunks) > 0 && !metaOK {
+	if !metaOK && (len(plan.toAdd) > 0 || plan.reused > 0) {
 		metaStart := time.Now()
 		createdMeta, err = ensureProviderAndSubLayer(engine)
 		stats.metadata += time.Since(metaStart)
@@ -1898,6 +1965,18 @@ func (b *wfpBackend) syncGuard(paths []string) ([]string, error) {
 		return nil, err
 	}
 	committed = changed
+	if len(chunks) == 0 || stats.targetsFallback {
+		for _, f := range existing {
+			if f.isDynamic() || (!f.matchesSpec() && !f.matchesStandbySpec()) {
+				continue
+			}
+			for _, info := range expandWFPFilterInfo(f) {
+				if info.Program != "" {
+					applied = append(applied, info.Program)
+				}
+			}
+		}
+	}
 	return applied, nil
 }
 

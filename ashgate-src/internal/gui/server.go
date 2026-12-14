@@ -1889,6 +1889,16 @@ func (c *controller) running() (bool, int64, string) {
 	return true, c.sess.Active(), ""
 }
 
+// Once startup fails or capture ends, syncKill must install permanent
+// rules before it can release the temporary transfer blocks.
+func (c *controller) clearUpdateResume() bool {
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
+	resuming := c.updateResume
+	c.updateResume = false
+	return resuming
+}
+
 func (c *controller) start() error {
 	c.startMu.Lock()
 	defer c.startMu.Unlock()
@@ -1914,7 +1924,11 @@ func (c *controller) start() error {
 	if err != nil {
 		c.mu.Lock()
 		c.errText = err.Error()
+		closed := c.closed
 		c.mu.Unlock()
+		if !closed && c.clearUpdateResume() {
+			_ = c.syncKill()
+		}
 		c.notifyState()
 		c.notifyTrayNow()
 		return err
@@ -1957,9 +1971,13 @@ func (c *controller) start() error {
 	if applyErr != nil && !errors.Is(applyErr, rt.ErrNoEngine) {
 		c.mu.Lock()
 		c.errText = applyErr.Error()
+		closed := c.closed
 		c.mu.Unlock()
 		c.applyMu.Unlock()
 		stopUnpublished(sess)
+		if !closed && c.clearUpdateResume() {
+			_ = c.syncKill()
+		}
 		c.notifyState()
 		c.notifyTrayNow()
 		return applyErr
@@ -2043,6 +2061,7 @@ func (c *controller) start() error {
 		if !closed && !stopSynced {
 			// Capture ended, by Stop or by a failure: block proxied apps
 			// before clearing discovered targets.
+			c.clearUpdateResume()
 			_ = c.syncKill()
 		}
 		c.mu.Lock()
@@ -2088,6 +2107,7 @@ func (c *controller) stopLocked() error {
 	if sess == nil {
 		return nil
 	}
+	c.clearUpdateResume()
 	if !sess.Running() {
 		err := c.stopBlock()
 		c.mu.Lock()

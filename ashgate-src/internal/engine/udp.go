@@ -229,7 +229,7 @@ func (e *Engine) readUDP(flow *udpFlow, sess dialer.Session) {
 		}
 		flow.touch(e.now())
 		if flow.orig.Port == 53 {
-			e.noteDNSAnswer(payload)
+			e.noteFlowDNSAnswer(payload, flow)
 		}
 		// A reply that cannot be built (too big for one packet) or
 		// injected is lost like any UDP datagram; the flow goes on.
@@ -532,7 +532,7 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 				ruByCIDR := rubypass.ContainsAddr(dstAddr) || rubypass.IsYandexDNSIP(dstAddr)
 				ruByResolved := false
 				if !ruByCIDR {
-					_, ruByResolved = e.lookupRUResolvedIP(dstAddr)
+					_, ruByResolved = e.lookupRUResolvedIP(dstAddr, flow.proc)
 				}
 				if ruByCIDR || ruByResolved {
 					excluded := snap.isExcludedIP(dstAddr) || (len(snap.excludeNames) > 0 && e.isExcludedResolvedIP(dstAddr))

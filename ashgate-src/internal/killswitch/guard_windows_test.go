@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -84,6 +85,7 @@ func hookGuardAction(t *testing.T) *int {
 	oldStop := guardStopDriver
 	guardBlock = func(_ string, _ []string, stats *blockStats) error {
 		stats.activeAt = time.Now()
+		stats.reused = len(wfpBlockLayers)
 		calls++
 		return nil
 	}
@@ -462,6 +464,7 @@ func TestGuardActivationBoundary(t *testing.T) {
 	guardStopDriver = func() error { return nil }
 	guardBlock = func(_ string, _ []string, s *blockStats) error {
 		s.guardPath = "standby_noop"
+		s.reused = len(wfpBlockLayers)
 		s.permitsSeen = 0
 		err := finishSync(true, func() error { time.Sleep(15 * time.Millisecond); return nil }, s)
 		// Simulate engine close, state persistence and legacy cleanup after commit.
@@ -588,5 +591,89 @@ func TestGuardAppIDsBoundedAndOrdered(t *testing.T) {
 				t.Errorf("result %d: %v", i, r)
 			}
 		}
+	}
+}
+
+func TestTriggerGuardCorruptTargetsFallsBackToStateFile(t *testing.T) {
+	initGuardLogging(t)
+	dir := t.TempDir()
+	state := filepath.Join(dir, "killswitch.json")
+
+	wantTargets := []string{`C:\Apps\protected.exe`}
+	stateData, err := json.Marshal(wantTargets)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(state, stateData, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(targetsFile(state), []byte("{broken"), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	var calls int
+	var gotTargets []string
+	oldBlock, oldStop := guardBlock, guardStopDriver
+	t.Cleanup(func() {
+		guardBlock = oldBlock
+		guardStopDriver = oldStop
+	})
+	guardBlock = func(_ string, targets []string, stats *blockStats) error {
+		calls++
+		gotTargets = append([]string(nil), targets...)
+		stats.activeAt = time.Now()
+		stats.added = len(targets) * len(wfpBlockLayers)
+		return nil
+	}
+	guardStopDriver = func() error { return nil }
+
+	if err := triggerGuard(1234, state); err != nil {
+		t.Fatalf("triggerGuard: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("guardBlock calls = %d, want 1", calls)
+	}
+	if !slices.Equal(gotTargets, wantTargets) {
+		t.Fatalf("guardBlock targets = %v, want %v (fallback from killswitch.json)", gotTargets, wantTargets)
+	}
+}
+
+func TestTriggerGuardMissingBothFilesReturnsError(t *testing.T) {
+	cases := []struct {
+		name           string
+		corruptTargets bool
+	}{
+		{name: "MissingBothFiles", corruptTargets: false},
+		{name: "CorruptTargetsAndMissingState", corruptTargets: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initGuardLogging(t)
+			state := filepath.Join(t.TempDir(), "killswitch.json")
+			if tc.corruptTargets {
+				if err := os.WriteFile(targetsFile(state), []byte("{broken"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			oldBlock, oldStop := guardBlock, guardStopDriver
+			t.Cleanup(func() {
+				guardBlock = oldBlock
+				guardStopDriver = oldStop
+			})
+			guardBlock = func(_ string, targets []string, stats *blockStats) error {
+				stats.activeAt = time.Now()
+				stats.added = 0
+				stats.reused = 0
+				stats.guardPath = "emergency_noop"
+				return nil
+			}
+			guardStopDriver = func() error { return nil }
+
+			if err := triggerGuard(1234, state); err == nil {
+				t.Fatalf("triggerGuard returned nil with corrupt/missing targets, missing state, and 0 applied/reused filters")
+			}
+		})
 	}
 }

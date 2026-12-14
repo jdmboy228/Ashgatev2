@@ -860,6 +860,78 @@ func TestPlanGuardWFPSync(t *testing.T) {
 	}
 }
 
+func TestPlanGuardWFPSyncEmptyTargetsPreservesExistingBlocks(t *testing.T) {
+	targets := makeSyntheticTargets(3)
+	chunks := prepareAppTargetChunks(targets, wfpMaxAppsPerFilter)
+	standby := makeStandbyEntries(100, chunks)
+
+	t.Run("StandbyWithoutPermitsPreserved", func(t *testing.T) {
+		p := planGuardWFPSync(standby, nil, true)
+		if p.err != nil {
+			t.Fatalf("planGuardWFPSync unexpected error: %v", p.err)
+		}
+		if len(p.toDelete) != 0 {
+			t.Fatalf("plan.toDelete = %v, want 0 deletions when targets are empty and valid standby blocks exist", p.toDelete)
+		}
+		if p.reused <= 0 {
+			t.Fatalf("plan.reused = %d, want > 0", p.reused)
+		}
+	})
+
+	t.Run("StandbyWithLingeringPermitPromotedToMax", func(t *testing.T) {
+		permits := makeDynamicPermitEntries(200, chunks)
+		existing := append(slices.Clone(standby), permits[0])
+
+		p := planGuardWFPSync(existing, nil, true)
+		if p.err != nil {
+			t.Fatalf("planGuardWFPSync unexpected error: %v", p.err)
+		}
+		if len(p.toAdd) != len(standby) {
+			t.Fatalf("len(plan.toAdd) = %d, want %d (max-weight filters covering all 4 layers)", len(p.toAdd), len(standby))
+		}
+
+		wantKeys := make(map[wfpFilterKey]bool, len(standby))
+		for _, s := range standby {
+			wantKeys[wfpFilterKey{layer: s.layerKey, appIDs: canonicalAppIDSet(s.appIDs)}] = true
+		}
+		gotKeys := make(map[wfpFilterKey]bool, len(p.toAdd))
+		for _, d := range p.toAdd {
+			k := wfpFilterKey{layer: d.layer, appIDs: canonicalTargetsKey(d.targets)}
+			if !wantKeys[k] {
+				t.Fatalf("plan.toAdd contains unexpected filter key %+v (d.key=%+v)", k, d.key)
+			}
+			if d.key != k {
+				t.Fatalf("plan.toAdd filter key mismatch: d.key=%+v, targets key=%+v", d.key, k)
+			}
+			if gotKeys[k] {
+				t.Fatalf("plan.toAdd contains duplicate filter key %+v", k)
+			}
+			gotKeys[k] = true
+		}
+		if len(gotKeys) != len(wantKeys) {
+			t.Fatalf("plan.toAdd covered %d (layer, appIDs) keys, want %d", len(gotKeys), len(wantKeys))
+		}
+
+		standbyIDs := make(map[uint64]bool, len(standby))
+		for _, s := range standby {
+			standbyIDs[s.id] = true
+		}
+		if len(p.toDelete) != len(standby) {
+			t.Fatalf("plan.toDelete = %v, want only the %d old standby filters", p.toDelete, len(standby))
+		}
+		deletedSeen := make(map[uint64]bool, len(p.toDelete))
+		for _, id := range p.toDelete {
+			if id == permits[0].id {
+				t.Fatalf("plan.toDelete contains dynamic permit filter %d", id)
+			}
+			if !standbyIDs[id] || deletedSeen[id] {
+				t.Fatalf("plan.toDelete contains unexpected or duplicate ID %d (all=%v)", id, p.toDelete)
+			}
+			deletedSeen[id] = true
+		}
+	})
+}
+
 func TestEvaluateWFPStateArbitration(t *testing.T) {
 	prog := `C:\Apps\arb-app.exe`
 	appID, err := appIDFromPathFallback(prog)

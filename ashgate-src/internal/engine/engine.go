@@ -1322,7 +1322,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			ruDomain := ""
 			ruByResolved := false
 			if !ruByCIDR {
-				if dom, ok := e.lookupRUResolvedIP(dstAddr); ok {
+				if dom, ok := e.lookupRUResolvedIP(dstAddr, proc); ok {
 					ruDomain = dom
 					ruByResolved = true
 				}

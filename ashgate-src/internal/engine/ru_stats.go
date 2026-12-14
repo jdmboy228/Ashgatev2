@@ -2,7 +2,9 @@ package engine
 
 import (
 	"context"
+	"crypto/sha256"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -322,8 +324,17 @@ func (e *Engine) isExcludedResolvedIP(addr netip.Addr) bool {
 	return e.excludedIPs.has(addr, e.now())
 }
 
-func (e *Engine) lookupRUResolvedIP(addr netip.Addr) (string, bool) {
-	return e.ruResolved.LookupAt(addr, e.now())
+func ruProcessScope(proc rules.Process) string {
+	if proc.PID == 0 {
+		return ""
+	}
+	identity := strconv.FormatUint(uint64(proc.PID), 10) + "\x00" + strconv.FormatInt(proc.Started, 10) + "\x00" + proc.Path + "\x00" + proc.Name
+	sum := sha256.Sum256([]byte(identity))
+	return string(sum[:])
+}
+
+func (e *Engine) lookupRUResolvedIP(addr netip.Addr, proc rules.Process) (string, bool) {
+	return e.ruResolved.LookupScopedAt(addr, e.now(), ruProcessScope(proc))
 }
 
 func (e *Engine) logRUIPConflict(addr netip.Addr, domain, other string, domainIsRU bool) {

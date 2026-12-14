@@ -18,20 +18,36 @@ const (
 	ResolvedIPDefaultTTL = 5 * time.Minute
 	// MaxResolvedIPs bounds the number of entries retained in ResolvedIPCache.
 	MaxResolvedIPs = 2048
+	maxRUScopes    = 16
 )
 
+type ruAnswer struct {
+	domain  string
+	expires time.Time
+}
+
 type resolvedIPEntry struct {
-	ruDomain     string
-	ruExpires    time.Time
+	ru           map[string]ruAnswer // Empty scope is shared system DNS.
 	nonRUDomain  string
 	nonRUExpires time.Time
 }
 
 func (ent resolvedIPEntry) latestExpiry() time.Time {
-	if ent.nonRUExpires.After(ent.ruExpires) {
-		return ent.nonRUExpires
+	latest := ent.nonRUExpires
+	for _, answer := range ent.ru {
+		if answer.expires.After(latest) {
+			latest = answer.expires
+		}
 	}
-	return ent.ruExpires
+	return latest
+}
+
+func (ent resolvedIPEntry) pruneRU(now time.Time) {
+	for scope, answer := range ent.ru {
+		if now.After(answer.expires) {
+			delete(ent.ru, scope)
+		}
+	}
 }
 
 // ResolvedIPCacheOptions configures a ResolvedIPCache.
@@ -155,6 +171,11 @@ func (c *ResolvedIPCache) Note(addr netip.Addr, domain string, isRU bool, ttl ti
 
 // NoteAt records that domain (isRU or non-RU) resolved to addr at now with ttl.
 func (c *ResolvedIPCache) NoteAt(addr netip.Addr, domain string, isRU bool, ttl time.Duration, now time.Time) (conflict bool, otherDomain string) {
+	return c.NoteScopedAt(addr, domain, isRU, ttl, now, "")
+}
+
+// NoteScopedAt scopes only RU grants. Non-RU conflicts apply to every process.
+func (c *ResolvedIPCache) NoteScopedAt(addr netip.Addr, domain string, isRU bool, ttl time.Duration, now time.Time, scope string) (conflict bool, otherDomain string) {
 	if c == nil || !addr.IsValid() || domain == "" {
 		return false, ""
 	}
@@ -169,10 +190,7 @@ func (c *ResolvedIPCache) NoteAt(addr netip.Addr, domain string, isRU bool, ttl 
 	}
 	ent, exists := c.entries[addr]
 	if exists {
-		if !ent.ruExpires.IsZero() && now.After(ent.ruExpires) {
-			ent.ruDomain = ""
-			ent.ruExpires = time.Time{}
-		}
+		ent.pruneRU(now)
 		if !ent.nonRUExpires.IsZero() && now.After(ent.nonRUExpires) {
 			ent.nonRUDomain = ""
 			ent.nonRUExpires = time.Time{}
@@ -200,18 +218,29 @@ func (c *ResolvedIPCache) NoteAt(addr netip.Addr, domain string, isRU bool, ttl 
 	}
 
 	if isRU {
-		ent.ruDomain = domain
-		ent.ruExpires = exp
+		if ent.ru == nil {
+			ent.ru = make(map[string]ruAnswer)
+		}
+		// Reserve one slot for system DNS. At capacity refuse new private grants.
+		limit := maxRUScopes
+		if _, shared := ent.ru[""]; shared {
+			limit++
+		}
+		if _, exists := ent.ru[scope]; exists || scope == "" || len(ent.ru) < limit {
+			ent.ru[scope] = ruAnswer{domain, exp}
+		}
 		if ent.nonRUDomain != "" && !now.After(ent.nonRUExpires) {
 			conflict = true
 			otherDomain = ent.nonRUDomain
 		}
 	} else {
-		ent.nonRUDomain = domain
-		ent.nonRUExpires = exp
-		if ent.ruDomain != "" && !now.After(ent.ruExpires) {
-			conflict = true
-			otherDomain = ent.ruDomain
+		if exp.After(ent.nonRUExpires) {
+			ent.nonRUDomain = domain
+			ent.nonRUExpires = exp
+		}
+		for _, answer := range ent.ru {
+			conflict, otherDomain = true, answer.domain
+			break
 		}
 	}
 	c.entries[addr] = ent
@@ -226,6 +255,11 @@ func (c *ResolvedIPCache) Lookup(addr netip.Addr) (string, bool) {
 
 // LookupAt checks the cache at now using the same conflict and expiry rules as Lookup.
 func (c *ResolvedIPCache) LookupAt(addr netip.Addr, now time.Time) (string, bool) {
+	return c.LookupScopedAt(addr, now, "")
+}
+
+// LookupScopedAt accepts only the caller's own or a system DNS grant.
+func (c *ResolvedIPCache) LookupScopedAt(addr netip.Addr, now time.Time, scope string) (string, bool) {
 	if c == nil || !addr.IsValid() {
 		return "", false
 	}
@@ -239,16 +273,19 @@ func (c *ResolvedIPCache) LookupAt(addr netip.Addr, now time.Time) (string, bool
 	if !ok {
 		return "", false
 	}
-	ruActive := ent.ruDomain != "" && !now.After(ent.ruExpires)
-	nonRUActive := ent.nonRUDomain != "" && !now.After(ent.nonRUExpires)
-	if !ruActive && !nonRUActive {
+	ent.pruneRU(now)
+	if ent.nonRUDomain != "" && !now.After(ent.nonRUExpires) {
+		return "", false
+	}
+	if len(ent.ru) == 0 {
 		delete(c.entries, addr)
 		return "", false
 	}
-	if !ruActive || nonRUActive {
-		return "", false
+	answer, ok := ent.ru[scope]
+	if !ok {
+		answer, ok = ent.ru[""]
 	}
-	return ent.ruDomain, true
+	return answer.domain, ok
 }
 
 // IsDirectRU reports whether addr is eligible for direct RU bypass according to
@@ -297,14 +334,41 @@ func IsLocalOrPrivateDNSName(name string) bool {
 	return false
 }
 
+// Shared anycast edges cannot establish an IP-only RU bypass.
+// https://www.cloudflare.com/ips-v4 and https://www.cloudflare.com/ips-v6
+// https://api.fastly.com/public-ip-list
+var sharedCDNPrefixes = func() []netip.Prefix {
+	var prefixes []netip.Prefix
+	for _, cidr := range strings.Fields(`
+173.245.48.0/20 103.21.244.0/22 103.22.200.0/22 103.31.4.0/22 141.101.64.0/18
+108.162.192.0/18 190.93.240.0/20 188.114.96.0/20 197.234.240.0/22 198.41.128.0/17
+162.158.0.0/15 104.16.0.0/13 104.24.0.0/14 172.64.0.0/13 131.0.72.0/22
+2400:cb00::/32 2606:4700::/32 2803:f800::/32 2405:b500::/32 2405:8100::/32 2a06:98c0::/29 2c0f:f248::/32
+
+23.235.32.0/20 43.249.72.0/22 90.98.0.0/17 90.98.128.0/18 103.244.50.0/24
+103.245.222.0/23 103.245.224.0/24 104.156.80.0/20 140.248.64.0/18 140.248.128.0/17
+146.75.0.0/17 151.101.0.0/16 157.52.64.0/18 167.82.0.0/17 167.82.128.0/20
+167.82.160.0/20 167.82.224.0/20 172.111.64.0/18 185.31.16.0/22 199.27.72.0/21 199.232.0.0/16
+2a04:4e40::/32 2a04:4e42::/31 2a04:4e44::/32
+`) {
+		prefixes = append(prefixes, netip.MustParsePrefix(cidr))
+	}
+	return prefixes
+}()
+
 // IsCacheableResolvedIP reports whether addr should be tracked in
 // ResolvedIPCache: global unicast, non-private, and not already covered by the
-// static RU CIDR tables or Yandex.DNS addresses.
+// static RU CIDR tables, Yandex.DNS addresses or shared CDN prefixes.
 func IsCacheableResolvedIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
 	addr = addr.Unmap()
+	for _, prefix := range sharedCDNPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
 	return addr.IsGlobalUnicast() && !addr.IsPrivate() && !ContainsAddr(addr) && !IsYandexDNSIP(addr)
 }
 
