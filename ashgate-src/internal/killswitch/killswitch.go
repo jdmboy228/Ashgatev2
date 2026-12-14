@@ -74,9 +74,7 @@ type PrearmBackend interface {
 
 // dynamicArmError marks an error that occurred purely while opening or updating
 // the process-scoped dynamic soft-permit session, before persistent hard blocks
-// were modified and with zero dynamic permits left active. Callers may safely
-// fall back to the classic guard-only mechanism without permits when capture
-// and the external guard are confirmed alive.
+// were modified and with zero dynamic permits left active.
 type dynamicArmError struct {
 	err error
 }

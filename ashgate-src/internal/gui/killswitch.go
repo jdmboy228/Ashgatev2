@@ -540,12 +540,8 @@ var errArmAborted = errors.New("kill switch: capture state changed before arm")
 //   - If capture stopped or KS was disabled before lifting hard blocks, fails
 //     closed (or unblocks if KS was disabled) without ever lifting protection
 //     for an inactive capture.
-//   - If dynamic soft-permit setup specifically failed (zero permits active and
-//     persistent blocks untouched) and capture + external guard are confirmed
-//     alive, safely falls back to the classic guard-only Unblock() mechanism
-//     without permits.
-//   - On any persistent WFP failure or unconfirmed capture/guard, closes any
-//     dynamic session (fail closed) and returns the error.
+//   - On any other Arm error, closes the dynamic session and keeps persistent
+//     blocks in place for the next retry.
 //
 // Callers hold c.ksMu.
 func (c *controller) armOrFallbackLocked(fw *killswitch.Firewall, sess *rt.Session, paths []string) error {
@@ -609,23 +605,6 @@ func (c *controller) armOrFallbackLocked(fw *killswitch.Firewall, sess *rt.Sessi
 		}
 	}
 
-	if killswitch.IsDynamicArmError(err) {
-		c.mu.Lock()
-		stillRunning := c.captureActiveLocked(sess) && killWanted(c.cfg)
-		c.mu.Unlock()
-		if stillRunning && c.guardStop != nil {
-			logging.Warn(c.baseCtx(), "killswitch", logging.EventKillSwitchSync,
-				"kill switch pre-arm dynamic permit failed; falling back to classic guard mode without permits",
-				"err", err)
-			if uerr := fw.Unblock(); uerr != nil {
-				c.ksClean = false
-				return errors.Join(err, uerr)
-			}
-			c.ksClean = true
-			return nil
-		}
-	}
-
 	_ = fw.Disarm()
 	c.ksClean = false
 	return err
@@ -633,9 +612,8 @@ func (c *controller) armOrFallbackLocked(fw *killswitch.Firewall, sess *rt.Sessi
 
 // syncKill applies the kill switch for the current state: while capture runs
 // with KS enabled, Windows pre-arms standby persistent hard blocks shadowed by
-// process-scoped dynamic soft permits (falling back to classic guard-only
-// Unblock if pre-arming is unsupported or dynamic permits fail); otherwise
-// persistent max-weight hard blocks stay installed.
+// process-scoped dynamic soft permits. If permit setup fails, persistent
+// hard blocks stay installed.
 func (c *controller) syncKill() error {
 	fw := c.hooks.firewall
 	if fw == nil {
@@ -835,8 +813,10 @@ func (c *controller) blockFast() error {
 		// not outlive this process and trigger on the saved targets after the
 		// user turned the switch off. Also clear any pre-armed standby rules.
 		c.ksMu.Lock()
-		if fw.Armed() {
-			_ = fw.Unblock()
+		if !c.updateLeaving && (!c.ksClean || len(fw.Blocked()) > 0 || fw.Armed()) {
+			if fw.Unblock() == nil {
+				c.ksClean = true
+			}
 		}
 		c.stopGuardLocked()
 		c.ksMu.Unlock()
