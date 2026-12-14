@@ -447,7 +447,7 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 		flow.stat.down.Add(n)
 	}
 	if flow.orig.Port == 53 {
-		e.noteDNSAnswer(resp)
+		e.noteFlowDNSAnswer(resp, flow)
 	}
 	return e.injectUDP(flow, resp)
 }
@@ -939,6 +939,14 @@ func (e *Engine) pickForeignDNS(snap *snapshot) (packet.Addr, bool) {
 //     (for example wbbasket.net on 185.53.*.*) bypass direct unless the same IP
 //     also resolves for a non-RU domain (shared CDN edge conflict).
 func (e *Engine) noteDNSAnswer(msg []byte) {
+	e.noteFlowDNSAnswer(msg, nil)
+}
+
+func (e *Engine) noteFlowDNSAnswer(msg []byte, flow *udpFlow) {
+	scope := ""
+	if flow != nil && !flow.sys {
+		scope = ruProcessScope(flow.proc)
+	}
 	snap := e.snap.Load()
 	if snap != nil && snap.dns.SystemTunnel() && snap.sysProxy != nil && len(msg) >= 12 && msg[2]&0x80 != 0 && binary.BigEndian.Uint16(msg[4:6]) > 0 {
 		if qname, _, ok := readDNSName(msg, 12); ok {
@@ -1020,11 +1028,9 @@ func (e *Engine) noteDNSAnswer(msg []byte) {
 				cacheable := rubypass.IsCacheableResolvedIP(addr)
 				if isExcluded {
 					e.excludedIPs.add(addr, now)
-					if cacheable {
-						e.ruResolved.NoteAt(addr, qname, false, ttl, now)
-					}
-				} else if cacheable {
-					if conflict, other := e.ruResolved.NoteAt(addr, qname, isRU, ttl, now); conflict {
+				}
+				if cacheable {
+					if conflict, other := e.ruResolved.NoteScopedAt(addr, qname, isRU, ttl, now, scope); conflict {
 						e.logRUIPConflict(addr, qname, other, isRU)
 					}
 				}

@@ -268,3 +268,26 @@ func TestResolvedIPCacheOptions(t *testing.T) {
 		}
 	})
 }
+
+func TestKS06SharedForeignCDNNotCacheable(t *testing.T) {
+	sharedCDNAddrs := []string{
+		"104.16.10.10",         // Cloudflare IPv4
+		"172.64.32.5",          // Cloudflare IPv4
+		"162.158.10.10",        // Cloudflare IPv4
+		"2606:4700::6810:1010", // Cloudflare IPv6
+		"151.101.1.69",         // Fastly IPv4
+		"199.232.10.5",         // Fastly IPv4
+		"2a04:4e42::69",        // Fastly IPv6
+	}
+	for _, raw := range sharedCDNAddrs {
+		addr := netip.MustParseAddr(raw)
+		if IsCacheableResolvedIP(addr) {
+			t.Errorf("IsCacheableResolvedIP(%s) = true, want false for shared foreign multi-tenant CDN", raw)
+		}
+	}
+
+	nonCDN := netip.MustParseAddr("185.53.177.10")
+	if !IsCacheableResolvedIP(nonCDN) {
+		t.Fatalf("IsCacheableResolvedIP(%s) = false, want true for non-CIDR non-CDN IP", nonCDN)
+	}
+}
