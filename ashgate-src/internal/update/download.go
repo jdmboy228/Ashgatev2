@@ -13,9 +13,9 @@ import (
 	"strings"
 )
 
-// PublicKey is injected by the release build. Unsigned developer builds
-// can check versions but cannot run downloaded code.
-var PublicKey string
+// PublicKey is the Ed25519 release key pinned in tools/update.bat too.
+// Rotation requires updating both pins before publishing a new release.
+var PublicKey = "URX78VZ2eFzqZltKcUl/HnmecBJtduJNjCPFLBaApCk="
 
 const releases = "https://github.com/jdmboy228/Ashgatev2/releases/"
 const maxBinary = 256 << 20

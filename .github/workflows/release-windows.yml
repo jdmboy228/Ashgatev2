@@ -105,7 +105,7 @@ jobs:
           go test -count=1 ./cmd/releasesign
           if ($LASTEXITCODE -ne 0) { throw "go test ./cmd/releasesign failed" }
 
-      - name: Verify signing tool, keys, and PublicKey symbol
+      - name: Verify signing tool and keys
         working-directory: ashgate-src
         env:
           ASHGATE_UPDATE_PUBLIC_KEY: ${{ vars.ASHGATE_UPDATE_PUBLIC_KEY }}
@@ -113,15 +113,6 @@ jobs:
         run: |
           go run ./cmd/releasesign check-keys
           if ($LASTEXITCODE -ne 0) { throw "signing key verification failed" }
-
-          $prevEAP = $ErrorActionPreference
-          $ErrorActionPreference = 'Continue'
-          $doc = go doc ashgate/internal/update.PublicKey 2>&1
-          $docCode = $LASTEXITCODE
-          $ErrorActionPreference = $prevEAP
-          if ($docCode -ne 0 -or ($doc -join "`n") -notmatch '(?m)^\s*var\s+PublicKey\b') {
-            throw "ashgate/internal/update.PublicKey (var string) not found; refusing to build release without embedded public key."
-          }
 
       - name: Build ashgate.exe (windows/amd64)
         working-directory: ashgate-src
@@ -141,8 +132,9 @@ jobs:
           $exe = Join-Path $outDir 'ashgate.exe'
           if (Test-Path $exe) { Remove-Item $exe }
 
-          $pubKey = $env:ASHGATE_UPDATE_PUBLIC_KEY.Trim()
-          $ldflags = "-s -w -H windowsgui -X ashgate/internal/update.PublicKey=$pubKey"
+          go test -count=1 ./internal/update -run '^TestBatchPublicKey$'
+          if ($LASTEXITCODE -ne 0) { throw "Release public key mismatch" }
+          $ldflags = "-s -w -H windowsgui"
           go build -trimpath -ldflags $ldflags -o $exe ./cmd/ashgate
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path $exe)) { throw "go build failed (exit code $LASTEXITCODE)" }
 
