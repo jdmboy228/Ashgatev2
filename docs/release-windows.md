@@ -4,7 +4,7 @@
 
 Предыдущие версии и локальные сборки без открытого ключа могут только открыть страницу загрузки.
 После публикации первого релиза один раз установите проверенный `ashgate.exe` вручную в защищённый каталог уже установленного Ashgate. Оставьте рядом прежние файлы WinDivert. Для проверки используйте команду `verify` ниже с открытым ключом из независимого доверенного источника.
-Обновление одной кнопкой станет доступно при выходе следующей версии. Сборка через `tools/update.bat` снова установит вариант без встроенного ключа.
+Обновление одной кнопкой станет доступно при выходе следующей версии. Текущий `tools/update.bat` проверяет подписанный релиз встроенным публичным ключом до остановки приложения. Для проверки требуется Go в `Program Files\Go`.
 
 Обновляется только исполняемый файл Windows amd64. Если потребуются новые драйверы, нужен отдельный установщик. Защитите создание тегов выпуска и доступ к секрету подписи. Для исправления опубликованного релиза используйте новую версию.
 
@@ -59,16 +59,16 @@ Ashgate windows-amd64 v0.9.29\n<64 lowercase hex>  ashgate.exe\n
 
 ### 2.3. Флаги сборки и встраивание публичного ключа
 
-`ashgate.exe` собирается теми же флагами, что и в `ashgate-src/scripts/package.ps1`, с добавлением `-X`:
+`ashgate.exe` собирается теми же флагами, что и в `ashgate-src/scripts/package.ps1`.
 
 1. Генерация ресурсов (`go-winres@v0.3.1` из `ashgate-src/winres/winres.json` в `cmd/ashgate/rsrc`; ошибка `go-winres` прерывает релиз).
 2. Сборка:
    - `CGO_ENABLED=0`
    - `GOOS=windows`
    - `GOARCH=amd64`
-   - `go build -trimpath -ldflags "-s -w -H windowsgui -X ashgate/internal/update.PublicKey=<base64>" -o release-assets/ashgate.exe ./cmd/ashgate`
+   - `go build -trimpath -ldflags "-s -w -H windowsgui" -o release-assets/ashgate.exe ./cmd/ashgate`
 
-Перед сборкой workflow проверяет, что символ `var PublicKey` действительно существует в пакете `ashgate/internal/update`, чтобы `-X` не был молча проигнорирован линковщиком.
+Перед сборкой тест `TestBatchPublicKey` сверяет публичные ключи в `internal/update/download.go`, `tools/update.bat` и переменной релизной сборки `ASHGATE_UPDATE_PUBLIC_KEY`. При ротации обновляйте обе копии ключа одновременно.
 
 ---
 
@@ -128,8 +128,8 @@ openssl pkey -in ed25519_priv.der -inform DER -pubout -outform DER | tail -c 32 
    ```
 4. **Проверить выполнение workflow `Release Windows`** во вкладке GitHub Actions:
    - `Validate tag and version agreement` — тег `vX.Y.Z` совпадает с `version.go`, `version.json` и `winres.json`.
-   - `Verify signing tool, keys, and PublicKey symbol` — тесты `cmd/releasesign`, проверка пары ключей `check-keys`, проверка наличия `var PublicKey` в `ashgate/internal/update`.
-   - `Build ashgate.exe (windows/amd64)` — `go-winres` + `go build` с `-X ashgate/internal/update.PublicKey=...` (без доступа к приватному ключу).
+   - `Verify signing tool and keys` — тесты `cmd/releasesign`, проверка пары ключей `check-keys`.
+   - `Build ashgate.exe (windows/amd64)` — сверка встроенных ключей, `go-winres` и `go build` (без доступа к приватному ключу).
    - `Sign ashgate.exe` — создание `ashgate.exe.sha256` и `ashgate.exe.sig`.
    - `Verify release artifacts (public key only)` — независимая проверка хэша и подписи только по публичному ключу (без `ASHGATE_UPDATE_PRIVATE_KEY` в окружении).
    - `Publish GitHub Release` — создание нового релиза с четырьмя файлами: `version.json`, `ashgate.exe`, `ashgate.exe.sha256`, `ashgate.exe.sig`.

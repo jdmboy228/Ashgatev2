@@ -5,8 +5,6 @@ package windivert
 import (
 	"errors"
 	"fmt"
-	"os"
-	"path/filepath"
 	"runtime"
 	"sync"
 	"unsafe"
@@ -36,20 +34,9 @@ var (
 
 func load() error {
 	loadOnce.Do(func() {
-		exe, err := os.Executable()
+		dllPath, err := Prepare()
 		if err != nil {
 			loadErr = err
-			return
-		}
-		dir := filepath.Dir(exe)
-		dllPath := filepath.Join(dir, "WinDivert.dll")
-		sysPath := filepath.Join(dir, "WinDivert64.sys")
-		if _, err := os.Stat(dllPath); err != nil {
-			loadErr = fmt.Errorf("не найден %s — положите WinDivert.dll и WinDivert64.sys рядом с ashgate.exe", dllPath)
-			return
-		}
-		if _, err := os.Stat(sysPath); err != nil {
-			loadErr = fmt.Errorf("не найден %s — драйвер должен лежать в той же папке, что и WinDivert.dll", sysPath)
 			return
 		}
 		dll = windows.NewLazyDLL(dllPath)

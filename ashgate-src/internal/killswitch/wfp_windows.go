@@ -440,7 +440,10 @@ type wfpFilterKey struct {
 // each of our four ALE layers explicitly with providerKey scoped to
 // AshgateProviderGUID.
 func enumAshgateFilters(engine uintptr) ([]wfpFilterEntry, error) {
-	provKey := AshgateProviderGUID
+	return enumProviderFilters(engine, AshgateProviderGUID)
+}
+
+func enumProviderFilters(engine uintptr, provKey windows.GUID) ([]wfpFilterEntry, error) {
 	var out []wfpFilterEntry
 	for _, layer := range wfpBlockLayers {
 		tmpl := fwpmFilterEnumTemplate0{
@@ -547,8 +550,7 @@ func (e wfpFilterEntry) matchesSpec() bool {
 		e.hasLoopback
 }
 
-func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
-	provKey := AshgateProviderGUID
+func ensureProvider(engine uintptr, provKey windows.GUID) (created bool, err error) {
 	hasProv, err := fwpmProviderGetByKey0(engine, &provKey)
 	if err != nil {
 		return false, err
@@ -563,7 +565,7 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 			return false, err
 		}
 		prov := fwpmProvider0{
-			providerKey: AshgateProviderGUID,
+			providerKey: provKey,
 			displayData: fwpmDisplayData0{name: provName, description: provDesc},
 			flags:       fwpmProviderFlagPersistent,
 		}
@@ -575,6 +577,15 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 		created = true
 	}
 
+	return created, nil
+}
+
+func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
+	provKey := AshgateProviderGUID
+	created, err = ensureProvider(engine, provKey)
+	if err != nil {
+		return false, err
+	}
 	slKey := AshgateSubLayerGUID
 	hasSL, err := fwpmSubLayerGetByKey0(engine, &slKey)
 	if err != nil {
@@ -607,7 +618,7 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 	return created, nil
 }
 
-func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byte) error {
+func addBlockFilter(engine uintptr, provKey, layer windows.GUID, path string, appID []byte) error {
 	name16, err := windows.UTF16PtrFromString(RuleName)
 	if err != nil {
 		return err
@@ -638,7 +649,6 @@ func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byt
 			},
 		},
 	}
-	provKey := AshgateProviderGUID
 	maxW := wfpMaxFilterWeight
 	filter := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: name16, description: desc16},
@@ -668,6 +678,15 @@ func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byt
 type wfpBackend struct{ stats *blockStats }
 
 func newDefaultBackend() Backend { return wfpBackend{} }
+
+// Older releases clear their own provider on exit when the permanent kill
+// switch is off. Keep the transfer filters under a separate persistent key.
+var transferProvider = windows.GUID{Data1: 0x56408cb2, Data2: 0xb251, Data3: 0x4910, Data4: [8]byte{0x92, 0xb3, 0x88, 0x13, 0x5c, 0x22, 0xa0, 0x71}}
+
+func ProtectTransfer(paths []string) error {
+	_, err := (wfpBackend{}).syncProvider(paths, transferProvider)
+	return err
+}
 
 // finishSync marks the first instant the complete desired set is known active.
 // A no-op needs no write commit. Sync aborts the unchanged transaction on return.
@@ -713,6 +732,10 @@ func resolveGuardAppIDs(paths []string, resolve func(string) ([]byte, error)) []
 }
 
 func (b wfpBackend) Sync(paths []string) ([]string, error) {
+	return b.syncProvider(paths, AshgateProviderGUID)
+}
+
+func (b wfpBackend) syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 	stats := b.stats
 	if stats == nil {
 		stats = &blockStats{}
@@ -793,8 +816,15 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 		}
 	}
 
+	if provider == transferProvider && len(targets) > 0 {
+		added, e := ensureProvider(engine, provider)
+		if e != nil {
+			return nil, e
+		}
+		createdMeta = createdMeta || added
+	}
 	start = time.Now()
-	existing, err := enumAshgateFilters(engine)
+	existing, err := enumProviderFilters(engine, provider)
 	stats.enum = time.Since(start)
 	if err != nil {
 		return nil, err
@@ -810,7 +840,9 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 				continue
 			}
 		}
-		toDelete = append(toDelete, f.id)
+		if provider != transferProvider {
+			toDelete = append(toDelete, f.id)
+		}
 	}
 
 	// Add missing filters BEFORE deleting stale ones so there is no gap
@@ -823,7 +855,7 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 			if present[k] {
 				continue
 			}
-			if err := addBlockFilter(engine, layer, t.path, t.appID); err != nil {
+			if err := addBlockFilter(engine, provider, layer, t.path, t.appID); err != nil {
 				stats.add = time.Since(start)
 				return nil, err
 			}
@@ -850,7 +882,13 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 	return applied, nil
 }
 
-func (wfpBackend) Clear() error {
+func (wfpBackend) Clear() error { return clearProvider(AshgateProviderGUID, nil) }
+
+// Check ownership inside the WFP write transaction. An outgoing GUI's
+// delayed startup sync must not remove filters just installed by a successor.
+func FinishTransfer(outgoing func() bool) error { return clearProvider(transferProvider, outgoing) }
+
+func clearProvider(provider windows.GUID, outgoing func() bool) error {
 	engine, err := fwpmEngineOpen0()
 	if err != nil {
 		return err
@@ -867,7 +905,16 @@ func (wfpBackend) Clear() error {
 		}
 	}()
 
-	existing, err := enumAshgateFilters(engine)
+	if provider == transferProvider {
+		exists, e := fwpmProviderGetByKey0(engine, &provider)
+		if e != nil || !exists {
+			return e
+		}
+		if outgoing != nil && outgoing() {
+			return errors.New("идёт передача управления Ashgate")
+		}
+	}
+	existing, err := enumProviderFilters(engine, provider)
 	if err != nil {
 		return err
 	}
@@ -877,6 +924,11 @@ func (wfpBackend) Clear() error {
 		}
 	}
 
+	if provider == transferProvider {
+		if err := fwpmProviderDeleteByKey0(engine, &provider); err != nil {
+			return err
+		}
+	}
 	if err := fwpmTransactionCommit0(engine); err != nil {
 		return err
 	}
@@ -885,6 +937,9 @@ func (wfpBackend) Clear() error {
 }
 
 func (wfpBackend) Cleanup() error {
+	if err := FinishTransfer(nil); err != nil {
+		return err
+	}
 	engine, err := fwpmEngineOpen0()
 	if err != nil {
 		return err

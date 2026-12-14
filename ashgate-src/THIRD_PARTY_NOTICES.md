@@ -16,14 +16,13 @@ below in the `LICENSES` folder.
 
 - Project: https://github.com/basil00/WinDivert
 - Release used at package time: https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip
-- Files placed next to `ashgate.exe`: `WinDivert.dll`, `WinDivert64.sys`
+- Files embedded in the Windows executable and included alongside it in installer packages: `WinDivert.dll`, `WinDivert64.sys`
 - License: GNU Lesser General Public License 3.0 **or** GNU General Public License 2.0
 - License text: `LICENSES/WinDivert-LGPL-3.0.txt` (the upstream `LICENSE`, which
   contains the complete LGPL-3.0, GPL-3.0 and GPL-2.0 texts), also at
   https://github.com/basil00/WinDivert/blob/v2.2.2/LICENSE
 
-Ashgate loads the unmodified official DLL at runtime and does not link it into
-the Go binary. The signed driver is the upstream build (variant A by default;
+Ashgate embeds the unmodified pair as data and loads the DLL dynamically. The signed driver is the upstream build (variant A by default;
 variants B and C differ by signature, not by code). Do not replace
 `WinDivert64.sys` with a locally built driver: an unsigned driver will not load
 on a normal Windows 10/11 installation.
