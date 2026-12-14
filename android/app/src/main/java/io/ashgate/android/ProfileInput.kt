@@ -4,6 +4,28 @@ import java.net.URI
 import java.net.URISyntaxException
 import java.nio.charset.CharacterCodingException
 
+/** Only VLESS and subscription links remain in the form after parsing. */
+internal class ProfileLinkState(accepted: Boolean = false) {
+    var accepted = accepted
+        private set
+
+    fun edited() {
+        accepted = false
+    }
+
+    fun parse(value: String, fromVless: Boolean): ProfileInput.Input {
+        val input = ProfileInput.formInput(value)
+        if (input == ProfileInput.Kind.LINK || input == ProfileInput.Kind.SUBSCRIPTION) {
+            accepted = true
+        } else if (fromVless) {
+            accepted = false
+        }
+        return input
+    }
+
+    fun needsParse(vless: Boolean, text: CharSequence) = text.isNotBlank() && (!vless || !accepted)
+}
+
 /**
  * What the profile form makes of pasted text, and how imported servers
  * find the profiles they replace. No Android types, so it is tested on the JVM.

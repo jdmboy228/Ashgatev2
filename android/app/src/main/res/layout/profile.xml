@@ -70,6 +70,12 @@
             android:text="@string/paste_link"
             android:textColor="@color/ag_accent" />
 
+        <Button
+            android:id="@+id/parse_link"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/parse_link" />
+
         <LinearLayout
             android:id="@+id/proxy"
             android:layout_width="match_parent"

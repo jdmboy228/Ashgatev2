@@ -7,6 +7,43 @@ import org.junit.Test
 
 // Fake servers only: documentation addresses and made-up ids.
 class ProfileInputTest {
+    @Test
+    fun failedParseCannotApproveAnEditedLink() {
+        val state = ProfileLinkState(accepted = true)
+        state.edited()
+        val value = "http://server.example/sub"
+        assertEquals(Kind.INSECURE_SUBSCRIPTION, state.parse(value, fromVless = true))
+        assertEquals(true, state.needsParse(true, value))
+        val proxy = state.parse("https://proxy.example:443", fromVless = true) as ProfileInput.Proxy
+        assertEquals(true, proxy.confirmPlainHttp)
+        assertEquals(false, state.needsParse(false, ""))
+    }
+
+    @Test
+    fun linkRequiresExplicitParsingAfterEachEditAndSurvivesRotation() {
+        for (value in listOf(link, "https://server.example/sub")) {
+            val state = ProfileLinkState()
+            assertEquals(true, state.needsParse(true, value))
+            state.parse(value, fromVless = true)
+            val restored = ProfileLinkState(state.accepted)
+            assertEquals(false, restored.needsParse(true, value))
+            restored.edited()
+            assertEquals(true, ProfileLinkState(restored.accepted).needsParse(true, value + "2"))
+        }
+    }
+
+    @Test
+    fun proxyDraftIsIndependentOfExistingVlessAndManualFields() {
+        val state = ProfileLinkState(accepted = true)
+        assertEquals(true, state.needsParse(false, "socks5://proxy.example:1080"))
+        assertEquals(Kind.INVALID_PROXY, state.parse("broken", fromVless = false))
+        assertEquals(true, state.needsParse(false, "broken"))
+        assertEquals(false, state.needsParse(false, ""))
+        assertEquals(false, state.needsParse(true, link))
+        assertEquals(Kind.SUBSCRIPTION, state.parse("https://server.example/sub", fromVless = false))
+        assertEquals(false, state.needsParse(true, "https://server.example/sub"))
+    }
+
     private val uuid = "11111111-2222-4333-8444-555555555555"
     private val link = "vless://$uuid@server.example:8443?type=xhttp&security=reality&sid=ab12#Sweden"
 

@@ -46,7 +46,7 @@ class ProfileActivity : Activity() {
     private var userReady = false
     private var updating = false
     private var confirmPlainHttp = false
-    private var invalidPaste = false
+    private lateinit var linkState: ProfileLinkState
 
     @Volatile
     private var closed = false
@@ -68,14 +68,13 @@ class ProfileActivity : Activity() {
 
         id = intent.getStringExtra("id")
         confirmPlainHttp = savedInstanceState?.getBoolean("confirmPlainHttp") == true
-        invalidPaste = savedInstanceState?.getBoolean("invalidPaste") == true
+        linkState = ProfileLinkState(savedInstanceState?.getBoolean("acceptedLink") == true)
         kind.setOnCheckedChangeListener { _, checked ->
             val newKind = kindOf(checked)
             val oldKind = currentKind
             currentKind = newKind
             if (userReady && !updating && oldKind != null && oldKind != newKind) {
-                proxyLink.text.clear()
-                clearPasteError()
+                error.visibility = View.GONE
                 AppLog.i(
                     LogComponent.UI,
                     LogEvents.UI_TOGGLE_CHANGE,
@@ -94,14 +93,15 @@ class ProfileActivity : Activity() {
             } catch (_: SecurityException) {
                 null
             }
-            val value = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()?.trim()
-            if (value.isNullOrEmpty()) {
+            val value = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+            if (value.isNullOrBlank()) {
                 error.setText(R.string.clipboard_empty)
                 error.visibility = View.VISIBLE
             } else {
-                applyInput(value)
+                activeLink.setText(value)
             }
         }
+        findViewById<Button>(R.id.parse_link).onClick { parseLink() }
         save.onClick {
             AppLog.d(
                 LogComponent.UI,
@@ -143,7 +143,7 @@ class ProfileActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putBoolean("confirmPlainHttp", confirmPlainHttp)
-        outState.putBoolean("invalidPaste", invalidPaste)
+        outState.putBoolean("acceptedLink", linkState.accepted)
         super.onSaveInstanceState(outState)
     }
 
@@ -156,7 +156,10 @@ class ProfileActivity : Activity() {
                     else -> R.id.kind_vless
                 },
             )
-            if (old != null && old.optString("kind") == "vless") link.setText(old.optString("link"))
+            if (old != null && old.optString("kind") == "vless") {
+                link.setText(old.optString("link"))
+                linkState = ProfileLinkState(accepted = true)
+            }
         }
         currentKind = kindOf(kind.checkedRadioButtonId)
         if (old != null) {
@@ -208,30 +211,14 @@ class ProfileActivity : Activity() {
                 }
             }
         }
-        if (invalidPaste) showInvalidPaste()
         val watcher = object : TextWatcher {
-            private var pasted: String? = null
-            private var previous: String? = null
-
-            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) {
-                if (!userReady || updating) return
-                previous = if (after > 1 && s === activeLink.text) s.toString() else null
-            }
-
-            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) {
-                if (!userReady || updating) return
-                clearPasteError()
-                // A paste into an existing link can leave the old text on either side.
-                pasted = if (previous != null) {
-                    s.subSequence(start, start + count).toString().trim()
-                } else null
-            }
+            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) = Unit
 
             override fun afterTextChanged(s: Editable) {
-                val value = pasted ?: return
-                pasted = null
-                applyInput(value, previous)
-                previous = null
+                if (!userReady || updating) return
+                if (s === link.text) linkState.edited()
+                error.visibility = View.GONE
             }
         }
         for (fieldId in listOf(R.id.link, R.id.proxy_link, R.id.name, R.id.host, R.id.port, R.id.user, R.id.pass)) {
@@ -239,28 +226,21 @@ class ProfileActivity : Activity() {
         }
     }
 
-    private fun clearPasteError() {
-        invalidPaste = false
-        error.visibility = View.GONE
-    }
-
-    private fun showInvalidPaste() {
-        invalidPaste = true
-        error.setText(R.string.invalid_proxy_link)
+    private fun showLinkError(message: Int) {
+        error.setText(message)
         error.visibility = View.VISIBLE
     }
 
-    private fun applyInput(value: String, previous: String? = null) {
+    private fun parseLink() {
+        val value = activeLink.text.toString().trim()
         updating = true
         try {
-            clearPasteError()
-            when (val input = ProfileInput.formInput(value)) {
-                ProfileInput.Kind.INVALID_PROXY -> {
-                    if (previous != null) activeLink.setText(previous)
-                    showInvalidPaste()
-                }
+            error.visibility = View.GONE
+            when (val input = linkState.parse(value, activeLink === link)) {
+                ProfileInput.Kind.INVALID_PROXY -> showLinkError(R.string.invalid_proxy_link)
+                ProfileInput.Kind.INSECURE_SUBSCRIPTION -> showLinkError(R.string.sub_insecure)
                 is ProfileInput.Proxy -> {
-                    if (activeLink === link && previous != null) link.setText(previous)
+                    if (activeLink === link) link.text.clear()
                     proxyLink.text.clear()
                     confirmPlainHttp = input.confirmPlainHttp
                     kind.check(if (input.kind == "http") R.id.kind_http else R.id.kind_socks5)
@@ -270,8 +250,8 @@ class ProfileActivity : Activity() {
                     field(R.id.user).setText(input.user)
                     field(R.id.pass).setText(input.pass)
                 }
-                else -> {
-                    proxyLink.text.clear()
+                ProfileInput.Kind.LINK, ProfileInput.Kind.SUBSCRIPTION -> {
+                    if (activeLink === proxyLink) proxyLink.text.clear()
                     kind.check(R.id.kind_vless)
                     if (link.text.toString() != value) link.setText(value)
                 }
@@ -377,6 +357,7 @@ class ProfileActivity : Activity() {
 
     private fun setButtonsEnabled(enabled: Boolean) {
         findViewById<Button>(R.id.paste_link).isEnabled = enabled
+        findViewById<Button>(R.id.parse_link).isEnabled = enabled
         save.isEnabled = enabled
         scanQr.isEnabled = enabled
         showQr.isEnabled = enabled
@@ -389,11 +370,9 @@ class ProfileActivity : Activity() {
     }
 
     private fun save() {
-        if (invalidPaste) return showInvalidPaste()
-        val value = activeLink.text.toString().trim()
-        // A manually typed proxy has no earlier draft to restore on import.
-        if (value.isNotEmpty()) applyInput(value, previous = "")
-        if (invalidPaste) return
+        val vless = activeLink === link
+        if (linkState.needsParse(vless, activeLink.text)) return showLinkError(R.string.parse_link_first)
+        if (vless && link.text.isBlank()) return showLinkError(R.string.invalid_proxy_link)
         if (confirmPlainHttp && kind.checkedRadioButtonId == R.id.kind_http) {
             AlertDialog.Builder(this)
                 .setMessage(R.string.proxy_http_warning)

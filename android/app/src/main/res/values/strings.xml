@@ -18,6 +18,8 @@
     <string name="kind_http">HTTP</string>
     <string name="link_hint">Ссылка VLESS, SOCKS5, HTTP или адрес подписки 3x-ui</string>
     <string name="paste_link">Вставить из буфера обмена</string>
+    <string name="parse_link">Разобрать</string>
+    <string name="parse_link_first">Сначала нажмите «Разобрать».</string>
     <string name="clipboard_empty">В буфере обмена нет текста</string>
     <string name="invalid_proxy_link">Некорректная ссылка на прокси</string>
     <string name="proxy_http_warning">В ссылке указан HTTPS. Ashgate не поддерживает TLS до прокси. При подключении по HTTP логин и пароль будут передаваться без шифрования.</string>
