@@ -15,13 +15,14 @@ func TestUpdateKeepsTemporaryBlocksUntilCapture(t *testing.T) {
 	if err := fw.Block([]string{target}); err != nil {
 		t.Fatal(err)
 	}
-	c := &controller{cfg: &config.Config{}, hooks: hooks{firewall: fw}, updateLeaving: true}
+	finished := 0
+	c := &controller{cfg: &config.Config{}, hooks: hooks{firewall: fw, finishTransfer: func() error { finished++; return nil }}, updateLeaving: true}
 	check := func() {
 		t.Helper()
 		if err := c.syncKill(); err != nil {
 			t.Fatal(err)
 		}
-		if b.clears() != 0 || len(fw.Blocked()) != 1 {
+		if finished != 0 || b.clears() != 0 || len(fw.Blocked()) != 1 {
 			t.Fatal("temporary filters removed during restart")
 		}
 	}
@@ -35,7 +36,7 @@ func TestUpdateKeepsTemporaryBlocksUntilCapture(t *testing.T) {
 	if err := c.syncKill(); err != nil {
 		t.Fatal(err)
 	}
-	if b.clears() != 1 || c.updateResume {
+	if finished != 1 || b.clears() != 1 || c.updateResume {
 		t.Fatal("temporary filters not released after capture")
 	}
 }

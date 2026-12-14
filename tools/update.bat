@@ -11,19 +11,19 @@ rem folder name (C:\Users\O'Neil) would break or inject the command.
 set "ASHGATE_UPDATE_SELF=%~f0"
 set "ASHGATE_UPDATE_TARGET=%~1"
 if "%~1"=="" goto :elevate
-powershell -NoProfile -Command "if ($env:ASHGATE_UPDATE_TARGET -match '[\x22\x26\x7c\x25\x3c\x3e\x00-\x1f\x7f]') { exit 1 }"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "if ($env:ASHGATE_UPDATE_TARGET -match '[\x22\x26\x7c\x25\x3c\x3e\x00-\x1f\x7f]') { exit 1 }"
 if errorlevel 1 goto :badtarget
-powershell -NoProfile -Command "Start-Process -FilePath $env:ASHGATE_UPDATE_SELF -ArgumentList ('\"' + $env:ASHGATE_UPDATE_TARGET + '\"') -Verb RunAs"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Start-Process -FilePath $env:ASHGATE_UPDATE_SELF -ArgumentList ('\"' + $env:ASHGATE_UPDATE_TARGET + '\"') -Verb RunAs"
 exit /b
 :elevate
-powershell -NoProfile -Command "Start-Process -FilePath $env:ASHGATE_UPDATE_SELF -Verb RunAs"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "Start-Process -FilePath $env:ASHGATE_UPDATE_SELF -Verb RunAs"
 exit /b
 :admin
 set "ASHGATE_UPDATE_SELF=%~f0"
 set "ASHGATE_UPDATE_TARGET=%~1"
-if not "%~1"=="" powershell -NoProfile -Command "if ($env:ASHGATE_UPDATE_TARGET -match '[\x22\x26\x7c\x25\x3c\x3e\x00-\x1f\x7f]') { exit 1 }"
+if not "%~1"=="" "%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -Command "if ($env:ASHGATE_UPDATE_TARGET -match '[\x22\x26\x7c\x25\x3c\x3e\x00-\x1f\x7f]') { exit 1 }"
 if errorlevel 1 goto :badtarget
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression ([IO.File]::ReadAllText($env:ASHGATE_UPDATE_SELF, [Text.Encoding]::UTF8))"
+"%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -Command "Invoke-Expression ([IO.File]::ReadAllText($env:ASHGATE_UPDATE_SELF, [Text.Encoding]::UTF8))"
 set "rc=%errorlevel%"
 echo.
 pause
@@ -34,18 +34,15 @@ exit /b 1
 #>
 
 # ---------------------------------------------------------------------------
-# Ashgate update (developer script): pull the code, build it, replace the
-# installed ashgate.exe and start it again. Double-click update.bat in the
-# tools\ folder of the clone. End users update from GitHub Releases instead
-# (Setup.exe or the .zip), not with this script.
-#
+# Download a signed Windows amd64 release. The verifier below uses only
+# the Go standard library and the public key in this file. No clone required.
 #   tools\update.bat                 update the copy that runs now (or the
 #                                    autostart task, the service, or
-#                                    ashgate-src\dist)
+#                                    Program Files\Ashgate)
 #   tools\update.bat "C:\Apps\Ashgate"   update the copy in that folder
 #
 # The running window is closed the way «Выход» does it (ashgate quit), so
-# capture stops cleanly and comes back on after the update. A failed build
+# capture stops cleanly and comes back on after the update. A failed verification
 # never touches the installed copy; the previous exe is kept as
 # ashgate.old.exe.
 # ---------------------------------------------------------------------------
@@ -87,78 +84,124 @@ function Fail($t) {
 
 Write-Host "Ashgate · обновление" -ForegroundColor White
 
-$here = Split-Path -Parent $env:ASHGATE_UPDATE_SELF
-$parent = Split-Path -Parent $here
-if (Test-Path (Join-Path $here 'ashgate-src\go.mod')) { $src = Join-Path $here 'ashgate-src' }
-elseif (Test-Path (Join-Path $parent 'ashgate-src\go.mod')) { $src = Join-Path $parent 'ashgate-src' }
-elseif (Test-Path (Join-Path $here 'go.mod')) { $src = $here }
-else { Fail "не найдена папка ashgate-src. Положите tools\update.bat в папку tools клона Ashgate." }
+# ---------- 1. embedded verifier ----------
+# Keep the signed bytes identical to internal/update/download.go. The signature
+# covers the version and the exact checksum file, including its final LF.
+$verifier = @'
+package main
 
-# ---------- 1. tools ----------
-Step 1 "Проверяю Go и Git"
-if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-  # Installed a minute ago? The elevated window may not see the new PATH yet.
-  foreach ($d in @("$env:ProgramFiles\Go\bin", "$env:LOCALAPPDATA\Programs\Go\bin")) {
-    if (Test-Path (Join-Path $d 'go.exe')) { $env:Path = "$d;$env:Path"; break }
+import (
+    "bytes"
+    "crypto/ed25519"
+    "crypto/sha256"
+    "encoding/base64"
+    "fmt"
+    "io"
+    "os"
+    "regexp"
+)
+
+const publicKey = "URX78VZ2eFzqZltKcUl/HnmecBJtduJNjCPFLBaApCk="
+
+func check(version string) error {
+    if !regexp.MustCompile("^[0-9]{1,9}[.][0-9]{1,9}[.][0-9]{1,9}$").MatchString(version) {
+        return fmt.Errorf("invalid release version")
+    }
+    key, err := base64.StdEncoding.DecodeString(publicKey)
+    if err != nil || len(key) != ed25519.PublicKeySize {
+        return fmt.Errorf("invalid embedded key")
+    }
+    sum, err := os.ReadFile("ashgate.exe.sha256")
+    if err != nil || len(sum) != 78 {
+        return fmt.Errorf("invalid SHA-256 file")
+    }
+    raw, err := os.ReadFile("ashgate.exe.sig")
+    if err != nil || len(raw) > 1024 {
+        return fmt.Errorf("invalid signature file")
+    }
+    sig, err := base64.StdEncoding.DecodeString(string(bytes.TrimSpace(raw)))
+    message := append([]byte("Ashgate windows-amd64 v"+version+"\n"), sum...)
+    if err != nil || !ed25519.Verify(key, message, sig) {
+        return fmt.Errorf("invalid Ed25519 signature")
+    }
+    f, err := os.Open("ashgate.exe")
+    if err != nil { return err }
+    defer f.Close()
+    h := sha256.New()
+    n, err := io.Copy(h, io.LimitReader(f, (256<<20)+1))
+    if err != nil || n == 0 || n > 256<<20 || string(sum) != fmt.Sprintf("%x  ashgate.exe\n", h.Sum(nil)) {
+        return fmt.Errorf("invalid executable SHA-256")
+    }
+    return nil
+}
+
+func main() {
+    if len(os.Args) != 2 { os.Exit(1) }
+    if err := check(os.Args[1]); err != nil {
+        fmt.Fprintln(os.Stderr, err)
+        os.Exit(1)
+    }
+}
+'@
+
+Step 1 "Готовлю проверку подписи Ed25519"
+$programRoot = [Environment]::GetFolderPath('ProgramFiles')
+$go = Join-Path $programRoot 'Go\bin\go.exe'
+if (-not [IO.File]::Exists($go)) { Fail "установите Go для Windows в Program Files\Go." }
+# A fresh directory under Program Files prevents a non-admin process from
+# replacing the verifier, Go build cache or payload during elevation.
+$stage = Join-Path $programRoot ('.ashgate-update-' + [Guid]::NewGuid().ToString('N'))
+$locked = $null
+try {
+  New-Item -ItemType Directory -Path $stage -ErrorAction Stop | Out-Null
+  $stageCreated = $true
+  $release = 'https://github.com/jdmboy228/Ashgatev2/releases'
+  Step 2 "Скачиваю релиз и подпись"
+  $manifest = Invoke-RestMethod -Uri "$release/latest/download/version.json" -UseBasicParsing -ErrorAction Stop
+  $ver = [string]$manifest.version
+  if ($ver -cnotmatch '\A[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}\z') { throw 'неверная версия релиза' }
+  foreach ($name in @('ashgate.exe.sha256','ashgate.exe.sig','ashgate.exe')) {
+    Invoke-WebRequest -UseBasicParsing -Uri "$release/download/v$ver/$name" -OutFile (Join-Path $stage $name) -ErrorAction Stop
   }
-}
-if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
-  Fail "не найден Go. Установите его с https://go.dev/dl/ (файл .msi для Windows) и запустите tools\update.bat снова."
-}
-Info ((& go version) -join ' ')
-if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
-  $d = "$env:ProgramFiles\Git\cmd"
-  if (Test-Path (Join-Path $d 'git.exe')) { $env:Path = "$d;$env:Path" }
-}
-$hasGit = [bool](Get-Command git -ErrorAction SilentlyContinue)
-if (-not $hasGit) { Warn "Git не найден: соберу код, который уже лежит в папке (https://git-scm.com/download/win)." }
 
-# ---------- 2. code ----------
-Step 2 "Скачиваю свежий код"
-$repo = $null
-$commit = ''
-if ($hasGit) {
-  $repo = (& git -c core.hooksPath=NUL -c core.fsmonitor=false -C $src rev-parse --show-toplevel 2>$null | Select-Object -First 1)
-}
-if ($repo) {
-  # The window runs elevated; let git trust a clone made by the same user.
-  # The clone is writable without admin rights: no hooks and no fsmonitor
-  # program from it may run with ours.
-  $safe = 'safe.directory=' + ($repo -replace '\\', '/')
-  & git -c core.hooksPath=NUL -c core.fsmonitor=false -c $safe -C $repo pull --ff-only
-  if ($LASTEXITCODE -ne 0) {
-    Warn "Не удалось получить обновления (нет сети или в папке есть свои правки). Соберу код, который уже есть."
+  Step 3 "Проверяю подпись и SHA-256 Ashgate $ver"
+  $locked = [IO.File]::Open((Join-Path $stage 'ashgate.exe'), 'Open', 'Read', 'Read')
+  [IO.File]::WriteAllText((Join-Path $stage 'verify.go'), $verifier, [Text.UTF8Encoding]::new($false))
+  # Isolate go run from user flags, overlays, caches and toolchain downloads.
+  # Only the verifier gets this environment, never the restarted GUI.
+  $psi = [Diagnostics.ProcessStartInfo]::new($go, "run verify.go $ver")
+  $psi.WorkingDirectory = $stage
+  $psi.UseShellExecute = $false
+  $psi.CreateNoWindow = $true
+  $psi.RedirectStandardError = $true
+  foreach ($name in @($psi.EnvironmentVariables.Keys)) {
+    if ($name -like 'GO*') { $psi.EnvironmentVariables.Remove($name) }
   }
-  $commit = (& git -c core.hooksPath=NUL -c core.fsmonitor=false -c $safe -C $repo log -1 --format='%h' 2>$null | Select-Object -First 1)
-  Info ("Код: " + (& git -c core.hooksPath=NUL -c core.fsmonitor=false -c $safe -C $repo log -1 --format='%h · %s · %cr' 2>$null | Select-Object -First 1))
-} elseif ($hasGit) {
-  Warn "Папка — не клон репозитория: соберу код, который уже есть."
+  $psi.EnvironmentVariables['GOENV'] = 'off'
+  $psi.EnvironmentVariables['GOTOOLCHAIN'] = 'local'
+  $psi.EnvironmentVariables['GO111MODULE'] = 'off'
+  $psi.EnvironmentVariables['CGO_ENABLED'] = '0'
+  $psi.EnvironmentVariables['GOCACHE'] = Join-Path $stage 'cache'
+  $psi.EnvironmentVariables['GOTMPDIR'] = $stage
+  $psi.EnvironmentVariables['GOPATH'] = Join-Path $stage 'gopath'
+  $check = [Diagnostics.Process]::Start($psi)
+  if (-not $check) { throw 'не удалось запустить проверку' }
+  try {
+    $diagnostic = $check.StandardError.ReadToEnd()
+    $check.WaitForExit()
+    if ($check.ExitCode -ne 0) {
+      if ($diagnostic.Contains('invalid Ed25519 signature')) { throw 'неверная подпись Ed25519 (ERR_ED25519_SIGNATURE)' }
+      if ($diagnostic.Contains('invalid executable SHA-256')) { throw 'не совпадает SHA-256 сборки' }
+      throw 'не удалось проверить релиз. Проверьте файлы подписи и установку Go.'
+    }
+  } finally { $check.Dispose() }
+} catch {
+  if ($locked) { $locked.Dispose() }
+  if ($stageCreated) { Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue }
+  Fail $_.Exception.Message
 }
-$ver = '?'
-$verLine = Select-String -Path (Join-Path $src 'internal\version\version.go') -Pattern 'const Version = "([^"]+)"' | Select-Object -First 1
-if ($verLine) { $ver = $verLine.Matches[0].Groups[1].Value }
 
-# ---------- 3. build ----------
-Step 3 "Собираю Ashgate $ver"
-$stage = Join-Path $src 'build\update'
-Remove-Item -Recurse -Force $stage -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-Push-Location $src
-$env:CGO_ENABLED = '0'
-$env:GOOS = 'windows'
-$env:GOARCH = 'amd64'
-# Icon and manifest (administrator rights, DPI). Optional: Ashgate asks for
-# the rights itself when the manifest is missing.
-& go run github.com/tc-hib/go-winres@v0.3.1 make --in winres\winres.json --arch amd64 --out cmd\ashgate\rsrc
-if ($LASTEXITCODE -ne 0) { Warn "Значок и манифест не встроены — Ashgate всё равно запросит права администратора." }
-Info "Компилирую… (первый раз — несколько минут)"
-& go build -trimpath -ldflags "-s -w -H windowsgui" -o (Join-Path $stage 'ashgate.exe') ./cmd/ashgate
-$built = $LASTEXITCODE
-Pop-Location
-if ($built -ne 0 -or -not (Test-Path (Join-Path $stage 'ashgate.exe'))) { Fail "сборка не удалась (ошибки выше)." }
-Info "Готово: $stage\ashgate.exe"
-
+try {
 # ---------- 4. where is the installed copy ----------
 Step 4 "Ищу установленный Ashgate"
 $target = $env:ASHGATE_UPDATE_TARGET
@@ -177,17 +220,22 @@ if (-not $target) {
   }
 }
 if (-not $target) {
-  $pfDir = Join-Path $env:ProgramFiles 'Ashgate'
+  $pfDir = Join-Path $programRoot 'Ashgate'
   if (Test-Path (Join-Path $pfDir 'ashgate.exe')) { $target = $pfDir; $how = 'Program Files' }
 }
 if (-not $target) {
   $p = Get-Process -Name ashgate -ErrorAction SilentlyContinue | Where-Object { $_.Path } | Select-Object -First 1
   if ($p) { $target = Split-Path -Parent $p.Path; $how = 'работающая копия' }
 }
-if (-not $target) { $target = Join-Path $src 'dist'; $how = 'папка сборки' }
+if (-not $target) { $target = Join-Path $programRoot 'Ashgate'; $how = 'Program Files' }
 $target = [IO.Path]::GetFullPath($target)
 $script:oldExe = Join-Path $target 'ashgate.exe'
 Info "$target ($how)"
+if ([IO.File]::Exists($script:oldExe)) {
+  $current = [Diagnostics.FileVersionInfo]::GetVersionInfo($script:oldExe)
+  $installed = [version]::new($current.FileMajorPart, $current.FileMinorPart, $current.FileBuildPart)
+  if ([version]$ver -lt $installed) { Fail "установлена более новая версия $installed." }
+}
 
 # WinDivert 2.2.2-A, x64. The hashes are those of the official release, so
 # a copy that is already in place is never downloaded again, and a broken
@@ -211,35 +259,18 @@ if (WdIn $target) {
   Info "WinDivert $wdVer уже стоит рядом с ashgate.exe — не скачиваю."
 } else {
   $wdFrom = $null
-  $dist = Join-Path $src 'dist'
-  if (($dist -ne $target) -and (WdIn $dist)) { $wdFrom = $dist; Info "WinDivert $wdVer беру из $dist — не скачиваю." }
-  if (-not $wdFrom) {
-    $wdZip = Join-Path $src "build\WinDivert-$wdVer-A.zip"
-    if ((Test-Path $wdZip) -and (Get-FileHash $wdZip -Algorithm SHA256).Hash -ne $wdZipHash) {
-      Remove-Item $wdZip -ErrorAction SilentlyContinue
-    }
-    if (Test-Path $wdZip) {
-      Info "WinDivert $wdVer уже скачан — не скачиваю."
-    } else {
-      Info "Скачиваю драйвер WinDivert $wdVer…"
-      New-Item -ItemType Directory -Force -Path (Split-Path -Parent $wdZip) | Out-Null
-      try {
-        Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/basil00/WinDivert/releases/download/v$wdVer/WinDivert-$wdVer-A.zip" -OutFile $wdZip -ErrorAction Stop
-        if ((Get-FileHash $wdZip -Algorithm SHA256).Hash -ne $wdZipHash) { throw "контрольная сумма не совпала" }
-      } catch {
-        Remove-Item $wdZip -ErrorAction SilentlyContinue
-        Warn "Драйвер не скачался ($($_.Exception.Message)): оставлю WinDivert, который уже лежит рядом с ashgate.exe."
-      }
-    }
-    if (Test-Path $wdZip) {
-      $wdDir = Join-Path $src 'build\windivert'
-      Remove-Item -Recurse -Force $wdDir -ErrorAction SilentlyContinue
-      Expand-Archive -Path $wdZip -DestinationPath $wdDir -Force
-      $x64 = Get-ChildItem -Recurse $wdDir -Filter WinDivert.dll | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
-      if ($x64) { $wdFrom = $x64.DirectoryName }
-    }
+  $wdZip = Join-Path $stage "WinDivert-$wdVer-A.zip"
+  $wdDir = Join-Path $stage 'windivert'
+  try {
+    Invoke-WebRequest -UseBasicParsing -Uri "https://github.com/basil00/WinDivert/releases/download/v$wdVer/WinDivert-$wdVer-A.zip" -OutFile $wdZip -ErrorAction Stop
+    if ((Get-FileHash -LiteralPath $wdZip -Algorithm SHA256).Hash -ne $wdZipHash) { throw "контрольная сумма не совпала" }
+    Expand-Archive -LiteralPath $wdZip -DestinationPath $wdDir -ErrorAction Stop
+    $x64 = Get-ChildItem -Recurse $wdDir -Filter WinDivert.dll | Where-Object { $_.FullName -match '\\x64\\' } | Select-Object -First 1
+    if ($x64) { $wdFrom = $x64.DirectoryName }
+  } catch {
+    Warn "Драйвер не скачался ($($_.Exception.Message)): оставлю WinDivert, который уже лежит рядом с ashgate.exe."
   }
-  if ($wdFrom) {
+  if ($wdFrom -and (WdIn $wdFrom)) {
     $wdDll = Get-Item -LiteralPath (Join-Path $wdFrom 'WinDivert.dll')
     $wdSys = Get-Item -LiteralPath (Join-Path $wdFrom 'WinDivert64.sys')
   }
@@ -331,10 +362,12 @@ if ($script:svcStopped) {
 }
 
 Write-Host ""
-$tag = $ver
-if ($commit) { $tag = "$ver · $commit" }
-Write-Host "Готово: Ashgate $tag" -ForegroundColor Green
+Write-Host "Готово: Ashgate $ver" -ForegroundColor Green
 Write-Host "      $target\ashgate.exe" -ForegroundColor Gray
 if ($resumeUnknown) { Warn "Старая версия была закрыта принудительно: если перехват был включён, нажмите «Вкл» в окне." }
 if (Test-Path (Join-Path $target 'ashgate.old.exe')) { Info "Прежняя версия сохранена как ashgate.old.exe." }
+} finally {
+  $locked.Dispose()
+  Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+}
 exit 0

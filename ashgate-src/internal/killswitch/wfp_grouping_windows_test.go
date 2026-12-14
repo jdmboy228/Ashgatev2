@@ -339,6 +339,54 @@ func TestPlanWFPSync(t *testing.T) {
 	}
 }
 
+func TestPlanProviderWFPSync(t *testing.T) {
+	targets3 := makeSyntheticTargets(3)
+	grouped3 := prepareAppTargetChunks(targets3, wfpMaxAppsPerFilter)
+	grouped2 := prepareAppTargetChunks(targets3[:2], wfpMaxAppsPerFilter)
+	groupedShifted := prepareAppTargetChunks(targets3[1:], wfpMaxAppsPerFilter)
+	single3 := prepareAppTargetChunks(targets3, 1)
+
+	existingGrouped3 := makeExistingEntries(100, grouped3)
+	existingGrouped2 := makeExistingEntries(200, grouped2)
+	existingSingle3 := makeExistingEntries(300, single3)
+
+	chunks65 := prepareAppTargetChunks(makeSyntheticTargets(65), wfpMaxAppsPerFilter)
+	chunks64 := prepareAppTargetChunks(makeSyntheticTargets(64), wfpMaxAppsPerFilter)
+	existing65 := makeExistingEntries(400, chunks65)
+
+	cases := []struct {
+		name       string
+		provider   windows.GUID
+		existing   []wfpFilterEntry
+		chunks     [][]appTarget
+		wantAdd    int
+		wantDel    int
+		wantReused int
+	}{
+		{name: "ashgate/match", provider: AshgateProviderGUID, existing: existingGrouped3, chunks: grouped3, wantAdd: 0, wantDel: 0, wantReused: 4},
+		{name: "ashgate/narrow-drop-chunk", provider: AshgateProviderGUID, existing: existing65, chunks: chunks64, wantAdd: 0, wantDel: 4, wantReused: 4},
+		{name: "ashgate/change", provider: AshgateProviderGUID, existing: existingGrouped2, chunks: groupedShifted, wantAdd: 4, wantDel: 4, wantReused: 0},
+		{name: "ashgate/empty", provider: AshgateProviderGUID, existing: existingGrouped3, chunks: nil, wantAdd: 0, wantDel: 4, wantReused: 0},
+		{name: "ashgate/migrate-single", provider: AshgateProviderGUID, existing: existingSingle3, chunks: grouped3, wantAdd: 4, wantDel: 12, wantReused: 0},
+
+		{name: "transfer/match", provider: transferProvider, existing: existingGrouped3, chunks: grouped3, wantAdd: 0, wantDel: 0, wantReused: 4},
+		{name: "transfer/narrow-drop-chunk", provider: transferProvider, existing: existing65, chunks: chunks64, wantAdd: 0, wantDel: 0, wantReused: 4},
+		{name: "transfer/narrow-subset", provider: transferProvider, existing: existingGrouped3, chunks: grouped2, wantAdd: 4, wantDel: 0, wantReused: 0},
+		{name: "transfer/change", provider: transferProvider, existing: existingGrouped2, chunks: groupedShifted, wantAdd: 4, wantDel: 0, wantReused: 0},
+		{name: "transfer/empty", provider: transferProvider, existing: existingGrouped3, chunks: nil, wantAdd: 0, wantDel: 0, wantReused: 0},
+		{name: "transfer/migrate-single", provider: transferProvider, existing: existingSingle3, chunks: grouped3, wantAdd: 4, wantDel: 0, wantReused: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			toAdd, toDelete, reused := planProviderWFPSync(tc.provider, tc.existing, tc.chunks)
+			if len(toAdd) != tc.wantAdd || len(toDelete) != tc.wantDel || reused != tc.wantReused {
+				t.Fatalf("add=%d del=%d reused=%d, want %d/%d/%d", len(toAdd), len(toDelete), reused, tc.wantAdd, tc.wantDel, tc.wantReused)
+			}
+		})
+	}
+}
+
 func TestAddDesiredFiltersFallbackAndErrors(t *testing.T) {
 	chunks := prepareAppTargetChunks(makeSyntheticTargets(3), wfpMaxAppsPerFilter)
 	toAdd, _, _ := planWFPSync(nil, chunks) // 4 filters, 3 targets each

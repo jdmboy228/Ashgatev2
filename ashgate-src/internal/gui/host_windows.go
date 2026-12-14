@@ -28,6 +28,7 @@ import (
 	"ashgate/internal/netmon"
 	"ashgate/internal/service"
 	"ashgate/internal/update"
+	"ashgate/internal/windivert"
 	"github.com/jchv/go-webview2"
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/registry"
@@ -175,14 +176,18 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		})
 	}
 	defer stop("exit")
-	release, already := claimInstance()
+	if configPath == "" {
+		configPath = config.DefaultPath()
+	}
+	release, already := claimInstance(configPath, !startCapture && !update.Resuming())
 	if already {
 		logging.Info(context.Background(), "app", logging.EventAppSingleInstance, "second instance handed off to running window")
 		return nil
 	}
 	defer release()
-	if configPath == "" {
-		configPath = config.DefaultPath()
+	_, driverErr := windivert.Prepare()
+	if driverErr != nil && update.Resuming() {
+		return driverErr
 	}
 	cfg, err := config.LoadOrInit(configPath)
 	if err != nil {
@@ -192,7 +197,8 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 	bootstrap.Default.SetFile(bootstrap.CacheFile(configPath))
 	// After an update (ashgate quit) capture comes back as it was. Read
 	// after LoadOrInit, which locks down the shared folder first.
-	if consumeResume(configPath) {
+	resume := consumeResume(configPath)
+	if resume {
 		startCapture = true
 	}
 	logs, logErr := openLog(cfg, configPath)
@@ -203,8 +209,17 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 		quitPending.Store(false)
 	}()
 	notice := retireService(configPath, logs)
+	exe, _ := os.Executable()
+	downloads, _ := windows.KnownFolderPath(windows.FOLDERID_Downloads, 0)
+	if temporaryLocation(exe, os.TempDir(), downloads) {
+		notice = strings.TrimSpace(notice + " Запуск из временной папки или Загрузок. Установите Ashgate в Program Files\\Ashgate с помощью Setup.exe.")
+	}
+	if driverErr != nil {
+		notice = strings.TrimSpace(notice + " " + driverErr.Error())
+	}
 	h.ctrl = newController(configPath, cfg, logs, hooks{
-		resumeUpdate:   startCapture && update.Resuming(),
+		resumeUpdate:   resume || startCapture && update.Resuming(),
+		finishTransfer: func() error { return killswitch.FinishTransfer(func() bool { return mutexPresent(transferMutex) }) },
 		admin:          isAdmin(),
 		window:         h.window,
 		browse:         h.browse,
@@ -351,7 +366,10 @@ func Run(configPath string, startCapture bool, onStop func(reason string)) error
 	tok, _ := json.Marshal(h.ctrl.token)
 	origin, _ := json.Marshal("http://" + ln.Addr().String())
 	w.Init("if(location.origin===" + string(origin) + ")window.__ashgateToken=" + string(tok) + ";")
-	if err := trayAdd(hwnd); err != nil {
+	if err := addStartupTray(hwnd); err != nil {
+		if update.Resuming() {
+			return err
+		}
 		h.ctrl.mu.Lock()
 		if h.ctrl.errText == "" {
 			h.ctrl.errText = err.Error()

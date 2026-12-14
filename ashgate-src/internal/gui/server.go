@@ -47,12 +47,13 @@ import (
 
 // hooks are filled by the Windows host. Nil hooks degrade to a clear error.
 type hooks struct {
-	resumeUpdate bool
-	admin        bool
-	window       func(op string)
-	browse       func() (string, error)
-	autostart    func() (bool, error)
-	setAutostart func(on bool) error
+	finishTransfer func() error // consumed by the first successful kill-switch sync
+	resumeUpdate   bool
+	admin          bool
+	window         func(op string)
+	browse         func() (string, error)
+	autostart      func() (bool, error)
+	setAutostart   func(on bool) error
 	// firewall and guard implement the kill switch; nil disables its
 	// WFP/firewall part (the engine still never sends proxied apps direct).
 	firewall   *killswitch.Firewall

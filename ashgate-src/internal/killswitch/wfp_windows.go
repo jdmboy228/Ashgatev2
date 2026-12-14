@@ -619,6 +619,17 @@ func planWFPSync(existing []wfpFilterEntry, chunks [][]appTarget) (toAdd []wfpDe
 	return toAdd, toDelete, reused
 }
 
+// planProviderWFPSync runs planWFPSync for a specific WFP provider.
+// Transfer protection is strictly additive until FinishTransfer clears
+// transferProvider, so existing transfer filters are never deleted here.
+func planProviderWFPSync(provider windows.GUID, existing []wfpFilterEntry, chunks [][]appTarget) (toAdd []wfpDesiredFilter, toDelete []uint64, reused int) {
+	toAdd, toDelete, reused = planWFPSync(existing, chunks)
+	if provider == transferProvider {
+		toDelete = nil
+	}
+	return toAdd, toDelete, reused
+}
+
 // addDesiredFilters installs desired grouped filters and transparently falls
 // back to per-app filters inside the same atomic transaction if BFE rejects
 // multiple ALE_APP_ID conditions with FWP_E_DUPLICATE_CONDITION.
@@ -653,7 +664,10 @@ func addDesiredFilters(toAdd []wfpDesiredFilter, addGroup func(windows.GUID, []a
 // each of our four ALE layers explicitly with providerKey scoped to
 // AshgateProviderGUID.
 func enumAshgateFilters(engine uintptr) ([]wfpFilterEntry, error) {
-	provKey := AshgateProviderGUID
+	return enumProviderFilters(engine, AshgateProviderGUID)
+}
+
+func enumProviderFilters(engine uintptr, provKey windows.GUID) ([]wfpFilterEntry, error) {
 	var out []wfpFilterEntry
 	for _, layer := range wfpBlockLayers {
 		tmpl := fwpmFilterEnumTemplate0{
@@ -799,8 +813,7 @@ func (e wfpFilterEntry) matchesSpec() bool {
 		e.validConditions
 }
 
-func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
-	provKey := AshgateProviderGUID
+func ensureProvider(engine uintptr, provKey windows.GUID) (created bool, err error) {
 	hasProv, err := fwpmProviderGetByKey0(engine, &provKey)
 	if err != nil {
 		return false, err
@@ -815,7 +828,7 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 			return false, err
 		}
 		prov := fwpmProvider0{
-			providerKey: AshgateProviderGUID,
+			providerKey: provKey,
 			displayData: fwpmDisplayData0{name: provName, description: provDesc},
 			flags:       fwpmProviderFlagPersistent,
 		}
@@ -827,6 +840,15 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 		created = true
 	}
 
+	return created, nil
+}
+
+func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
+	provKey := AshgateProviderGUID
+	created, err = ensureProvider(engine, provKey)
+	if err != nil {
+		return false, err
+	}
 	slKey := AshgateSubLayerGUID
 	hasSL, err := fwpmSubLayerGetByKey0(engine, &slKey)
 	if err != nil {
@@ -860,10 +882,10 @@ func ensureProviderAndSubLayer(engine uintptr) (created bool, err error) {
 }
 
 // addBlockFilterGroup adds one persistent hard-block ALE filter covering all
-// targets in the chunk. All FWPM_CONDITION_ALE_APP_ID conditions are placed
-// consecutively so WFP evaluates them with OR semantics, AND-ed with the
-// trailing FWPM_CONDITION_FLAGS loopback exclusion.
-func addBlockFilterGroup(engine uintptr, layer windows.GUID, targets []appTarget) error {
+// targets in the chunk under provKey. All FWPM_CONDITION_ALE_APP_ID conditions
+// are placed consecutively so WFP evaluates them with OR semantics, AND-ed with
+// the trailing FWPM_CONDITION_FLAGS loopback exclusion.
+func addBlockFilterGroup(engine uintptr, provKey, layer windows.GUID, targets []appTarget) error {
 	if len(targets) == 0 {
 		return nil
 	}
@@ -908,8 +930,6 @@ func addBlockFilterGroup(engine uintptr, layer windows.GUID, targets []appTarget
 			value: uintptr(fwpConditionFlagIsLoopback),
 		},
 	}
-
-	provKey := AshgateProviderGUID
 	maxW := wfpMaxFilterWeight
 	filter := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: name16, description: desc16},
@@ -951,6 +971,15 @@ var wfpORUnsupported atomic.Bool
 type wfpBackend struct{ stats *blockStats }
 
 func newDefaultBackend() Backend { return wfpBackend{} }
+
+// Older releases clear their own provider on exit when the permanent kill
+// switch is off. Keep the transfer filters under a separate persistent key.
+var transferProvider = windows.GUID{Data1: 0x56408cb2, Data2: 0xb251, Data3: 0x4910, Data4: [8]byte{0x92, 0xb3, 0x88, 0x13, 0x5c, 0x22, 0xa0, 0x71}}
+
+func ProtectTransfer(paths []string) error {
+	_, err := (wfpBackend{}).syncProvider(paths, transferProvider)
+	return err
+}
 
 // finishSync marks the first instant the complete desired set is known active.
 // A no-op needs no write commit. Sync aborts the unchanged transaction on return.
@@ -996,6 +1025,10 @@ func resolveGuardAppIDs(paths []string, resolve func(string) ([]byte, error)) []
 }
 
 func (b wfpBackend) Sync(paths []string) ([]string, error) {
+	return b.syncProvider(paths, AshgateProviderGUID)
+}
+
+func (b wfpBackend) syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 	stats := b.stats
 	if stats == nil {
 		stats = &blockStats{}
@@ -1066,6 +1099,11 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 	var createdMeta bool
 	if len(chunks) > 0 {
 		createdMeta, err = ensureProviderAndSubLayer(engine)
+		if err == nil && provider != AshgateProviderGUID {
+			var added bool
+			added, err = ensureProvider(engine, provider)
+			createdMeta = createdMeta || added
+		}
 		stats.metadata = time.Since(start)
 		if err != nil {
 			return nil, err
@@ -1073,20 +1111,20 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 	}
 
 	start = time.Now()
-	existing, err := enumAshgateFilters(engine)
+	existing, err := enumProviderFilters(engine, provider)
 	stats.enum = time.Since(start)
 	if err != nil {
 		return nil, err
 	}
 
-	toAdd, toDelete, reused := planWFPSync(existing, chunks)
+	toAdd, toDelete, reused := planProviderWFPSync(provider, existing, chunks)
 
 	// Add missing filters BEFORE deleting stale ones so there is no gap
 	// without protection even if the target list changes.
 	stats.reused = reused
 	start = time.Now()
 	added, usedFallback, err := addDesiredFilters(toAdd, func(layer windows.GUID, group []appTarget) error {
-		return addBlockFilterGroup(engine, layer, group)
+		return addBlockFilterGroup(engine, provider, layer, group)
 	})
 	stats.added = added
 	stats.add = time.Since(start)
@@ -1114,7 +1152,13 @@ func (b wfpBackend) Sync(paths []string) ([]string, error) {
 	return applied, nil
 }
 
-func (wfpBackend) Clear() error {
+func (wfpBackend) Clear() error { return clearProvider(AshgateProviderGUID, nil) }
+
+// Check ownership inside the WFP write transaction. An outgoing GUI's
+// delayed startup sync must not remove filters just installed by a successor.
+func FinishTransfer(outgoing func() bool) error { return clearProvider(transferProvider, outgoing) }
+
+func clearProvider(provider windows.GUID, outgoing func() bool) error {
 	engine, err := fwpmEngineOpen0()
 	if err != nil {
 		return err
@@ -1131,7 +1175,16 @@ func (wfpBackend) Clear() error {
 		}
 	}()
 
-	existing, err := enumAshgateFilters(engine)
+	if provider == transferProvider {
+		exists, e := fwpmProviderGetByKey0(engine, &provider)
+		if e != nil || !exists {
+			return e
+		}
+		if outgoing != nil && outgoing() {
+			return errors.New("идёт передача управления Ashgate")
+		}
+	}
+	existing, err := enumProviderFilters(engine, provider)
 	if err != nil {
 		return err
 	}
@@ -1141,6 +1194,11 @@ func (wfpBackend) Clear() error {
 		}
 	}
 
+	if provider == transferProvider {
+		if err := fwpmProviderDeleteByKey0(engine, &provider); err != nil {
+			return err
+		}
+	}
 	if err := fwpmTransactionCommit0(engine); err != nil {
 		return err
 	}
@@ -1149,6 +1207,9 @@ func (wfpBackend) Clear() error {
 }
 
 func (wfpBackend) Cleanup() error {
+	if err := FinishTransfer(nil); err != nil {
+		return err
+	}
 	engine, err := fwpmEngineOpen0()
 	if err != nil {
 		return err

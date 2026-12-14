@@ -110,7 +110,7 @@ bash scripts/package.sh
 - `ashgate-0.9.24-windows-amd64.zip` (то же содержимое дублируется в
   `ashgate-windows-amd64.zip`)
 
-Только бинарник, без драйвера:
+Один exe со встроенным драйвером:
 
 ```sh
 CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
@@ -127,17 +127,25 @@ go build -trimpath -ldflags "-s -w -H windowsgui" -o dist\ashgate.exe .\cmd\ashg
 
 `WinDivert.dll` и `WinDivert64.sys` из каталога `x64` архива
 [WinDivert-2.2.2-A.zip](https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip)
-должны лежать в той же папке, что и `ashgate.exe`. DLL ищет sys рядом с собой.
+встроены в Windows-сборку. Пара рядом с exe используется только при совпадении
+SHA-256 и безопасных правах доступа. Иначе Ashgate извлекает проверенную пару
+в `Program Files\Ashgate\windivert\<хеши>`. При обновлении заменяется весь
+комплект в папке установки. Предыдущий exe сохраняется как `ashgate.old.exe`.
+
+При явном запуске другой копии той же версии или более новой версии окно
+передаёт управление новой копии. Повторный запуск из того же пути открывает
+существующее окно. Версия видна в подсказке значка в трее.
 
 GitHub Actions (`.github/workflows/build.yml`) гоняет тесты на Ubuntu и
 собирает zip на `windows-latest`. Отдельная Ubuntu-сборка проверяет
 кросс-компиляцию.
 
-Для разработки есть скрипт `tools\update.bat`: он скачивает свежий код
-(`git pull`), собирает `ashgate.exe` в `build\update` и заменяет запущенную
-копию так же, как «Выход» (`ashgate quit`), после чего запускает её снова.
-Нужны Go и Git. Это внутренний инструмент для работы с клоном, а не способ
-обновления для пользователей.
+Скрипт `tools\update.bat` скачивает готовый Windows-релиз с GitHub.
+Для проверки нужен Go в `Program Files\Go`. Код проверки и публичный ключ
+Ed25519 встроены в скрипт. До остановки Ashgate проверяются подпись версии
+и файла контрольной суммы, затем SHA-256 самого exe. При ошибке проверки
+установленные файлы остаются без изменений. Можно явно указать каталог установки
+командой `tools\update.bat "C:\Apps\Ashgate"`.
 
 Тесты, которым не нужен Windows:
 
@@ -278,8 +286,7 @@ ASSOCIATE). Результат в конфиг не пишется. У SOCKS5 и
 
 Окно рисуется через WebView2. Среда выполнения уже есть в Windows 10/11 с
 новым Edge. Если её нет, Ashgate показывает, куда её поставить:
-https://developer.microsoft.com/microsoft-edge/webview2/ . Рядом с exe по-прежнему
-нужны только `WinDivert.dll` и `WinDivert64.sys`.
+https://developer.microsoft.com/microsoft-edge/webview2/ .
 
 ## Конфигурация
 
@@ -549,8 +556,7 @@ A и AAAA — DoH через туннель (1.1.1.1, 8.8.8.8, 9.9.9.9, 77.88.8.
 локальный SOCKS5-порт», та же строка попадёт в журнал. Два VLESS не могут
 делить один порт; HTTP-порт (номер + 1) тоже не должен совпасть с чужим.
 
-Xray-core вшит в `ashgate.exe` (MPL-2.0). Рядом с exe по-прежнему только
-`WinDivert.dll` и `WinDivert64.sys`.
+Xray-core вшит в `ashgate.exe` (MPL-2.0).
 
 Проверка без запуска драйвера: `ashgate check -config путь`.
 
@@ -616,8 +622,7 @@ Windows 10 или 11 x64 от администратора.
 1. Поднимите SOCKS5, который вы контролируете. Для TCP достаточно
    `ssh -D 1080 -N user@server`. У `ssh -D` обычно нет UDP ASSOCIATE; для UDP
    нужен Dante, 3proxy или sing-box.
-2. Соберите zip или возьмите артефакт CI. Положите `ashgate.exe`,
-   `WinDivert.dll` и `WinDivert64.sys` в один каталог.
+2. Соберите zip или возьмите артефакт CI. Достаточно `ashgate.exe`.
 3. Запустите `ashgate.exe`, подтвердите UAC.
 4. Добавьте прокси `local`, тип `socks5`, адрес `127.0.0.1:1080`.
 5. Добавьте правило `curl.exe` → прокси `local`, включите его, нажмите «Старт».

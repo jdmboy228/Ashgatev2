@@ -61,6 +61,8 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#Src}\dist\{#AppExe}"; DestDir: "{app}"; Flags: ignoreversion
+; These signed sidecars are also embedded in the standalone release.
+; Keep them for existing installations and rollback to pre-embed builds.
 Source: "{#Src}\dist\WinDivert.dll"; DestDir: "{app}"
 ; The driver file can still be loaded right after Ashgate exits.
 Source: "{#Src}\dist\WinDivert64.sys"; DestDir: "{app}"; Flags: restartreplace uninsrestartdelete
