@@ -23,8 +23,10 @@ import (
 
 // guardBlock blocks the saved targets when the parent dies.
 // Tests override it to avoid touching WFP.
-var guardBlock = func(state string, targets []string) error {
-	return New(state).Block(targets)
+var guardBlock = func(state string, targets []string, stats *blockStats) error {
+	// Sync reconciles against BFE itself. The previous UI state is irrelevant.
+	fw := Firewall{state: state, backend: wfpBackend{stats: stats}, stats: stats}
+	return fw.Block(targets)
 }
 
 // guardStopDriver unloads WinDivert after the targets are blocked.
@@ -110,13 +112,21 @@ func StartGuardWatch(state string, onUnexpectedExit func(pid int, err error)) (s
 // gone, so no other process holds the logs. When a logger already exists (a
 // test with its own directory) it is used and left open.
 func triggerGuard(parentPID uint32, state string) error {
+	start := time.Now()
 	targets := LoadTargets(state)
+	stats := blockStats{load: time.Since(start)}
 	targetsCount := len(targets)
 	// Block first, unload driver and log after: milliseconds must not pass
 	// before the traffic is cut off.
-	start := time.Now()
-	err := guardBlock(state, targets)
-	applyMS := time.Since(start).Milliseconds()
+	err := guardBlock(state, targets, &stats)
+	total := time.Since(start)
+	// A failed transaction never has a successful activation timestamp.
+	applyMS := int64(-1)
+	if !stats.activeAt.IsZero() {
+		applyMS = stats.activeAt.Sub(start).Milliseconds()
+	} else if err == nil {
+		err = errors.New("guard: missing WFP activation timestamp")
+	}
 
 	stopStart := time.Now()
 	_ = guardStopDriver()
@@ -138,13 +148,42 @@ func triggerGuard(parentPID uint32, state string) error {
 			"parent_pid", parentPID,
 			"targets_count", targetsCount,
 			"apply_ms", applyMS,
+			"block_total_ms", total.Milliseconds(),
+			"targets_load_us", stats.load.Microseconds(),
+			"prepare_us", stats.prepare.Microseconds(),
+			"appid_us", stats.appID.Microseconds(),
+			"engine_open_us", stats.open.Microseconds(),
+			"txn_begin_us", stats.begin.Microseconds(),
+			"metadata_us", stats.metadata.Microseconds(),
+			"enum_us", stats.enum.Microseconds(),
+			"filter_add_us", stats.add.Microseconds(),
+			"filter_delete_us", stats.remove.Microseconds(),
+			"commit_us", stats.commit.Microseconds(),
+			"engine_close_us", stats.close.Microseconds(),
+			"state_save_us", stats.save.Microseconds(),
+			"legacy_cleanup_us", stats.legacy.Microseconds(),
+			"filters_added", stats.added, "filters_reused", stats.reused, "filters_deleted", stats.deleted,
+			"rename_retries", stats.renameRetries,
 			"driver_stop_ms", driverStopMS,
 			"result", result,
-			"err", err)
+			"err", guardLogError(err))
 		if closeLogger {
 			logging.Flush(2 * time.Second)
 			_ = logging.Close()
 		}
+	}
+	return err
+}
+
+// Persistence errors may embed filenames. Keep the original error for the caller.
+func guardLogError(err error) error {
+	var pathErr *os.PathError
+	var linkErr *os.LinkError
+	if errors.As(err, &pathErr) {
+		return pathErr.Err
+	}
+	if errors.As(err, &linkErr) {
+		return linkErr.Err
 	}
 	return err
 }
@@ -203,6 +242,9 @@ func RunGuard(args []string) error {
 }
 
 func waitGuard(ev, ph windows.Handle, parentPID uint32, state string) error {
+	// Warm the system DLL without delaying the parent wait or opening a
+	// transaction. LazyDLL retries on demand if this best-effort load fails.
+	go func() { _ = modFwpuclnt.Load() }()
 	got, err := windows.WaitForMultipleObjects([]windows.Handle{ev, ph}, false, windows.INFINITE)
 	if err != nil {
 		return err

@@ -12,6 +12,11 @@ import (
 // in the same directory so concurrent writers cannot collide on a fixed temp
 // name and a leftover file cannot survive the rename.
 func Write(path string, data []byte) error {
+	return WriteWithRetries(path, data, nil)
+}
+
+// WriteWithRetries is Write with an optional counter for rename retries.
+func WriteWithRetries(path string, data []byte, retries *int) error {
 	dir, base := filepath.Dir(path), filepath.Base(path)
 	f, err := os.CreateTemp(dir, base+".*.tmp")
 	if err != nil {
@@ -29,6 +34,9 @@ func Write(path string, data []byte) error {
 			err = os.Rename(tmp, path)
 			if err == nil || runtime.GOOS != "windows" {
 				break
+			}
+			if i < 4 && retries != nil {
+				(*retries)++
 			}
 			time.Sleep(time.Duration(i+1) * 10 * time.Millisecond)
 		}

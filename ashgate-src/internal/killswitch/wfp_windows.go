@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -106,9 +108,9 @@ const (
 	fwpMatchEqual        = 0
 	fwpMatchFlagsNoneSet = 8
 
-	fwpUint32        = 3
-	fwpUint64        = 4
-	fwpByteBlobType  = 12
+	fwpUint32       = 3
+	fwpUint64       = 4
+	fwpByteBlobType = 12
 
 	fwpConditionFlagIsLoopback = 0x00000001
 
@@ -204,24 +206,24 @@ type fwpmFilterEnumTemplate0 struct {
 var (
 	modFwpuclnt = windows.NewLazySystemDLL("fwpuclnt.dll")
 
-	procFwpmEngineOpen0               = modFwpuclnt.NewProc("FwpmEngineOpen0")
-	procFwpmEngineClose0              = modFwpuclnt.NewProc("FwpmEngineClose0")
-	procFwpmTransactionBegin0         = modFwpuclnt.NewProc("FwpmTransactionBegin0")
-	procFwpmTransactionCommit0        = modFwpuclnt.NewProc("FwpmTransactionCommit0")
-	procFwpmTransactionAbort0         = modFwpuclnt.NewProc("FwpmTransactionAbort0")
-	procFwpmProviderAdd0              = modFwpuclnt.NewProc("FwpmProviderAdd0")
-	procFwpmProviderGetByKey0         = modFwpuclnt.NewProc("FwpmProviderGetByKey0")
-	procFwpmProviderDeleteByKey0      = modFwpuclnt.NewProc("FwpmProviderDeleteByKey0")
-	procFwpmSubLayerAdd0              = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
-	procFwpmSubLayerGetByKey0         = modFwpuclnt.NewProc("FwpmSubLayerGetByKey0")
-	procFwpmSubLayerDeleteByKey0      = modFwpuclnt.NewProc("FwpmSubLayerDeleteByKey0")
-	procFwpmFilterAdd0                = modFwpuclnt.NewProc("FwpmFilterAdd0")
-	procFwpmFilterDeleteById0         = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
-	procFwpmFilterCreateEnumHandle0   = modFwpuclnt.NewProc("FwpmFilterCreateEnumHandle0")
-	procFwpmFilterEnum0               = modFwpuclnt.NewProc("FwpmFilterEnum0")
-	procFwpmFilterDestroyEnumHandle0  = modFwpuclnt.NewProc("FwpmFilterDestroyEnumHandle0")
-	procFwpmGetAppIdFromFileName0     = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
-	procFwpmFreeMemory0               = modFwpuclnt.NewProc("FwpmFreeMemory0")
+	procFwpmEngineOpen0              = modFwpuclnt.NewProc("FwpmEngineOpen0")
+	procFwpmEngineClose0             = modFwpuclnt.NewProc("FwpmEngineClose0")
+	procFwpmTransactionBegin0        = modFwpuclnt.NewProc("FwpmTransactionBegin0")
+	procFwpmTransactionCommit0       = modFwpuclnt.NewProc("FwpmTransactionCommit0")
+	procFwpmTransactionAbort0        = modFwpuclnt.NewProc("FwpmTransactionAbort0")
+	procFwpmProviderAdd0             = modFwpuclnt.NewProc("FwpmProviderAdd0")
+	procFwpmProviderGetByKey0        = modFwpuclnt.NewProc("FwpmProviderGetByKey0")
+	procFwpmProviderDeleteByKey0     = modFwpuclnt.NewProc("FwpmProviderDeleteByKey0")
+	procFwpmSubLayerAdd0             = modFwpuclnt.NewProc("FwpmSubLayerAdd0")
+	procFwpmSubLayerGetByKey0        = modFwpuclnt.NewProc("FwpmSubLayerGetByKey0")
+	procFwpmSubLayerDeleteByKey0     = modFwpuclnt.NewProc("FwpmSubLayerDeleteByKey0")
+	procFwpmFilterAdd0               = modFwpuclnt.NewProc("FwpmFilterAdd0")
+	procFwpmFilterDeleteById0        = modFwpuclnt.NewProc("FwpmFilterDeleteById0")
+	procFwpmFilterCreateEnumHandle0  = modFwpuclnt.NewProc("FwpmFilterCreateEnumHandle0")
+	procFwpmFilterEnum0              = modFwpuclnt.NewProc("FwpmFilterEnum0")
+	procFwpmFilterDestroyEnumHandle0 = modFwpuclnt.NewProc("FwpmFilterDestroyEnumHandle0")
+	procFwpmGetAppIdFromFileName0    = modFwpuclnt.NewProc("FwpmGetAppIdFromFileName0")
+	procFwpmFreeMemory0              = modFwpuclnt.NewProc("FwpmFreeMemory0")
 )
 
 func wfpErr(op string, r1 uintptr) error {
@@ -663,11 +665,59 @@ func addBlockFilter(engine uintptr, layer windows.GUID, path string, appID []byt
 
 // wfpBackend is the production Windows Backend backed directly by WFP
 // (fwpuclnt.dll). Every Sync/Clear/Cleanup runs inside a single WFP transaction.
-type wfpBackend struct{}
+type wfpBackend struct{ stats *blockStats }
 
 func newDefaultBackend() Backend { return wfpBackend{} }
 
-func (wfpBackend) Sync(paths []string) ([]string, error) {
+// finishSync marks the first instant the complete desired set is known active.
+// A no-op needs no write commit. Sync aborts the unchanged transaction on return.
+func finishSync(changed bool, commit func() error, stats *blockStats) error {
+	if changed {
+		start := time.Now()
+		err := commit()
+		end := time.Now()
+		stats.commit = end.Sub(start)
+		if err != nil {
+			return err
+		}
+		stats.activeAt = end
+	} else {
+		stats.activeAt = time.Now()
+	}
+	return nil
+}
+
+const guardAppIDWorkers = 4
+
+type appIDResult struct {
+	id  []byte
+	err error
+}
+
+// resolveGuardAppIDs finishes all lookups before opening the WFP transaction.
+// A worker writes only its own slots. Sync consumes results in input order,
+// preserving the serial missing-path and error handling. Nothing is cached.
+func resolveGuardAppIDs(paths []string, resolve func(string) ([]byte, error)) []appIDResult {
+	results := make([]appIDResult, len(paths))
+	workers := min(guardAppIDWorkers, len(paths))
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(paths); i += workers {
+				results[i].id, results[i].err = resolve(paths[i])
+			}
+		})
+	}
+	wg.Wait()
+	return results
+}
+
+func (b wfpBackend) Sync(paths []string) ([]string, error) {
+	stats := b.stats
+	if stats == nil {
+		stats = &blockStats{}
+	}
+	start := time.Now()
 	type appTarget struct {
 		path  string
 		appID []byte
@@ -676,8 +726,21 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 	wantKeys := make(map[wfpFilterKey]appTarget, len(paths)*len(wfpBlockLayers))
 	var applied []string
 
-	for _, p := range paths {
-		appID, err := appIDFromPath(p)
+	var resolved []appIDResult
+	if b.stats != nil && len(paths) > 1 {
+		resolved = resolveGuardAppIDs(paths, appIDFromPath)
+	}
+	for i, p := range paths {
+		var appID []byte
+		var err error
+		if resolved != nil {
+			appID, err = resolved[i].id, resolved[i].err
+		} else {
+			appID, err = appIDFromPath(p)
+		}
+		if err != nil {
+			stats.appID = time.Since(start)
+		}
 		if errors.Is(err, errPathMissing) {
 			// Drive or executable does not exist on disk and cannot be launched;
 			// skip it rather than aborting protection for all other apps.
@@ -694,13 +757,23 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 		}
 	}
 
+	stats.appID = time.Since(start)
+	start = time.Now()
 	engine, err := fwpmEngineOpen0()
+	stats.open = time.Since(start)
 	if err != nil {
 		return nil, err
 	}
-	defer fwpmEngineClose0(engine)
+	defer func() {
+		t := time.Now()
+		fwpmEngineClose0(engine)
+		stats.close = time.Since(t)
+	}()
 
-	if err := fwpmTransactionBegin0(engine); err != nil {
+	start = time.Now()
+	err = fwpmTransactionBegin0(engine)
+	stats.begin = time.Since(start)
+	if err != nil {
 		return nil, err
 	}
 	committed := false
@@ -710,15 +783,19 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 		}
 	}()
 
+	start = time.Now()
 	var createdMeta bool
 	if len(targets) > 0 {
 		createdMeta, err = ensureProviderAndSubLayer(engine)
+		stats.metadata = time.Since(start)
 		if err != nil {
 			return nil, err
 		}
 	}
 
+	start = time.Now()
 	existing, err := enumAshgateFilters(engine)
+	stats.enum = time.Since(start)
 	if err != nil {
 		return nil, err
 	}
@@ -738,7 +815,8 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 
 	// Add missing filters BEFORE deleting stale ones so there is no gap
 	// without protection even if the target list changes.
-	var added int
+	stats.reused = len(present)
+	start = time.Now()
 	for _, t := range targets {
 		for _, layer := range wfpBlockLayers {
 			k := wfpFilterKey{layer: layer, appID: string(t.appID)}
@@ -746,28 +824,29 @@ func (wfpBackend) Sync(paths []string) ([]string, error) {
 				continue
 			}
 			if err := addBlockFilter(engine, layer, t.path, t.appID); err != nil {
+				stats.add = time.Since(start)
 				return nil, err
 			}
 			present[k] = true
-			added++
+			stats.added++
 		}
 	}
 
+	stats.add = time.Since(start)
+	start = time.Now()
 	for _, id := range toDelete {
 		if err := fwpmFilterDeleteById0(engine, id); err != nil {
+			stats.remove = time.Since(start)
 			return nil, err
 		}
+		stats.deleted++
 	}
-
-	if !createdMeta && added == 0 && len(toDelete) == 0 {
-		// Nothing changed in BFE: skip a redundant write commit.
-		return applied, nil
-	}
-
-	if err := fwpmTransactionCommit0(engine); err != nil {
+	stats.remove = time.Since(start)
+	changed := createdMeta || stats.added != 0 || stats.deleted != 0
+	if err := finishSync(changed, func() error { return fwpmTransactionCommit0(engine) }, stats); err != nil {
 		return nil, err
 	}
-	committed = true
+	committed = changed
 	return applied, nil
 }
 

@@ -296,6 +296,8 @@ jobs:
           $p = Start-Process -FilePath $env:E2E_SETUP -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$env:E2E_OUT\setup.log" -Wait -PassThru
           if ($p.ExitCode) { throw "Setup.exe exit code $($p.ExitCode)" }
       - name: Run ${{ matrix.run }}
+        env:
+          E2E_GUARD_REPEAT: "1"
         run: |
           & "$env:E2E_BIN\gotestsum.exe" --junitfile "$env:E2E_OUT\junit.xml" --format standard-verbose --raw-command -- `
             "$env:E2E_BIN\test2json.exe" -t -p e2e "$env:E2E_BIN\e2e.test.exe" '-test.v=test2json' '-test.run=^${{ matrix.run }}$' '-test.timeout=${{ matrix.tt }}m'

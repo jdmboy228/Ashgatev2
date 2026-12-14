@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"ashgate/internal/atomicfile"
 	"ashgate/internal/logging"
@@ -60,6 +61,7 @@ type Firewall struct {
 	// legacyDone is set once legacy Windows Firewall rules from <= 0.9.17 have
 	// been confirmed absent or deleted in this process.
 	legacyDone bool
+	stats      *blockStats // only set on the one-shot guard
 }
 
 // New loads the saved state and creates a Firewall backed by the platform
@@ -113,6 +115,7 @@ func (f *Firewall) Block(paths []string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
+	start := time.Now()
 	was := len(f.cur)
 	wantMap := make(map[string]string, len(paths))
 	for _, p := range paths {
@@ -127,6 +130,9 @@ func (f *Firewall) Block(paths []string) error {
 	}
 	sort.Strings(wantList)
 
+	if f.stats != nil {
+		f.stats.prepare = time.Since(start)
+	}
 	applied, err := f.backend.Sync(wantList)
 	if err != nil {
 		if !errors.Is(err, ErrUnsupported) {
@@ -145,7 +151,11 @@ func (f *Firewall) Block(paths []string) error {
 	}
 	f.cur = next
 
+	start = time.Now()
 	saveErr := f.saveLocked()
+	if f.stats != nil {
+		f.stats.save = time.Since(start)
+	}
 	if saveErr != nil {
 		logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
 			"kill switch state write failed", "operation", "killswitch.block", "err", saveErr)
@@ -156,7 +166,12 @@ func (f *Firewall) Block(paths []string) error {
 	// blocking in place. A failure here is logged but does not fail Block:
 	// WFP protection is already active.
 	if !f.legacyDone {
-		if lerr := f.backend.CleanLegacy(); lerr != nil {
+		start = time.Now()
+		lerr := f.backend.CleanLegacy()
+		if f.stats != nil {
+			f.stats.legacy = time.Since(start)
+		}
+		if lerr != nil {
 			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
 				"kill switch legacy firewall cleanup failed", "operation", "killswitch.clean_legacy", "err", lerr)
 		} else {
@@ -258,6 +273,9 @@ func (f *Firewall) saveLocked() error {
 	data, _ := json.Marshal(f.listLocked())
 	if err := os.MkdirAll(filepath.Dir(f.state), 0o755); err != nil {
 		return err
+	}
+	if f.stats != nil {
+		return atomicfile.WriteWithRetries(f.state, data, &f.stats.renameRetries)
 	}
 	return atomicfile.Write(f.state, data)
 }
