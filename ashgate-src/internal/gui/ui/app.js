@@ -536,12 +536,16 @@ function pageHTML() {
   return "";
 }
 
-function headMore() {
-  return `<button class="iconbtn head-more" data-act="head-more" type="button" aria-label="Ещё" title="Ещё">${icon("more")}</button>`;
+function headMore(hidden) {
+  return `<button class="iconbtn head-more" data-act="head-more" type="button" aria-label="Ещё" title="Ещё"${hidden ? " hidden" : ""}>${icon("more")}</button>`;
+}
+function nothingConfigured() {
+  const c = cfg();
+  return !((c.proxies || []).length) && !((c.rules || []).length);
 }
 function proxiesHTML() {
   return `<div class="head"><div><h1>Прокси</h1><p class="sub">SOCKS5, HTTP и VLESS. Через них идёт трафик приложений.</p></div>
-  <div class="head-actions"><button class="btn secondary" data-act="probe-all" type="button">${icon("refresh")}Проверить все</button><button class="btn secondary" data-act="paste-vless" type="button">${icon("paste")}Вставить vless://</button><button class="btn pri" data-act="proxy-add" type="button">${icon("plus")}Добавить</button>${headMore()}</div></div>
+  <div class="head-actions" id="proxy-head"><button class="btn secondary" data-act="probe-all" type="button">${icon("refresh")}Проверить все</button><button class="btn secondary" data-act="paste-vless" type="button">${icon("paste")}Вставить ссылку</button><button class="btn pri" data-act="proxy-add" type="button"${nothingConfigured() ? " hidden" : ""}>${icon("plus")}Добавить</button>${headMore()}</div></div>
   <div id="proxy-table"></div>`;
 }
 function logHTML() {
@@ -632,7 +636,7 @@ function compatRows() {
     conflictWarn = true;
     conflictBadge = badge(`${conflicts.length} обнаружено`, "warn");
   }
-  const recheckBtn = `<button class="btn sm" type="button" data-act="compat-refresh"${compatState.loading ? " disabled" : ""}>${icon("refresh")}${compatState.loading ? "Проверка…" : "Проверить снова"}</button>`;
+  const recheckBtn = `<button class="btn sm compat-refresh${compatState.loading ? " is-loading" : ""}" type="button" data-act="compat-refresh" aria-busy="${compatState.loading ? "true" : "false"}"${compatState.loading ? " disabled" : ""}>${icon("refresh")}Проверить снова</button>`;
 
   let acDesc = "Ashgate — сетевая утилита для маршрутизации трафика по приложениям с использованием драйвера ядра WinDivert64.sys. Он может конфликтовать с античитами уровня ядра (Riot Vanguard, Easy Anti-Cheat, BattlEye). Перед запуском игр с такими античитами останавливайте перехват.";
   if (antiCheats.length > 0) {
@@ -677,7 +681,6 @@ function loadCompat(force) {
   }
   if (compatState.loading || (!force && compatState.loaded)) return;
   compatState.loading = true;
-  compatState.err = "";
   paintCompat();
   getJSON("/api/diagnostics/compat", { cache: "no-store" }).then((res) => {
     compatState = {
@@ -873,14 +876,21 @@ function killBanner(ks) {
   const btn = !state.running ? `<button class="btn pri sm" type="button" data-act="ks-start"${powerBusy ? " disabled" : ""}>${icon("power", 14)}Старт</button>` : "";
   return `<div class="${cls}">${icon("shield", 18)}<div class="txt"><strong>${esc(title)}</strong><p>${esc(text)}</p>${fw}${note}${miss}${err}</div>${btn}</div>`;
 }
+function syncProxiesHead() {
+  const head = document.getElementById("proxy-head");
+  const add = head && head.querySelector('[data-act="proxy-add"]');
+  if (add) add.hidden = nothingConfigured();
+}
 function fillProxies() {
   const host = document.getElementById("proxy-table");
   if (!host) return;
+  syncProxiesHead();
   const all = document.querySelector('[data-act="probe-all"]');
   if (all) all.disabled = probeAllBusy;
   const list = cfg().proxies || [];
   if (!list.length) {
-    setHTML(host, `<div class="empty-card"><h3>Прокси ещё нет</h3><p>Добавьте SOCKS5, HTTP, ссылку vless:// или подписку 3x-ui.</p><button class="btn pri" type="button" data-act="proxy-add">${icon("plus")}Добавить прокси</button></div>`);
+    const add = nothingConfigured() ? `<button class="btn pri" type="button" data-act="proxy-add">${icon("plus")}Добавить прокси</button>` : "";
+    setHTML(host, `<div class="empty-card"><h3>Прокси ещё нет</h3><p>Добавьте SOCKS5, HTTP, ссылку vless:// или подписку 3x-ui.</p>${add}</div>`);
     return;
   }
   // One card per proxy. The selected card shows QR, edit and delete; the
@@ -1253,6 +1263,7 @@ function renderModal() {
   if (modal.kind === "proxy") root.innerHTML = proxyDialog();
   else if (modal.kind === "qr") root.innerHTML = qrDialog();
   else if (AP_MODALS[modal.kind]) root.innerHTML = AP_MODALS[modal.kind]();
+  else if (modal.kind === "start-empty") root.innerHTML = startEmptyDialog();
   else if (modal.kind === "confirm" || modal.kind === "alert") root.innerHTML = confirmDialog();
   // Adds the RU warning to a rule dialog; harmless for other dialogs.
   ruMountDialogWarning(root);
@@ -1276,6 +1287,13 @@ function renderModal() {
     back.focus({ preventScroll: true });
     if (range) { try { back.setSelectionRange(range[0], range[1]); } catch (e) { /* not a text field */ } }
   }
+}
+function startEmptyDialog() {
+  return `<div class="scrim"><form class="dialog start-empty" id="dlg">
+    <h2>Нет активных прокси и приложений</h2>
+    <div class="body"><p class="confirm-text selectable">Добавьте прокси или приложение, чтобы запустить перехват.</p></div>
+    <div class="footer"><button class="btn pri" type="button" data-act="start-empty-proxy">Добавить прокси</button><button class="btn" type="button" data-act="start-empty-app">Добавить приложение</button><button class="btn" type="button" data-act="cancel">Закрыть</button></div>
+  </form></div>`;
 }
 function confirmDialog() {
   const alert = modal.kind === "alert";
@@ -1498,6 +1516,7 @@ function proxyDialog() {
       ? [["socks5", "SOCKS5"], ["http", "HTTP"], ["vless", "VLESS"], ["sub", "Подписка"]]
       : [["socks5", "SOCKS5"], ["http", "HTTP"], ["vless", "VLESS"]];
   const vless = type === "vless";
+  const savedName = importedProxyName(modal);
   const sub = type === "sub";
   const qrBtn = modal.index >= 0
     ? `<button class="btn sm" type="button" data-act="proxy-dlg-qr">${icon("qr", 14)}QR-код</button>`
@@ -1509,6 +1528,7 @@ function proxyDialog() {
     <div class="body">
       <label class="lbl">Имя</label><div class="field${modal.nameError ? " bad" : ""}"><input id="p-name" value="${esc(p.name || "")}" placeholder="Задаётся само, если оставить пустым" autofocus></div>
       ${modal.nameError ? `<div class="field-err">${esc(modal.nameError)}</div>` : ""}
+      ${savedName ? `<div class="help" id="p-import-name">Имя при сохранении: ${esc(savedName)}</div>` : ""}
       <div style="height:14px"></div><label class="lbl">Тип</label>
       <div class="seg">${types.map(([v, n]) => `<button type="button" data-act="ptype" data-value="${v}" class="${type === v ? "on" : ""}">${n}</button>`).join("")}</div>
       ${sub ? subFields(p) : vless ? vlessFields(p) : socksFields(p)}
@@ -1559,6 +1579,149 @@ function secretActionsHTML(field, val, opts) {
   }
   return btns.length ? `<span class="lbl-acts">${btns.join("")}</span>` : "";
 }
+const PROXY_LINK_ERROR = "Некорректная ссылка на прокси";
+
+// Keep the raw authority: URL silently drops default ports and repairs bad escapes.
+function parseProxyLink(raw, allowSub = false) {
+  const text = raw.trim();
+  if (/^vless:\/\//i.test(text)) return { type: "vless", link: text };
+  const bad = () => { throw new Error(PROXY_LINK_ERROR); };
+  const decode = (s) => {
+    let value;
+    try { value = decodeURIComponent(s); } catch { bad(); }
+    if (/[\p{Cc}\p{Cs}]/u.test(value)) bad();
+    return value;
+  };
+  const match = /^(socks5h?|socks|https?|tg):\/\/([^/?#]*)([^?#]*)(\?[^#]*)?(?:#(.*))?$/is.exec(text);
+  if (!match) bad();
+  const [, scheme, authority, path, query, fragment] = match;
+  if (authority.includes("\\")) bad();
+  const proto = scheme.toLowerCase();
+  const name = decode(fragment || "").trim();
+  let host, port, username = "", password = "", type = "socks5";
+  if (proto === "tg" || (proto === "https" && /^t\.me$/i.test(authority) && /^\/socks$/i.test(path))) {
+    if (proto === "tg" && (!/^socks$/i.test(authority) || path)) bad();
+    const params = new Map();
+    for (const pair of (query || "").slice(1).replace(/\+/g, " ").split("&")) {
+      const [key, ...rest] = pair.split("=");
+      const k = decode(key), value = decode(rest.join("="));
+      if (!["server", "port", "user", "pass"].includes(k)) continue;
+      if (params.has(k)) bad();
+      params.set(k, value);
+    }
+    host = params.get("server") || "";
+    port = params.get("port");
+    username = params.get("user") || "";
+    password = params.get("pass") || "";
+    if (!username.trim() && (params.has("user") || params.has("pass"))) bad();
+    if (host.includes(":") && !host.startsWith("[")) host = "[" + host + "]";
+  } else {
+    const parts = authority.split("@");
+    if (parts.length > 2) bad();
+    if (parts.length === 2) {
+      const [user, ...pass] = parts.shift().split(":");
+      username = decode(user);
+      password = decode(pass.join(":"));
+      if (!username.trim()) bad();
+    }
+    const addr = /^(\[[^\]]+\]|[^:]+)(?::(.*))?$/.exec(parts[0]);
+    if (!addr) bad();
+    host = decode(addr[1]);
+    port = addr[2];
+    if (/^https?$/.test(proto)) type = "http";
+    if (query || (path && path !== "/") || port === undefined) {
+      if (!allowSub || username || type !== "http" || /@/.test(path + (query || ""))) bad();
+      // Never send a malformed Telegram proxy to the subscription endpoint.
+      const subPath = decode(path);
+      const subQuery = decode(query || "");
+      if (/^t\.me\.?$/i.test(host) && /^\/+socks(?:\/|$)/i.test(subPath)) bad();
+      if (/[?&](?:user|pass)=/i.test(subQuery) && (/[?&]server=/i.test(subQuery) || /^t\.me\.?$/i.test(host))) bad();
+      type = "sub";
+    }
+  }
+  if (host.startsWith("[")) {
+    if (!/^\[[\da-f:.]+\]$/i.test(host)) bad();
+    try { new URL("http://" + host); } catch { bad(); }
+  } else if (/^[\d.]+$/.test(host)) {
+    const octets = host.split(".");
+    if (octets.length !== 4 || octets.some(x => !/^(0|[1-9]\d{0,2})$/.test(x) || +x > 255)) bad();
+  } else {
+    const dns = host.replace(/\.$/, "");
+    const label = type === "sub" ? /^[\p{L}\p{N}](?:[\p{L}\p{N}-]{0,61}[\p{L}\p{N}])?$/u
+      : /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i;
+    if (dns.length > 253 || dns.split(".").some(x => !label.test(x))) bad();
+  }
+  if (port !== undefined && (!/^\d+$/.test(port) || +port < 1 || +port > 65535)) bad();
+  if (type === "sub") return { type, subUrl: text };
+  if (!port) bad();
+  const address = host + ":" + Number(port);
+  return { type, address, username, password, name: name || address, insecure: proto === "https" };
+}
+
+function invalidateProxy(m) {
+  m.revision = (m.revision || 0) + 1;
+  m.checking = false;
+  m.report = null;
+  m.realityError = "";
+}
+
+function importProxy(m, parsed) {
+  invalidateProxy(m);
+  const p = m.draft;
+  m.parseError = m.subError = m.addrError = m.nameError = "";
+  m.pendingLink = "";
+  if (p.name === m.importName) p.name = "";
+  m.importName = "";
+  if (parsed.type === "vless") {
+    const previousLink = p.type === "vless" && p.link;
+    p.type = "vless";
+    p.link = parsed.link;
+    const rev = m.revision;
+    renderModal();
+    return ensureVLESS(m, true).catch(err => {
+      if (modal !== m || rev !== m.revision) return;
+      if (previousLink) p.link = previousLink;
+      m.parseError = linkFail(err.message);
+    }).then(() => { if (modal === m && rev === m.revision) renderModal(); });
+  }
+  if (parsed.type === "sub") {
+    p.type = "sub";
+    p.subUrl = parsed.subUrl;
+  } else {
+    const { insecure, ...fields } = parsed;
+    m.insecure = insecure;
+    m.showPass = false;
+    Object.assign(p, fields);
+    p.name = m.importName = uniqueProxyName(fields.name, m.index);
+    delete p.link;
+    delete p.vless;
+    m.parsedLink = "";
+  }
+  renderModal();
+}
+
+// Handle a whole URI before the browser splices it into an existing link.
+function pasteProxyField(e) {
+  if (e.target.id !== "p-link" || modal?.kind !== "proxy") return;
+  const text = e.clipboardData?.getData("text/plain")?.trim();
+  if (!text || !/^[a-z][\w+.-]*:\/\//i.test(text)) return;
+  e.preventDefault();
+  return importProxyText(modal, text);
+}
+
+function importProxyText(m, text) {
+  let parsed;
+  try { parsed = parseProxyLink(text, m.index < 0 && /^https:\/\//i.test(text.trim())); }
+  catch {
+    invalidateProxy(m);
+    m.pendingLink = "";
+    m.parseError = PROXY_LINK_ERROR;
+    renderModal();
+    return;
+  }
+  return importProxy(m, parsed);
+}
+
 function socksFields(p) {
   const showBtn = p.password === MASKED_SECRET && !(modal && modal.revealed && modal.revealed.password)
     ? `<button class="link secret-act" type="button" data-act="reveal-secret" data-field="password">Показать</button>`
@@ -1567,7 +1730,11 @@ function socksFields(p) {
     ? `<button class="link secret-act" type="button" data-act="copy-secret" data-field="password">Копировать</button>`
     : "";
   const acts = (showBtn || copyBtn) ? `<span class="lbl-acts">${showBtn}${copyBtn}</span>` : "";
-  return `<div style="height:14px"></div><label class="lbl">Адрес</label><div class="field${modal.addrError ? " bad" : ""}"><input class="mono" id="p-addr" value="${esc(p.address || "")}" placeholder="127.0.0.1:1080"></div>
+  return `<div style="height:14px"></div><label class="lbl" for="p-link">Вставить ссылку</label>
+      <div class="field"><textarea class="mono" id="p-link" spellcheck="false" placeholder="socks5://… · http://… · tg://socks?… · vless://…">${esc(modal.pendingLink || "")}</textarea></div>
+      <button class="btn sm" type="button" data-act="parse-link">Разобрать</button>
+      ${modal.parseError ? `<div class="field-err">${esc(modal.parseError)}</div>` : ""}
+      <div style="height:14px"></div><label class="lbl">Адрес</label><div class="field${modal.addrError ? " bad" : ""}"><input class="mono" id="p-addr" value="${esc(p.address || "")}" placeholder="127.0.0.1:1080"></div>
       ${modal.addrError ? `<div class="field-err">${esc(modal.addrError)}</div>` : `<div class="help">хост:порт, например 127.0.0.1:1080</div>`}
       <div class="grid" style="margin-top:14px">
         <div><label class="lbl">Логин</label><div class="field"><input id="p-user" value="${esc(p.username || "")}" placeholder="необязательно"></div></div>
@@ -1586,7 +1753,7 @@ function vlessFields(p) {
     ? `<button class="btn sm" type="button" data-act="copy-secret" data-field="link"${linkBusy ? " disabled" : ""}>${icon("copy", 14)}Копировать</button>`
     : "";
   return `<div style="height:14px"></div><label class="lbl">Вставить ссылку</label>
-      <div class="field${modal.parseError ? " bad" : ""}"><textarea class="mono" id="p-link" placeholder="vless://…">${esc(p.link || "")}</textarea></div>
+      <div class="field${modal.parseError ? " bad" : ""}"><textarea class="mono" id="p-link" placeholder="vless://…">${esc(modal.pendingLink || p.link || "")}</textarea></div>
       <div class="help">Ссылка vless:// из 3x-ui или v2rayN. Имя берётся из фрагмента после #, если поле «Имя» пустое.</div>
       <div class="checkline" style="margin-top:8px"><button class="btn sm" type="button" data-act="parse-link">Разобрать</button>${linkRevealBtn}${linkCopyBtn}</div>
       ${modal.parseError ? `<div class="field-err">${esc(modal.parseError)}</div>` : ""}
@@ -2318,6 +2485,7 @@ function openAttachNew(target, procName) {
 }
 
 function openProxy(index) {
+  clipboardRequest++;
   const src = index >= 0 ? cfg().proxies[index] : { name: "", type: "socks5", address: "", username: "", password: "" };
   const draft = JSON.parse(JSON.stringify(src));
   modal = {
@@ -2424,8 +2592,9 @@ async function revealSecretForModal(field, opts) {
   m.revealing[field] = true;
   renderModal();
   try {
+    const rev = m.revision;
     const res = await fetchProxySecret(m, field);
-    if (modal !== m) return;
+    if (modal !== m || rev !== m.revision) return;
     applyRevealedSecret(m, field, res);
     if (opts && opts.showPass) m.showPass = true;
     if (opts && opts.showLocalPass) m.showLocalPass = true;
@@ -2447,8 +2616,9 @@ async function copySecretForModal(field) {
     m.revealing[field] = true;
     renderModal();
     try {
+      const rev = m.revision;
       const res = await fetchProxySecret(m, field);
-      if (modal !== m) return;
+      if (modal !== m || rev !== m.revision) return;
       applyRevealedSecret(m, field, res);
       val = modalDraftSecretValue(m, field);
     } catch (err) {
@@ -2478,8 +2648,9 @@ async function copySocksLoginForModal() {
   let pass = p.localUser ? p.localPass || "" : live.pass || "";
   if (pass === MASKED_SECRET && m.index >= 0 && m.origName && (!p.localUser || !m.revealed.localPass)) {
     try {
+      const rev = m.revision;
       const res = await fetchProxySecret(m, "localPass");
-      if (modal !== m) return;
+      if (modal !== m || rev !== m.revision) return;
       if (p.localUser) {
         applyRevealedSecret(m, "localPass", res);
         pass = p.localPass || "";
@@ -2511,7 +2682,7 @@ const XMUX_INPUTS = {
   "v-xmux-hKeepAlivePeriod": "hKeepAlivePeriod",
 };
 const PROXY_INPUTS = {
-  "p-name": "name", "p-addr": "address", "p-link": "link", "p-suburl": "subUrl", "p-user": "username",
+  "p-name": "name", "p-addr": "address", "p-suburl": "subUrl", "p-user": "username",
   "p-pass": "password", "p-luser": "localUser", "p-lpass": "localPass",
 };
 function emptyXHTTPStructured() {
@@ -2632,10 +2803,28 @@ function paintXHTTPExtra() {
 // proxyInput keeps the draft in step with every keystroke, as typed, so a
 // redraw after a check or a parse never brings back older text. Values are
 // trimmed when they are used (readProxyDraft).
-function proxyInput(el, validateJson) {
+function proxyInput(el, validateJson, inputType) {
   if (!modal || modal.kind !== "proxy" || !el.id) return;
+  if (!validateJson) {
+    invalidateProxy(modal);
+    if (modal.parseError === PROXY_LINK_ERROR) modal.parseError = "";
+  }
+  if (el.id === "p-link") {
+    if (validateJson) return;
+    modal.parseError = "";
+    modal.pendingLink = el.value;
+    if (el.value.trim() && inputType !== "insertText" && !inputType?.startsWith("delete"))
+      return importProxyText(modal, el.value);
+    return;
+  }
   const d = modal.draft;
-  if (PROXY_INPUTS[el.id]) d[PROXY_INPUTS[el.id]] = el.value;
+  if (PROXY_INPUTS[el.id]) {
+    d[PROXY_INPUTS[el.id]] = el.value;
+    if (el.id === "p-name" && modal.importName && el.value !== modal.importName) {
+      modal.importName = "";
+      document.getElementById("p-import-name")?.remove();
+    }
+  }
   else if (VLESS_INPUTS[el.id]) {
     const key = VLESS_INPUTS[el.id];
     const prev = d.vless && d.vless[key];
@@ -2708,7 +2897,11 @@ function readProxyDraft() {
   const addr = document.getElementById("p-addr");
   if (addr) modal.draft.address = addr.value.trim();
   const link = document.getElementById("p-link");
-  if (link) modal.draft.link = link.value.trim();
+  if (link) {
+    const current = modal.draft.type === "vless" ? modal.draft.link || "" : "";
+    modal.pendingLink = link.value.trim() === current ? "" : link.value.trim();
+    if (!link.value.trim() && current) modal.draft.link = "";
+  }
   const subUrl = document.getElementById("p-suburl");
   if (subUrl) modal.draft.subUrl = subUrl.value.trim();
   const user = document.getElementById("p-user");
@@ -2781,13 +2974,16 @@ function applyParsed(m, parsed) {
 }
 // ensureVLESS parses the link of dialog m when it changed since the last
 // parse. m is the dialog that asked; it may be closed by the time it ends.
-async function ensureVLESS(m) {
+async function ensureVLESS(m, force = false) {
+  const rev = m.revision;
   const draft = m.draft;
   const link = (draft.link || "").trim();
   const stale = link && link !== m.parsedLink;
-  if (!stale && draft.vless && draft.vless.uuid) return;
+  if (!force && !stale && draft.vless && draft.vless.uuid) return;
   if (!link) throw new Error("Вставьте ссылку VLESS");
+  if (!/^vless:\/\//i.test(link)) throw new Error(PROXY_LINK_ERROR);
   const parsed = await parseVLESS(link);
+  if (modal !== m || rev !== m.revision) return;
   applyParsed(m, parsed);
   m.parsedLink = link;
   m.parseError = "";
@@ -2908,7 +3104,30 @@ function defaultProxyName(p) {
   const host = String(p.address || "").replace(/:\d+$/, "");
   return validProxyName(label + " " + host) ? label + " " + host : label;
 }
-async function commitProxy() {
+// Desktop config forbids colons and brackets even in generated names.
+function importedProxyName(m) {
+  const p = m.draft;
+  if (!p.name || p.name !== m.importName || validProxyName(p.name)) return "";
+  return uniqueProxyName(suggestNameJS(p.name.replace(/:/g, "-")) || defaultProxyName(p), m.index);
+}
+function pendingProxyImport(m) {
+  if (m.pendingLink?.trim()) { importProxyText(m, m.pendingLink); return true; }
+  if (m.parseError === PROXY_LINK_ERROR) { renderModal(); return true; }
+  if (/^[a-z][\w+.-]*:\/\//i.test(m.draft.address || "") && m.draft.type !== "sub") {
+    m.addrError = PROXY_LINK_ERROR;
+    renderModal();
+    return true;
+  }
+  return false;
+}
+function confirmPlainHTTP(m, action, run) {
+  askConfirm(action + " HTTP без TLS?", "Ashgate не поддерживает TLS до прокси. Логин и пароль могут быть переданы без шифрования.", action + " без TLS", true, () => {
+    modal = m;
+    run();
+  });
+  modal.returnModal = m;
+}
+async function commitProxy(confirmed = false) {
   const m = modal;
   m.nameError = "";
   m.addrError = "";
@@ -2917,16 +3136,22 @@ async function commitProxy() {
   m.extraError = "";
   readProxyDraft();
   const p = m.draft;
+  if (pendingProxyImport(m)) return;
+  invalidateProxy(m);
+  const rev = m.revision;
   if (p.type === "sub" && !p.subscription) return commitSub(m);
+  if (p.type === "http" && m.insecure && !confirmed) {
+    return confirmPlainHTTP(m, "Сохранить", () => commitProxy(true));
+  }
   delete p.subUrl;
   if (p.subscription) {
     // Only the name of a saved subscription changes here.
   } else if (p.type === "vless") {
     try { await ensureVLESS(m); } catch (e) {
-      if (modal === m) { m.parseError = linkFail(e.message); renderModal(); }
+      if (modal === m && rev === m.revision) { m.parseError = linkFail(e.message); renderModal(); }
       return;
     }
-    if (modal !== m) return; // cancelled while the link was parsed
+    if (modal !== m || rev !== m.revision) return; // cancelled while the link was parsed
     if (m.extraError) { m.extraOpen = true; renderModal(); return; }
     if (p.socksPort < 0 || p.socksPort > 65535) { m.portError = "Локальный SOCKS5-порт: число от 1 до 65535 или пусто"; renderModal(); return; }
     delete p.username;
@@ -2954,6 +3179,7 @@ async function commitProxy() {
     else { m.addrError = "Укажите адрес: хост:порт, например 127.0.0.1:1080"; renderModal(); }
     return;
   }
+  p.name = importedProxyName(m) || p.name;
   if (!p.name) p.name = uniqueProxyName(defaultProxyName(p), m.index);
   if (!validProxyName(p.name)) { m.nameError = NAME_RULE; renderModal(); return; }
   if (uniqueProxyName(p.name, m.index) !== p.name) { m.nameError = "Прокси с таким именем уже есть."; renderModal(); return; }
@@ -3010,6 +3236,18 @@ async function commitSub(m) {
   const p = m.draft;
   if (!p.subUrl) { m.subError = "Вставьте ссылку подписки"; renderModal(); return; }
   if (!/^https?:\/\//i.test(p.subUrl)) { m.subError = "Ссылка должна начинаться с https:// или http://"; renderModal(); return; }
+  try {
+    const parsed = parseProxyLink(p.subUrl, true);
+    if (parsed.type !== "sub") {
+      delete p.subUrl;
+      return importProxy(m, parsed);
+    }
+  } catch {
+    m.subError = PROXY_LINK_ERROR;
+    p.subUrl = "";
+    renderModal();
+    return;
+  }
   if (!p.name) p.name = uniqueProxyName("Подписка", -1);
   if (!validProxyName(p.name)) { m.nameError = NAME_RULE; renderModal(); return; }
   if (uniqueProxyName(p.name, -1) !== p.name) { m.nameError = "Прокси с таким именем уже есть."; renderModal(); return; }
@@ -3188,8 +3426,19 @@ function onClick(e) {
     if (from !== "rules" && !DEMO) notifyView();
     return;
   }
-  if (id === "paste-vless") { pasteVLESS(); return; }
+  if (id === "paste-vless") { pasteProxyLink(); return; }
   if (id === "ks-start") { if (!state.running) startStop(); return; }
+  if (id === "start-empty-proxy" || id === "start-empty-app") {
+    modal = null;
+    const from = page;
+    const toProxy = id === "start-empty-proxy";
+    page = toProxy ? "proxies" : "rules";
+    built = "";
+    render();
+    if (from !== page) notifyView();
+    if (toProxy) openProxy(-1); else apOpenAdd();
+    return;
+  }
   if (id === "errors-only") {
     const before = errorsOnly;
     errorsOnly = !errorsOnly;
@@ -3338,7 +3587,7 @@ function onClick(e) {
     return;
   }
   if (id === "head-more") {
-    const actions = [...document.querySelectorAll(".head-actions .btn.secondary")].map((b) => ({
+    const actions = [...document.querySelectorAll(".head-actions .btn.secondary")].filter((b) => !b.hidden).map((b) => ({
       id: b.dataset.act,
       label: b.textContent.trim(),
       run: () => b.click(),
@@ -3434,7 +3683,7 @@ function onClick(e) {
     }
     return;
   }
-  if (id === "cancel") { apStopCompTimer(); modal = null; renderModal(); return; }
+  if (id === "cancel") { apStopCompTimer(); modal = modal?.returnModal || null; renderModal(); return; }
   if (id === "eye") {
     readProxyDraft();
     if (!modal.showPass && modal.index >= 0 && modal.draft.password === MASKED_SECRET && !modal.revealed.password) {
@@ -3462,8 +3711,9 @@ function onClick(e) {
     // A saved subscription stays one: its only type button does nothing.
     if (modal.draft.subscription) return;
     readProxyDraft();
+    invalidateProxy(modal);
+    modal.pendingLink = "";
     modal.draft.type = act.dataset.value;
-    modal.report = null;
     modal.parseError = "";
     renderModal();
     return;
@@ -3473,50 +3723,43 @@ function onClick(e) {
   if (id === "parse-link") {
     readProxyDraft();
     const m = modal;
-    parseVLESS(m.draft.link).then((parsed) => {
-      if (modal !== m) return;
-      applyParsed(m, parsed);
-      m.parsedLink = (m.draft.link || "").trim();
-      m.parseError = "";
-      renderModal();
-    }).catch((err) => {
-      if (modal !== m) return;
-      m.parseError = linkFail(err.message);
-      renderModal();
-    });
-    return;
+    return importProxyText(m, m.pendingLink || (m.draft.type === "vless" && m.draft.link) || "");
   }
   if (id === "probe-draft") {
     const m = modal;
     m.extraError = "";
     readProxyDraft();
+    if (pendingProxyImport(m) || m.checking) return;
+    invalidateProxy(m);
+    const rev = m.revision;
     if (m.extraError) { m.extraOpen = true; renderModal(); return; }
     if (DEMO) { m.report = { ok: true, udp: m.draft.type !== "http", label: "42 мс" }; renderModal(); return; }
-    if (m.checking) return;
     const run = () => {
-      if (modal !== m) return;
+      if (modal !== m || rev !== m.revision) return;
       m.checking = true;
       m.report = null;
       renderModal();
       const body = m.index >= 0 && m.origName
         ? { name: m.origName, proxy: proxyPayload(m.draft) }
         : { proxy: proxyPayload(m.draft) };
+      body.proxy.name = importedProxyName(m) || body.proxy.name;
       post("/api/probe", body).then((rep) => {
-        if (modal !== m) return;
+        if (modal !== m || rev !== m.revision) return;
         m.checking = false;
         m.report = rep;
         m.realityError = realityFail(m.draft, rep);
         renderModal();
       }).catch((err) => {
-        if (modal !== m) return;
+        if (modal !== m || rev !== m.revision) return;
         m.checking = false;
         renderModal();
         showToast(err.message);
       });
     };
     if (m.draft.type === "vless") {
-      ensureVLESS(m).then(run).catch((err) => { if (modal === m) { m.parseError = linkFail(err.message); renderModal(); } });
-    } else run();
+      ensureVLESS(m).then(run).catch((err) => { if (modal === m && rev === m.revision) { m.parseError = linkFail(err.message); renderModal(); } });
+    } else if (m.draft.type === "http" && m.insecure) confirmPlainHTTP(m, "Проверить", run);
+    else run();
     return;
   }
 }
@@ -3575,41 +3818,32 @@ function flushSettings() {
   saveConfig(extra).catch((err) => { showToast(err.message); return refresh(); })
     .finally(() => { settingsSaving--; if (page === "settings") fillPage(); });
 }
-async function pasteVLESS(silent) {
+let clipboardRequest = 0;
+async function pasteProxyLink(silent) {
+  const request = ++clipboardRequest;
   const startPage = page;
   const startModal = modal;
+  const rev = modal?.revision;
   let text = "";
   try { text = await navigator.clipboard.readText(); } catch (e) {
-    if (!silent) showToast("Не удалось прочитать буфер обмена");
+    if (!silent && request === clipboardRequest && modal === startModal && page === startPage && modal?.revision === rev) showToast("Не удалось прочитать буфер обмена");
     return;
   }
-  if (modal !== startModal || (silent && page !== startPage)) return;
-  text = (text || "").trim();
-  if (!text.toLowerCase().startsWith("vless://")) {
-    if (!silent) showToast("В буфере нет ссылки vless://");
+  if (request !== clipboardRequest || modal !== startModal || modal?.revision !== rev || page !== startPage) return;
+  let parsed;
+  try { parsed = parseProxyLink(text, /^https:\/\//i.test(text.trim())); }
+  catch {
+    if (!silent) showToast(PROXY_LINK_ERROR);
     return;
   }
+  if (silent && parsed.type === "sub") return;
   const from = page;
   page = "proxies";
   built = "";
   render();
   if (from !== "proxies") notifyView();
   openProxy(-1);
-  const m = modal;
-  m.draft.type = "vless";
-  m.draft.link = text;
-  renderModal();
-  parseVLESS(text).then((parsed) => {
-    if (modal !== m) return;
-    applyParsed(m, parsed);
-    m.parsedLink = text;
-    m.parseError = "";
-    renderModal();
-  }).catch((err) => {
-    if (modal !== m) return;
-    m.parseError = linkFail(err.message);
-    renderModal();
-  });
+  return importProxy(modal, parsed);
 }
 // showStartError shows why capture did not start. The server's text is
 // already the plain Russian explanation (windivert.FormatError and the
@@ -3621,6 +3855,11 @@ function showStartError(msg, title) {
 }
 function startStop() {
   if (powerBusy) return;
+  if (!state.running && nothingConfigured()) {
+    modal = { kind: "start-empty" };
+    renderModal();
+    return;
+  }
   const path = state.running ? "/api/stop" : "/api/start";
   if (DEMO) {
     state.running = !state.running;
@@ -3665,6 +3904,7 @@ function deleteProxy(i) {
     list.splice(idx, 1);
     probeForget(name);
     if (sel.proxy >= list.length) sel.proxy = list.length - 1;
+    if (page === "proxies") fillProxies();
     saveConfig().catch((err) => { showToast(err.message); refresh(); });
   });
 }
@@ -3740,12 +3980,13 @@ function bootChrome() {
     uiLog("ui.button.click", "submit " + kind, { level: "debug", target: "submit", meta: { id: "submit", dialog: kind } });
     onSubmit(e);
   }, true);
+  document.body.addEventListener("paste", pasteProxyField);
   document.body.addEventListener("input", (e) => {
     if (appsInput(e)) {
       if (e.target.closest("#modal")) { ruFillDialogWarning(); ruDialogTyped(); }
       return;
     }
-    if (e.target.closest("#modal")) proxyInput(e.target);
+    if (e.target.closest("#modal")) proxyInput(e.target, false, e.inputType);
     if (e.target.id === "log-filter") {
       logFilter = e.target.value;
       fillLog();
@@ -3800,7 +4041,7 @@ function bootChrome() {
       const menu = document.getElementById("menu");
       if (menu && !menu.hidden) { closeMenu(); return; }
       if (apOpen) { apClosePopover(); return; }
-      if (modal) { apStopCompTimer(); modal = (modal.kind === "qr" && modal.returnModal) ? modal.returnModal : null; renderModal(); }
+      if (modal) { apStopCompTimer(); modal = modal.returnModal || null; renderModal(); }
     }
   });
   document.addEventListener("click", (e) => {
@@ -3869,6 +4110,6 @@ async function main() {
   });
   await connectEvents();
   // Without proxies there is nothing to route yet: start on the Proxies tab.
-  if (state && !(cfg().proxies || []).length) { page = "proxies"; built = ""; render(); notifyView(); pasteVLESS(true); }
+  if (state && !(cfg().proxies || []).length) { page = "proxies"; built = ""; render(); notifyView(); pasteProxyLink(true); }
 }
 main();

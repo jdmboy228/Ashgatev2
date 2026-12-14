@@ -283,7 +283,7 @@ test.describe.serial("Ashgate window", () => {
 
   test("proxy dialog in every type", async () => {
     await nav("proxies");
-    await page.locator('[data-act="proxy-add"]').first().click();
+    await page.locator('[data-act="proxy-add"]:visible').click();
     await expect(dlg()).toBeVisible();
     for (const t of ["socks5", "http", "vless", "sub"]) {
       await dlg().locator(`[data-act="ptype"][data-value="${t}"]`).click();
@@ -295,7 +295,7 @@ test.describe.serial("Ashgate window", () => {
   test("add, edit and delete SOCKS5 and HTTP proxies", async () => {
     await nav("proxies");
     const add = async (name: string, type: string, addr: string) => {
-      await page.locator('[data-act="proxy-add"]').first().click();
+      await page.locator('[data-act="proxy-add"]:visible').click();
       await dlg().locator(`[data-act="ptype"][data-value="${type}"]`).click();
       await dlg().locator("#p-name").fill(name);
       await dlg().locator("#p-addr").fill(addr);
@@ -332,7 +332,7 @@ test.describe.serial("Ashgate window", () => {
   // and every save failed with «не удалось прочитать запрос».
   test("a proxy saves after switching away from «Подписка»", async () => {
     await nav("proxies");
-    await page.locator('[data-act="proxy-add"]').first().click();
+    await page.locator('[data-act="proxy-add"]:visible').click();
     await dlg().locator('[data-act="ptype"][data-value="sub"]').click();
     await dlg().locator("#p-suburl").fill("https://sub.example.invalid/sub/x");
     await dlg().locator('[data-act="ptype"][data-value="socks5"]').click();
@@ -351,7 +351,7 @@ test.describe.serial("Ashgate window", () => {
 
   test("paste a vless:// link and parse it", async () => {
     await nav("proxies");
-    await page.locator('[data-act="proxy-add"]').first().click();
+    await page.locator('[data-act="proxy-add"]:visible').click();
     await dlg().locator('[data-act="ptype"][data-value="vless"]').click();
     await dlg().locator("#p-link").fill(fx.plainLink);
     await dlg().locator('[data-act="parse-link"]').click();
@@ -383,7 +383,7 @@ test.describe.serial("Ashgate window", () => {
 
   test("add and refresh a 3x-ui subscription", async () => {
     await nav("proxies");
-    await page.locator('[data-act="proxy-add"]').first().click();
+    await page.locator('[data-act="proxy-add"]:visible').click();
     await dlg().locator('[data-act="ptype"][data-value="sub"]').click();
     await dlg().locator("#p-name").fill("Подписка e2e");
     await dlg().locator("#p-suburl").fill(fx.subURL);
@@ -412,7 +412,7 @@ test.describe.serial("Ashgate window", () => {
 
   test("apps: add a rule, route, switch, dialogs, delete", async () => {
     await nav("rules");
-    await page.locator('[data-act="ap-add"]').first().click();
+    await page.locator('[data-act="ap-add"]:visible').click();
     await expect(dlg()).toBeVisible();
     await screens("dialog-ap-add");
     // The exe found for a typed name and a picked app stay in the path
@@ -439,7 +439,7 @@ test.describe.serial("Ashgate window", () => {
     await expect(card).toBeVisible();
 
     // A second rule so grouping can be tried.
-    await page.locator('[data-act="ap-add"]').first().click();
+    await page.locator('[data-act="ap-add"]:visible').click();
     await expect(dlg()).toBeVisible();
     await typeKept(dlg().locator("#ap-add-path"), "C:\\Windows\\System32\\curl.exe");
     await dlg().locator('button[type="submit"]').click();
@@ -471,7 +471,7 @@ test.describe.serial("Ashgate window", () => {
     }
 
     // From windows.
-    await page.locator('[data-act="ap-windows"]').first().click();
+    await page.locator('[data-act="ap-windows"]:visible').click();
     await expect(dlg()).toBeVisible();
     await screens("dialog-ap-windows");
     await closeDialog();
@@ -595,7 +595,7 @@ test.describe.serial("Ashgate window", () => {
     // The test servers run for the whole UI run; the copied client does not.
     // One rule is «running and waiting», the other «not running», and the
     // waiting one must sort above it with no timer and no priority setting.
-    await page.locator('[data-act="ap-add"]').first().click();
+    await page.locator('[data-act="ap-add"]:visible').click();
     await expect(dlg()).toBeVisible();
     await dlg().locator("#ap-add-q").fill("ashgate-e2e-servers");
     await expect(dlg().locator("#ap-add-path"), "the path found for the name was dropped").toHaveValue(/ashgate-e2e-servers\.exe$/i);

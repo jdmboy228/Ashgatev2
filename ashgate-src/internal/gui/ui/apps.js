@@ -537,11 +537,22 @@ function apApplyTrafficDelta(delta) {
 // ---------- page ----------
 
 function appsHTML() {
+  const empty = nothingConfigured();
+  const apps = !!(cfg().rules || []).length;
+  const hide = empty ? " hidden" : "";
   return `<div class="head"><div><h1>Приложения</h1><p class="sub">Выберите программы для маршрутизации. Остальные приложения работают напрямую.</p></div>
-  <div class="head-actions"><label class="field search ap-search">${icon("search")}<input id="ap-q" placeholder="Поиск" value="${esc(apQuery)}" autocomplete="off"></label>
-  <button class="btn secondary" data-act="ap-windows" type="button">${icon("window")}Из окон</button>
-  <button class="btn pri" data-act="ap-add" type="button">${icon("plus")}Добавить</button>${headMore()}</div></div>
+  <div class="head-actions" id="ap-head"><label class="field search ap-search"${apps ? "" : " hidden"}>${icon("search")}<input id="ap-q" placeholder="Поиск" value="${esc(apQuery)}" autocomplete="off"></label>
+  <button class="btn secondary" data-act="ap-windows" type="button"${hide}>${icon("window")}Из окон</button>
+  <button class="btn pri" data-act="ap-add" type="button"${hide}>${icon("plus")}Добавить</button>${headMore(empty)}</div></div>
   <div id="ap-body"></div>`;
+}
+function apSyncHead() {
+  const head = document.getElementById("ap-head");
+  if (!head) return;
+  const empty = nothingConfigured();
+  const search = head.querySelector(".ap-search");
+  if (search) search.hidden = !(cfg().rules || []).length;
+  head.querySelectorAll('[data-act="ap-windows"], [data-act="ap-add"], .head-more').forEach((el) => { el.hidden = empty; });
 }
 
 function apMatches(r) {
@@ -583,12 +594,21 @@ function setText(el, text) {
 function fillApps() {
   const host = document.getElementById("ap-body");
   if (!host) return;
+  apSyncHead();
   const rules = cfg().rules || [];
   if (!rules.length) {
+    if (apQuery) {
+      apQuery = "";
+      const q = document.getElementById("ap-q");
+      if (q) q.value = "";
+    }
     apClosePopover();
-    if (host._apMode !== "empty") {
-      setHTML(host, `<div class="ap-empty"><h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p><div class="row"><button class="btn pri" type="button" data-act="ap-add">${icon("plus")}Добавить приложение</button><button class="btn" type="button" data-act="ap-windows">${icon("window")}Из окон</button></div></div>`);
-      host._apMode = "empty";
+    const emptyAll = nothingConfigured();
+    const mode = emptyAll ? "empty-all" : "empty-apps";
+    if (host._apMode !== mode) {
+      const acts = emptyAll ? `<div class="row"><button class="btn pri" type="button" data-act="ap-add">${icon("plus")}Добавить приложение</button><button class="btn" type="button" data-act="ap-windows">${icon("window")}Из окон</button></div>` : "";
+      setHTML(host, `<div class="ap-empty"><h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p>${acts}</div>`);
+      host._apMode = mode;
     }
     return;
   }
@@ -1616,7 +1636,7 @@ function apOpenAdd() {
   renderModal();
 }
 function apOpenWindows() {
-  modal = { kind: "ap-windows", apps: null };
+  modal = { kind: "ap-windows", apps: null, showSystem: false };
   if (DEMO) { apLoadApps(modal); renderModal(); return; }
   renderModal();
   const m = modal;
@@ -1763,19 +1783,25 @@ function apAddHTML() {
 function apWindowsHTML() {
   const m = modal;
   const have = new Set((cfg().rules || []).map((r) => apKey(r.process)));
-  const list = (m.apps || []).filter((a) => a.window);
-  const rows = list.map((a) => {
+  const user = [], system = [];
+  for (const app of m.apps || []) {
+    if (app.window) (app.system ? system : user).push(app);
+  }
+  const rows = (list) => list.map((a) => {
     const proc = apGeneralized(a.path, a.mask);
     const added = have.has(apKey(a.path)) || have.has(apKey(a.name)) || have.has(apKey(proc));
     return `<div class="ap-win">${appIconHTML(a.path, "width:28px;height:28px;border-radius:7px;font-size:12px")}<span class="txt"><span class="nm">${esc(a.title || a.name)}</span><span class="sub">${esc(a.name)} · PID ${a.pid} · ${esc(a.path)}</span></span>
       ${added ? `<span class="done">${icon("check", 14)}Уже в правилах</span>` : `<button class="btn sm pri" type="button" data-act="ap-win-add" data-name="${esc(a.name)}" data-path="${esc(proc)}">Добавить</button>`}</div>`;
   }).join("");
-  const none = m.error ? "Не удалось получить список окон: " + m.error : "Открытых окон не найдено.";
-  const body = m.apps === null ? `<div class="ap-none">Загружаю окна…</div>` : rows || `<div class="ap-none">${esc(none)}</div>`;
+  const none = m.error ? "Не удалось получить список окон: " + m.error :
+    system.length ? "Открыты только служебные окна." : "Открытых окон не найдено.";
+  const body = m.apps === null ? `<div class="ap-none">Загружаю окна…</div>` : rows(user) || `<div class="ap-none">${esc(none)}</div>`;
+  const toggle = system.length ? `<button class="btn" type="button" data-act="ap-win-system" aria-expanded="${m.showSystem}">${m.showSystem ? "Скрыть служебные" : "Показать служебные"} (${system.length})</button>` : "";
   return `<div class="scrim"><form class="dialog ap-dlg" id="dlg">
     <div class="ap-dlg-h"><span class="ic">${icon("window", 16)}</span><div><h2>Запущенные окна Windows</h2><div class="dsub">Выберите программу, чтобы сразу добавить её в правила</div></div></div>
-    <div class="body"><div class="ap-wins">${body}</div></div>
-    <div class="footer"><button class="btn" type="button" data-act="cancel">Закрыть</button></div>
+    <div class="body"><div class="ap-wins">${body}</div>
+      ${m.showSystem && system.length ? `<h3>Служебные окна</h3><div class="ap-wins">${rows(system)}</div>` : ""}</div>
+    <div class="footer">${toggle}<button class="btn" type="button" data-act="cancel">Закрыть</button></div>
   </form></div>`;
 }
 
@@ -2155,6 +2181,10 @@ function appsModalClick(id, act) {
         apPatchAddModal();
       }).catch((err) => showToast(err.message));
     }
+    case "ap-win-system":
+      if (modal.kind !== "ap-windows") return;
+      modal.showSystem = !modal.showSystem;
+      return renderModal();
     case "ap-win-add": {
       const route = apDefaultRoute();
       const process = act.dataset.path || act.dataset.name;

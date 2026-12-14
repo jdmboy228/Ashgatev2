@@ -46,7 +46,29 @@
             android:hint="@string/link_hint"
             android:importantForAutofill="no"
             android:inputType="textMultiLine|textNoSuggestions|textVisiblePassword"
-            android:minLines="4" />
+            android:selectAllOnFocus="true"
+            android:minLines="2" />
+
+        <!-- Keep the VLESS draft in its own field while editing a manual proxy. -->
+        <EditText
+            android:id="@+id/proxy_link"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:gravity="top"
+            android:hint="@string/link_hint"
+            android:importantForAutofill="no"
+            android:inputType="textMultiLine|textNoSuggestions|textVisiblePassword"
+            android:selectAllOnFocus="true"
+            android:visibility="gone"
+            android:minLines="2" />
+
+        <Button
+            android:id="@+id/paste_link"
+            style="?android:attr/borderlessButtonStyle"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/paste_link"
+            android:textColor="@color/ag_accent" />
 
         <LinearLayout
             android:id="@+id/proxy"

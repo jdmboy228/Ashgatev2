@@ -20,6 +20,7 @@ type App struct {
 	Name   string `json:"name"`
 	Path   string `json:"path"`
 	Window bool   `json:"window"`
+	System bool   `json:"system,omitempty"`
 	Title  string `json:"title,omitempty"` // main window caption
 	// Mask is the path generalized for versioned (Squirrel) folders and is
 	// empty when it does not apply. See process.Installed.
@@ -46,10 +47,15 @@ const (
 // own background processes and helper processes without a window.
 // Programs with a window come first.
 func List() ([]App, error) {
-	windowed := windowPIDs()
 	var mySession uint32
-	_ = windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &mySession)
-	sysDir := strings.ToLower(windowsDir()) + `\`
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &mySession); err != nil {
+		return nil, err
+	}
+	if mySession == 0 {
+		return nil, nil
+	}
+	windowed := windowPIDs()
+	sysDir := windowsDir()
 
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -79,7 +85,7 @@ func List() ([]App, error) {
 		}
 		title, win := windowed[pid]
 		low := strings.ToLower(img.Path)
-		if !win && (strings.HasPrefix(low, sysDir) || looksBackground(img.Name)) {
+		if !win && (inWindowsDir(img.Path, sysDir) || looksBackground(img.Name)) {
 			continue
 		}
 		if i, ok := byPath[low]; ok {
@@ -91,7 +97,7 @@ func List() ([]App, error) {
 		byPath[low] = len(out)
 		mask, _ := rules.VersionMask(img.Path)
 		out = append(out, App{PID: pid, Name: img.Name, Path: img.Path, Window: win, Title: title,
-			Mask: mask})
+			System: isSystemApp(img, sess, sysDir), Mask: mask})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Window != out[j].Window {
@@ -100,6 +106,17 @@ func List() ([]App, error) {
 		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
 	})
 	return out, nil
+}
+
+// Match the actual Windows directory at a separator boundary, so siblings
+// such as Windows.old stay visible.
+func inWindowsDir(path, sysDir string) bool {
+	root := strings.TrimRight(rules.NormalizePath(sysDir), `\`)
+	return root != "" && strings.HasPrefix(rules.NormalizePath(path), root+`\`)
+}
+
+func isSystemApp(img rules.Process, session uint32, sysDir string) bool {
+	return session == 0 || rules.IsShellOrSystem(img) || inWindowsDir(img.Path, sysDir)
 }
 
 func looksBackground(name string) bool {

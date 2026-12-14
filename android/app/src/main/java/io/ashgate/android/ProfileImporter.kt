@@ -123,6 +123,7 @@ object ProfileImporter {
                         List(arr.length()) { arr.getJSONObject(it) }
                     }
                     ProfileInput.Kind.LINK -> listOf(JSONObject(Mobile.parseLink(pasted)))
+                    else -> throw Exception(ctx.getString(R.string.invalid_proxy_link))
                 }
             }
             val result = saveProfiles(ctx, found, editedId, parentOp.id)
