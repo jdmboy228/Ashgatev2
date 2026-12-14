@@ -103,6 +103,12 @@ type ownerResolver interface {
 	Owner(proto uint8, src packet.Addr, start process.Start, final bool) (rules.Process, bool)
 }
 
+// exitChecker reports whether a process that owns a proxied TCP flow has
+// already exited.
+type exitChecker interface {
+	ProcessExited(pid uint32, started int64) bool
+}
+
 // Allocator reserves a local port used as the source of a redirected TCP handshake.
 type Allocator interface {
 	Reserve(ver int) (port uint16, release func(), err error)

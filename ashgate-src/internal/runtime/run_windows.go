@@ -60,6 +60,7 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(parent)
+	captureCtx, captureCancel := context.WithCancel(context.Background())
 	ownBridges := bridges == nil
 	if ownBridges {
 		bridges = vless.NewManager()
@@ -71,6 +72,7 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 				bridges.Close()
 			}
 			cancel()
+			captureCancel()
 			windows.CloseHandle(mutex)
 		}
 	}()
@@ -177,14 +179,15 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	// maxRecycleBufCap in capture.go instead.
 	pkts := make(chan netBatch, 16)
 	recycle := make(chan netBatch, 18)
+	recvDone := make(chan struct{})
 	wg.Add(1)
-	go recvNet(ctx, cancel, s, netH, pkts, recycle, &wg)
+	go recvNet(captureCtx, ctx, cancel, s, netH, pkts, recycle, recvDone, &wg)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		defer udp.close()
-		defer logging.Recover(ctx, "runtime.consume")
-		consume(ctx, newCapture(eng, div, udp), pkts, recycle)
+		defer logging.Recover(captureCtx, "runtime.consume")
+		consume(captureCtx, newCapture(eng, div, udp), pkts, recycle)
 	}()
 	wg.Add(1)
 	go acceptLoop(ctx, ln4, eng, &wg)
@@ -195,8 +198,8 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		defer logging.Recover(ctx, "runtime.janitor")
-		eng.Janitor(ctx)
+		defer logging.Recover(captureCtx, "runtime.janitor")
+		eng.Janitor(captureCtx)
 	}()
 	wg.Add(1)
 	go refreshLoop(ctx, eng, &wg)
@@ -209,14 +212,26 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		if ownBridges {
 			bridges.Close()
 		}
-		eng.SetInjector(nil)
-		_ = netH.Shutdown(windivert.ShutdownRecv)
-		_ = sockH.Shutdown(windivert.ShutdownBoth)
-		_ = flowH.Shutdown(windivert.ShutdownBoth)
 		_ = ln4.Close()
 		if ln6 != nil {
 			_ = ln6.Close()
 		}
+		if s.Err() == nil && eng.CloseActiveTCP() > 0 {
+			// Keep the capture loop translating closing FIN/ACK packets back to
+			// proxied sockets briefly so clean stops do not strand them in
+			// FIN_WAIT_2 (where tcpip.sys would later emit unproxied RST+ACK).
+			drain := time.NewTimer(tcpShutdownDrain)
+			select {
+			case <-recvDone:
+			case <-drain.C:
+			}
+			drain.Stop()
+		}
+		captureCancel()
+		eng.SetInjector(nil)
+		_ = netH.Shutdown(windivert.ShutdownRecv)
+		_ = sockH.Shutdown(windivert.ShutdownBoth)
+		_ = flowH.Shutdown(windivert.ShutdownBoth)
 		wg.Wait()
 		_ = netH.Shutdown(windivert.ShutdownBoth)
 		engRef.Store(nil)
@@ -310,18 +325,24 @@ func readEvents(ctx context.Context, cancel context.CancelFunc, s *Session, what
 	}
 }
 
+// tcpShutdownDrain is how long a clean stop keeps translating loopback relay
+// FIN/ACK packets back to proxied sockets when active or recently closed TCP
+// flows exist.
+const tcpShutdownDrain = 50 * time.Millisecond
+
 // recvNet reads up to recvBatch packets per call into one reused buffer.
 // Each batch is copied into a recycled buffer, and its packets are slices of that copy.
-func recvNet(ctx context.Context, cancel context.CancelFunc, s *Session, h windivert.Handle, out chan<- netBatch, recycle <-chan netBatch, wg *sync.WaitGroup) {
+func recvNet(captureCtx, sessionCtx context.Context, cancel context.CancelFunc, s *Session, h windivert.Handle, out chan<- netBatch, recycle <-chan netBatch, done chan<- struct{}, wg *sync.WaitGroup) {
 	defer wg.Done()
-	defer logging.Recover(ctx, "runtime.recv_net")
+	defer close(done)
+	defer logging.Recover(captureCtx, "runtime.recv_net")
 	defer close(out)
 	buf := make([]byte, recvBatch*windivert.MTUMax)
 	addrs := make([]windivert.Address, recvBatch)
 	for {
 		n, count, err := h.RecvBatch(buf, addrs)
 		if err != nil {
-			if ctx.Err() == nil && !windivert.IsNoData(err) {
+			if sessionCtx.Err() == nil && captureCtx.Err() == nil && !windivert.IsNoData(err) {
 				s.setErr(fmt.Errorf("WinDivertRecv: %s", windivert.FormatError(err)))
 				cancel()
 			}
@@ -345,7 +366,7 @@ func recvNet(ctx context.Context, cancel context.CancelFunc, s *Session, h windi
 		b.addrs = append(b.addrs[:0], addrs[:len(b.pkts)]...)
 		select {
 		case out <- b:
-		case <-ctx.Done():
+		case <-captureCtx.Done():
 			return
 		}
 	}

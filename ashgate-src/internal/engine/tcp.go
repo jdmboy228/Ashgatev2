@@ -178,9 +178,15 @@ func (e *Engine) serveFlow(ctx context.Context, conn net.Conn, flow *tcpFlow) {
 		}
 		e.relays.good(flow.proxy.Name, e.now())
 	}
-	upErr := splice(conn, upstream,
+	var appExited func() bool
+	if checker, ok := e.resolver.(exitChecker); ok && flow.proc.PID != 0 {
+		pid, started := flow.proc.PID, flow.proc.Started
+		appExited = func() bool { return checker.ProcessExited(pid, started) }
+	}
+	upErr := spliceWithExit(conn, upstream,
 		counter{flow: &up, total: &e.bytesUp, rule: flow.stat.upCounter(), sub: flow.sub.upCounter(), subSeen: flow.sub.seenCounter(), first: asked},
-		counter{flow: &down, total: &e.bytesDown, rule: flow.stat.downCounter(), sub: flow.sub.downCounter(), subSeen: flow.sub.seenCounter(), first: good})
+		counter{flow: &down, total: &e.bytesDown, rule: flow.stat.downCounter(), sub: flow.sub.downCounter(), subSeen: flow.sub.seenCounter(), first: good},
+		appExited)
 	if down.Load() == 0 && (up.Load() > 0 || upErr != nil) {
 		// The app spoke, or the upstream broke, and nothing came back.
 		// Ignore connections terminated because Ashgate closed/swapped its own
@@ -310,6 +316,36 @@ func (e *Engine) dropFlowLocked(flow *tcpFlow) {
 	}
 }
 
+// CloseActiveTCP closes every currently open relay connection while keeping
+// byClient/byAlloc NAT mappings intact so the capture loop can translate the
+// resulting FIN/ACK packets back to proxied applications before shutdown.
+// It returns the number of active or recently closed TCP flows whose closing
+// packets may still be in flight.
+func (e *Engine) CloseActiveTCP() int {
+	if e == nil {
+		return 0
+	}
+	now := e.now()
+	e.mu.Lock()
+	var conns []net.Conn
+	recent := 0
+	for _, f := range e.byClient {
+		f.mu.Lock()
+		c := f.conn
+		f.mu.Unlock()
+		if c != nil {
+			conns = append(conns, c)
+		} else if !f.closedAt.IsZero() && now.Sub(f.closedAt) < time.Second {
+			recent++
+		}
+	}
+	e.mu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
+	return len(conns) + recent
+}
+
 // counter adds relayed bytes to a per-flow and an engine-wide total as they
 // move, so the window's traffic figure grows during long transfers instead
 // of jumping when the connection closes.
@@ -406,13 +442,54 @@ var noReplyGrace = 5 * time.Second
 // may stay open after the upstream finishes cleanly with EOF.
 var appCloseGrace = 30 * time.Second
 
+// appExitCheckDelays bounds follow-up process-exit checks after an application
+// sends FIN while upstream (for example VLESS/XHTTP waiting on uplinkOnly or
+// downlinkOnly) has not yet closed its downlink. Once the owning process has
+// exited, half-closing app's write side transitions the orphaned Windows socket
+// from FIN_WAIT_2 to TIME_WAIT immediately without cutting off buffered uploads
+// or affecting live half-closed connections.
+var appExitCheckDelays = []time.Duration{
+	10 * time.Millisecond,
+	40 * time.Millisecond,
+	100 * time.Millisecond,
+	250 * time.Millisecond,
+	500 * time.Millisecond,
+}
+
 // splice copies both ways until both ends are done. Each side gets EOF
 // as a half-close when the other stops sending. It returns the error the
 // upstream's reads ended with: nil for EOF or a close of our own.
 func splice(app, upstream net.Conn, up, down counter) error {
+	return spliceWithExit(app, upstream, up, down, nil)
+}
+
+func spliceWithExit(app, upstream net.Conn, up, down counter, appExited func() bool) error {
+	exitDelays := appExitCheckDelays
 	var wg sync.WaitGroup
 	wg.Add(1)
 	var grace atomic.Pointer[time.Timer]
+	var (
+		exitMu    sync.Mutex
+		exitTimer *time.Timer
+		exitDone  bool
+		appWrOnce sync.Once
+	)
+	closeAppWrite := func() {
+		appWrOnce.Do(func() {
+			closeWrite(app)
+		})
+	}
+	stopExitWatcher := func() {
+		exitMu.Lock()
+		exitDone = true
+		if exitTimer != nil {
+			exitTimer.Stop()
+			exitTimer = nil
+		}
+		exitMu.Unlock()
+	}
+	defer stopExitWatcher()
+
 	go func() {
 		defer wg.Done()
 		defer logging.Recover(context.Background(), "engine.tcp-splice")
@@ -425,6 +502,53 @@ func splice(app, upstream net.Conn, up, down counter) error {
 			return
 		}
 		closeWrite(upstream)
+		if appExited != nil {
+			if appExited() {
+				exitMu.Lock()
+				if !exitDone {
+					closeAppWrite()
+				}
+				exitMu.Unlock()
+			} else if len(exitDelays) > 0 {
+				var check func(step int)
+				check = func(step int) {
+					exitMu.Lock()
+					if exitDone {
+						exitMu.Unlock()
+						return
+					}
+					exitMu.Unlock()
+					if appExited() {
+						exitMu.Lock()
+						if !exitDone {
+							closeAppWrite()
+						}
+						exitMu.Unlock()
+						return
+					}
+					if step >= len(exitDelays) {
+						return
+					}
+					d := exitDelays[step]
+					exitMu.Lock()
+					if !exitDone {
+						exitTimer = time.AfterFunc(d, func() {
+							defer logging.Recover(context.Background(), "engine.tcp-exit-watch")
+							check(step + 1)
+						})
+					}
+					exitMu.Unlock()
+				}
+				exitMu.Lock()
+				if !exitDone {
+					exitTimer = time.AfterFunc(exitDelays[0], func() {
+						defer logging.Recover(context.Background(), "engine.tcp-exit-watch")
+						check(1)
+					})
+				}
+				exitMu.Unlock()
+			}
+		}
 		// The app is gone or finished sending. If the upstream has not
 		// said a single byte, give it noReplyGrace, then close it fully.
 		grace.Store(time.AfterFunc(noReplyGrace, func() {
@@ -435,6 +559,9 @@ func splice(app, upstream net.Conn, up, down counter) error {
 	}()
 	from := &source{r: upstream}
 	downErr := relay(countWriter{app, down}, from)
+	// Downlink is finished; stop the exit watcher before closing app so it
+	// cannot race with app.Close() or arm a timer after downlink ends.
+	stopExitWatcher()
 	var (
 		appMu    sync.Mutex
 		appTimer *time.Timer
@@ -446,7 +573,7 @@ func splice(app, upstream net.Conn, up, down counter) error {
 		_ = app.Close()
 		_ = upstream.Close()
 	} else {
-		closeWrite(app)
+		closeAppWrite()
 		// Allow legitimate half-closed uploads, but reap silent CLOSE_WAIT sockets.
 		graceDur := appCloseGrace
 		lastUp := up.flow.Load()
