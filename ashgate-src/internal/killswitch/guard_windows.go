@@ -113,13 +113,20 @@ func StartGuardWatch(state string, onUnexpectedExit func(pid int, err error)) (s
 // test with its own directory) it is used and left open.
 func triggerGuard(parentPID uint32, state string) error {
 	start := time.Now()
-	targets := LoadTargets(state)
-	stats := blockStats{load: time.Since(start)}
+	targets, loadErr := loadTargets(state)
+	fallback := len(targets) == 0
+	if fallback {
+		targets = New(state).Blocked()
+	}
+	stats := blockStats{load: time.Since(start), targetsFallback: fallback}
 	targetsCount := len(targets)
 	// Block first, unload driver and log after: milliseconds must not pass
 	// before the traffic is cut off.
 	err := guardBlock(state, targets, &stats)
 	total := time.Since(start)
+	if err == nil && loadErr != nil && stats.added == 0 && stats.reused == 0 {
+		err = loadErr
+	}
 	// A failed transaction never has a successful activation timestamp.
 	applyMS := int64(-1)
 	if !stats.activeAt.IsZero() {

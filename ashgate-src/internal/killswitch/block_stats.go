@@ -15,4 +15,5 @@ type blockStats struct {
 	added, reused, deleted, renameRetries int
 	permitsSeen                           int
 	guardPath                             string
+	targetsFallback                       bool
 }
