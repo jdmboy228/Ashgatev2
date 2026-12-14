@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
+	"time"
 	"unicode/utf16"
 	"unsafe"
 
@@ -673,7 +675,7 @@ func addBlockFilter(engine uintptr, provKey, layer windows.GUID, path string, ap
 
 // wfpBackend is the production Windows Backend backed directly by WFP
 // (fwpuclnt.dll). Every Sync/Clear/Cleanup runs inside a single WFP transaction.
-type wfpBackend struct{}
+type wfpBackend struct{ stats *blockStats }
 
 func newDefaultBackend() Backend { return wfpBackend{} }
 
@@ -682,15 +684,63 @@ func newDefaultBackend() Backend { return wfpBackend{} }
 var transferProvider = windows.GUID{Data1: 0x56408cb2, Data2: 0xb251, Data3: 0x4910, Data4: [8]byte{0x92, 0xb3, 0x88, 0x13, 0x5c, 0x22, 0xa0, 0x71}}
 
 func ProtectTransfer(paths []string) error {
-	_, err := syncProvider(paths, transferProvider)
+	_, err := (wfpBackend{}).syncProvider(paths, transferProvider)
 	return err
 }
 
-func (wfpBackend) Sync(paths []string) ([]string, error) {
-	return syncProvider(paths, AshgateProviderGUID)
+// finishSync marks the first instant the complete desired set is known active.
+// A no-op needs no write commit. Sync aborts the unchanged transaction on return.
+func finishSync(changed bool, commit func() error, stats *blockStats) error {
+	if changed {
+		start := time.Now()
+		err := commit()
+		end := time.Now()
+		stats.commit = end.Sub(start)
+		if err != nil {
+			return err
+		}
+		stats.activeAt = end
+	} else {
+		stats.activeAt = time.Now()
+	}
+	return nil
 }
 
-func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
+const guardAppIDWorkers = 4
+
+type appIDResult struct {
+	id  []byte
+	err error
+}
+
+// resolveGuardAppIDs finishes all lookups before opening the WFP transaction.
+// A worker writes only its own slots. Sync consumes results in input order,
+// preserving the serial missing-path and error handling. Nothing is cached.
+func resolveGuardAppIDs(paths []string, resolve func(string) ([]byte, error)) []appIDResult {
+	results := make([]appIDResult, len(paths))
+	workers := min(guardAppIDWorkers, len(paths))
+	var wg sync.WaitGroup
+	for worker := range workers {
+		wg.Go(func() {
+			for i := worker; i < len(paths); i += workers {
+				results[i].id, results[i].err = resolve(paths[i])
+			}
+		})
+	}
+	wg.Wait()
+	return results
+}
+
+func (b wfpBackend) Sync(paths []string) ([]string, error) {
+	return b.syncProvider(paths, AshgateProviderGUID)
+}
+
+func (b wfpBackend) syncProvider(paths []string, provider windows.GUID) ([]string, error) {
+	stats := b.stats
+	if stats == nil {
+		stats = &blockStats{}
+	}
+	start := time.Now()
 	type appTarget struct {
 		path  string
 		appID []byte
@@ -699,8 +749,21 @@ func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 	wantKeys := make(map[wfpFilterKey]appTarget, len(paths)*len(wfpBlockLayers))
 	var applied []string
 
-	for _, p := range paths {
-		appID, err := appIDFromPath(p)
+	var resolved []appIDResult
+	if b.stats != nil && len(paths) > 1 {
+		resolved = resolveGuardAppIDs(paths, appIDFromPath)
+	}
+	for i, p := range paths {
+		var appID []byte
+		var err error
+		if resolved != nil {
+			appID, err = resolved[i].id, resolved[i].err
+		} else {
+			appID, err = appIDFromPath(p)
+		}
+		if err != nil {
+			stats.appID = time.Since(start)
+		}
 		if errors.Is(err, errPathMissing) {
 			// Drive or executable does not exist on disk and cannot be launched;
 			// skip it rather than aborting protection for all other apps.
@@ -717,13 +780,23 @@ func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 		}
 	}
 
+	stats.appID = time.Since(start)
+	start = time.Now()
 	engine, err := fwpmEngineOpen0()
+	stats.open = time.Since(start)
 	if err != nil {
 		return nil, err
 	}
-	defer fwpmEngineClose0(engine)
+	defer func() {
+		t := time.Now()
+		fwpmEngineClose0(engine)
+		stats.close = time.Since(t)
+	}()
 
-	if err := fwpmTransactionBegin0(engine); err != nil {
+	start = time.Now()
+	err = fwpmTransactionBegin0(engine)
+	stats.begin = time.Since(start)
+	if err != nil {
 		return nil, err
 	}
 	committed := false
@@ -733,9 +806,11 @@ func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 		}
 	}()
 
+	start = time.Now()
 	var createdMeta bool
 	if len(targets) > 0 {
 		createdMeta, err = ensureProviderAndSubLayer(engine)
+		stats.metadata = time.Since(start)
 		if err != nil {
 			return nil, err
 		}
@@ -748,7 +823,9 @@ func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 		}
 		createdMeta = createdMeta || added
 	}
+	start = time.Now()
 	existing, err := enumProviderFilters(engine, provider)
+	stats.enum = time.Since(start)
 	if err != nil {
 		return nil, err
 	}
@@ -770,7 +847,8 @@ func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 
 	// Add missing filters BEFORE deleting stale ones so there is no gap
 	// without protection even if the target list changes.
-	var added int
+	stats.reused = len(present)
+	start = time.Now()
 	for _, t := range targets {
 		for _, layer := range wfpBlockLayers {
 			k := wfpFilterKey{layer: layer, appID: string(t.appID)}
@@ -778,28 +856,29 @@ func syncProvider(paths []string, provider windows.GUID) ([]string, error) {
 				continue
 			}
 			if err := addBlockFilter(engine, provider, layer, t.path, t.appID); err != nil {
+				stats.add = time.Since(start)
 				return nil, err
 			}
 			present[k] = true
-			added++
+			stats.added++
 		}
 	}
 
+	stats.add = time.Since(start)
+	start = time.Now()
 	for _, id := range toDelete {
 		if err := fwpmFilterDeleteById0(engine, id); err != nil {
+			stats.remove = time.Since(start)
 			return nil, err
 		}
+		stats.deleted++
 	}
-
-	if !createdMeta && added == 0 && len(toDelete) == 0 {
-		// Nothing changed in BFE: skip a redundant write commit.
-		return applied, nil
-	}
-
-	if err := fwpmTransactionCommit0(engine); err != nil {
+	stats.remove = time.Since(start)
+	changed := createdMeta || stats.added != 0 || stats.deleted != 0
+	if err := finishSync(changed, func() error { return fwpmTransactionCommit0(engine) }, stats); err != nil {
 		return nil, err
 	}
-	committed = true
+	committed = changed
 	return applied, nil
 }
 

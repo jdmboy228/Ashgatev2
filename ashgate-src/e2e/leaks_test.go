@@ -706,7 +706,11 @@ func TestLeaks(t *testing.T) {
 	// outlive it, restore WFP block filters for 23+ targets in <= 200 ms, and
 	// stop WinDivert. After Ashgate restarts and resumes capture, every filter
 	// must be lifted cleanly with nothing left behind.
-	t.Run("KillSwitchKillMainPID", func(t *testing.T) {
+	var guardSamples []float64
+	var guardAttempt int
+	var baseRules []config.Rule
+	var haveBaseRules bool
+	guardRun := func(t *testing.T) {
 		harness.EnsureQuit(env.Exe)
 
 		// Create 22 real dummy .exe targets alongside s.Client (23+ total) so
@@ -724,9 +728,13 @@ func TestLeaks(t *testing.T) {
 
 		a2 := harness.Launch(t, env, env.Exe, harness.LaunchOpts{})
 		defer func() { harness.EnsureQuit(env.Exe) }()
-		var origRules []config.Rule
 		if err := a2.UpdateConfig(func(c *config.Config) {
-			origRules = append([]config.Rule(nil), c.Rules...)
+			// A previous attempt may have exited before restoring its dummy rules.
+			if !haveBaseRules {
+				baseRules = slices.Clone(c.Rules)
+				haveBaseRules = true
+			}
+			c.Rules = slices.Clone(baseRules)
 			for _, p := range dummyExes {
 				c.Rules = append(c.Rules, config.Rule{
 					Process:    p,
@@ -754,11 +762,12 @@ func TestLeaks(t *testing.T) {
 			t.Fatal(err)
 		}
 		killedAt := time.Now()
-		cap, err := harness.StartCapture(env, "ks-kill-main-pid")
+		cap, err := harness.StartCapture(env, fmt.Sprintf("ks-kill-main-pid-%d", guardAttempt))
 		if err != nil {
 			t.Fatalf("pktmon: %v", err)
 		}
 		if out, err := harness.Run("taskkill", "/F", "/PID", strconv.Itoa(a2.PID)); err != nil {
+			_, _ = cap.Stop() // release pktmon before the next attempt
 			t.Fatalf("taskkill: %v: %s", err, out)
 		}
 		<-a2.Done()
@@ -807,7 +816,20 @@ func TestLeaks(t *testing.T) {
 				parentPID, _ := rec.Fields["parent_pid"].(float64)
 				targets, _ := rec.Fields["targets_count"].(float64)
 				applyMS, hasApply := rec.Fields["apply_ms"].(float64)
-				if uint32(parentPID) == mainPID && targets >= float64(1+len(dummyExes)) && hasApply {
+				if uint32(parentPID) == mainPID && targets >= float64(1+len(dummyExes)) && hasApply && applyMS >= 0 {
+					var fields []string
+					for _, key := range []string{
+						"targets_load_us", "prepare_us", "appid_us", "engine_open_us",
+						"txn_begin_us", "metadata_us", "enum_us", "filter_add_us", "filter_delete_us",
+						"commit_us", "engine_close_us", "state_save_us", "legacy_cleanup_us",
+						"filters_added", "filters_reused", "filters_deleted", "rename_retries", "block_total_ms"} {
+						value, ok := rec.Fields[key].(float64)
+						if !ok {
+							return fmt.Errorf("missing guard telemetry %s", key)
+						}
+						fields = append(fields, fmt.Sprintf("%s=%.0f", key, value))
+					}
+					t.Logf("guard sample %d targets=%.0f apply_ms=%.0f %s", guardAttempt, targets, applyMS, strings.Join(fields, " "))
 					gotApplyMS = applyMS
 					gotTargets = targets
 					return nil
@@ -818,7 +840,7 @@ func TestLeaks(t *testing.T) {
 		}); err != nil {
 			t.Error(err)
 		} else {
-			env.Metric("killswitch.guard_apply_ms", gotApplyMS, "ms", "lower")
+			guardSamples = append(guardSamples, gotApplyMS)
 			t.Logf("guard triggered: targets=%.0f apply_ms=%.0f", gotTargets, gotApplyMS)
 			if gotApplyMS > 200 {
 				t.Errorf("kill switch guard apply_ms = %.0f ms (targets=%.0f), want <= 200 ms", gotApplyMS, gotTargets)
@@ -829,7 +851,7 @@ func TestLeaks(t *testing.T) {
 		// lifted with zero leftover filters and zero legacy firewall rules.
 		a3 := harness.Launch(t, env, env.Exe, harness.LaunchOpts{})
 		if err := a3.UpdateConfig(func(c *config.Config) {
-			c.Rules = origRules
+			c.Rules = slices.Clone(baseRules)
 		}); err != nil {
 			t.Errorf("restore rules: %v", err)
 		}
@@ -845,7 +867,23 @@ func TestLeaks(t *testing.T) {
 		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
 			t.Errorf("after restart proxied app still blocked: %s", r)
 		}
-	})
+	}
+	runs := 1
+	if os.Getenv("E2E_GUARD_REPEAT") == "1" {
+		runs = 10
+	}
+	for guardAttempt = 1; guardAttempt <= runs; guardAttempt++ {
+		t.Run("KillSwitchKillMainPID", guardRun)
+	}
+	if n := len(guardSamples); n > 0 {
+		slices.Sort(guardSamples)
+		median := (guardSamples[(n-1)/2] + guardSamples[n/2]) / 2
+		p95 := guardSamples[(95*n+99)/100-1]
+		env.Metric("killswitch.guard_apply_ms", median, "ms", "lower")
+		env.Metric("killswitch.guard_apply_p95_ms", p95, "ms", "lower")
+		env.Metric("killswitch.guard_apply_max_ms", guardSamples[n-1], "ms", "lower")
+		t.Logf("guard summary n=%d median=%g p95=%g max=%g ms", n, median, p95, guardSamples[n-1])
+	}
 }
 
 func socksMethod(addr string, method byte) byte {

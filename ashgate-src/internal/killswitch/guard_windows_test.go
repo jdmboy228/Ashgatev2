@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -79,14 +80,16 @@ func spawnGuardTestHelper(t *testing.T, mode string, extraEnv []string, inherit 
 func hookGuardAction(t *testing.T) *int {
 	t.Helper()
 	var calls int
-	oldBackend := newGuardBackend
+	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	newGuardBackend = func() Backend {
-		return &mockBackend{filterSync: func(paths []string) ([]string, error) { calls++; return paths, nil }}
+	guardBlock = func(_ string, _ []string, stats *blockStats) error {
+		stats.activeAt = time.Now()
+		calls++
+		return nil
 	}
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
-		newGuardBackend = oldBackend
+		guardBlock = oldBlock
 		guardStopDriver = oldStop
 	})
 	return &calls
@@ -287,12 +290,12 @@ func TestTriggerGuardLogsTriggered(t *testing.T) {
 	if err := SaveTargets(state, targets); err != nil {
 		t.Fatal(err)
 	}
-	oldBackend := newGuardBackend
+	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	newGuardBackend = func() Backend { return &mockBackend{} }
+	guardBlock = func(_ string, _ []string, stats *blockStats) error { stats.activeAt = time.Now(); return nil }
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
-		newGuardBackend = oldBackend
+		guardBlock = oldBlock
 		guardStopDriver = oldStop
 	})
 
@@ -334,12 +337,12 @@ func TestTriggerGuardLogsError(t *testing.T) {
 		t.Fatal(err)
 	}
 	blockErr := errors.New("wfp failed")
-	oldBackend := newGuardBackend
+	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	newGuardBackend = func() Backend { return &mockBackend{syncErr: blockErr} }
+	guardBlock = func(_ string, _ []string, stats *blockStats) error { return blockErr }
 	guardStopDriver = func() error { return nil }
 	t.Cleanup(func() {
-		newGuardBackend = oldBackend
+		guardBlock = oldBlock
 		guardStopDriver = oldStop
 	})
 
@@ -354,6 +357,9 @@ func TestTriggerGuardLogsError(t *testing.T) {
 	rec := recs[0]
 	if rec["result"] != "error" {
 		t.Errorf("result = %v, want error", rec["result"])
+	}
+	if rec["apply_ms"] != float64(-1) {
+		t.Fatalf("failed block reported activation: %v", rec)
 	}
 	if rec["err"] != blockErr.Error() {
 		t.Errorf("err = %v, want %q", rec["err"], blockErr.Error())
@@ -420,15 +426,15 @@ func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
 	if err := SaveTargets(state, []string{`C:\Apps\one.exe`}); err != nil {
 		t.Fatal(err)
 	}
-	oldBackend := newGuardBackend
+	oldBlock := guardBlock
 	oldStop := guardStopDriver
-	newGuardBackend = func() Backend { return &mockBackend{} }
+	guardBlock = func(_ string, _ []string, stats *blockStats) error { stats.activeAt = time.Now(); return nil }
 	guardStopDriver = func() error {
 		time.Sleep(180 * time.Millisecond)
 		return nil
 	}
 	t.Cleanup(func() {
-		newGuardBackend = oldBackend
+		guardBlock = oldBlock
 		guardStopDriver = oldStop
 	})
 
@@ -449,42 +455,133 @@ func TestTriggerGuardApplyMSExcludesDriverStop(t *testing.T) {
 	}
 }
 
-type slowGuardCleanup struct{ mockBackend }
-
-func (b *slowGuardCleanup) CleanLegacy() error {
-	time.Sleep(250 * time.Millisecond)
-	return b.mockBackend.CleanLegacy()
-}
-
-func TestGuardTimesSyncSeparatelyFromPersistenceAndCleanup(t *testing.T) {
+func TestGuardActivationBoundary(t *testing.T) {
 	dir := initGuardLogging(t)
-	state := filepath.Join(t.TempDir(), "killswitch.json")
-	target := `C:\Apps\one.exe`
-	if err := SaveTargets(state, []string{target}); err != nil {
-		t.Fatal(err)
-	}
-	oldBackend, oldStop := newGuardBackend, guardStopDriver
-	defer func() { newGuardBackend, guardStopDriver = oldBackend, oldStop }()
-	b := &slowGuardCleanup{}
-	b.filterSync = func(paths []string) ([]string, error) {
-		time.Sleep(30 * time.Millisecond)
-		return paths, nil
-	}
-	newGuardBackend = func() Backend { return b }
+	oldBlock, oldStop := guardBlock, guardStopDriver
+	t.Cleanup(func() { guardBlock, guardStopDriver = oldBlock, oldStop })
 	guardStopDriver = func() error { return nil }
-	if err := triggerGuard(1, state); err != nil {
+	guardBlock = func(_ string, _ []string, s *blockStats) error {
+		err := finishSync(true, func() error { time.Sleep(15 * time.Millisecond); return nil }, s)
+		// Simulate engine close, state persistence and legacy cleanup after commit.
+		time.Sleep(30 * time.Millisecond)
+		return err
+	}
+	if err := triggerGuard(1, filepath.Join(t.TempDir(), "state")); err != nil {
 		t.Fatal(err)
 	}
 	recs := triggeredRecords(readGuardLog(t, dir))
 	if len(recs) != 1 {
-		t.Fatal("missing guard record")
+		t.Fatalf("events = %d", len(recs))
 	}
-	apply, _ := recs[0]["apply_ms"].(float64)
-	post, _ := recs[0]["post_apply_ms"].(float64)
-	if apply < 30 || apply >= 250 || post < 250 {
-		t.Fatalf("apply=%v post=%v", apply, post)
+	rec := recs[0]
+	for _, field := range []string{"apply_ms", "block_total_ms",
+		"targets_load_us", "prepare_us", "appid_us", "engine_open_us",
+		"txn_begin_us", "metadata_us", "enum_us", "filter_add_us", "filter_delete_us",
+		"commit_us", "engine_close_us", "state_save_us", "legacy_cleanup_us",
+		"filters_added", "filters_reused", "filters_deleted", "rename_retries"} {
+		if _, ok := rec[field].(float64); !ok {
+			t.Fatalf("missing numeric %s", field)
+		}
 	}
-	if got := NewWithBackend(state, b).Blocked(); len(got) != 1 || got[0] != target || b.legacyCalls != 1 {
-		t.Fatalf("persisted=%v cleanup=%d", got, b.legacyCalls)
+	apply, total := rec["apply_ms"].(float64), rec["block_total_ms"].(float64)
+	if apply < 15 || total-apply < 29 || rec["commit_us"].(float64) < 15000 {
+		t.Fatalf("wrong commit boundary: %v", rec)
+	}
+}
+
+func TestFinishSyncFailureAndNoChange(t *testing.T) {
+	var s blockStats
+	failed := errors.New("commit failed")
+	if err := finishSync(true, func() error { return failed }, &s); !errors.Is(err, failed) || !s.activeAt.IsZero() {
+		t.Fatalf("failed commit: %v, %v", err, s.activeAt)
+	}
+	s = blockStats{}
+	if err := finishSync(false, func() error { t.Fatal("unexpected commit"); return nil }, &s); err != nil || s.activeAt.IsZero() {
+		t.Fatalf("no change: %v, %v", err, s.activeAt)
+	}
+}
+
+func TestGuardSaveFailureAfterActivation(t *testing.T) {
+	dir := initGuardLogging(t)
+	oldBlock, oldStop := guardBlock, guardStopDriver
+	t.Cleanup(func() { guardBlock, guardStopDriver = oldBlock, oldStop })
+	guardStopDriver = func() error { return nil }
+	guardBlock = func(state string, targets []string, s *blockStats) error {
+		backend := &mockBackend{filterSync: func(paths []string) ([]string, error) { s.activeAt = time.Now(); return paths, nil }}
+		fw := Firewall{state: state, backend: backend, stats: s}
+		return fw.Block(targets)
+	}
+	file := filepath.Join(t.TempDir(), "private-name")
+	if err := os.WriteFile(file, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := triggerGuard(1, filepath.Join(file, "state")); err == nil {
+		t.Fatal("missing save error")
+	}
+	recs := triggeredRecords(readGuardLog(t, dir))
+	if len(recs) != 1 || recs[0]["result"] != "error" || recs[0]["apply_ms"].(float64) < 0 || strings.Contains(fmt.Sprint(recs), "private-name") {
+		t.Fatalf("save failure: %v", recs)
+	}
+}
+
+func TestGuardAppIDsBoundedAndOrdered(t *testing.T) {
+	paths := make([]string, 24)
+	for i := range paths {
+		paths[i] = strconv.Itoa(i)
+	}
+	failed := errors.New("lookup failed")
+	var inFlight, calls atomic.Int32
+	ready := make(chan struct{}, len(paths))
+	release := make(chan struct{})
+	done := make(chan []appIDResult, 1)
+	go func() {
+		done <- resolveGuardAppIDs(paths, func(p string) ([]byte, error) {
+			calls.Add(1)
+			if n := inFlight.Add(1); n > guardAppIDWorkers {
+				t.Errorf("%d concurrent lookups", n)
+			}
+			defer inFlight.Add(-1)
+			ready <- struct{}{}
+			<-release
+			switch p {
+			case "5":
+				return nil, errPathMissing
+			case "8":
+				return nil, failed
+			}
+			return []byte(p), nil
+		})
+	}()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	for range guardAppIDWorkers {
+		select {
+		case <-ready:
+		case <-timer.C:
+			close(release)
+			<-done
+			t.Fatal("expected four parallel lookups")
+		}
+	}
+	close(release)
+	results := <-done
+	if len(results) != len(paths) || int(calls.Load()) != len(paths) || inFlight.Load() != 0 {
+		t.Fatal("lookups incomplete")
+	}
+	for i, r := range results {
+		switch i {
+		case 5:
+			if r.err != errPathMissing {
+				t.Errorf("missing path: %v", r.err)
+			}
+		case 8:
+			if r.err != failed {
+				t.Errorf("lookup failure: %v", r.err)
+			}
+		default:
+			if r.err != nil || string(r.id) != paths[i] {
+				t.Errorf("result %d: %v", i, r)
+			}
+		}
 	}
 }
