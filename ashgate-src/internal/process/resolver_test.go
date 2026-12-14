@@ -2,6 +2,8 @@ package process
 
 import (
 	"errors"
+	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -639,5 +641,56 @@ func TestExpandEnvUnmatchedPercentDoesNotSwallowNextVar(t *testing.T) {
 	t.Setenv("ASHGATE_TEST_VAR", "ok")
 	if got := expandEnv("%NO_SUCH_VAR%ASHGATE_TEST_VAR%"); got != "%NO_SUCH_VARok" {
 		t.Fatalf("expandEnv = %q, want %%NO_SUCH_VARok", got)
+	}
+}
+
+func TestProcessExited(t *testing.T) {
+	var nilRes *Resolver
+	if nilRes.ProcessExited(10, 1) {
+		t.Fatal("nil resolver reported process exited")
+	}
+	r := &Resolver{}
+	if r.ProcessExited(10, 1) {
+		t.Fatal("resolver with nil exited hook reported process exited")
+	}
+	r.SetExited(func(pid uint32) bool { return pid == 42 })
+	if r.ProcessExited(0, 1) {
+		t.Fatal("pid 0 reported exited")
+	}
+	if r.ProcessExited(7, 1) {
+		t.Fatal("live pid 7 reported exited")
+	}
+	if !r.ProcessExited(42, 1) {
+		t.Fatal("exited pid 42 reported alive")
+	}
+}
+
+func TestProcessExitedRespectsStartedTimestamp(t *testing.T) {
+	r := &Resolver{
+		exited: func(pid uint32, started int64) bool {
+			return pid == 42 && started != 100
+		},
+	}
+	if r.ProcessExited(42, 100) {
+		t.Fatal("matching (pid, started) reported exited")
+	}
+	if !r.ProcessExited(42, 50) {
+		t.Fatal("mismatched started (reused pid) reported alive")
+	}
+
+	if runtime.GOOS == "windows" {
+		realRes := New()
+		defer realRes.Close()
+		selfPID := uint32(os.Getpid())
+		if realRes.ProcessExited(selfPID, 0) {
+			t.Fatal("current process reported exited")
+		}
+		if !realRes.ProcessExited(selfPID, 1) {
+			t.Fatal("current process with mismatched started timestamp reported alive")
+		}
+		realRes.Close()
+		if realRes.ProcessExited(selfPID, 0) {
+			t.Fatal("current process reported exited after Close")
+		}
 	}
 }

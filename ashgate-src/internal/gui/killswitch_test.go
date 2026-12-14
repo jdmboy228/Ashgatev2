@@ -1721,3 +1721,418 @@ func TestGuardWatchdogRateLimitsRepeatedDeaths(t *testing.T) {
 		t.Fatal("expected rate_limited=true record after exceeding guardMaxPerWindow")
 	}
 }
+
+type fakePrearmKSBackend struct {
+	fakeKSBackend
+	armCalls    [][]string
+	disarmCalls int
+	armErr      error
+	disarmErr   error
+	dynActive   bool
+	ops         []string
+	onArm       func([]string)
+}
+
+var _ killswitch.PrearmBackend = (*fakePrearmKSBackend)(nil)
+
+func (b *fakePrearmKSBackend) Sync(paths []string) ([]string, error) {
+	b.mu.Lock()
+	b.ops = append(b.ops, "sync")
+	b.mu.Unlock()
+	applied, err := b.fakeKSBackend.Sync(paths)
+	if err == nil {
+		b.mu.Lock()
+		b.dynActive = false
+		b.mu.Unlock()
+	}
+	return applied, err
+}
+
+func (b *fakePrearmKSBackend) Clear() error {
+	b.mu.Lock()
+	b.ops = append(b.ops, "clear")
+	b.dynActive = false
+	b.mu.Unlock()
+	return b.fakeKSBackend.Clear()
+}
+
+func (b *fakePrearmKSBackend) Arm(paths []string, beforeLift func() error) ([]string, error) {
+	b.mu.Lock()
+	b.ops = append(b.ops, "arm")
+	cp := append([]string(nil), paths...)
+	b.armCalls = append(b.armCalls, cp)
+	onArm := b.onArm
+	armErr := b.armErr
+	b.mu.Unlock()
+
+	if onArm != nil {
+		onArm(cp)
+	}
+	if beforeLift != nil {
+		if err := beforeLift(); err != nil {
+			b.mu.Lock()
+			b.dynActive = false
+			b.mu.Unlock()
+			return nil, err
+		}
+	}
+	if armErr != nil {
+		return nil, armErr
+	}
+	b.mu.Lock()
+	b.dynActive = len(cp) > 0
+	b.mu.Unlock()
+	return cp, nil
+}
+
+func (b *fakePrearmKSBackend) Disarm() error {
+	b.mu.Lock()
+	b.ops = append(b.ops, "disarm")
+	b.disarmCalls++
+	b.dynActive = false
+	err := b.disarmErr
+	b.mu.Unlock()
+	return err
+}
+
+func (b *fakePrearmKSBackend) HasDynamicPermits() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.dynActive
+}
+
+func (b *fakePrearmKSBackend) snapshotOps() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.ops...)
+}
+
+func newPrearmTestController(t *testing.T, b killswitch.Backend) (*controller, *killswitch.Firewall, *atomic.Int32, *atomic.Int32) {
+	t.Helper()
+	dir := t.TempDir()
+	fw := killswitch.NewWithBackend(filepath.Join(dir, "killswitch.json"), b)
+	cfg := config.Default()
+	cfg.KillSwitch = true
+	cfg.Proxies = []config.Proxy{{Name: "p", Type: "socks5", Address: "127.0.0.1:1080"}}
+	cfg.Rules = []config.Rule{{Process: `C:\Apps\app.exe`, Action: "proxy", Proxy: "p", KillSwitch: func() *bool { v := true; return &v }()}}
+
+	var guardStarts, guardStops atomic.Int32
+	c := &controller{
+		path:       filepath.Join(dir, "config.json"),
+		cfg:        cfg,
+		checks:     map[string]probe.Report{},
+		bridgeSt:   map[string]vless.Status{},
+		bridges:    vless.NewManager(),
+		done:       make(chan struct{}),
+		loopDone:   make(chan struct{}),
+		ksDebounce: 25 * time.Millisecond,
+		ksTargets: func(*config.Config) ([]string, []string) {
+			return []string{`C:\Apps\app.exe`}, nil
+		},
+		hooks: hooks{
+			firewall: fw,
+			guard: func(string) (func(), error) {
+				guardStarts.Add(1)
+				return func() { guardStops.Add(1) }, nil
+			},
+		},
+	}
+	return c, fw, &guardStarts, &guardStops
+}
+
+func TestPrearmStopFailureKeepsCaptureOrDisarmsBeforeShutdown(t *testing.T) {
+	b := &fakePrearmKSBackend{}
+	c, fw, _, guardStops := newPrearmTestController(t, b)
+	defer c.shutdown()
+	done := make(chan struct{})
+	var once sync.Once
+	sess := rt.NewFakeSession(func() {
+		once.Do(func() {
+			if b.HasDynamicPermits() || fw.Armed() {
+				t.Error("capture stopped before removing dynamic permits")
+			}
+			close(done)
+		})
+	}, done)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	b.setSyncErr(errors.New("failed to commit emergency filters"))
+	if err := c.stop(); err == nil || !sess.Running() || !b.HasDynamicPermits() {
+		t.Fatalf("ordinary stop: err=%v running=%v ops=%v", err, sess.Running(), b.snapshotOps())
+	}
+	c.mu.Lock()
+	c.closed = true
+	c.mu.Unlock()
+	c.startMu.Lock()
+	err := c.stopLocked()
+	c.startMu.Unlock()
+	if err != nil || sess.Running() || guardStops.Load() != 0 {
+		t.Fatalf("shutdown: err=%v running=%v guard stops=%d", err, sess.Running(), guardStops.Load())
+	}
+}
+
+func TestPrearmStartArmStopAndDisable(t *testing.T) {
+	b := &fakePrearmKSBackend{}
+	c, fw, guardStarts, guardStops := newPrearmTestController(t, b)
+	defer c.shutdown()
+
+	// Before capture starts: persistent hard block installed, not armed.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("initial syncKill: %v", err)
+	}
+	if fw.Armed() || !reflect.DeepEqual(fw.Blocked(), []string{`C:\Apps\app.exe`}) {
+		t.Fatalf("before start: Armed=%v Blocked=%v", fw.Armed(), fw.Blocked())
+	}
+
+	// Start capture: Arm is called (not Unblock), standby+permit active, guard running.
+	sessDone := make(chan struct{})
+	var stopOnce sync.Once
+	sess := rt.NewFakeSession(func() { stopOnce.Do(func() { close(sessDone) }) }, sessDone)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	if err := c.start(); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if !fw.Armed() || len(fw.Blocked()) != 0 || b.clears() != 0 || guardStarts.Load() != 1 {
+		t.Fatalf("after start: Armed=%v Blocked=%v clears=%d guardStarts=%d", fw.Armed(), fw.Blocked(), b.clears(), guardStarts.Load())
+	}
+
+	// Stop capture: Block restores hard blocks, disarms standby, stops guard.
+	if err := c.stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	if fw.Armed() || !reflect.DeepEqual(fw.Blocked(), []string{`C:\Apps\app.exe`}) || guardStops.Load() != 1 {
+		t.Fatalf("after stop: Armed=%v Blocked=%v guardStops=%d", fw.Armed(), fw.Blocked(), guardStops.Load())
+	}
+
+	// Disable KS: Unblock clears everything and stops guard.
+	c.mu.Lock()
+	c.cfg.Rules[0].KillSwitch = func() *bool { v := false; return &v }()
+	c.cfg.KillSwitch = false
+	c.mu.Unlock()
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("disable KS syncKill: %v", err)
+	}
+	if fw.Armed() || len(fw.Blocked()) != 0 || b.clears() != 1 {
+		t.Fatalf("after disable KS: Armed=%v Blocked=%v clears=%d", fw.Armed(), fw.Blocked(), b.clears())
+	}
+}
+
+func TestPrearmFailClosedOnCaptureLossAndErrors(t *testing.T) {
+	t.Run("CaptureLostBeforeLiftBlocksFailClosed", func(t *testing.T) {
+		b := &fakePrearmKSBackend{}
+		c, fw, _, guardStops := newPrearmTestController(t, b)
+		if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+			t.Fatal(err)
+		}
+		sessDone := make(chan struct{})
+		sess := rt.NewFakeSession(func() {}, sessDone)
+		c.mu.Lock()
+		c.sess = sess
+		c.mu.Unlock()
+
+		// Simulate capture dying right before beforeLift runs inside Arm.
+		b.onArm = func([]string) {
+			close(sessDone)
+		}
+		if err := c.syncKill(); err != nil {
+			t.Fatalf("syncKill err = %v, want nil (blocked fail-closed)", err)
+		}
+		if fw.Armed() || b.clears() != 0 || !reflect.DeepEqual(fw.Blocked(), []string{`C:\Apps\app.exe`}) {
+			t.Fatalf("capture loss beforeLift did not fail closed: Armed=%v clears=%d Blocked=%v", fw.Armed(), b.clears(), fw.Blocked())
+		}
+		if guardStops.Load() != 1 {
+			t.Fatalf("guardStops = %d after fail-closed Block, want 1", guardStops.Load())
+		}
+	})
+
+	t.Run("KSDisabledBeforeLiftUnblocksCleanly", func(t *testing.T) {
+		b := &fakePrearmKSBackend{}
+		c, fw, _, guardStops := newPrearmTestController(t, b)
+		if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+			t.Fatal(err)
+		}
+		sessDone := make(chan struct{})
+		defer close(sessDone)
+		sess := rt.NewFakeSession(func() {}, sessDone)
+		c.mu.Lock()
+		c.sess = sess
+		c.mu.Unlock()
+
+		b.onArm = func([]string) {
+			c.mu.Lock()
+			c.cfg.Rules[0].KillSwitch = func() *bool { v := false; return &v }()
+			c.cfg.KillSwitch = false
+			c.mu.Unlock()
+		}
+		if err := c.syncKill(); err != nil {
+			t.Fatalf("syncKill err = %v", err)
+		}
+		if fw.Armed() || b.clears() != 1 || len(fw.Blocked()) != 0 || guardStops.Load() != 1 {
+			t.Fatalf("KS disabled beforeLift: Armed=%v clears=%d Blocked=%v guardStops=%d", fw.Armed(), b.clears(), fw.Blocked(), guardStops.Load())
+		}
+	})
+
+	t.Run("DynamicArmErrorFallsBackWithLiveGuardAndCapture", func(t *testing.T) {
+		b := &fakePrearmKSBackend{armErr: killswitch.NewDynamicArmError(errors.New("dyn open failed"))}
+		c, fw, guardStarts, guardStops := newPrearmTestController(t, b)
+		if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+			t.Fatal(err)
+		}
+		sessDone := make(chan struct{})
+		defer close(sessDone)
+		c.mu.Lock()
+		c.sess = rt.NewFakeSession(func() {}, sessDone)
+		c.mu.Unlock()
+
+		if err := c.syncKill(); err != nil {
+			t.Fatalf("syncKill with DynamicArmError fallback = %v, want nil", err)
+		}
+		if fw.Armed() || b.clears() != 1 || len(fw.Blocked()) != 0 || guardStarts.Load() != 1 || guardStops.Load() != 0 {
+			t.Fatalf("fallback mismatch: Armed=%v clears=%d Blocked=%v starts=%d stops=%d", fw.Armed(), b.clears(), fw.Blocked(), guardStarts.Load(), guardStops.Load())
+		}
+	})
+
+	t.Run("DynamicArmErrorWithoutGuardFailsClosed", func(t *testing.T) {
+		b := &fakePrearmKSBackend{armErr: killswitch.NewDynamicArmError(errors.New("dyn open failed"))}
+		c, fw, _, _ := newPrearmTestController(t, b)
+		if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+			t.Fatal(err)
+		}
+		sessDone := make(chan struct{})
+		defer close(sessDone)
+		c.mu.Lock()
+		c.sess = rt.NewFakeSession(func() {}, sessDone)
+		c.mu.Unlock()
+
+		// Simulate guard missing at the moment armOrFallbackLocked checks guardStop.
+		c.ksMu.Lock()
+		err := c.armOrFallbackLocked(fw, c.sess, []string{`C:\Apps\app.exe`})
+		c.ksMu.Unlock()
+		if err == nil {
+			t.Fatal("expected error when guardStop is nil")
+		}
+		if b.clears() != 0 || !reflect.DeepEqual(fw.Blocked(), []string{`C:\Apps\app.exe`}) {
+			t.Fatalf("DynamicArmError without guard must fail closed: clears=%d Blocked=%v", b.clears(), fw.Blocked())
+		}
+	})
+
+	t.Run("PersistentArmErrorFailsClosedAndDisarms", func(t *testing.T) {
+		b := &fakePrearmKSBackend{armErr: errors.New("persistent commit failed")}
+		c, fw, _, guardStops := newPrearmTestController(t, b)
+		if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+			t.Fatal(err)
+		}
+		sessDone := make(chan struct{})
+		defer close(sessDone)
+		c.mu.Lock()
+		c.sess = rt.NewFakeSession(func() {}, sessDone)
+		c.mu.Unlock()
+
+		if err := c.syncKill(); err == nil {
+			t.Fatal("expected error on persistent Arm failure")
+		}
+		if fw.Armed() || b.clears() != 0 || b.disarmCalls == 0 || guardStops.Load() != 0 || !reflect.DeepEqual(fw.Blocked(), []string{`C:\Apps\app.exe`}) {
+			t.Fatalf("persistent Arm error must fail closed: Armed=%v clears=%d disarms=%d guardStops=%d Blocked=%v",
+				fw.Armed(), b.clears(), b.disarmCalls, guardStops.Load(), fw.Blocked())
+		}
+		if c.ksSnapshot(true).Error == "" {
+			t.Fatal("expected ksErr populated on Arm failure")
+		}
+	})
+
+	t.Run("GuardStartFailurePreventsArmAndUnblock", func(t *testing.T) {
+		b := &fakePrearmKSBackend{}
+		c, fw, _, _ := newPrearmTestController(t, b)
+		c.hooks.guard = func(string) (func(), error) {
+			return nil, errors.New("guard spawn failed")
+		}
+		if err := fw.Block([]string{`C:\Apps\app.exe`}); err != nil {
+			t.Fatal(err)
+		}
+		sessDone := make(chan struct{})
+		defer close(sessDone)
+		c.mu.Lock()
+		c.sess = rt.NewFakeSession(func() {}, sessDone)
+		c.mu.Unlock()
+
+		if err := c.syncKill(); err == nil {
+			t.Fatal("expected syncKill error when guard fails to start")
+		}
+		if len(b.armCalls) != 0 || b.clears() != 0 || !reflect.DeepEqual(fw.Blocked(), []string{`C:\Apps\app.exe`}) {
+			t.Fatalf("guard start failure leaked protection: armCalls=%d clears=%d Blocked=%v", len(b.armCalls), b.clears(), fw.Blocked())
+		}
+	})
+}
+
+func TestPrearmBlockNowBlockFastAndDiscoveredTarget(t *testing.T) {
+	// blockNow and blockFast must Disarm BEFORE Block (Sync).
+	b := &fakePrearmKSBackend{}
+	c, fw, _, _ := newPrearmTestController(t, b)
+	sessDone := make(chan struct{})
+	defer close(sessDone)
+	c.mu.Lock()
+	c.sess = rt.NewFakeSession(func() {}, sessDone)
+	c.mu.Unlock()
+
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("syncKill: %v", err)
+	}
+	b.mu.Lock()
+	b.ops = nil
+	b.mu.Unlock()
+
+	c.blockNow()
+	if ops := b.snapshotOps(); len(ops) < 2 || ops[0] != "disarm" || ops[1] != "sync" {
+		t.Fatalf("blockNow ops = %v, want [disarm sync ...]", ops)
+	}
+
+	// Re-arm, then test noteKillTarget + flushDiscoveredTargets re-arms with merged targets.
+	if err := c.syncKill(); err != nil {
+		t.Fatalf("re-arm syncKill: %v", err)
+	}
+	b.mu.Lock()
+	beforeArms := len(b.armCalls)
+	b.mu.Unlock()
+
+	c.noteKillTarget(`C:\Apps\child.exe`)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		b.mu.Lock()
+		got := len(b.armCalls)
+		b.mu.Unlock()
+		if got > beforeArms {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	b.mu.Lock()
+	if len(b.armCalls) <= beforeArms {
+		b.mu.Unlock()
+		t.Fatal("flushDiscoveredTargets did not re-arm with discovered target")
+	}
+	lastArm := b.armCalls[len(b.armCalls)-1]
+	b.mu.Unlock()
+	if !reflect.DeepEqual(lastArm, []string{`C:\Apps\app.exe`, `C:\Apps\child.exe`}) {
+		t.Fatalf("re-arm targets = %v, want [C:\\Apps\\app.exe C:\\Apps\\child.exe]", lastArm)
+	}
+
+	// blockFast disarms before Sync.
+	b.mu.Lock()
+	b.ops = nil
+	b.mu.Unlock()
+	if err := c.blockFast(); err != nil {
+		t.Fatalf("blockFast: %v", err)
+	}
+	if ops := b.snapshotOps(); len(ops) < 2 || ops[0] != "disarm" || ops[1] != "sync" {
+		t.Fatalf("blockFast ops = %v, want [disarm sync ...]", ops)
+	}
+	if fw.Armed() {
+		t.Fatal("fw.Armed() still true after blockFast")
+	}
+}

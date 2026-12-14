@@ -740,6 +740,16 @@ func (r *Resolver) SetImage(fn func(pid uint32) rules.Process) {
 	r.image = fn
 }
 
+// ProcessExited reports whether the process identified by (pid, started) has
+// already exited. It returns false when pid is 0 or process liveness cannot be
+// determined (for example, protected processes).
+func (r *Resolver) ProcessExited(pid uint32, started int64) bool {
+	if r == nil || pid == 0 || r.exited == nil {
+		return false
+	}
+	return r.exited(pid, started)
+}
+
 // SetExited overrides the process-exit check. Tests use it.
 func (r *Resolver) SetExited(fn func(pid uint32) bool) {
 	if fn == nil {

@@ -25,7 +25,7 @@ import (
 // Tests override it to avoid touching WFP.
 var guardBlock = func(state string, targets []string, stats *blockStats) error {
 	// Sync reconciles against BFE itself. The previous UI state is irrelevant.
-	fw := Firewall{state: state, backend: wfpBackend{stats: stats}, stats: stats}
+	fw := Firewall{state: state, backend: &wfpBackend{stats: stats, guardMode: true}, stats: stats}
 	return fw.Block(targets)
 }
 
@@ -163,6 +163,7 @@ func triggerGuard(parentPID uint32, state string) error {
 			"state_save_us", stats.save.Microseconds(),
 			"legacy_cleanup_us", stats.legacy.Microseconds(),
 			"filters_added", stats.added, "filters_reused", stats.reused, "filters_deleted", stats.deleted,
+			"permits_seen", stats.permitsSeen, "guard_path", stats.guardPath,
 			"rename_retries", stats.renameRetries,
 			"driver_stop_ms", driverStopMS,
 			"result", result,

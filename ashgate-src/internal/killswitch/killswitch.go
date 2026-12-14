@@ -2,9 +2,12 @@
 // Platform (WFP) while Ashgate is not capturing, so they cannot reach the
 // network directly.
 //
-// While capture runs the filters must be absent: WFP ALE layers fire when the
-// application connects, before Ashgate redirects the packet via WinDivert, so
-// a block filter would also stop proxied traffic.
+// While capture runs on Windows, persistent standby hard-block filters stay
+// pre-armed in Ashgate's WFP sublayer and are shadowed only inside that
+// sublayer by process-scoped dynamic soft permits (FWPM_SESSION_FLAG_DYNAMIC,
+// without FWPM_FILTER_FLAG_CLEAR_ACTION_RIGHT). On crash or unexpected exit,
+// BFE automatically removes the dynamic permits so the standby hard blocks take
+// effect immediately without waiting for a persistent registry commit.
 package killswitch
 
 import (
@@ -49,15 +52,65 @@ type Backend interface {
 	CleanLegacy() error
 }
 
+// PrearmBackend is an optional extension to Backend for platforms that can keep
+// persistent standby hard-block filters pre-armed while capture runs, shadowed
+// in Ashgate's own sublayer by process-scoped dynamic soft permits.
+type PrearmBackend interface {
+	// Arm ensures persistent standby hard blocks are installed for paths and
+	// shadowed by dynamic soft permits owned by this process's dynamic session.
+	//
+	// beforeLift, if non-nil, is called immediately before lifting any higher-
+	// priority (emergency/normal) persistent hard blocks. If beforeLift returns
+	// a non-nil error, Arm must not lift existing hard blocks and must close
+	// any dynamic permits it opened.
+	Arm(paths []string, beforeLift func() error) (armed []string, err error)
+	// Disarm closes the process-scoped dynamic session so dynamic soft permits
+	// vanish immediately, exposing any persistent standby hard blocks.
+	Disarm() error
+	// HasDynamicPermits reports whether this backend currently holds an open
+	// dynamic soft-permit session.
+	HasDynamicPermits() bool
+}
+
+// dynamicArmError marks an error that occurred purely while opening or updating
+// the process-scoped dynamic soft-permit session, before persistent hard blocks
+// were modified and with zero dynamic permits left active. Callers may safely
+// fall back to the classic guard-only mechanism without permits when capture
+// and the external guard are confirmed alive.
+type dynamicArmError struct {
+	err error
+}
+
+func (e *dynamicArmError) Error() string { return e.err.Error() }
+func (e *dynamicArmError) Unwrap() error { return e.err }
+
+// NewDynamicArmError wraps err to indicate a dynamic-permit-only arming failure
+// (exported for backend implementations and unit tests).
+func NewDynamicArmError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &dynamicArmError{err: err}
+}
+
+// IsDynamicArmError reports whether err came solely from dynamic soft-permit
+// setup (with persistent hard blocks untouched and no permits left active).
+func IsDynamicArmError(err error) bool {
+	var target *dynamicArmError
+	return errors.As(err, &target)
+}
+
 // Firewall manages persistent WFP block filters for proxied applications.
 // The installed set is also mirrored to killswitch.json next to the config
 // so UI polling and crash diagnostics can see it immediately.
 type Firewall struct {
-	mu      sync.Mutex
-	state   string
-	cur     map[string]string // lower-case path -> path
-	view    atomic.Pointer[[]string]
-	backend Backend
+	mu           sync.Mutex
+	state        string
+	cur          map[string]string // lower-case path -> path
+	view         atomic.Pointer[[]string]
+	armed        atomic.Bool
+	stateCleared bool
+	backend      Backend
 	// legacyDone is set once legacy Windows Firewall rules from <= 0.9.17 have
 	// been confirmed absent or deleted in this process.
 	legacyDone bool
@@ -150,6 +203,8 @@ func (f *Firewall) Block(paths []string) error {
 		}
 	}
 	f.cur = next
+	f.armed.Store(false)
+	f.stateCleared = false
 
 	start = time.Now()
 	saveErr := f.saveLocked()
@@ -200,12 +255,16 @@ func (f *Firewall) Unblock() error {
 	defer f.mu.Unlock()
 
 	if err := f.backend.Clear(); err != nil {
+		if pb, ok := f.backend.(PrearmBackend); ok {
+			f.armed.Store(pb.HasDynamicPermits())
+		}
 		if !errors.Is(err, ErrUnsupported) {
 			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
 				"kill switch WFP clear failed", "operation", "killswitch.unblock", "err", err)
 		}
 		return err
 	}
+	f.armed.Store(false)
 	if !f.legacyDone {
 		if err := f.backend.CleanLegacy(); err != nil {
 			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
@@ -221,8 +280,121 @@ func (f *Firewall) Unblock() error {
 			"kill switch state write failed", "operation", "killswitch.unblock", "err", saveErr)
 		return saveErr
 	}
+	f.stateCleared = true
 	logging.Info(context.Background(), "killswitch", logging.EventKillSwitchDisable, "kill switch disabled")
 	return nil
+}
+
+// SupportsPrearm reports whether the underlying backend supports pre-armed
+// persistent standby hard blocks shadowed by dynamic soft permits.
+func (f *Firewall) SupportsPrearm() bool {
+	if f == nil {
+		return false
+	}
+	_, ok := f.backend.(PrearmBackend)
+	return ok
+}
+
+// Armed reports whether standby hard-block filters and/or dynamic soft permits
+// are currently armed by this Firewall.
+func (f *Firewall) Armed() bool {
+	if f == nil {
+		return false
+	}
+	if f.armed.Load() {
+		return true
+	}
+	if pb, ok := f.backend.(PrearmBackend); ok {
+		return pb.HasDynamicPermits()
+	}
+	return false
+}
+
+// Arm pre-arms persistent standby hard blocks for paths and shadows them with
+// process-scoped dynamic soft permits while capture is running.
+//
+// beforeLift is invoked by the backend immediately before lifting any higher-
+// priority emergency/normal hard blocks; returning an error aborts fail-closed.
+func (f *Firewall) Arm(paths []string, beforeLift func() error) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	pb, ok := f.backend.(PrearmBackend)
+	if !ok {
+		return ErrUnsupported
+	}
+
+	// Clean any legacy Windows Firewall rules from <= 0.9.17 BEFORE arming
+	// dynamic soft permits: soft permits intentionally do not bypass Windows
+	// Firewall, so a leftover legacy rule would block live traffic.
+	if !f.legacyDone {
+		if lerr := f.backend.CleanLegacy(); lerr != nil {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch legacy firewall cleanup failed", "operation", "killswitch.arm", "err", lerr)
+			return lerr
+		}
+		f.legacyDone = true
+	}
+
+	wantMap := make(map[string]string, len(paths))
+	for _, p := range paths {
+		p = normalizePath(p)
+		if valid(p) {
+			wantMap[strings.ToLower(p)] = p
+		}
+	}
+	wantList := make([]string, 0, len(wantMap))
+	for _, p := range wantMap {
+		wantList = append(wantList, p)
+	}
+	sort.Strings(wantList)
+
+	armed, err := pb.Arm(wantList, beforeLift)
+	if err != nil {
+		f.armed.Store(pb.HasDynamicPermits())
+		if !errors.Is(err, ErrUnsupported) {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch WFP arm failed", "operation", "killswitch.arm", "err", err)
+		}
+		return err
+	}
+
+	wasBlocked := len(f.cur)
+	wasArmed := f.armed.Load()
+	f.armed.Store(len(armed) > 0 && pb.HasDynamicPermits())
+	clear(f.cur)
+
+	if wasBlocked > 0 || !f.stateCleared {
+		if saveErr := f.saveLocked(); saveErr != nil {
+			logging.Warn(context.Background(), "diag", logging.EventSysWinAPIError,
+				"kill switch state write failed", "operation", "killswitch.arm", "err", saveErr)
+			return saveErr
+		}
+		f.stateCleared = true
+	} else {
+		f.publishLocked()
+	}
+
+	if wasBlocked > 0 || !wasArmed {
+		logging.Info(context.Background(), "killswitch", logging.EventKillSwitchSync,
+			"kill switch standby armed", "programs", len(armed))
+	}
+	return nil
+}
+
+// Disarm closes the process-scoped dynamic soft-permit session immediately,
+// exposing any pre-armed persistent standby hard blocks.
+func (f *Firewall) Disarm() error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	pb, ok := f.backend.(PrearmBackend)
+	if !ok {
+		return nil
+	}
+	err := pb.Disarm()
+	f.armed.Store(pb.HasDynamicPermits())
+	return err
 }
 
 // Cleanup removes every Ashgate WFP filter, sublayer, and provider as well as
@@ -245,6 +417,8 @@ func (f *Firewall) Cleanup() error {
 	}
 
 	f.legacyDone = true
+	f.armed.Store(false)
+	f.stateCleared = true
 	clear(f.cur)
 	f.publishLocked()
 	if f.state != "" {

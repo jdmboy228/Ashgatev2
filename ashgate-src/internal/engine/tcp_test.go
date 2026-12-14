@@ -12,6 +12,9 @@ import (
 
 	"ashgate/internal/config"
 	"ashgate/internal/dialer"
+	"ashgate/internal/packet"
+	"ashgate/internal/process"
+	"ashgate/internal/rules"
 )
 
 // pipeDial hands out the near ends of in-memory connections; each test
@@ -617,5 +620,438 @@ func TestSpliceKeepsActiveHalfClosedUploadAlive(t *testing.T) {
 	}
 	if app.fullClose.Load() {
 		t.Fatal("active half-closed app was forcibly closed instead of finishing cleanly")
+	}
+}
+
+// blockingUpstream holds downlink open until readCh closes, modeling a VLESS
+// stream waiting on server uplinkOnly / client downlinkOnly after uplink EOF.
+type blockingUpstream struct {
+	net.Conn
+	readCh    chan []byte
+	closeWr   atomic.Bool
+	fullClose atomic.Bool
+	once      sync.Once
+	closed    chan struct{}
+}
+
+func newBlockingUpstream() *blockingUpstream {
+	return &blockingUpstream{
+		readCh: make(chan []byte, 4),
+		closed: make(chan struct{}),
+	}
+}
+
+func (u *blockingUpstream) Read(p []byte) (int, error) {
+	select {
+	case b, ok := <-u.readCh:
+		if !ok {
+			return 0, io.EOF
+		}
+		return copy(p, b), nil
+	case <-u.closed:
+		return 0, net.ErrClosed
+	}
+}
+
+func (u *blockingUpstream) Write(p []byte) (int, error) { return len(p), nil }
+func (u *blockingUpstream) CloseWrite() error {
+	u.closeWr.Store(true)
+	return nil
+}
+func (u *blockingUpstream) Close() error {
+	u.fullClose.Store(true)
+	u.once.Do(func() { close(u.closed) })
+	return nil
+}
+
+func TestSpliceHalfClosesAppWhenProcessAlreadyExited(t *testing.T) {
+	app := newHalfCloseConn()
+	up := newBlockingUpstream()
+	up.readCh <- []byte("HTTP/1.1 200 OK")
+
+	var a, b, c, d atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		done <- spliceWithExit(app, up, counter{flow: &a, total: &b}, counter{flow: &c, total: &d}, func() bool { return true })
+	}()
+
+	// App finishes reading and sends FIN while process is already gone.
+	close(app.readCh)
+
+	deadline := time.Now().Add(time.Second)
+	for !app.closeWr.Load() {
+		if time.Now().After(deadline) {
+			_ = up.Close()
+			t.Fatal("app.CloseWrite was not called promptly after exited process sent FIN")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if up.fullClose.Load() {
+		t.Fatal("upstream was forcibly closed; buffered uploads must be allowed to finish")
+	}
+
+	close(up.readCh)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spliceWithExit err = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("spliceWithExit did not finish after upstream EOF")
+	}
+}
+
+func TestSpliceHalfClosesAppWhenProcessExitsShortlyAfterFIN(t *testing.T) {
+	oldDelays := appExitCheckDelays
+	appExitCheckDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
+	defer func() { appExitCheckDelays = oldDelays }()
+
+	app := newHalfCloseConn()
+	up := newBlockingUpstream()
+	up.readCh <- []byte("body")
+
+	var exited atomic.Bool
+	var a, b, c, d atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		done <- spliceWithExit(app, up, counter{flow: &a, total: &b}, counter{flow: &c, total: &d}, exited.Load)
+	}()
+
+	close(app.readCh)
+	// Process exits shortly after closing its socket (like a CLI printing output before exit).
+	time.AfterFunc(12*time.Millisecond, func() { exited.Store(true) })
+
+	deadline := time.Now().Add(time.Second)
+	for !app.closeWr.Load() {
+		if time.Now().After(deadline) {
+			_ = up.Close()
+			t.Fatal("app.CloseWrite was not called after delayed process exit")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if up.fullClose.Load() {
+		t.Fatal("upstream was forcibly closed on delayed process exit")
+	}
+
+	close(up.readCh)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spliceWithExit err = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("spliceWithExit did not finish after upstream EOF")
+	}
+}
+
+func TestSplicePreservesLiveHalfClosedConnection(t *testing.T) {
+	oldDelays := appExitCheckDelays
+	appExitCheckDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond}
+	defer func() { appExitCheckDelays = oldDelays }()
+
+	app := newHalfCloseConn()
+	up := newBlockingUpstream()
+
+	var a, b, c, d atomic.Int64
+	done := make(chan error, 1)
+	go func() {
+		done <- spliceWithExit(app, up, counter{flow: &a, total: &b}, counter{flow: &c, total: &d}, func() bool { return false })
+	}()
+
+	// Live process calls shutdown(SD_SEND) and waits for a delayed response.
+	close(app.readCh)
+	time.Sleep(40 * time.Millisecond)
+	if app.closeWr.Load() || app.fullClose.Load() {
+		_ = up.Close()
+		t.Fatalf("live half-closed app was closed prematurely: closeWrite=%v fullClose=%v", app.closeWr.Load(), app.fullClose.Load())
+	}
+
+	up.readCh <- []byte("delayed-reply")
+	close(up.readCh)
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("spliceWithExit err = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("spliceWithExit did not finish")
+	}
+	app.wroteMu.Lock()
+	got := string(app.wrote)
+	app.wroteMu.Unlock()
+	if got != "delayed-reply" {
+		t.Fatalf("app received %q, want delayed-reply", got)
+	}
+}
+
+func TestCloseActiveTCPKeepsNATMappings(t *testing.T) {
+	clk := &clock{t: time.Unix(1_700_000_000, 0)}
+	e, _ := newEngine(t, testConfig(), fixedRes{}, &pipeDial{}, nil)
+	e.now = clk.now
+
+	activeConn := newHalfCloseConn()
+	k1 := tcpKey{Src: packet.V4(10, 0, 0, 1, 50001), Dst: packet.V4(198, 51, 100, 10, 18080)}
+	k2 := tcpKey{Src: packet.V4(10, 0, 0, 1, 50002), Dst: packet.V4(198, 51, 100, 10, 18080)}
+	k3 := tcpKey{Src: packet.V4(10, 0, 0, 1, 50003), Dst: packet.V4(198, 51, 100, 10, 18080)}
+	e.mu.Lock()
+	e.byClient[k1] = &tcpFlow{ver: 4, app: k1.Src, orig: k1.Dst, alloc: 40001, conn: activeConn}
+	e.byAlloc[allocKey{ver: 4, port: 40001}] = e.byClient[k1]
+	e.byClient[k2] = &tcpFlow{ver: 4, app: k2.Src, orig: k2.Dst, alloc: 40002, closedAt: clk.now().Add(-100 * time.Millisecond)}
+	e.byAlloc[allocKey{ver: 4, port: 40002}] = e.byClient[k2]
+	e.byClient[k3] = &tcpFlow{ver: 4, app: k3.Src, orig: k3.Dst, alloc: 40003, closedAt: clk.now().Add(-5 * time.Second)}
+	e.byAlloc[allocKey{ver: 4, port: 40003}] = e.byClient[k3]
+	e.mu.Unlock()
+
+	if got := e.CloseActiveTCP(); got != 2 {
+		t.Fatalf("CloseActiveTCP() = %d, want 2 (1 active + 1 recently closed)", got)
+	}
+	if !activeConn.fullClose.Load() {
+		t.Fatal("active relay connection was not closed")
+	}
+	e.mu.Lock()
+	keptClient := len(e.byClient)
+	keptAlloc := len(e.byAlloc)
+	e.mu.Unlock()
+	if keptClient != 3 || keptAlloc != 3 {
+		t.Fatalf("NAT mappings dropped prematurely: byClient=%d byAlloc=%d, want 3/3", keptClient, keptAlloc)
+	}
+}
+
+func loopbackTCPPair(t *testing.T) (client, relay *net.TCPConn) {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen loopback: %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan net.Conn, 1)
+	acceptErr := make(chan error, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			acceptErr <- err
+			return
+		}
+		accepted <- c
+	}()
+
+	c, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial loopback: %v", err)
+	}
+	var r net.Conn
+	select {
+	case r = <-accepted:
+	case err := <-acceptErr:
+		_ = c.Close()
+		t.Fatalf("accept loopback: %v", err)
+	case <-time.After(2 * time.Second):
+		_ = c.Close()
+		t.Fatal("timed out accepting loopback socket")
+	}
+	return c.(*net.TCPConn), r.(*net.TCPConn)
+}
+
+func TestServeFlowLiveHalfCloseReceivesDelayedReplyAndEOF(t *testing.T) {
+	oldDelays := appExitCheckDelays
+	appExitCheckDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
+	defer func() { appExitCheckDelays = oldDelays }()
+
+	res := process.New()
+	defer res.Close()
+	var checks atomic.Int32
+	res.SetExited(func(pid uint32) bool {
+		checks.Add(1)
+		return false
+	})
+
+	pd := &pipeDial{next: make(chan net.Conn, 1)}
+	e, _ := newEngine(t, testConfig(), res, pd, nil)
+	defer e.Close()
+
+	appClient, relaySide := loopbackTCPPair(t)
+	defer appClient.Close()
+	upRelay, serverConn := loopbackTCPPair(t)
+	defer serverConn.Close()
+	pd.next <- upRelay
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.serveFlow(context.Background(), relaySide, &tcpFlow{
+			proxy:   config.Proxy{Name: "p"},
+			proc:    rules.Process{PID: 1234, Name: "app.exe", Started: 1},
+			created: time.Now(),
+		})
+	}()
+
+	if _, err := appClient.Write([]byte("GET /slow")); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	if err := appClient.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite: %v", err)
+	}
+
+	gotReq, err := io.ReadAll(serverConn)
+	if err != nil {
+		t.Fatalf("server ReadAll: %v", err)
+	}
+	if string(gotReq) != "GET /slow" {
+		t.Fatalf("server got %q, want %q", gotReq, "GET /slow")
+	}
+
+	// Wait past all appExitCheckDelays while owner is alive; relay must not FIN.
+	time.Sleep(60 * time.Millisecond)
+	_ = appClient.SetReadDeadline(time.Now().Add(25 * time.Millisecond))
+	var probe [1]byte
+	if _, err := appClient.Read(probe[:]); !errors.Is(err, context.DeadlineExceeded) {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected read timeout while waiting for delayed reply, got err=%v", err)
+		}
+	}
+	if checks.Load() == 0 {
+		t.Fatal("expected exit checks to run while process stayed alive")
+	}
+
+	if _, err := serverConn.Write([]byte("delayed-reply")); err != nil {
+		t.Fatalf("server write: %v", err)
+	}
+	if err := serverConn.Close(); err != nil {
+		t.Fatalf("server close: %v", err)
+	}
+
+	_ = appClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	gotResp, err := io.ReadAll(appClient)
+	if err != nil {
+		t.Fatalf("client ReadAll: %v", err)
+	}
+	if string(gotResp) != "delayed-reply" {
+		t.Fatalf("client got %q, want %q", gotResp, "delayed-reply")
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveFlow did not finish after delayed reply and EOF")
+	}
+}
+
+func TestServeFlowConfirmedOwnerExitSendsFINToClient(t *testing.T) {
+	oldDelays := appExitCheckDelays
+	appExitCheckDelays = []time.Duration{5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond}
+	defer func() { appExitCheckDelays = oldDelays }()
+
+	res := process.New()
+	defer res.Close()
+	var ownerExited atomic.Bool
+	res.SetExited(func(pid uint32) bool {
+		return pid == 4321 && ownerExited.Load()
+	})
+
+	up := newBlockingUpstream()
+	pd := &pipeDial{next: make(chan net.Conn, 1)}
+	pd.next <- up
+
+	e, _ := newEngine(t, testConfig(), res, pd, nil)
+	defer e.Close()
+
+	appClient, relaySide := loopbackTCPPair(t)
+	defer appClient.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.serveFlow(context.Background(), relaySide, &tcpFlow{
+			proxy:   config.Proxy{Name: "p"},
+			proc:    rules.Process{PID: 4321, Name: "cli.exe", Started: 99},
+			created: time.Now(),
+		})
+	}()
+
+	if _, err := appClient.Write([]byte("POST /upload")); err != nil {
+		t.Fatalf("client write: %v", err)
+	}
+	if err := appClient.CloseWrite(); err != nil {
+		t.Fatalf("client CloseWrite: %v", err)
+	}
+
+	// While owner is still alive, relay must not send FIN.
+	_ = appClient.SetReadDeadline(time.Now().Add(15 * time.Millisecond))
+	var buf [16]byte
+	if _, err := appClient.Read(buf[:]); err == nil {
+		t.Fatal("unexpected data before upstream replied")
+	} else {
+		var ne net.Error
+		if !errors.As(err, &ne) || !ne.Timeout() {
+			t.Fatalf("expected timeout while owner alive, got err=%v", err)
+		}
+	}
+
+	// Confirm owner exit; relay must promptly send FIN (EOF) to appClient
+	// without closing upstream.
+	ownerExited.Store(true)
+	_ = appClient.SetReadDeadline(time.Now().Add(2 * time.Second))
+	n, err := appClient.Read(buf[:])
+	if n != 0 || !errors.Is(err, io.EOF) {
+		_ = up.Close()
+		t.Fatalf("after owner exit: Read() = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if up.fullClose.Load() {
+		t.Fatal("upstream was forcibly closed on owner exit")
+	}
+
+	close(up.readCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("serveFlow did not finish after upstream EOF")
+	}
+}
+
+func TestSpliceExitWatcherRaceWithClose(t *testing.T) {
+	oldDelays := appExitCheckDelays
+	oldCloseGrace := appCloseGrace
+	oldNoReply := noReplyGrace
+	appExitCheckDelays = []time.Duration{time.Millisecond, 2 * time.Millisecond, 5 * time.Millisecond}
+	appCloseGrace = 3 * time.Millisecond
+	noReplyGrace = 4 * time.Millisecond
+	defer func() {
+		appExitCheckDelays = oldDelays
+		appCloseGrace = oldCloseGrace
+		noReplyGrace = oldNoReply
+	}()
+
+	for i := 0; i < 20; i++ {
+		app := newHalfCloseConn()
+		up := newBlockingUpstream()
+		var exited atomic.Bool
+		var a, b, c, d atomic.Int64
+		done := make(chan error, 1)
+		go func() {
+			done <- spliceWithExit(app, up, counter{flow: &a, total: &b}, counter{flow: &c, total: &d}, exited.Load)
+		}()
+
+		close(app.readCh)
+		switch i % 3 {
+		case 0:
+			exited.Store(true)
+			close(up.readCh)
+		case 1:
+			time.AfterFunc(2*time.Millisecond, func() { exited.Store(true) })
+			time.AfterFunc(3*time.Millisecond, func() { _ = up.Close() })
+		case 2:
+			time.AfterFunc(2*time.Millisecond, func() { _ = app.Close() })
+			time.AfterFunc(2*time.Millisecond, func() { close(up.readCh) })
+		}
+
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			_ = app.Close()
+			_ = up.Close()
+			t.Fatalf("iteration %d hung", i)
+		}
 	}
 }
