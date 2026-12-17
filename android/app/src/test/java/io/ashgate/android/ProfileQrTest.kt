@@ -139,6 +139,12 @@ class ProfileQrTest {
 
     @Test
     fun httpsSubscriptionParsing() {
+        assertEquals(QrPayload.Invalid, ProfileQr.parse("https://u:p@proxy.example:443"))
+        assertEquals(QrPayload.Invalid, ProfileQr.parse("https://u:p@proxy.example:443/path"))
+        assertEquals(
+            QrPayload.Proxy("socks5", "proxy.example:1", "proxy.example", 1, "", ""),
+            ProfileQr.parse("https://t.me/socks?server=proxy.example&port=1"),
+        )
         assertEquals(
             QrPayload.Subscription("https://panel.example/sub/token"),
             ProfileQr.parse("https://panel.example/sub/token"),

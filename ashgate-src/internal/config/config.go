@@ -318,6 +318,7 @@ func upgradeDirect(list []string) []string {
 // Rule maps one application to a proxy, a direct connection, or a drop.
 type Rule struct {
 	Enabled *bool  `json:"enabled,omitempty"`
+	Name    string `json:"name,omitempty"`
 	Process string `json:"process"`
 	Action  string `json:"action"`
 	Proxy   string `json:"proxy,omitempty"`

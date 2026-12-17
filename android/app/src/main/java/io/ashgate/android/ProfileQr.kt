@@ -65,7 +65,14 @@ object ProfileQr {
         val lower = trimmed.lowercase()
         return when {
             lower.startsWith("vless://") -> QrPayload.VlessLink(trimmed)
-            lower.startsWith("https://") -> QrPayload.Subscription(trimmed)
+            lower.startsWith("https://") || lower.startsWith("tg://") -> when (val input = ProfileInput.kind(trimmed)) {
+                ProfileInput.Kind.SUBSCRIPTION -> QrPayload.Subscription(trimmed)
+                // QR saves immediately, so it cannot confirm an HTTPS to HTTP downgrade.
+                is ProfileInput.Proxy -> if (input.confirmPlainHttp) QrPayload.Invalid else QrPayload.Proxy(
+                    input.kind, input.name, input.host, input.port, input.user, input.pass,
+                )
+                else -> QrPayload.Invalid
+            }
             lower.startsWith("socks5://") || lower.startsWith("socks://") -> parseSocks(trimmed)
             lower.startsWith("http://") -> parseHttp(trimmed)
             else -> QrPayload.Invalid

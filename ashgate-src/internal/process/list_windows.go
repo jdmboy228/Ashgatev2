@@ -16,11 +16,13 @@ import (
 // App is one running application. Several PIDs of the same image collapse
 // into one row. Window marks programs with a visible top-level window.
 type App struct {
-	PID    uint32 `json:"pid"`
-	Name   string `json:"name"`
-	Path   string `json:"path"`
-	Window bool   `json:"window"`
-	Title  string `json:"title,omitempty"` // main window caption
+	PID         uint32 `json:"pid"`
+	Name        string `json:"name"`
+	DisplayName string `json:"displayName,omitempty"`
+	Path        string `json:"path"`
+	Window      bool   `json:"window"`
+	System      bool   `json:"system,omitempty"`
+	Title       string `json:"title,omitempty"` // main window caption
 	// Mask is the path generalized for versioned (Squirrel) folders and is
 	// empty when it does not apply. See process.Installed.
 	Mask string `json:"mask,omitempty"`
@@ -46,10 +48,15 @@ const (
 // own background processes and helper processes without a window.
 // Programs with a window come first.
 func List() ([]App, error) {
-	windowed := windowPIDs()
 	var mySession uint32
-	_ = windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &mySession)
-	sysDir := strings.ToLower(windowsDir()) + `\`
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &mySession); err != nil {
+		return nil, err
+	}
+	if mySession == 0 {
+		return nil, nil
+	}
+	windowed := windowPIDs()
+	sysDir := windowsDir()
 
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
@@ -79,7 +86,7 @@ func List() ([]App, error) {
 		}
 		title, win := windowed[pid]
 		low := strings.ToLower(img.Path)
-		if !win && (strings.HasPrefix(low, sysDir) || looksBackground(img.Name)) {
+		if !win && (inWindowsDir(img.Path, sysDir) || looksBackground(img.Name)) {
 			continue
 		}
 		if i, ok := byPath[low]; ok {
@@ -90,16 +97,106 @@ func List() ([]App, error) {
 		}
 		byPath[low] = len(out)
 		mask, _ := rules.VersionMask(img.Path)
-		out = append(out, App{PID: pid, Name: img.Name, Path: img.Path, Window: win, Title: title,
-			Mask: mask})
+		out = append(out, App{
+			PID:         pid,
+			Name:        img.Name,
+			DisplayName: appDisplayNames.Get(img.Path),
+			Path:        img.Path,
+			Window:      win,
+			Title:       title,
+			System:      isSystemApp(img, sess, sysDir),
+			Mask:        mask,
+		})
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].Window != out[j].Window {
 			return out[i].Window
 		}
-		return strings.ToLower(out[i].Name) < strings.ToLower(out[j].Name)
+		ni := out[i].DisplayName
+		if ni == "" {
+			ni = out[i].Name
+		}
+		nj := out[j].DisplayName
+		if nj == "" {
+			nj = out[j].Name
+		}
+		return strings.ToLower(ni) < strings.ToLower(nj)
 	})
 	return out, nil
+}
+
+const maxDisplayNameCache = 1024
+
+type displayNameCache struct {
+	mu    sync.Mutex
+	items map[string]string
+	read  func(path string) (company, product, desc string)
+}
+
+var appDisplayNames = &displayNameCache{read: readVersionStrings}
+
+// Get returns the cached human-readable program name for path, reading PE
+// version strings at most once per executable path.
+func (c *displayNameCache) Get(path string) string {
+	trimmed := strings.TrimSpace(path)
+	if trimmed == "" {
+		return ""
+	}
+	key := strings.ToLower(trimmed)
+	c.mu.Lock()
+	if name, ok := c.items[key]; ok {
+		c.mu.Unlock()
+		return name
+	}
+	c.mu.Unlock()
+
+	readFn := c.read
+	if readFn == nil {
+		readFn = readVersionStrings
+	}
+	_, product, desc := readFn(trimmed)
+	name := chooseDisplayName(desc, product, trimmed)
+
+	c.mu.Lock()
+	if c.items == nil {
+		c.items = make(map[string]string)
+	}
+	if len(c.items) >= maxDisplayNameCache {
+		clear(c.items)
+	}
+	c.items[key] = name
+	c.mu.Unlock()
+	return name
+}
+
+// chooseDisplayName picks the display name of an executable: FileDescription
+// first, then ProductName, and finally the file name without the .exe suffix.
+func chooseDisplayName(fileDescription, productName, pathOrName string) string {
+	if s := strings.TrimSpace(fileDescription); s != "" {
+		return s
+	}
+	if s := strings.TrimSpace(productName); s != "" {
+		return s
+	}
+	base := strings.TrimSpace(pathOrName)
+	if idx := strings.LastIndexAny(base, `\/`); idx >= 0 {
+		base = base[idx+1:]
+	}
+	if len(base) >= 4 && strings.EqualFold(base[len(base)-4:], ".exe") {
+		base = base[:len(base)-4]
+	}
+	return strings.TrimSpace(base)
+}
+
+// Match the actual Windows directory at a separator boundary, so siblings
+// such as Windows.old stay visible.
+func inWindowsDir(path, sysDir string) bool {
+	root := strings.TrimRight(rules.NormalizePath(sysDir), `\`)
+	return root != "" && strings.HasPrefix(rules.NormalizePath(path), root+`\`)
+}
+
+func isSystemApp(img rules.Process, session uint32, sysDir string) bool {
+	return session == 0 || rules.IsShellOrSystem(img) || inWindowsDir(img.Path, sysDir)
 }
 
 func looksBackground(name string) bool {

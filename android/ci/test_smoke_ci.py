@@ -26,6 +26,7 @@ SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
   <node text="Профили" bounds="[10,140][210,180]" />
   <node text="Добавить профиль" bounds="[10,140][210,180]" />
   <node text="" resource-id="io.ashgate.android:id/link" bounds="[10,140][210,180]" />
+  <node text="РАЗОБРАТЬ" resource-id="io.ashgate.android:id/parse_link" bounds="[10,140][210,180]" />
   <node text="" resource-id="io.ashgate.android:id/save" bounds="[10,140][210,180]" />
   <node text="server.example" bounds="[10,140][210,180]" />
   <node text="Приложения" bounds="[10,140][210,180]" />

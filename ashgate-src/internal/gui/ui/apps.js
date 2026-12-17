@@ -168,6 +168,15 @@ function apLabel(process) {
   const base = baseName(String(process || "").replace(/^"+|"+$/g, ""));
   return base.replace(/\.exe$/i, "").replace(/\*/g, "…") || String(process || "");
 }
+function apRuleName(r) {
+  if (r && r.name && String(r.name).trim()) return String(r.name).trim();
+  return apLabel(r && r.process);
+}
+function apWinName(a) {
+  if (!a) return "";
+  if (a.displayName && String(a.displayName).trim()) return String(a.displayName).trim();
+  return apLabel(a.path || a.name || "");
+}
 function apGlobalKS() {
   return !!cfg().killSwitch;
 }
@@ -318,7 +327,7 @@ function apUnitTier(u, now) {
 }
 // apUnitSortName is the display name units are sorted by.
 function apUnitSortName(u) {
-  return u.group ? u.group.name : apLabel((cfg().rules || [])[u.index].process);
+  return u.group ? u.group.name : apRuleName((cfg().rules || [])[u.index]);
 }
 // apStatus describes a rule's state for its dot, badge and telemetry.
 function apStatus(r) {
@@ -537,17 +546,30 @@ function apApplyTrafficDelta(delta) {
 // ---------- page ----------
 
 function appsHTML() {
+  const empty = nothingConfigured();
+  const apps = !!(cfg().rules || []).length;
+  const hide = empty ? " hidden" : "";
   return `<div class="head"><div><h1>Приложения</h1><p class="sub">Выберите программы для маршрутизации. Остальные приложения работают напрямую.</p></div>
-  <div class="head-actions"><label class="field search ap-search">${icon("search")}<input id="ap-q" placeholder="Поиск" value="${esc(apQuery)}" autocomplete="off"></label>
-  <button class="btn secondary" data-act="ap-windows" type="button">${icon("window")}Из окон</button>
-  <button class="btn pri" data-act="ap-add" type="button">${icon("plus")}Добавить</button>${headMore()}</div></div>
+  <div class="head-actions" id="ap-head"><label class="field search ap-search"${apps ? "" : " hidden"}>${icon("search")}<input id="ap-q" placeholder="Поиск" value="${esc(apQuery)}" autocomplete="off"></label>
+  <button class="btn secondary" data-act="ap-windows" type="button"${hide}>${icon("window")}Из окон</button>
+  <button class="btn pri" data-act="ap-add" type="button"${hide}>${icon("plus")}Добавить</button>${headMore(empty)}</div></div>
   <div id="ap-body"></div>`;
+}
+function apSyncHead() {
+  const head = document.getElementById("ap-head");
+  if (!head) return;
+  const empty = nothingConfigured();
+  const search = head.querySelector(".ap-search");
+  if (search) search.hidden = !(cfg().rules || []).length;
+  head.querySelectorAll('[data-act="ap-windows"], [data-act="ap-add"], .head-more').forEach((el) => { el.hidden = empty; });
 }
 
 function apMatches(r) {
   const q = apQuery.trim().toLowerCase();
   if (!q) return true;
-  return String(r.process || "").toLowerCase().includes(q) || apLabel(r.process).toLowerCase().includes(q);
+  return String(r.process || "").toLowerCase().includes(q)
+    || apRuleName(r).toLowerCase().includes(q)
+    || apLabel(r.process).toLowerCase().includes(q);
 }
 // apSelectable: a rule that «Выбрать все активные» picks. Grouped rules
 // take their group's place and cannot be picked.
@@ -583,12 +605,21 @@ function setText(el, text) {
 function fillApps() {
   const host = document.getElementById("ap-body");
   if (!host) return;
+  apSyncHead();
   const rules = cfg().rules || [];
   if (!rules.length) {
+    if (apQuery) {
+      apQuery = "";
+      const q = document.getElementById("ap-q");
+      if (q) q.value = "";
+    }
     apClosePopover();
-    if (host._apMode !== "empty") {
-      setHTML(host, `<div class="ap-empty"><h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p><div class="row"><button class="btn pri" type="button" data-act="ap-add">${icon("plus")}Добавить приложение</button><button class="btn" type="button" data-act="ap-windows">${icon("window")}Из окон</button></div></div>`);
-      host._apMode = "empty";
+    const emptyAll = nothingConfigured();
+    const mode = emptyAll ? "empty-all" : "empty-apps";
+    if (host._apMode !== mode) {
+      const acts = emptyAll ? `<div class="row"><button class="btn pri" type="button" data-act="ap-add">${icon("plus")}Добавить приложение</button><button class="btn" type="button" data-act="ap-windows">${icon("window")}Из окон</button></div>` : "";
+      setHTML(host, `<div class="ap-empty"><h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p>${acts}</div>`);
+      host._apMode = mode;
     }
     return;
   }
@@ -715,7 +746,7 @@ function apNewUnitEl(u) {
 }
 
 function apRuleSortName(a, b) {
-  return apCollator.compare(apLabel(a.process), apLabel(b.process)) || apKey(a.process).localeCompare(apKey(b.process));
+  return apCollator.compare(apRuleName(a), apRuleName(b)) || apKey(a.process).localeCompare(apKey(b.process));
 }
 
 function apUpdateUnit(el, u, now) {
@@ -1081,7 +1112,7 @@ function apRuleBodyHTML(i, inGroup) {
     : "";
   const card = `<div class="ap-card${eff.enabled ? "" : " dim"}${inGroup ? " member" : ""}${selected ? " picked" : ""}">
     <div class="ap-left">${inGroup ? "" : `<span class="ap-slot">${check}</span>`}<span class="ap-ic">${appIconHTML(apPath(r.process))}<i class="ap-dot ${s.dot}" title="${esc(s.error || (s.flows ? "Трафик идёт через прокси" : s.line))}"></i></span>
-      <div class="ap-name"><div class="nm"><span>${esc(apLabel(r.process))}</span>${s.badge ? `<em class="bad">${esc(s.badge)}</em>` : ""}${apVersionBadge(r) ? `<em class="ver" title="Путь содержит папку версии: после обновления приложения правило перестанет совпадать. Обобщить — в меню правила.">версия</em>` : ""}${pill}</div>
+      <div class="ap-name"><div class="nm"><span>${esc(apRuleName(r))}</span>${s.badge ? `<em class="bad">${esc(s.badge)}</em>` : ""}${apVersionBadge(r) ? `<em class="ver" title="Путь содержит папку версии: после обновления приложения правило перестанет совпадать. Обобщить — в меню правила.">версия</em>` : ""}${pill}</div>
       <div class="sub"><span class="path">${esc(apPath(r.process))}</span></div></div></div>
     <div class="ap-tele" data-tele="r${i}"></div>
     <div class="ap-routecell">${route}</div>
@@ -1356,7 +1387,7 @@ function apGroupCardHTML(u) {
   else if (!anyAlive) tele = `<div class="l1">Не запущено</div><div class="l2">Правила сработают при запуске</div>`;
   else if (flows) tele = `<div class="l1"><span class="dn">↓ <span data-num="dn">${esc(apRate(down))}</span></span><span class="dim">·</span><span class="up">↑ <span data-num="up">${esc(apRate(up))}</span></span></div><div class="l2"><span data-num="flows">${flows} ${plural(flows, "поток", "потока", "потоков")}</span> · <span data-num="bytes">${esc(bytes(total))}</span></div>`;
   else tele = `<div class="l1">Ждёт входящий трафик</div><div class="l2">${total ? bytes(total) + " за сессию" : `${count} · в фоне`}</div>`;
-  const icons = members.slice(0, 4).map((r) => `<span class="mini" title="${esc(apLabel(r.process))}">${appIconHTML(apPath(r.process), "width:16px;height:16px;font-size:8px")}</span>`).join("");
+  const icons = members.slice(0, 4).map((r) => `<span class="mini" title="${esc(apRuleName(r))}">${appIconHTML(apPath(r.process), "width:16px;height:16px;font-size:8px")}</span>`).join("");
   const target = "g:" + g.name;
   apTele[target] = tele;
   const open = !apIsCollapsed(g);
@@ -1369,7 +1400,7 @@ function apGroupCardHTML(u) {
   else if (flows) dot = "ok";
   else dot = "ok wait";
   return `<div class="ap-left"><span class="ap-slot"><button class="ap-chev${open ? " open" : ""}" type="button" data-act="ap-collapse" data-group="${esc(g.name)}" title="${open ? "Свернуть группу" : "Развернуть группу"}">${icon("chevr", 16)}</button></span><span class="ap-folder">${icon("folder", 16)}<i class="ap-dot ${dot}"></i></span>
-    <div class="ap-name"><div class="nm"><span>${esc(g.name)}</span></div><div class="sub g"><span class="stack">${icons}</span><span class="names">${esc(members.map((r) => apLabel(r.process)).join(", "))}</span></div></div></div>
+    <div class="ap-name"><div class="nm"><span>${esc(g.name)}</span></div><div class="sub g"><span class="stack">${icons}</span><span class="names">${esc(members.map((r) => apRuleName(r)).join(", "))}</span></div></div></div>
   <div class="ap-tele" data-tele="${esc(target)}"></div>
   <div class="ap-routecell">${apRouteBadge(target, g.action, g.proxy || "", bad)}</div>
   <div class="ap-right">${apSwitch("ap-gtoggle", `data-group="${esc(g.name)}"`, on, on ? "Отключить всю группу правил" : "Включить всю группу правил")}
@@ -1417,14 +1448,14 @@ function appsClick(id, act) {
       if (!r) return;
       r.action = action;
       if (proxy) r.proxy = proxy; else delete r.proxy;
-      return apSave(`${apLabel(r.process)}: ${apRouteText(action, proxy).kind} ${proxy}`.trim());
+      return apSave(`${apRuleName(r)}: ${apRouteText(action, proxy).kind} ${proxy}`.trim());
     }
     case "ap-toggle": {
       const r = rules[i];
       if (!r) return;
       r.enabled = !apOn(r.enabled);
       apUILog("ui.sort.change", "rule tier changed", { target: apKey(r.process), meta: { reason: "toggle", enabled: r.enabled } });
-      return apSave(`${apLabel(r.process)}: ${r.enabled ? "включено" : "выключено"}`);
+      return apSave(`${apRuleName(r)}: ${r.enabled ? "включено" : "выключено"}`);
     }
     case "ap-sub-toggle": {
       const r = rules[i];
@@ -1480,7 +1511,7 @@ function appsClick(id, act) {
       const r = rules[i];
       if (!r) return;
       r.killSwitch = !apRuleKS(r);
-      return apSave(`${apLabel(r.process)}: kill switch ${r.killSwitch ? "включён" : "выключен"}`);
+      return apSave(`${apRuleName(r)}: kill switch ${r.killSwitch ? "включён" : "выключен"}`);
     }
     case "ap-proto": {
       const r = rules[i];
@@ -1502,7 +1533,7 @@ function appsClick(id, act) {
       if (!r) return;
       rules.splice(i, 1);
       apSelected.clear();
-      return apSave(`Правило «${apLabel(r.process)}» удалено`);
+      return apSave(`Правило «${apRuleName(r)}» удалено`);
     }
     case "ap-ungroup-one": {
       // Move the rule just after its group so the group stays contiguous.
@@ -1518,7 +1549,7 @@ function appsClick(id, act) {
         apDropCollapsed(name);
       }
       apSelected.clear();
-      return apSave(`«${apLabel(r.process)}» вынесено из группы`);
+      return apSave(`«${apRuleName(r)}» вынесено из группы`);
     }
     case "ap-gsplit": {
       const n = rules.filter((r) => r.group === gname).length;
@@ -1582,10 +1613,10 @@ function apReadRoute(id) {
 function apLoadApps(m) {
   if (DEMO) {
     m.apps = [
-      { name: "Obsidian.exe", pid: 14208, window: true, title: "Obsidian — Заметки", path: "C:\\Users\\user\\AppData\\Local\\Obsidian\\Obsidian.exe" },
-      { name: "Code.exe", pid: 8812, window: true, title: "Ashgate — Visual Studio Code", path: "C:\\Users\\user\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe" },
-      { name: "chrome.exe", pid: 9104, window: true, title: "Google Chrome — 14 вкладок", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
-      { name: "steam.exe", pid: 19430, window: true, title: "Steam", path: "C:\\Program Files (x86)\\Steam\\steam.exe" },
+      { name: "Obsidian.exe", displayName: "Obsidian", pid: 14208, window: true, title: "Obsidian — Заметки", path: "C:\\Users\\user\\AppData\\Local\\Obsidian\\Obsidian.exe" },
+      { name: "Code.exe", displayName: "Visual Studio Code", pid: 8812, window: true, title: "Ashgate — Visual Studio Code", path: "C:\\Users\\user\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe" },
+      { name: "chrome.exe", displayName: "Google Chrome", pid: 9104, window: true, title: "Google Chrome — 14 вкладок", path: "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" },
+      { name: "steam.exe", displayName: "Steam", pid: 19430, window: true, title: "Steam", path: "C:\\Program Files (x86)\\Steam\\steam.exe" },
     ];
     m.installed = [
       { name: "Telegram Desktop", path: "C:\\Users\\user\\AppData\\Roaming\\Telegram Desktop\\Telegram.exe" },
@@ -1616,7 +1647,7 @@ function apOpenAdd() {
   renderModal();
 }
 function apOpenWindows() {
-  modal = { kind: "ap-windows", apps: null };
+  modal = { kind: "ap-windows", apps: null, showSystem: false };
   if (DEMO) { apLoadApps(modal); renderModal(); return; }
   renderModal();
   const m = modal;
@@ -1653,7 +1684,7 @@ function apCandidates(m, q, limit) {
     seen.add(k);
     out.push({ name, path, src, score: score + (src === "run" && extra && extra.window ? 0.5 : 0), extra, mask: (extra && extra.mask) || "" });
   };
-  (m.apps || []).forEach((a) => push(a.name.replace(/\.exe$/i, ""), a.path, "run", a));
+  (m.apps || []).forEach((a) => push(apWinName(a), a.path, "run", a));
   (m.installed || []).forEach((a) => push(a.name, a.path, "inst"));
   out.sort((a, b) => b.score - a.score);
   return out.slice(0, limit);
@@ -1763,19 +1794,26 @@ function apAddHTML() {
 function apWindowsHTML() {
   const m = modal;
   const have = new Set((cfg().rules || []).map((r) => apKey(r.process)));
-  const list = (m.apps || []).filter((a) => a.window);
-  const rows = list.map((a) => {
+  const user = [], system = [];
+  for (const app of m.apps || []) {
+    if (app.window) (app.system ? system : user).push(app);
+  }
+  const rows = (list) => list.map((a) => {
     const proc = apGeneralized(a.path, a.mask);
+    const label = apWinName(a);
     const added = have.has(apKey(a.path)) || have.has(apKey(a.name)) || have.has(apKey(proc));
-    return `<div class="ap-win">${appIconHTML(a.path, "width:28px;height:28px;border-radius:7px;font-size:12px")}<span class="txt"><span class="nm">${esc(a.title || a.name)}</span><span class="sub">${esc(a.name)} · PID ${a.pid} · ${esc(a.path)}</span></span>
-      ${added ? `<span class="done">${icon("check", 14)}Уже в правилах</span>` : `<button class="btn sm pri" type="button" data-act="ap-win-add" data-name="${esc(a.name)}" data-path="${esc(proc)}">Добавить</button>`}</div>`;
+    return `<div class="ap-win">${appIconHTML(a.path, "width:28px;height:28px;border-radius:7px;font-size:12px")}<span class="txt"><span class="nm">${esc(label)}</span><span class="sub">${esc(a.path || "")}</span></span>
+      ${added ? `<span class="done">${icon("check", 14)}Уже в правилах</span>` : `<button class="btn sm pri" type="button" data-act="ap-win-add" data-name="${esc(a.name)}" data-label="${esc(label)}" data-path="${esc(proc)}">Добавить</button>`}</div>`;
   }).join("");
-  const none = m.error ? "Не удалось получить список окон: " + m.error : "Открытых окон не найдено.";
-  const body = m.apps === null ? `<div class="ap-none">Загружаю окна…</div>` : rows || `<div class="ap-none">${esc(none)}</div>`;
+  const none = m.error ? "Не удалось получить список окон: " + m.error :
+    system.length ? "Открыты только служебные окна." : "Открытых окон не найдено.";
+  const body = m.apps === null ? `<div class="ap-none">Загружаю окна…</div>` : rows(user) || `<div class="ap-none">${esc(none)}</div>`;
+  const toggle = system.length ? `<button class="btn" type="button" data-act="ap-win-system" aria-expanded="${m.showSystem}">${m.showSystem ? "Скрыть служебные" : "Показать служебные"} (${system.length})</button>` : "";
   return `<div class="scrim"><form class="dialog ap-dlg" id="dlg">
     <div class="ap-dlg-h"><span class="ic">${icon("window", 16)}</span><div><h2>Запущенные окна Windows</h2><div class="dsub">Выберите программу, чтобы сразу добавить её в правила</div></div></div>
-    <div class="body"><div class="ap-wins">${body}</div></div>
-    <div class="footer"><button class="btn" type="button" data-act="cancel">Закрыть</button></div>
+    <div class="body"><div class="ap-wins">${body}</div>
+      ${m.showSystem && system.length ? `<h3>Служебные окна</h3><div class="ap-wins">${rows(system)}</div>` : ""}</div>
+    <div class="footer">${toggle}<button class="btn" type="button" data-act="cancel">Закрыть</button></div>
   </form></div>`;
 }
 
@@ -1784,7 +1822,7 @@ function apEditHTML() {
   const r = cfg().rules[m.index] || {};
   const n = (r.companions || []).length;
   return `<div class="scrim"><form class="dialog narrow ap-dlg" id="dlg">
-    <div class="ap-dlg-h"><span class="ic">${icon("edit", 16)}</span><div><h2>Путь процесса</h2><div class="dsub">${esc(apLabel(r.process))}</div></div></div>
+    <div class="ap-dlg-h"><span class="ic">${icon("edit", 16)}</span><div><h2>Путь процесса</h2><div class="dsub">${esc(apRuleName(r))}</div></div></div>
     <div class="body"><label class="lbl" for="ap-edit-v">Имя файла, путь или маска</label>
     <div class="field"><input class="mono" id="ap-edit-v" value="${esc(m.value)}" autocomplete="off" autofocus></div>
     <div class="help">Знак * — любое количество символов в пути, например *\\Discord\\app-*\\Discord.exe. Имя без расширения (chrome) значит chrome.exe.</div>
@@ -1796,7 +1834,7 @@ function apEditHTML() {
 function apGroupNewHTML() {
   const m = modal;
   const rules = cfg().rules;
-  const members = m.members.map((j) => `<span class="ap-member">${appIconHTML(rules[j].process, "width:18px;height:18px;border-radius:5px;font-size:9px")}${esc(apLabel(rules[j].process))}<button type="button" data-act="ap-gnew-drop" data-i="${j}" title="Убрать из группы">${icon("close", 12)}</button></span>`).join("");
+  const members = m.members.map((j) => `<span class="ap-member">${appIconHTML(rules[j].process, "width:18px;height:18px;border-radius:5px;font-size:9px")}${esc(apRuleName(rules[j]))}<button type="button" data-act="ap-gnew-drop" data-i="${j}" title="Убрать из группы">${icon("close", 12)}</button></span>`).join("");
   return `<div class="scrim"><form class="dialog ap-dlg" id="dlg">
     <div class="ap-dlg-h"><span class="ic">${icon("folder", 16)}</span><div><h2>Создать группу приложений</h2><div class="dsub">${m.members.length} ${plural(m.members.length, "приложение", "приложения", "приложений")} под общим тумблером и маршрутом</div></div></div>
     <div class="body"><label class="lbl" for="ap-gnew-name">Название группы</label>
@@ -2155,10 +2193,17 @@ function appsModalClick(id, act) {
         apPatchAddModal();
       }).catch((err) => showToast(err.message));
     }
+    case "ap-win-system":
+      if (modal.kind !== "ap-windows") return;
+      modal.showSystem = !modal.showSystem;
+      return renderModal();
     case "ap-win-add": {
       const route = apDefaultRoute();
       const process = act.dataset.path || act.dataset.name;
-      apAddRule({ enabled: true, process, action: route.action, proxy: route.proxy });
+      const label = String(act.dataset.label || "").trim();
+      const rule = { enabled: true, process, action: route.action, proxy: route.proxy };
+      if (label) rule.name = label;
+      apAddRule(rule);
       return renderModal();
     }
     case "ap-gnew-preset": modal.name = act.dataset.name; return renderModal();
@@ -2172,13 +2217,14 @@ function appsModalClick(id, act) {
 function apAddRule(rule) {
   const rules = cfg().rules;
   const dup = rules.find((r) => apKey(r.process) === apKey(rule.process));
-  const label = apLabel(rule.process);
+  const label = apRuleName(rule);
   if (dup) {
     if (!apOn(dup.enabled)) { dup.enabled = true; apSave(`Правило для ${label} уже было — включено`); }
     else showToast(`Правило для ${label} уже есть`);
     return;
   }
   if (!rule.proxy) delete rule.proxy;
+  if (!rule.name) delete rule.name;
   rules.unshift(rule);
   apSelected.clear();
   apSave(`${label} добавлено в активные`);

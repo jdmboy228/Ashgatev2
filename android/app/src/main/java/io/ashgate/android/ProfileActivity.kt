@@ -2,8 +2,11 @@ package io.ashgate.android
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipboardManager
 import android.content.Intent
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -17,7 +20,7 @@ import kotlin.concurrent.thread
 /**
  * Adds or edits a profile. VLESS takes a vless:// link or a 3x-ui
  * subscription address (every XHTTP server of it becomes a profile); SOCKS5
- * and HTTP take the form. The Go core checks all of it.
+ * and HTTP take the form or a pasted link. The Go core checks all of it.
  */
 class ProfileActivity : Activity() {
     companion object {
@@ -26,6 +29,8 @@ class ProfileActivity : Activity() {
 
     private lateinit var kind: RadioGroup
     private lateinit var link: EditText
+    private lateinit var proxyLink: EditText
+    private val activeLink get() = if (kind.checkedRadioButtonId == R.id.kind_vless) link else proxyLink
     private lateinit var proxy: View
     private lateinit var error: TextView
     private lateinit var save: Button
@@ -39,6 +44,9 @@ class ProfileActivity : Activity() {
 
     /** False until the first onResume: the RadioGroup restores its state before that. */
     private var userReady = false
+    private var updating = false
+    private var confirmPlainHttp = false
+    private lateinit var linkState: ProfileLinkState
 
     @Volatile
     private var closed = false
@@ -50,6 +58,7 @@ class ProfileActivity : Activity() {
         setContentView(R.layout.profile)
         kind = findViewById(R.id.kind)
         link = findViewById(R.id.link)
+        proxyLink = findViewById(R.id.proxy_link)
         proxy = findViewById(R.id.proxy)
         error = findViewById(R.id.error)
         save = findViewById(R.id.save)
@@ -58,11 +67,14 @@ class ProfileActivity : Activity() {
         delete = findViewById(R.id.delete)
 
         id = intent.getStringExtra("id")
+        confirmPlainHttp = savedInstanceState?.getBoolean("confirmPlainHttp") == true
+        linkState = ProfileLinkState(savedInstanceState?.getBoolean("acceptedLink") == true)
         kind.setOnCheckedChangeListener { _, checked ->
             val newKind = kindOf(checked)
             val oldKind = currentKind
             currentKind = newKind
-            if (userReady && oldKind != null && oldKind != newKind) {
+            if (userReady && !updating && oldKind != null && oldKind != newKind) {
+                error.visibility = View.GONE
                 AppLog.i(
                     LogComponent.UI,
                     LogEvents.UI_TOGGLE_CHANGE,
@@ -72,8 +84,24 @@ class ProfileActivity : Activity() {
             }
             link.visibility = if (checked == R.id.kind_vless) View.VISIBLE else View.GONE
             proxy.visibility = if (checked == R.id.kind_vless) View.GONE else View.VISIBLE
+            proxyLink.visibility = proxy.visibility
             findViewById<View>(R.id.proxy_note).visibility = proxy.visibility
         }
+        findViewById<Button>(R.id.paste_link).onClick {
+            val clip = try {
+                getSystemService(ClipboardManager::class.java)?.primaryClip
+            } catch (_: SecurityException) {
+                null
+            }
+            val value = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.text?.toString()
+            if (value.isNullOrBlank()) {
+                error.setText(R.string.clipboard_empty)
+                error.visibility = View.VISIBLE
+            } else {
+                activeLink.setText(value)
+            }
+        }
+        findViewById<Button>(R.id.parse_link).onClick { parseLink() }
         save.onClick {
             AppLog.d(
                 LogComponent.UI,
@@ -85,18 +113,18 @@ class ProfileActivity : Activity() {
         }
 
         if (Store.isOpen) {
-            bindProfile(Store.find(this, id))
+            bindProfile(Store.find(this, id), savedInstanceState != null)
         } else {
             // При холодном восстановлении после process death открываем Keystore в фоне.
-            save.isEnabled = false
+            setButtonsEnabled(false)
             thread {
                 val usable = Store.usable(this)
                 val old = if (usable) Store.find(this, id) else null
                 runOnUiThread {
                     if (closed || isFinishing || isDestroyed) return@runOnUiThread
                     if (!usable) return@runOnUiThread finish()
-                    save.isEnabled = true
-                    bindProfile(old)
+                    setButtonsEnabled(true)
+                    bindProfile(old, savedInstanceState != null)
                 }
             }
         }
@@ -113,18 +141,29 @@ class ProfileActivity : Activity() {
         userReady = true
     }
 
-    private fun bindProfile(old: JSONObject?) {
-        kind.check(
-            when (old?.optString("kind")) {
-                "socks5" -> R.id.kind_socks5
-                "http" -> R.id.kind_http
-                else -> R.id.kind_vless
-            },
-        )
+    override fun onSaveInstanceState(outState: Bundle) {
+        outState.putBoolean("confirmPlainHttp", confirmPlainHttp)
+        outState.putBoolean("acceptedLink", linkState.accepted)
+        super.onSaveInstanceState(outState)
+    }
+
+    private fun bindProfile(old: JSONObject?, restoring: Boolean) {
+        if (!restoring) {
+            kind.check(
+                when (old?.optString("kind")) {
+                    "socks5" -> R.id.kind_socks5
+                    "http" -> R.id.kind_http
+                    else -> R.id.kind_vless
+                },
+            )
+            if (old != null && old.optString("kind") == "vless") {
+                link.setText(old.optString("link"))
+                linkState = ProfileLinkState(accepted = true)
+            }
+        }
         currentKind = kindOf(kind.checkedRadioButtonId)
         if (old != null) {
-            link.setText(old.optString("link"))
-            if (old.optString("kind") != "vless") {
+            if (!restoring && old.optString("kind") != "vless") {
                 field(R.id.name).setText(old.optString("name"))
                 field(R.id.host).setText(old.optString("host"))
                 field(R.id.port).setText(old.optInt("port").toString())
@@ -171,6 +210,54 @@ class ProfileActivity : Activity() {
                     startActivityForResult(Intent(this@ProfileActivity, QrScanActivity::class.java), REQ_QR_SCAN)
                 }
             }
+        }
+        val watcher = object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence, start: Int, before: Int, count: Int) = Unit
+
+            override fun afterTextChanged(s: Editable) {
+                if (!userReady || updating) return
+                if (s === link.text) linkState.edited()
+                error.visibility = View.GONE
+            }
+        }
+        for (fieldId in listOf(R.id.link, R.id.proxy_link, R.id.name, R.id.host, R.id.port, R.id.user, R.id.pass)) {
+            field(fieldId).addTextChangedListener(watcher)
+        }
+    }
+
+    private fun showLinkError(message: Int) {
+        error.setText(message)
+        error.visibility = View.VISIBLE
+    }
+
+    private fun parseLink() {
+        val value = activeLink.text.toString().trim()
+        updating = true
+        try {
+            error.visibility = View.GONE
+            when (val input = linkState.parse(value, activeLink === link)) {
+                ProfileInput.Kind.INVALID_PROXY -> showLinkError(R.string.invalid_proxy_link)
+                ProfileInput.Kind.INSECURE_SUBSCRIPTION -> showLinkError(R.string.sub_insecure)
+                is ProfileInput.Proxy -> {
+                    if (activeLink === link) link.text.clear()
+                    proxyLink.text.clear()
+                    confirmPlainHttp = input.confirmPlainHttp
+                    kind.check(if (input.kind == "http") R.id.kind_http else R.id.kind_socks5)
+                    field(R.id.name).setText(input.name)
+                    field(R.id.host).setText(input.host)
+                    field(R.id.port).setText(input.port.toString())
+                    field(R.id.user).setText(input.user)
+                    field(R.id.pass).setText(input.pass)
+                }
+                ProfileInput.Kind.LINK, ProfileInput.Kind.SUBSCRIPTION -> {
+                    if (activeLink === proxyLink) proxyLink.text.clear()
+                    kind.check(R.id.kind_vless)
+                    if (link.text.toString() != value) link.setText(value)
+                }
+            }
+        } finally {
+            updating = false
         }
     }
 
@@ -269,6 +356,8 @@ class ProfileActivity : Activity() {
     private fun text(id: Int): String = field(id).text.toString()
 
     private fun setButtonsEnabled(enabled: Boolean) {
+        findViewById<Button>(R.id.paste_link).isEnabled = enabled
+        findViewById<Button>(R.id.parse_link).isEnabled = enabled
         save.isEnabled = enabled
         scanQr.isEnabled = enabled
         showQr.isEnabled = enabled
@@ -281,10 +370,25 @@ class ProfileActivity : Activity() {
     }
 
     private fun save() {
+        val vless = activeLink === link
+        if (linkState.needsParse(vless, activeLink.text)) return showLinkError(R.string.parse_link_first)
+        if (vless && link.text.isBlank()) return showLinkError(R.string.invalid_proxy_link)
+        if (confirmPlainHttp && kind.checkedRadioButtonId == R.id.kind_http) {
+            AlertDialog.Builder(this)
+                .setMessage(R.string.proxy_http_warning)
+                .setNegativeButton(R.string.cancel, null)
+                .setPositiveButton(R.string.save_plain_http) { _, _ -> persistForm() }
+                .show()
+            return
+        }
+        persistForm()
+    }
+
+    private fun persistForm() {
         error.visibility = View.GONE
         setButtonsEnabled(false)
         val vless = kind.checkedRadioButtonId == R.id.kind_vless
-        val pasted = link.text.toString().trim()
+        val pasted = if (vless) link.text.toString().trim() else ""
         val proxyKind = if (kind.checkedRadioButtonId == R.id.kind_http) "http" else "socks5"
         val form = listOf(R.id.name, R.id.host, R.id.port, R.id.user, R.id.pass).map(::text)
         val mode = if (id == null) "create" else "edit"

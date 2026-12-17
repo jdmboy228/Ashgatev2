@@ -183,7 +183,7 @@ expect text "ОТКЛЮЧЕНО"
 expect text "Туннель выключен"
 shot 1-main-off
 
-# A profile: Профиль → Добавить профиль → paste the link → Сохранить.
+# A profile: Профиль → Добавить профиль → type the link → Разобрать → Сохранить.
 tap_below text "Профиль"
 expect text "Профили"
 tap text "Добавить профиль"
@@ -195,8 +195,10 @@ if printf '%s\n' "$ime_dump" | grep -q "mInputShown=true"; then
   adb shell input keyevent KEYCODE_BACK
   sleep "$POST_ACTION_SLEEP"
 fi
-# Material buttons are all caps on screen ("СОХРАНИТЬ"), so go by id.
-tap id "$PKG:id/save"
+# Material buttons are all caps on screen ("РАЗОБРАТЬ", "СОХРАНИТЬ"), so go by id.
+# Both may be under the fold on the short emulator screen while the keyboard is up.
+tap_below id "$PKG:id/parse_link"
+tap_below id "$PKG:id/save"
 expect text "server.example"
 shot 2-profiles
 adb shell input keyevent KEYCODE_BACK
