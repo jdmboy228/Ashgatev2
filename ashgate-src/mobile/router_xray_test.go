@@ -17,6 +17,65 @@ import (
 	"ashgate/internal/mobilecfg"
 )
 
+func TestCompactYandexRoutes(t *testing.T) {
+	p, err := mobilecfg.FromLink(fakeLink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, ipv6 := range []bool{false, true} {
+		raw, err := mobilecfg.XrayJSONCompact(p, "192.0.2.99", ipv6)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw = bytes.ReplaceAll(raw, []byte(`,"geosite:category-ru"`), nil)
+		cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		inst, err := core.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inst.Close()
+		router := inst.GetFeature(routing.RouterType()).(routing.Router)
+		for _, network := range []xnet.Network{xnet.Network_TCP, xnet.Network_UDP} {
+			for _, ip := range []string{"192.0.2.10", "2001:db8::10"} {
+				web := mobilecfg.TagDirect
+				if !ipv6 && ip == "2001:db8::10" {
+					web = mobilecfg.TagBlock
+					if network == xnet.Network_TCP {
+						web = "ru-https-v4"
+					}
+				}
+				for host, want := range map[string]string{
+					"yandex.ru": web, "ya.ru": web, "mail.ru": web,
+					"yastatic.net": web, "avatars.mds.yandex.net": web,
+					"common.dot.dns.yandex.net": mobilecfg.TagBlock,
+					"resolver.dns.yandex.ru":    mobilecfg.TagBlock,
+					"yandex.ru.example.org":     mobilecfg.TagProxy,
+				} {
+					if got := pickRoute(router, mobilecfg.TagTun, network, ip, 443, host); got != want {
+						t.Errorf("IPv6=%t %v %s %s: got %s, want %s", ipv6, network, ip, host, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func pickRoute(router routing.Router, inbound string, network xnet.Network, ip string, port uint16, domain string) string {
+	out := &session.Outbound{Target: xnet.Destination{Network: network, Address: xnet.ParseAddress(ip), Port: xnet.Port(port)}}
+	if domain != "" {
+		out.RouteTarget = xnet.Destination{Network: network, Address: xnet.DomainAddress(domain), Port: xnet.Port(port)}
+	}
+	ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: inbound})
+	ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{out})
+	if route, err := router.PickRoute(routingsession.AsRoutingContext(ctx)); err == nil {
+		return route.GetOutboundTag()
+	}
+	return mobilecfg.TagProxy
+}
+
 // TestRouterWithoutGeodata verifies real Xray routing from mobilecfg without
 // requiring geosite.dat (stripping only geosite:category-ru from the JSON),
 // including Yandex DoH/DoT blocking, RU CIDRs, and allowDirectIPv6 fast-fail.
@@ -74,17 +133,7 @@ func TestRouterWithoutGeodata(t *testing.T) {
 				{"LAN v6", mobilecfg.TagTun, xnet.Network_TCP, "fd00::10", 443, "", mobilecfg.TagDirect},
 			}
 			for _, c := range cases {
-				target := xnet.Destination{Network: c.network, Address: xnet.ParseAddress(c.ip), Port: xnet.Port(c.port)}
-				out := &session.Outbound{Target: target}
-				if c.domain != "" {
-					out.RouteTarget = xnet.Destination{Network: c.network, Address: xnet.DomainAddress(c.domain), Port: xnet.Port(c.port)}
-				}
-				ctx := session.ContextWithInbound(context.Background(), &session.Inbound{Tag: c.inbound})
-				ctx = session.ContextWithOutbounds(ctx, []*session.Outbound{out})
-				got := mobilecfg.TagProxy
-				if route, err := router.PickRoute(routingsession.AsRoutingContext(ctx)); err == nil {
-					got = route.GetOutboundTag()
-				}
+				got := pickRoute(router, c.inbound, c.network, c.ip, c.port, c.domain)
 				if got != c.want {
 					t.Errorf("%s goes to %q, want %q", c.what, got, c.want)
 				}

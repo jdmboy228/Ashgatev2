@@ -356,7 +356,7 @@ func XrayJSONWithAddress(p Profile, resolvedIP string) ([]byte, error) {
 // для быстрого fallback без таймаутов freedom, тогда как зарубежный IPv6
 // продолжает идти через TagProxy.
 func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]byte, error) {
-	return xrayJSON(p, resolvedIP, allowDirectIPv6, true)
+	return xrayJSON(p, resolvedIP, allowDirectIPv6, false)
 }
 
 // XrayJSONCompact строит компактный JSON-документ Xray для vless.RunCompact:
@@ -364,10 +364,10 @@ func XrayJSONWithOptions(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]
 // ruGuard через rubypass.ContainsAddr без пересборки IPMatcher). Для HTTP-прокси
 // RU CIDR сохраняются в JSON, т.к. правило блокировки UDP стоит после них.
 func XrayJSONCompact(p Profile, resolvedIP string, allowDirectIPv6 bool) ([]byte, error) {
-	return xrayJSON(p, resolvedIP, allowDirectIPv6, p.Kind == KindHTTP)
+	return xrayJSON(p, resolvedIP, allowDirectIPv6, true)
 }
 
-func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, includeRUCIDRs bool) ([]byte, error) {
+func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, compact bool) ([]byte, error) {
 	proxy, err := proxyOutbound(p, resolvedIP)
 	if err != nil {
 		return nil, err
@@ -379,8 +379,7 @@ func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, includeRUCIDRs bool
 		"port":     0,
 		"settings": map[string]any{"name": "ashgate", "mtu": MTU},
 		// Route by the name the app asked for (TLS SNI, HTTP Host, QUIC);
-		// the connection still goes to the address the app chose, so
-		// nothing is resolved a second time outside the tunnel.
+		// keep the app's address except for stale RU HTTPS IPv6 targets below.
 		"sniffing": map[string]any{"enabled": true, "destOverride": []string{"http", "tls", "quic"}, "routeOnly": true},
 	}
 	dnsOut := map[string]any{
@@ -412,6 +411,15 @@ func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, includeRUCIDRs bool
 		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "port": DoTPort, "outboundTag": TagProxy},
 	}
 	if !allowDirectIPv6 {
+		// The TUN has already accepted TCP by the time SNI is available.
+		// Closing it here can prevent the browser from trying an A record.
+		// RunCompact installs a fail-closed IPv4 handler for this rule only.
+		if compact {
+			rules = append(rules, map[string]any{
+				"type": "field", "inboundTag": []string{TagTun}, "network": "tcp", "port": "443",
+				"domain": direct, "ip": []string{"::/0"}, "outboundTag": vless.TagRUHTTPSv4,
+			})
+		}
 		rules = append(rules, map[string]any{
 			"type":        "field",
 			"inboundTag":  []string{TagTun},
@@ -423,7 +431,7 @@ func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, includeRUCIDRs bool
 	rules = append(rules,
 		map[string]any{"type": "field", "inboundTag": []string{TagTun}, "domain": direct, "outboundTag": TagDirect},
 	)
-	if includeRUCIDRs {
+	if !compact || p.Kind == KindHTTP {
 		v4CIDRs, v6CIDRs := ruCIDRs()
 		v6Outbound := TagDirect
 		if !allowDirectIPv6 {
@@ -481,6 +489,9 @@ func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, includeRUCIDRs bool
 			"0":                    map[string]any{"connIdle": 300, "uplinkOnly": 2, "downlinkOnly": 5, "bufferSize": 64},
 			strconv.Itoa(DNSLevel): map[string]any{"connIdle": 10, "bufferSize": 16},
 		}},
+	}
+	if compact && !allowDirectIPv6 {
+		doc["outbounds"] = append(doc["outbounds"].([]any), map[string]any{"tag": vless.TagRUHTTPSv4, "protocol": "blackhole"})
 	}
 	return json.Marshal(doc)
 }

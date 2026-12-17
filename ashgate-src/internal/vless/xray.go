@@ -484,6 +484,12 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
 					directH := obm.GetHandler(tagDirect)
 					blockH := obm.GetHandler(tagBlock)
+					if ru.matchRUCIDRs && !ru.desktopMode && !ru.allowDirectIPv6 {
+						if err := installRUHTTPSv4(inst, obm, directH); err != nil {
+							_ = inst.Close()
+							return nil, err
+						}
+					}
 					if err := obm.RemoveHandler(context.Background(), tagProxy); err != nil {
 						_ = inst.Close()
 						return nil, err
