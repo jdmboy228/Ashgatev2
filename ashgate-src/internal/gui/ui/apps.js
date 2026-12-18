@@ -629,9 +629,12 @@ function apPaintGlobal() {
   apSetText(card.querySelector(".global-status"), state.running ? "" : "Остановлен");
   const list = card.querySelector("#global-list");
   if (list._rows !== rows) {
-    list.replaceChildren(...rows.values());
+    list.replaceChildren(...(apGlobal.order || rows.values()));
     list._rows = rows;
-    if (expanded && rows.size) apRenderGlobalApps();
+    list.onmouseleave = () => {
+      if (apGlobal.sortPending) apSortGlobalApps(list);
+    };
+    if (expanded && apGlobal.sortPending) apSortGlobalApps(list);
   }
   card.querySelector(".global-toggle").disabled = !proxy;
   card.querySelector(".global-toggle").setAttribute("aria-expanded", String(expanded));
@@ -683,7 +686,7 @@ function apRenderGlobalApps() {
     if (!app) {
       const path = p.path || p.name;
       const name = /^PID \d+$/i.test(path) ? "Неизвестное приложение" : baseName(path);
-      app = { name, path, pids: [], up: 0, down: 0, upRate: 0, downRate: 0, flows: 0 };
+      app = { name, path, system: !!p.system, pids: [], up: 0, down: 0, upRate: 0, downRate: 0, flows: 0 };
       apps.set(key, app);
     }
     app.pids.push(p.pid);
@@ -694,33 +697,53 @@ function apRenderGlobalApps() {
     row.remove();
     rows.delete(key);
   }
-  const now = Date.now();
-  let wake = Infinity;
-  const ordered = [];
+  const added = [];
   for (const [key, p] of apps) {
     let row = rows.get(key);
     if (!row) {
       row = document.createElement("div");
-      row.className = "global-process";
+      row.system = p.system;
+      row.className = p.system ? "global-process system" : "global-process";
       row.setAttribute("role", "listitem");
       rows.set(key, row);
       row.dataset.name = p.name;
-      row.innerHTML = `<div class="global-identity">${appIconHTML(p.path)}<span class="global-name">${esc(p.name)}</span></div>${apGlobalCountersHTML()}`;
+      const badge = p.system ? '<small class="system-label">Системное</small>' : "";
+      row.innerHTML = `<div class="global-identity">${appIconHTML(p.path)}<span class="global-name">${esc(p.name)}</span>${badge}</div>${apGlobalCountersHTML()}`;
+      added.push(row);
     }
     const title = (p.path === "PID " + p.pids[0] ? "" : p.path + "\n") + "PID " + p.pids.sort((a, b) => a - b).join(", ");
     if (row.title !== title) row.title = title;
     apGlobalCounters(row, p);
-    // Keep a short pause between bursts from reordering the list. Idle SSE
-    // streams send no heartbeat, so schedule the final demotion ourselves.
-    const moving = p.upRate + p.downRate > 0;
-    if (moving) row.hotUntil = now + 2000;
-    else if (row.hotUntil > now) wake = Math.min(wake, row.hotUntil);
-    row.tier = row.hotUntil > now ? 0 : p.flows ? 1 : 2;
-    ordered.push(row);
+    if (row.total !== p.up + p.down) apGlobal.sortPending = true;
+    row.total = p.up + p.down;
   }
+  // Insert newcomers without moving existing rows between scheduled sorts.
+  if (added.length) {
+    const firstSystem = list.querySelector(".system");
+    for (const row of added.sort(apGlobalOrder)) list.insertBefore(row, row.system ? null : firstSystem);
+  }
+  if (added.length || rows.size !== apGlobal.order?.length) apGlobal.order = Array.from(list.children);
+  if (apGlobal.sortPending && !apGlobal.sortTimer) apSortGlobalApps(list);
+}
+
+function apGlobalOrder(a, b) {
+  return Number(a.system) - Number(b.system) || b.total - a.total ||
+    apCollator.compare(a.dataset.name, b.dataset.name);
+}
+
+function apSortGlobalApps(list) {
   clearTimeout(apGlobal.sortTimer);
-  if (wake < Infinity) apGlobal.sortTimer = setTimeout(apRenderGlobalApps, wake - now);
-  ordered.sort((a, b) => a.tier - b.tier || apCollator.compare(a.dataset.name, b.dataset.name));
+  apGlobal.sortTimer = null;
+  if (!apWantsGlobalProcs() || list !== document.getElementById("global-list") || list.matches(":hover")) return;
+  const now = Date.now();
+  const wait = (apGlobal.nextSort || 0) - now;
+  if (wait > 0) {
+    apGlobal.sortTimer = setTimeout(() => apSortGlobalApps(list), wait);
+    return;
+  }
+  apGlobal.sortPending = false;
+  apGlobal.nextSort = now + 10000;
+  const ordered = apGlobal.order.sort(apGlobalOrder);
   ordered.forEach((row, i) => {
     if (list.children[i] !== row) list.insertBefore(row, list.children[i] || null);
   });
@@ -774,7 +797,8 @@ function apSkeletonHTML() {
     <div class="ap-list" data-ap-list="active"></div>
     <div class="ap-none" data-ap-none="active" hidden></div>
   </div>
-  <div class="ap-list" data-ap-list="inactive"></div>`;
+  <div class="ap-list" data-ap-list="inactive"></div>
+  <div data-ap-selection></div>`;
 }
 
 // setText writes only when the text changed: a poll must not touch the DOM
@@ -845,7 +869,8 @@ function fillApps() {
   const groupsOn = active.filter((u) => u.group).length;
 
   const top = host.querySelector("[data-ap-top]");
-  if (top) setHTML(top, ksNotice() + apKillBanner() + (apSelected.size ? apSelectionBar(rules.filter(apSelectable).length) : ""));
+  if (top) setHTML(top, ksNotice() + apKillBanner());
+  setHTML(host.querySelector("[data-ap-selection]"), apSelected.size ? apSelectionBar(rules.filter(apSelectable).length) : "");
 
   const secA = host.querySelector('[data-ap-sec="active"]');
   if (secA) {
@@ -965,6 +990,13 @@ function apUpdateUnit(el, u, now) {
   el.dataset.key = key;
   const sig = apRuleBodyHTML(u.index, !!u.inGroup);
   if (el._sig !== sig) { el.innerHTML = sig; el._sig = sig; }
+  // Patch selection in place so Space and Enter keep keyboard focus.
+  const select = el.querySelector(".ap-select");
+  if (select) {
+    const picked = apSelected.has(u.index);
+    select.parentElement.classList.toggle("picked", picked);
+    select.setAttribute("aria-pressed", String(picked));
+  }
   apPatchTele(el);
 }
 
@@ -1279,20 +1311,20 @@ function apRuleBodyHTML(i, inGroup) {
   if (!r) return "";
   const s = apStatus(r);
   const eff = apEffective(r);
-  const selected = apSelected.has(i);
   const path = apPath(r.process);
   const key = apKey(r.process);
   const members = apRuleMembers(r);
   const open = !!key && apExpanded.has(key);
   // Grouped rules take the group's selection, route and switch.
-  const check = inGroup ? "" : `<button class="ap-check${selected ? " on" : ""}" type="button" data-act="ap-select" data-i="${i}" title="${selected ? "Снять выбор" : "Выбрать правило для группировки"}" aria-pressed="${selected}">${selected ? icon("check", 12) : ""}</button>`;
+  const select = inGroup ? "" : `<button class="ap-select" type="button" data-act="ap-select" data-i="${i}" aria-label="Выбрать правило ${esc(apRuleName(r))}" aria-pressed="false"></button>`;
   const route = inGroup ? "" : apRouteBadge("r:" + key, r.action, r.proxy || "", s.bad);
   apTele["r" + i] = apTelemetry(s);
   const pill = members.length
     ? `<button type="button" class="ap-sub-pill${open ? " open" : ""}" data-act="ap-sub-toggle" data-i="${i}" title="Показать связанные и дочерние процессы">${icon("chevr", 12)}<span>+${members.length} ${apProcWord(members.length)}</span></button>`
     : "";
-  const card = `<div class="ap-card${eff.enabled ? "" : " dim"}${inGroup ? " member" : ""}${selected ? " picked" : ""}">
-    <div class="ap-left">${inGroup ? "" : `<span class="ap-slot">${check}</span>`}<span class="ap-ic">${appIconHTML(apPath(r.process))}<i class="ap-dot ${s.dot}" title="${esc(s.error || (s.flows ? "Трафик идёт через прокси" : s.line))}"></i></span>
+  const card = `<div class="ap-card${eff.enabled ? "" : " dim"}${inGroup ? " member" : ""}">
+    ${select}
+    <div class="ap-left"><span class="ap-ic">${appIconHTML(path)}<i class="ap-dot ${s.dot}" title="${esc(s.error || (s.flows ? "Трафик идёт через прокси" : s.line))}"></i></span>
       <div class="ap-name"><div class="nm"><span>${esc(apRuleName(r))}</span>${s.badge ? `<em class="bad">${esc(s.badge)}</em>` : ""}${apVersionBadge(r) ? `<em class="ver" title="Путь содержит папку версии: после обновления приложения правило перестанет совпадать. Обобщить — в меню правила.">версия</em>` : ""}${pill}</div>
       <div class="sub"><span class="path" title="${esc(path)}">${esc(baseName(path) || path)}</span></div></div></div>
     <div class="ap-tele" data-tele="r${i}"></div>
@@ -1616,8 +1648,14 @@ function appsClick(id, act) {
       if (page !== "rules" || !apGlobal.proxy) return;
       apGlobal.expanded = !apGlobal.expanded;
       clearTimeout(apGlobal.sortTimer);
+      apGlobal.sortTimer = null;
+      apGlobal.nextSort = 0;
+      apGlobal.sortPending = false;
       apGlobal.instances = new Map();
-      if (apGlobal.expanded) apGlobal.rows = new Map();
+      if (apGlobal.expanded) {
+        apGlobal.rows = new Map();
+        apGlobal.order = [];
+      }
       apPaintGlobal();
       notifyView();
       return;

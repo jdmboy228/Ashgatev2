@@ -30,6 +30,8 @@ function element(parts = {}) {
 const counters = () => element({ ".dn": element(), ".up": element(), ".global-total": element() });
 function ui(initial, storage = new Map()) {
   const calls = [], summary = counters(), list = element(), detail = element(), count = element();
+  list.matches = selector => selector === ":hover" && !!list.hover;
+  list.querySelector = selector => selector === ".system" ? list.children.find(row => row.system) || null : null;
   const toggle = element({ span: count });
   const card = element({ ".global-summary": summary, ".global-selector": element(), ".global-status": element(), ".global-toggle": toggle,
     "#global-detail": detail, "#global-list": list, ".global-system": element(), ".global-empty": element() });
@@ -368,23 +370,84 @@ test("global rows aggregate PID deltas and filter system apps without changing t
   assert.equal(summary.querySelector(".global-total").textContent, "3 потока · 300 Б всего");
 });
 
-test("global activity ordering survives a brief pause and settles without another SSE tick", async () => {
+test("global traffic sorts by bytes at ten-second intervals and waits for mouseleave", async () => {
   const { ctx, event, press, list } = ui(snapshot("P1"));
-  let now = 100, settle;
+  let now = 100, settle, deadline;
   ctx.Date = { now: () => now };
-  ctx.setTimeout = fn => { settle = fn; };
+  ctx.setTimeout = (fn, delay) => { settle = fn; deadline = now + delay; return 1; };
   await press("ap-global-procs");
-  const idle = { ...proc, downRate: 0, upRate: 0 };
   const send = procs => event("rule_traffic", { global: { ...global, procs } });
-  send({ a: idle, z: other });
+  send({ a: proc, z: { ...other, down: 5000, downRate: 0, upRate: 0 } });
   const [z, a] = list.children;
   assert.equal(z.dataset.name, "Z.exe");
-  now += 500;
-  send({ z: { ...other, upRate: 0, downRate: 0 } });
-  assert.equal(list.children[0], z);
-  now += 2000;
+  for (let i = 1; i < 20; i++) {
+    now += 500;
+    send({ a: { ...proc, up: 10000 + i, downRate: 1024 * i } });
+    assert.equal(a.querySelector(".dn").textContent, "↓ " + i + " КБ/с");
+    assert.equal(list.children[0], z);
+    assert.equal(deadline, 10100);
+  }
+  list.hover = true;
+  now = deadline;
   settle();
-  assert.equal(list.children[0], a);
-  send({ z: other });
+  now += 500;
+  send({ a: { ...proc, up: 15000 } });
   assert.equal(list.children[0], z);
+  list.hover = false;
+  list.onmouseleave();
+  assert.equal(list.children[0], a);
+  send({ z: { ...other, down: 20000 } });
+  assert.equal(deadline, now + 10000);
+  assert.equal(list.children[0], a);
+  now = deadline;
+  settle();
+  assert.equal(list.children[0], z);
+});
+
+test("system rows stay below ordinary apps even with more traffic and late arrivals", async () => {
+  const { event, list, press } = ui(snapshot("P1"));
+  await press("ap-global-procs");
+  await press("ap-global-system");
+  const send = procs => event("rule_traffic", { global: { ...global, procs } });
+  const system = { ...other, system: true, up: 90000, name: "System", app: "system" };
+  send({ s: system, a: proc, t: { ...system, pid: 3, app: "svc", name: "Svc.exe", up: 99000 } });
+  send({ z: other });
+  assert.deepEqual(Array.from(list.children, r => r.dataset.name), ["A & B.exe", "Z.exe", "Svc.exe", "System"]);
+  for (const [i, row] of list.children.entries()) {
+    assert.equal(row.innerHTML.includes("Системное"), i >= 2);
+    assert.equal(row.className.includes("system"), i >= 2);
+  }
+  assert.match(source("app.css"), /\.global-process:not\(\.system\) \+ \.global-process\.system[^}]*border-top: 1px/);
+});
+
+test("free card clicks and native keyboard button share selection without replacing the card", () => {
+  const { ctx, ids } = ui(snapshot());
+  ctx.cfg().rules.push({ process: "opera.exe", enabled: true, action: "proxy", proxy: "P1" });
+  const button = element(), card = element({ ".ap-select": button }), bar = element();
+  button.dataset = { act: "ap-select", i: "0" };
+  button.parentElement = card;
+  const unit = element({ ".ap-select": button });
+  const update = () => ctx.apUpdateUnit(unit, { index: 0 }, 0);
+  ids["ap-body"].querySelector = s => s === "[data-ap-selection]" ? bar : null;
+  update();
+  const initial = unit._sig;
+  assert.match(initial, /<button class="ap-select" type="button"[^>]+aria-pressed="false"/);
+  assert.doesNotMatch(initial, /ap-check|ap-slot/);
+  assert.doesNotMatch(ctx.apRuleBodyHTML(0, true), /data-act="ap-select"/);
+  const click = (control, action) => ctx.onClick({ target: { closest: s =>
+    s === "[data-act]" ? action : s === ".ap-card" ? card : s.startsWith("button,") ? control : null } });
+  click(null, null);
+  update();
+  assert.equal(unit._sig, initial);
+  assert.equal(button.attrs["aria-pressed"], "true");
+  assert.equal(card.classList.picked, true);
+  assert.match(bar.innerHTML, /Выбрано правил: 1/);
+  click({}, null);
+  click({}, { dataset: { act: "ap-sub-toggle", i: "0" } });
+  assert.match(bar.innerHTML, /Выбрано правил: 1/);
+  click(button, button);
+  update();
+  assert.equal(button.attrs["aria-pressed"], "false");
+  assert.equal(card.classList.picked, false);
+  assert.equal(bar.innerHTML, "");
 });

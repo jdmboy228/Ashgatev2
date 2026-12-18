@@ -435,7 +435,9 @@ table.table { min-width: 560px; }
 .ap-alert .txt { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .ap-alert .txt b { font-weight: 600; }
 .ap-alert .err { margin-top: 2px; color: var(--tx2); font-family: "Cascadia Mono", "JetBrains Mono", Consolas, monospace; font-size: 12px; line-height: 16px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.ap-selbar { background: var(--card); border-color: color-mix(in srgb, var(--acc) 45%, transparent); }
+[data-ap-selection]:empty { display: none; }
+[data-ap-selection] { position: sticky; bottom: 8px; z-index: 2; }
+.ap-selbar { flex-wrap: wrap; background: var(--card); border-color: color-mix(in srgb, var(--acc) 45%, transparent); }
 .ap-selbar > svg { color: var(--acc); flex: none; }
 .ap-selbar .txt { flex: 1; min-width: 0; }
 .ap-selbar .txt b { font-weight: 600; }
@@ -565,6 +567,14 @@ table.table { min-width: 560px; }
 .global-process, .global-empty { border-top: 1px solid var(--div); padding: 8px 16px; }
 .global-process .global-name { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .global-process small { flex: none; }
+.global-process:not(.system) + .global-process.system {
+  margin-top: 10px; padding-top: 18px;
+  border-top: 1px solid color-mix(in srgb, var(--tx) 9%, transparent);
+}
+.global-process.system .global-identity, .global-process.system .global-stats { opacity: .78; }
+.global-process .system-label {
+  padding: 1px 6px; border-radius: 6px; background: var(--ctl); color: var(--tx2); font-size: 11px;
+}
 .global-card .global-summary {
   display: grid; grid-template-columns: minmax(0, 1fr) min(37%, 212px); grid-template-rows: 24px 32px 26px; gap: 2px 12px;
 }
@@ -667,16 +677,20 @@ table.table { min-width: 560px; }
 .ap-card:hover { background: var(--card-h); }
 .ap-card.dim .ap-name .nm, .ap-card.dim .ap-tele .l1 { color: var(--tx3); }
 .ap-card.dim .ap-ic { opacity: .55; }
-.ap-card.picked { border-color: var(--acc); }
+.ap-card:has(> .ap-select) { cursor: pointer; transition: background-color 160ms, border-color 160ms; }
+.ap-card:has(> .ap-select):hover { border-color: color-mix(in srgb, var(--acc) 32%, var(--stroke)); }
+.ap-card.picked, .ap-card.picked:hover {
+  background: color-mix(in srgb, var(--acc) 12%, var(--card));
+  border-color: color-mix(in srgb, var(--acc) 75%, var(--stroke));
+}
+.ap-select {
+  position: absolute; inset: 0; width: 100%; height: 100%; border: 0; padding: 0;
+  background: transparent; border-radius: inherit; pointer-events: none;
+}
+.ap-card:has(> .ap-select:focus-visible) { outline: 2px solid var(--acc); outline-offset: 2px; }
 
 .ap-left { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: 14px; }
 .ap-slot { width: 20px; height: 20px; flex: none; display: flex; align-items: center; justify-content: center; }
-.ap-check {
-  width: 20px; height: 20px; padding: 0; border-radius: 8px; display: grid; place-items: center;
-  border: 1px solid var(--strong); background: var(--ctl-p); color: var(--acc-tx);
-}
-.ap-check:hover { background: var(--ctl-h); }
-.ap-check.on { background: var(--acc); border-color: var(--acc); }
 .ap-ic, .ap-folder { position: relative; width: 32px; height: 32px; flex: none; }
 .ap-ic .appicon { width: 32px; height: 32px; }
 .appicon {

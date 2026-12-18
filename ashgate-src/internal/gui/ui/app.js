@@ -3475,7 +3475,10 @@ function onClick(e) {
     if (from !== to && !DEMO) notifyView();
     return;
   }
-  const act = e.target.closest("[data-act]");
+  let act = e.target.closest("[data-act]");
+  if (!act && !e.target.closest("button, a, input, select, textarea, label, [role=button], [role=switch]")) {
+    act = e.target.closest(".ap-card")?.querySelector(".ap-select");
+  }
   if (!act) return;
   const id = act.dataset.act;
   const i = Number(act.dataset.i);
