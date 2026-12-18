@@ -700,7 +700,8 @@ function appsHTML() {
   ${apGlobalHTML()}
   <div class="ap-rules-zone">
     <div id="ap-body"></div>
-  </div>`;
+  </div>
+  <p class="hint" data-ap-hint>${icon("info", 14)} Для системных служб Windows (svchost.exe, DNS) используйте «Настройки → Системный резолвер».</p>`;
 }
 function apSyncHead() {
   const head = document.getElementById("ap-head");
@@ -734,12 +735,7 @@ function apSkeletonHTML() {
     <div class="ap-list" data-ap-list="active"></div>
     <div class="ap-none" data-ap-none="active" hidden></div>
   </div>
-  <div class="ap-sec off" data-ap-sec="inactive">
-    <div class="ap-sec-h"><span class="t">Отключённые и неактивные</span><span class="c" data-ap-count></span><span class="note"></span></div>
-    <div class="ap-list" data-ap-list="inactive"></div>
-    <div class="ap-none" data-ap-none="inactive" hidden></div>
-  </div>
-  <p class="hint" data-ap-hint>${icon("info", 14)} Для системных служб Windows (svchost.exe, DNS) используйте «Настройки → Системный резолвер».</p>`;
+  <div class="ap-list" data-ap-list="inactive"></div>`;
 }
 
 // setText writes only when the text changed: a poll must not touch the DOM
@@ -807,7 +803,6 @@ function fillApps() {
     }
   });
   const activeCount = active.reduce((n, u) => n + (u.group ? u.members.filter((j) => apOn(rules[j].enabled)).length : 1), 0);
-  const inactiveCount = inactive.reduce((n, u) => n + (u.group ? u.members.length : 1), 0);
   const groupsOn = active.filter((u) => u.group).length;
 
   const top = host.querySelector("[data-ap-top]");
@@ -821,11 +816,6 @@ function fillApps() {
       setText(g, groupsOn ? `(${groupsOn} ${plural(groupsOn, "группа", "группы", "групп")})` : "");
       g.hidden = !groupsOn;
     }
-  }
-  const secB = host.querySelector('[data-ap-sec="inactive"]');
-  if (secB) {
-    setText(secB.querySelector("[data-ap-count]"), String(Math.max(0, inactiveCount)));
-    setText(secB.querySelector(".note"), apInactiveRouteText());
   }
 
   const listA = host.querySelector('[data-ap-list="active"]');
@@ -848,12 +838,7 @@ function fillApps() {
   const noneA = host.querySelector('[data-ap-none="active"]');
   if (noneA) {
     setText(noneA, apQuery ? "Ничего не найдено." : "Нет активных правил. Включите правило ниже или добавьте приложение.");
-    noneA.hidden = active.length > 0;
-  }
-  const noneB = host.querySelector('[data-ap-none="inactive"]');
-  if (noneB) {
-    setText(noneB, "Все правила включены.");
-    noneB.hidden = inactive.length > 0;
+    noneA.hidden = active.length > 0 || (!!apQuery && inactive.length > 0);
   }
 
   apFlipPlay(host, before);
@@ -1256,6 +1241,7 @@ function apRuleBodyHTML(i, inGroup) {
   const s = apStatus(r);
   const eff = apEffective(r);
   const selected = apSelected.has(i);
+  const path = apPath(r.process);
   const key = apKey(r.process);
   const members = apRuleMembers(r);
   const open = !!key && apExpanded.has(key);
@@ -1269,7 +1255,7 @@ function apRuleBodyHTML(i, inGroup) {
   const card = `<div class="ap-card${eff.enabled ? "" : " dim"}${inGroup ? " member" : ""}${selected ? " picked" : ""}">
     <div class="ap-left">${inGroup ? "" : `<span class="ap-slot">${check}</span>`}<span class="ap-ic">${appIconHTML(apPath(r.process))}<i class="ap-dot ${s.dot}" title="${esc(s.error || (s.flows ? "Трафик идёт через прокси" : s.line))}"></i></span>
       <div class="ap-name"><div class="nm"><span>${esc(apRuleName(r))}</span>${s.badge ? `<em class="bad">${esc(s.badge)}</em>` : ""}${apVersionBadge(r) ? `<em class="ver" title="Путь содержит папку версии: после обновления приложения правило перестанет совпадать. Обобщить — в меню правила.">версия</em>` : ""}${pill}</div>
-      <div class="sub"><span class="path">${esc(apPath(r.process))}</span></div></div></div>
+      <div class="sub"><span class="path" title="${esc(path)}">${esc(baseName(path) || path)}</span></div></div></div>
     <div class="ap-tele" data-tele="r${i}"></div>
     <div class="ap-routecell">${route}</div>
     <div class="ap-right">${apSwitch("ap-toggle", `data-i="${i}"`, apOn(r.enabled), apOn(r.enabled) ? "Выключить правило" : "Включить правило")}
@@ -1514,7 +1500,7 @@ function apRuleMenu(i, inGroup) {
     <div class="sep"></div>
     ${apVersionBadge(r) ? `<button type="button" data-act="ap-generalize" data-i="${i}">${icon("edit", 14)}<span class="txt"><span class="nm">Обобщить путь для обновлений</span><span class="sub">${esc(apVersionBadge(r))}</span></span></button>` : ""}
     <button type="button" data-act="ap-edit" data-i="${i}">${icon("edit", 14)}<span class="txt"><span class="nm">Изменить путь / маску…</span></span></button>
-    <button type="button" data-act="copy-text" data-text="${esc(r.process)}">${icon("copy", 14)}<span class="txt"><span class="nm">Скопировать путь</span></span></button>
+    <button type="button" data-act="copy-text" data-text="${esc(r.process)}" title="${esc(apPath(r.process))}">${icon("copy", 14)}<span class="txt"><span class="nm">Скопировать путь</span><span class="sub rule-path">${esc(apPath(r.process))}</span></span></button>
     <button type="button" class="danger" data-act="ap-del" data-i="${i}">${icon("trash", 14)}<span class="txt"><span class="nm">Удалить правило</span></span></button></div>`;
 }
 

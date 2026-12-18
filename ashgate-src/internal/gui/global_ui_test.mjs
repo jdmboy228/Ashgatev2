@@ -299,3 +299,34 @@ test("global mode ignores stale app counters and keeps explicit exceptions", () 
   assert.equal(ctx.apStatus({...r, action:"block"}).line, "Блокируется");
   assert.equal(ctx.apStatus({...r, action:"direct"}).line, "Напрямую");
 });
+test("rule rows show the binary while search and the menu retain the full path", () => {
+  const { ctx } = ui(snapshot());
+  const rules = ctx.cfg().rules;
+  for (const [process, file] of [
+    ["C:\\Apps & Tools\\Discord\\app-*\\Discord.exe", "Discord.exe"],
+    ["D:/Browsers/Opera/opera.exe", "opera.exe"],
+    ["tool.exe", "tool.exe"],
+  ]) {
+    rules[0] = { process, action: "proxy", proxy: "P1", enabled: false };
+    const row = ctx.apRuleBodyHTML(0, false);
+    assert.ok(row.includes('class="path" title="' + ctx.esc(process) + '">' + file + '</span>'));
+    assert.match(row, /class="ap-card dim"/);
+    assert.ok(ctx.apRuleMenu(0, false).includes('class="sub rule-path">' + ctx.esc(process) + '</span>'));
+  }
+  vm.runInContext('apQuery = "browsers"', ctx);
+  assert.equal(ctx.apMatches({ process: "D:/Browsers/Opera/opera.exe" }), true);
+  assert.equal(ctx.apMatches({ process: "opera.exe" }), false);
+});
+
+test("only active rules have a heading and the resolver hint follows the rules frame", () => {
+  const { ctx } = ui(snapshot());
+  const skeleton = ctx.apSkeletonHTML();
+  assert.match(skeleton, /Активные правила.*data-ap-list="active".*data-ap-list="inactive"/s);
+  assert.equal(skeleton.match(/data-ap-count/g).length, 1);
+  assert.doesNotMatch(skeleton, /Отключённые и неактивные|Все правила включены|data-ap-hint/);
+  assert.match(ctx.appsHTML(), /id="ap-body"><\/div>\s*<\/div>\s*<p class="hint" data-ap-hint>.*svchost\.exe/);
+  const css = source("app.css");
+  assert.match(css, /:has\(\[data-ap-list="active"\]:not\(:empty\)\) \+ \[data-ap-list="inactive"\]:not\(:empty\)\s*\{[^}]*border-top: 1px/);
+  assert.match(css, /\.ap-routecell \{ width: 190px/);
+  assert.match(css, /@container page \(max-width: 519\.98px\)\s*\{\s*\.ap-routecell \{ width: 40px/);
+});
