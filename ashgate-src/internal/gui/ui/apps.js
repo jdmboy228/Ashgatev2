@@ -557,6 +557,7 @@ function apSyncGlobalMode() {
   const proxy = (state.running && cfg().globalProxy) || "";
   if (proxy === apGlobal.proxy) return;
   const unsubscribe = apGlobal.expanded && page === "rules";
+  clearTimeout(apGlobal.sortTimer);
   apGlobal = { proxy, expanded: false, rows: new Map() };
   if (unsubscribe) notifyView();
 }
@@ -575,8 +576,9 @@ function apGlobalHTML() {
         <button type="button" class="global-toggle" data-act="ap-global-procs" aria-expanded="false" aria-controls="global-list">${icon("chevr", 12)}<span></span></button>
       </div>
       <div class="global-fold" id="global-detail" inert><div>
-        <div id="global-list" role="list" aria-label="Активные процессы"></div>
-        <div class="global-empty">Нет активных процессов</div>
+        <button type="button" class="global-system" data-act="ap-global-system" aria-controls="global-list" aria-pressed="false">Показать системные</button>
+        <div id="global-list" role="list" aria-label="Активные приложения"></div>
+        <div class="global-empty">Нет активных приложений</div>
       </div></div>
     </section>
     <div id="ap-routing" role="group" aria-label="Режим прокси">
@@ -629,6 +631,7 @@ function apPaintGlobal() {
   if (list._rows !== rows) {
     list.replaceChildren(...rows.values());
     list._rows = rows;
+    if (expanded && rows.size) apRenderGlobalApps();
   }
   card.querySelector(".global-toggle").disabled = !proxy;
   card.querySelector(".global-toggle").setAttribute("aria-expanded", String(expanded));
@@ -637,15 +640,19 @@ function apPaintGlobal() {
 }
 function apPaintGlobalSummary(card, counters) {
   const summary = apGlobal.summary || {};
-  const count = summary.count || 0;
+  const systems = summary.systemApps || 0;
+  const count = (summary.apps || 0) - (apGlobal.showSystem ? 0 : systems);
   if (apGlobal.proxy) apGlobalCounters(counters, summary);
   else {
     apSetText(counters.querySelector(".dn"), "↓ —");
     apSetText(counters.querySelector(".up"), "↑ —");
     apSetText(counters.querySelector(".global-total"), "— потоков · — всего");
   }
-  apSetText(card.querySelector(".global-toggle").querySelector("span"), count + " " + apProcWord(count));
-  apSetText(card.querySelector(".global-empty"), count ? "Загрузка процессов…" : "Нет активных процессов");
+  apSetText(card.querySelector(".global-toggle").querySelector("span"), count + " " + plural(count, "приложение", "приложения", "приложений"));
+  const filter = card.querySelector(".global-system");
+  filter?.setAttribute("aria-pressed", String(!!apGlobal.showSystem));
+  apSetText(filter, (apGlobal.showSystem ? "Скрыть системные" : "Показать системные") + (systems ? " (" + systems + ")" : ""));
+  apSetText(card.querySelector(".global-empty"), count ? "Загрузка приложений…" : systems ? "Системные приложения скрыты" : "Нет активных приложений");
 }
 function apApplyGlobalTraffic(g) {
   apSyncGlobalMode();
@@ -657,34 +664,66 @@ function apApplyGlobalTraffic(g) {
   if (!card) return;
   apPaintGlobalSummary(card, card.querySelector(".global-summary"));
   if (!apWantsGlobalProcs()) return;
+  if (full) apGlobal.instances.clear();
+  for (const key of removed || []) apGlobal.instances.delete(key);
+  for (const [key, p] of Object.entries(procs || {})) apGlobal.instances.set(key, p);
+  apRenderGlobalApps();
+}
+
+function apRenderGlobalApps() {
+  if (!apWantsGlobalProcs()) return;
   const list = document.getElementById("global-list");
   if (!list) return;
   const rows = apGlobal.rows;
-  function drop(key) {
-    rows.get(key)?.remove();
+  const apps = new Map();
+  for (const p of apGlobal.instances.values()) {
+    if (p.system && !apGlobal.showSystem) continue;
+    const key = p.app;
+    let app = apps.get(key);
+    if (!app) {
+      const path = p.path || p.name;
+      const name = /^PID \d+$/i.test(path) ? "Неизвестное приложение" : baseName(path);
+      app = { name, path, pids: [], up: 0, down: 0, upRate: 0, downRate: 0, flows: 0 };
+      apps.set(key, app);
+    }
+    app.pids.push(p.pid);
+    for (const field of ["flows", "up", "down", "upRate", "downRate"]) app[field] += p[field] || 0;
+  }
+  for (const [key, row] of rows) {
+    if (apps.has(key)) continue;
+    row.remove();
     rows.delete(key);
   }
-  // A full update also removes all rows absent from the incoming set.
-  if (full) for (const key of rows.keys()) {
-    if (!procs || !Object.hasOwn(procs, key)) drop(key);
-  }
-  for (const key of removed || []) drop(key);
-  for (const [key, p] of Object.entries(procs || {})) {
+  const now = Date.now();
+  let wake = Infinity;
+  const ordered = [];
+  for (const [key, p] of apps) {
     let row = rows.get(key);
     if (!row) {
       row = document.createElement("div");
       row.className = "global-process";
       row.setAttribute("role", "listitem");
       rows.set(key, row);
-      list.appendChild(row);
-    }
-    if (row.title !== (p.path || p.name) || row.dataset.name !== p.name) {
-      row.title = p.path || p.name;
       row.dataset.name = p.name;
-      row.innerHTML = `<div class="global-identity">${appIconHTML(row.title)}<span class="global-name">${esc(p.name || baseName(p.path))}</span><small>PID ${esc(p.pid)}</small></div>${apGlobalCountersHTML()}`;
+      row.innerHTML = `<div class="global-identity">${appIconHTML(p.path)}<span class="global-name">${esc(p.name)}</span></div>${apGlobalCountersHTML()}`;
     }
+    const title = (p.path === "PID " + p.pids[0] ? "" : p.path + "\n") + "PID " + p.pids.sort((a, b) => a - b).join(", ");
+    if (row.title !== title) row.title = title;
     apGlobalCounters(row, p);
+    // Keep a short pause between bursts from reordering the list. Idle SSE
+    // streams send no heartbeat, so schedule the final demotion ourselves.
+    const moving = p.upRate + p.downRate > 0;
+    if (moving) row.hotUntil = now + 2000;
+    else if (row.hotUntil > now) wake = Math.min(wake, row.hotUntil);
+    row.tier = row.hotUntil > now ? 0 : p.flows ? 1 : 2;
+    ordered.push(row);
   }
+  clearTimeout(apGlobal.sortTimer);
+  if (wake < Infinity) apGlobal.sortTimer = setTimeout(apRenderGlobalApps, wake - now);
+  ordered.sort((a, b) => a.tier - b.tier || apCollator.compare(a.dataset.name, b.dataset.name));
+  ordered.forEach((row, i) => {
+    if (list.children[i] !== row) list.insertBefore(row, list.children[i] || null);
+  });
 }
 
 // ---------- page ----------
@@ -1567,9 +1606,17 @@ function appsClick(id, act) {
   const keepOpen = id === "ap-route" || id === "ap-menu" || id === "ap-children" || id === "ap-ks" || id === "ap-proto";
   if (!keepOpen) apClosePopover();
   switch (id) {
+    case "ap-global-system":
+      if (!apWantsGlobalProcs()) return;
+      apGlobal.showSystem = !apGlobal.showSystem;
+      apRenderGlobalApps();
+      apPaintGlobal();
+      return;
     case "ap-global-procs":
       if (page !== "rules" || !apGlobal.proxy) return;
       apGlobal.expanded = !apGlobal.expanded;
+      clearTimeout(apGlobal.sortTimer);
+      apGlobal.instances = new Map();
       if (apGlobal.expanded) apGlobal.rows = new Map();
       apPaintGlobal();
       notifyView();

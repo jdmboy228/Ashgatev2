@@ -1627,7 +1627,7 @@ func TestGlobalTrafficSubscribers(t *testing.T) {
 	send(41001)
 	send(41002)
 	tick()
-	if read(a).Count != 2 || read(b).Up != 8 || tracker.buf != nil {
+	if summary := read(a); summary.Count != 2 || summary.Apps != 1 || summary.SystemApps != 0 || read(b).Up != 8 || tracker.buf != nil {
 		t.Fatal("collapsed totals")
 	}
 	a.globalProcs = true
@@ -1635,7 +1635,7 @@ func TestGlobalTrafficSubscribers(t *testing.T) {
 	tick()
 	full := read(a)
 	read(b)
-	if !full.Full || len(full.Procs) != 2 || full.Procs["12:123"].Path != "C:/Apps/worker.exe" {
+	if !full.Full || len(full.Procs) != 2 || full.Procs["12:123"].App != `c:\apps\worker.exe` || full.Procs["12:123"].Path != "C:/Apps/worker.exe" {
 		t.Fatal(full)
 	}
 	send(41001)

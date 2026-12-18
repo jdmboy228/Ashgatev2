@@ -281,3 +281,40 @@ func TestGlobalTakesOverAppFlows(t *testing.T) {
 		}
 	}
 }
+func TestGlobalApplicationCounts(t *testing.T) {
+	c := testConfig()
+	c.GlobalProxy = "socks"
+	e, _ := newEngine(t, c, fixedRes{}, &fakeDial{}, nil)
+	defer e.Close()
+	paths := []string{"C:/Tools/App.exe", "c:\\tools\\APP.EXE", "D:/Tools/app.exe", "C:/Windows/System32/A.exe", "C:/Windows/SysWOW64/B.exe", "svchost.exe", "System", "lsass.exe", "services.exe", "MsMpEng.exe", "RuntimeBroker.exe", "SearchHost.exe"}
+	for i, path := range paths {
+		proc := rules.Process{PID: uint32(50 + i), Name: rules.Base(path)}
+		if rules.IsPath(path) {
+			proc.Path = path
+		}
+		e.resolver = fixedRes{p: proc, ok: true}
+		u, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, uint16(10000+i)), packet.V4(1, 2, 3, 4, 3478), []byte("data"))
+		if e.HandlePacket(u, Meta{}, true).Action != ActionUDP {
+			t.Fatal(path)
+		}
+	}
+	check := func(apps, system int) {
+		t.Helper()
+		g := e.GlobalTraffic(false, nil)
+		if g.Apps != apps || g.SystemApps != system || g.Procs != nil {
+			t.Fatalf("collapsed %+v", g)
+		}
+	}
+	check(11, 9)
+	for _, p := range e.GlobalTraffic(true, nil).Procs {
+		if p.System != (p.PID >= 53) || p.App != rules.NormalizePath(paths[p.PID-50]) {
+			t.Fatalf("process %+v", p)
+		}
+	}
+	e.ForgetUDPPort(10000)
+	check(11, 9)
+	e.ForgetUDPPort(10001)
+	check(10, 9)
+	e.ForgetUDPPort(10003)
+	check(9, 8)
+}

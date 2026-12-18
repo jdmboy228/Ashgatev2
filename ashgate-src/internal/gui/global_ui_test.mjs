@@ -18,6 +18,11 @@ function element(parts = {}) {
     classList: { toggle(key, on) { this[key] = on; } }, setAttribute(key, value) { this.attrs[key] = value; },
     querySelector: s => parts[s] || null, querySelectorAll: () => [],
     replaceChildren(...children) { this.children = children; },
+    insertBefore(child, before) {
+      if (child.parent) child.remove();
+      this.children.splice(before ? this.children.indexOf(before) : this.children.length, 0, child);
+      child.parent = this;
+    },
     appendChild(child) { this.children.push(child); child.parent = this; },
     remove() { this.parent.children.splice(this.parent.children.indexOf(this), 1); },
   };
@@ -27,7 +32,7 @@ function ui(initial, storage = new Map()) {
   const calls = [], summary = counters(), list = element(), detail = element(), count = element();
   const toggle = element({ span: count });
   const card = element({ ".global-summary": summary, ".global-selector": element(), ".global-status": element(), ".global-toggle": toggle,
-    "#global-detail": detail, "#global-list": list, ".global-empty": element() });
+    "#global-detail": detail, "#global-list": list, ".global-system": element(), ".global-empty": element() });
   const divider = element(), buttons = [element(), element()];
   buttons[0].dataset.value = "global";
   buttons[1].dataset.value = "apps";
@@ -135,41 +140,42 @@ test("rejected route changes restore the active proxy and keep the last saved ch
   assert.deepEqual(again.saves(), ["P1"]);
 });
 
-const proc = { pid: 7, name: "A & B.exe", path: "C:\\Test\\A & B.exe", flows: 2, up: 512, down: 512, upRate: 256, downRate: 2048 };
-const global = { proxy: "P1", count: 2, up: 100, down: 200, upRate: 4096, downRate: 1024, flows: 3 };
+const proc = { app: "c:/test/a & b.exe", pid: 7, name: "A & B.exe", path: "C:\\Test\\A & B.exe", flows: 2, up: 512, down: 512, upRate: 256, downRate: 2048 };
+const other = { ...proc, app: "z.exe", name: "Z.exe", path: "", pid: 9 };
+const global = { proxy: "P1", apps: 2, count: 2, up: 100, down: 200, upRate: 4096, downRate: 1024, flows: 3 };
 test("global deltas preserve process rows and order, replace full sets, ignore missing and mismatched summaries", () => {
   const { event, summary, list, toggle, count, press, calls, view } = ui(snapshot("P1"));
   const traffic = data => event("rule_traffic", { global: { ...global, ...data } });
   assert.equal(view().globalProcs, false);
   traffic({ procs: { "7:1": proc } });
   assert.equal(list.children.length, 0);
-  assert.equal(count.textContent, "2 процесса");
+  assert.equal(count.textContent, "2 приложения");
   assert.equal(summary.querySelector(".up").textContent, "↑ 4 КБ/с");
   assert.equal(summary.querySelector(".global-total").textContent, "3 потока · 300 Б всего");
   press("ap-global-procs");
   assert.equal(toggle.attrs["aria-expanded"], "true");
   assert.equal(view().globalProcs, true);
-  traffic({ full: true, procs: { "7:1": proc, "9:2": { ...proc, pid: 9 } } });
+  traffic({ full: true, procs: { "7:1": proc, "9:2": other } });
   const [a, b] = list.children;
   assert.match(a.innerHTML, /A &amp; B.exe/);
   assert.ok(calls.some(c => c.url === "/api/icon?path=" + encodeURIComponent(proc.path)));
   assert.equal(a.querySelector(".global-total").textContent, "2 потока · 1,0 КБ всего");
-  traffic({ procs: { "9:2": { ...proc, pid: 9, downRate: 8192 } } });
+  traffic({ procs: { "9:2": { ...other, downRate: 8192 } } });
   assert.equal(list.children[0], a);
   assert.equal(list.children[1], b);
   assert.equal(b.querySelector(".dn").textContent, "↓ 8 КБ/с");
   event("state", snapshot("P1"));
   event("rule_traffic", { rules: {} });
   traffic({ proxy: "P2", count: 0, full: true });
-  assert.equal(count.textContent, "2 процесса");
+  assert.equal(count.textContent, "2 приложения");
   assert.equal(list.children[1], b);
   traffic({ removed: ["7:1"], procs: { "7:3": proc } });
-  assert.equal(list.children[0], b);
-  assert.notEqual(list.children[1], a);
-  traffic({ full: true, count: 1, procs: { "9:2": { ...proc, pid: 9 } } });
+  assert.equal(list.children[0], a);
+  assert.equal(list.children[1], b);
+  traffic({ full: true, apps: 1, count: 1, procs: { "9:2": other } });
   assert.equal(list.children.length, 1);
   assert.equal(list.children[0], b);
-  traffic({ full: true, count: 0 });
+  traffic({ full: true, apps: 0, count: 0 });
   assert.equal(list.children.length, 0);
   press("ap-global-procs");
   assert.equal(view().globalProcs, false);
@@ -198,7 +204,7 @@ test("expanded subscription follows view and reconnect, cleared on stop, mode or
     event("state", snapshot("P1"));
     assert.equal(detail.inert, true);
     assert.equal(list.children.length, 0);
-    assert.equal(count.textContent, "0 процессов");
+    assert.equal(count.textContent, "0 приложений");
     press("ap-global-procs");
   }
 });
@@ -329,4 +335,56 @@ test("only active rules have a heading and the resolver hint follows the rules f
   assert.match(css, /:has\(\[data-ap-list="active"\]:not\(:empty\)\) \+ \[data-ap-list="inactive"\]:not\(:empty\)\s*\{[^}]*border-top: 1px/);
   assert.match(css, /\.ap-routecell \{ width: 190px/);
   assert.match(css, /@container page \(max-width: 519\.98px\)\s*\{\s*\.ap-routecell \{ width: 40px/);
+});
+
+test("global rows aggregate PID deltas and filter system apps without changing traffic", async () => {
+  const { event, list, card, summary, count, press } = ui(snapshot("P1"));
+  const traffic = data => event("rule_traffic", { global: { ...global, systemApps: 1, ...data } });
+  traffic({});
+  assert.equal(count.textContent, "1 приложение");
+  await press("ap-global-procs");
+  const system = { ...other, name: "System", app: "system", system: true };
+  traffic({ full: true, count: 3, procs: { a: proc, b: { ...proc, pid: 8 }, c: system } });
+  assert.equal(list.children.length, 1);
+  const [row] = list.children;
+  assert.ok(row.title.includes(proc.path));
+  assert.match(row.title, /PID 7, 8/);
+  assert.doesNotMatch(row.innerHTML, /PID|×|<button/);
+  assert.equal(row.querySelector(".dn").textContent, "↓ 4 КБ/с");
+  assert.equal(row.querySelector(".up").textContent, "↑ 512 Б/с");
+  assert.equal(row.querySelector(".global-total").textContent, "4 потока · 2,0 КБ всего");
+  traffic({ procs: { b: { ...proc, pid: 8, downRate: 8192 } } });
+  assert.equal(row.querySelector(".dn").textContent, "↓ 10 КБ/с");
+  await press("ap-global-system");
+  assert.equal(count.textContent, "2 приложения");
+  assert.equal(list.children.length, 2);
+  assert.match(card.querySelector(".global-system").textContent, /Скрыть системные/);
+  assert.equal(summary.querySelector(".global-total").textContent, "3 потока · 300 Б всего");
+  await press("ap-global-system");
+  traffic({ removed: ["a"] });
+  assert.deepEqual(list.children, [row]);
+  assert.match(row.title, /PID 8$/);
+  assert.equal(row.querySelector(".dn").textContent, "↓ 8 КБ/с");
+  assert.equal(summary.querySelector(".global-total").textContent, "3 потока · 300 Б всего");
+});
+
+test("global activity ordering survives a brief pause and settles without another SSE tick", async () => {
+  const { ctx, event, press, list } = ui(snapshot("P1"));
+  let now = 100, settle;
+  ctx.Date = { now: () => now };
+  ctx.setTimeout = fn => { settle = fn; };
+  await press("ap-global-procs");
+  const idle = { ...proc, downRate: 0, upRate: 0 };
+  const send = procs => event("rule_traffic", { global: { ...global, procs } });
+  send({ a: idle, z: other });
+  const [z, a] = list.children;
+  assert.equal(z.dataset.name, "Z.exe");
+  now += 500;
+  send({ z: { ...other, upRate: 0, downRate: 0 } });
+  assert.equal(list.children[0], z);
+  now += 2000;
+  settle();
+  assert.equal(list.children[0], a);
+  send({ z: other });
+  assert.equal(list.children[0], z);
 });

@@ -47,7 +47,9 @@ type ruleStat struct {
 	errAt      time.Time
 	// App rules retain up to maxSubProcs entries under mu. The global
 	// route retains only active instances, under Engine.mu.
-	procs map[string]*subProcStat
+	procs      map[string]*subProcStat
+	apps       map[string]int
+	systemApps int
 }
 
 // maxSubProcs caps the per-process breakdown of one rule. A rule that
@@ -57,6 +59,8 @@ const maxSubProcs = 64
 // subProcStat is one process's share of a rule's traffic.
 type subProcStat struct {
 	instance string
+	app      string
+	system   bool
 	pid      uint32
 	name     string
 	path     string
@@ -435,6 +439,19 @@ func (s *snapshot) flowStats(stat *ruleStat, proc rules.Process, kind string) (*
 	sub := stat.procs[key]
 	if sub == nil {
 		sub = &subProcStat{instance: key, pid: proc.PID, name: display(proc), path: proc.Path}
+		// Maintain the collapsed card's counts without copying process details.
+		sub.app = rules.NormalizePath(proc.Path)
+		if sub.app == "" {
+			sub.app = rules.Base(sub.name)
+		}
+		sub.system = rules.IsSystemPath(sub.app) || rules.IsShellOrSystem(rules.Process{Name: sub.app}) || rules.Base(sub.app) == "msmpeng.exe"
+		if stat.apps == nil {
+			stat.apps = make(map[string]int)
+		}
+		if stat.apps[sub.app] == 0 && sub.system {
+			stat.systemApps++
+		}
+		stat.apps[sub.app]++
 		stat.procs[key] = sub
 	}
 	return stat, sub
@@ -443,22 +460,32 @@ func (s *snapshot) flowStats(stat *ruleStat, proc rules.Process, kind string) (*
 func (s *ruleStat) releaseProc(p *subProcStat) {
 	if p.flows.Add(-1) == 0 && p.instance != "" {
 		delete(s.procs, p.instance)
+		s.apps[p.app]--
+		if s.apps[p.app] == 0 {
+			delete(s.apps, p.app)
+			if p.system {
+				s.systemApps--
+			}
+		}
 	}
 }
 
 type GlobalProcess struct {
 	Key, Name, Path string
+	App             string
+	System          bool
 	PID             uint32
 	Flows, Up, Down int64
 }
 
 // GlobalTraffic contains counters for a single activation of the fallback route.
 type GlobalTraffic struct {
-	Proxy           string
-	Generation      uint64
-	Flows, Up, Down int64
-	Count           int
-	Procs           []GlobalProcess
+	Proxy            string
+	Generation       uint64
+	Flows, Up, Down  int64
+	Count            int
+	Apps, SystemApps int
+	Procs            []GlobalProcess
 }
 
 // GlobalTraffic copies active instances into caller-owned scratch space.
@@ -474,14 +501,14 @@ func (e *Engine) GlobalTraffic(details bool, buf []GlobalProcess) GlobalTraffic 
 		return GlobalTraffic{}
 	}
 	s := snap.globalStat
-	out := GlobalTraffic{Proxy: snap.global, Generation: s.generation, Flows: s.flows.Load(), Up: s.up.Load(), Down: s.down.Load(), Count: len(s.procs)}
+	out := GlobalTraffic{Proxy: snap.global, Generation: s.generation, Flows: s.flows.Load(), Up: s.up.Load(), Down: s.down.Load(), Count: len(s.procs), Apps: len(s.apps), SystemApps: s.systemApps}
 	if details {
 		if cap(buf) < out.Count {
 			buf = make([]GlobalProcess, 0, out.Count)
 		}
 		out.Procs = buf[:0]
 		for key, p := range s.procs {
-			out.Procs = append(out.Procs, GlobalProcess{Key: key, Name: p.name, Path: p.path, PID: p.pid, Flows: p.flows.Load(), Up: p.up.Load(), Down: p.down.Load()})
+			out.Procs = append(out.Procs, GlobalProcess{Key: key, App: p.app, System: p.system, Name: p.name, Path: p.path, PID: p.pid, Flows: p.flows.Load(), Up: p.up.Load(), Down: p.down.Load()})
 		}
 	}
 	return out

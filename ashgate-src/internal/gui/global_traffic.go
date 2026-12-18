@@ -8,28 +8,32 @@ import (
 
 type globalProcessDelta struct {
 	ruleProcTrafficDelta
-	Name string `json:"name"`
-	Path string `json:"path"`
-	PID  uint32 `json:"pid"`
+	App    string `json:"app"`
+	System bool   `json:"system,omitempty"`
+	Name   string `json:"name"`
+	Path   string `json:"path"`
+	PID    uint32 `json:"pid"`
 }
 
 type globalDelta struct {
 	ruleProcTrafficDelta
-	Proxy   string                        `json:"proxy"`
-	Count   int                           `json:"count"`
-	Full    bool                          `json:"full,omitempty"`
-	Procs   map[string]globalProcessDelta `json:"procs,omitempty"`
-	Removed []string                      `json:"removed,omitempty"`
+	Proxy      string                        `json:"proxy"`
+	Apps       int                           `json:"apps"`
+	SystemApps int                           `json:"systemApps"`
+	Count      int                           `json:"count"`
+	Full       bool                          `json:"full,omitempty"`
+	Procs      map[string]globalProcessDelta `json:"procs,omitempty"`
+	Removed    []string                      `json:"removed,omitempty"`
 }
 
 // Only the traffic loop owns the rate baseline and scratch space.
 type globalTracker struct {
-	generation   uint64
-	at           time.Time
-	totals       ruleProcTrafficDelta
-	count        int
-	buf          []engine.GlobalProcess
-	procs, spare map[string]globalProcessDelta
+	generation              uint64
+	at                      time.Time
+	totals                  ruleProcTrafficDelta
+	count, apps, systemApps int
+	buf                     []engine.GlobalProcess
+	procs, spare            map[string]globalProcessDelta
 }
 
 func trafficRates(prev ruleProcTrafficDelta, flows, up, down int64, dt time.Duration) ruleProcTrafficDelta {
@@ -52,9 +56,10 @@ func (t *globalTracker) sample(s engine.GlobalTraffic, now time.Time, details, f
 	}
 	dt := now.Sub(t.at)
 	totals := trafficRates(t.totals, s.Flows, s.Up, s.Down, dt)
-	changed := reset || t.totals != totals || s.Count != t.count || full
+	changed := reset || t.totals != totals || s.Count != t.count || s.Apps != t.apps || s.SystemApps != t.systemApps || full
 	t.at, t.totals, t.count = now, totals, s.Count
-	d := globalDelta{ruleProcTrafficDelta: totals, Proxy: s.Proxy, Count: s.Count}
+	t.apps, t.systemApps = s.Apps, s.SystemApps
+	d := globalDelta{Apps: s.Apps, SystemApps: s.SystemApps, ruleProcTrafficDelta: totals, Proxy: s.Proxy, Count: s.Count}
 	if !details {
 		t.procs = nil
 		t.spare = nil
@@ -77,7 +82,7 @@ func (t *globalTracker) sample(s engine.GlobalTraffic, now time.Time, details, f
 		if !ok {
 			interval = 0
 		}
-		cur := globalProcessDelta{ruleProcTrafficDelta: trafficRates(prev.ruleProcTrafficDelta, p.Flows, p.Up, p.Down, interval), Name: p.Name, Path: p.Path, PID: p.PID}
+		cur := globalProcessDelta{ruleProcTrafficDelta: trafficRates(prev.ruleProcTrafficDelta, p.Flows, p.Up, p.Down, interval), App: p.App, System: p.System, Name: p.Name, Path: p.Path, PID: p.PID}
 		next[p.Key] = cur
 		if !d.Full && cur != prev {
 			if d.Procs == nil {

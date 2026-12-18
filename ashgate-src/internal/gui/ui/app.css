@@ -554,7 +554,13 @@ table.table { min-width: 560px; }
 }
 .global-toggle svg { color: var(--acc-h); transition: transform 200ms ease; }
 .global-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
+.global-system {
+  display: block; margin: 0 16px 8px auto; padding: 4px 8px; border: 0; border-radius: 6px;
+  background: transparent; color: var(--tx2); font-size: 12px;
+}
+.global-system:hover, .global-system[aria-pressed="true"] { color: var(--acc-h); background: var(--ctl-h); }
 #global-list { max-height: min(32vh, 296px); overflow-y: auto; overscroll-behavior: contain; scrollbar-gutter: stable; }
+#global-list:not(:empty) { padding-bottom: 8px; }
 #global-list:not(:empty) + .global-empty { display: none; }
 .global-process, .global-empty { border-top: 1px solid var(--div); padding: 8px 16px; }
 .global-process .global-name { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
