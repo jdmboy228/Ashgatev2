@@ -733,8 +733,11 @@ type testEngineSession struct {
 	running atomic.Bool
 }
 
-func (s *testEngineSession) Running() bool                        { return s.running.Load() }
-func (s *testEngineSession) TrafficStamp() engine.TrafficStamp    { return s.eng.TrafficStamp() }
+func (s *testEngineSession) Running() bool                     { return s.running.Load() }
+func (s *testEngineSession) TrafficStamp() engine.TrafficStamp { return s.eng.TrafficStamp() }
+func (s *testEngineSession) GlobalTraffic(details bool, buf []engine.GlobalProcess) engine.GlobalTraffic {
+	return s.eng.GlobalTraffic(details, buf)
+}
 func (s *testEngineSession) RuleTrafficSnapshot() engine.RuleTrafficSnap {
 	return s.eng.RuleTrafficSnapshot()
 }
@@ -1572,5 +1575,190 @@ func TestEventsRulesRUStatsDelivery(t *testing.T) {
 	}
 	if tv.RUStats.ViaProxyTotal == 0 {
 		t.Fatalf("expected non-zero RUStats.ViaProxyTotal on rules tab, got %+v", tv.RUStats)
+	}
+}
+
+func TestGlobalTrafficSubscribers(t *testing.T) {
+	cfg := config.Default()
+	cfg.GlobalProxy = "shared"
+	cfg.Proxies = []config.Proxy{{Name: "shared", Type: "socks5", Address: "127.0.0.1:1080"}}
+	resolver := testPortResolver{byPort: map[uint16]rules.Process{
+		41001: {PID: 12, Started: 123, Name: "worker.exe", Path: "C:/Apps/worker.exe"},
+		41002: {PID: 13, Started: 124, Name: "worker.exe", Path: "C:/Apps/worker.exe"},
+	}}
+	e, err := engine.New(cfg, engine.Options{Resolver: resolver, SkipSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	sess := &testEngineSession{eng: e}
+	sess.running.Store(true)
+	a, b := newSSESub("a", "rules", false, 10), newSSESub("b", "rules", false, 10)
+	h := &eventHub{subs: map[string]*sseSub{"a": a, "b": b}}
+	send := func(port uint16) {
+		p, err := packet.BuildUDP(packet.V4(10, 0, 0, 2, port), packet.V4(1, 2, 3, 4, 3478), []byte("test"))
+		if err != nil || e.HandlePacket(p, engine.Meta{}, true).Action != engine.ActionUDP {
+			t.Fatal("UDP", err)
+		}
+	}
+	var tracker globalTracker
+	now := time.Now()
+	tick := func() {
+		now = now.Add(500 * time.Millisecond)
+		h.sendRuleTraffic(&tracker, sess, now, ruleTrafficEvent{}, false)
+	}
+	read := func(sub *sseSub) *globalDelta {
+		t.Helper()
+		select {
+		case frame := <-sub.ch:
+			var ev ruleTrafficEvent
+			if err := json.Unmarshal(frame.data, &ev); err != nil || frame.event != "rule_traffic" || ev.Global == nil {
+				t.Fatalf("bad event %s", frame.data)
+			}
+			if !sub.globalProcs && (ev.Global.Full || ev.Global.Procs != nil || ev.Global.Removed != nil || bytes.Contains(frame.data, []byte("worker.exe"))) {
+				t.Fatal("collapsed process data", string(frame.data))
+			}
+			return ev.Global
+		default:
+			t.Fatal("missing rule_traffic")
+			return nil
+		}
+	}
+	send(41001)
+	send(41002)
+	tick()
+	if read(a).Count != 2 || read(b).Up != 8 || tracker.buf != nil {
+		t.Fatal("collapsed totals")
+	}
+	a.globalProcs = true
+	a.globalReady = false
+	tick()
+	full := read(a)
+	read(b)
+	if !full.Full || len(full.Procs) != 2 || full.Procs["12:123"].Path != "C:/Apps/worker.exe" {
+		t.Fatal(full)
+	}
+	send(41001)
+	tick()
+	d := read(a)
+	if d.Full || len(d.Procs) != 1 || d.Procs["12:123"].UpRate != 8 || read(b).UpRate != 8 {
+		t.Fatal(d)
+	}
+	tick()
+	if read(a).UpRate != 0 || read(b).UpRate != 0 {
+		t.Fatal("stale rate")
+	}
+	tick()
+	if len(a.ch)+len(b.ch) != 0 {
+		t.Fatal("idle heartbeat")
+	}
+	e.ForgetUDPPort(41001)
+	tick()
+	if d = read(a); len(d.Removed) != 1 || d.Removed[0] != "12:123" || read(b).Count != 1 {
+		t.Fatal(d)
+	}
+	a.globalProcs = false
+	a.globalReady = false
+	tick()
+	read(a)
+	read(b)
+	if tracker.procs != nil || tracker.buf != nil {
+		t.Fatal("collapsed baseline retained")
+	}
+}
+
+func TestGlobalSSEConcurrentSwitch(t *testing.T) {
+	cfg := config.Default()
+	cfg.GlobalProxy = "shared"
+	cfg.Proxies = []config.Proxy{{Name: "shared", Type: "socks5", Address: "127.0.0.1:1080"}}
+	e, err := engine.New(cfg, engine.Options{Resolver: testPortResolver{byPort: map[uint16]rules.Process{41001: {PID: 17, Name: "test.exe", Started: 50}}}, SkipSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	sess := &testEngineSession{eng: e}
+	sess.running.Store(true)
+	sub := newSSESub("sub", "rules", false, 256)
+	h := &eventHub{subs: map[string]*sseSub{"sub": sub}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		var tracker globalTracker
+		for i := 0; i < 200; i++ {
+			h.sendRuleTraffic(&tracker, sess, time.Now(), ruleTrafficEvent{}, false)
+		}
+	}()
+	for i := 0; i < 100; i++ {
+		h.mu.Lock()
+		sub.globalProcs = i%2 == 0
+		sub.globalReady = false
+		h.mu.Unlock()
+		cfg.GlobalProxy = []string{"shared", ""}[i%2]
+		if err := e.Apply(cfg); err != nil {
+			t.Error(err)
+			break
+		}
+		p, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 41001), packet.V4(1, 2, 3, 4, 3478), []byte("test"))
+		e.HandlePacket(p, engine.Meta{}, true)
+	}
+	<-done
+}
+
+func TestGlobalEventsView(t *testing.T) {
+	cfg := config.Default()
+	cfg.GlobalProxy = "shared"
+	cfg.Proxies = []config.Proxy{{Name: "shared", Type: "socks5", Address: "127.0.0.1:1080"}}
+	logs, err := logbuf.New(10, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	e, err := engine.New(cfg, engine.Options{Resolver: testPortResolver{byPort: map[uint16]rules.Process{41001: {PID: 17, Name: "test.exe", Started: 50}}}, SkipSelf: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer e.Close()
+	sess := &testEngineSession{eng: e}
+	sess.running.Store(true)
+	c := newController(filepath.Join(t.TempDir(), "config.json"), cfg, logs, hooks{})
+	c.sseSessOverride = func() sseSession { return sess }
+	defer c.shutdown()
+	server := httptest.NewServer(c.Handler())
+	defer server.Close()
+	pkt, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 41001), packet.V4(1, 2, 3, 4, 3478), []byte("test"))
+	if e.HandlePacket(pkt, engine.Meta{}, true).Action != engine.ActionUDP {
+		t.Fatal("UDP")
+	}
+	sc, err := dialSSE(t, server.URL+"/api/events?view=rules", c.token)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sc.close()
+	var init initPayload
+	if err := json.Unmarshal([]byte(sc.nextEvent(t, "init", 2*time.Second).Data), &init); err != nil {
+		t.Fatal(err)
+	}
+	check := func(expanded bool) {
+		t.Helper()
+		var ev ruleTrafficEvent
+		raw := sc.nextEvent(t, "rule_traffic", 2*time.Second).Data
+		if err := json.Unmarshal([]byte(raw), &ev); err != nil || ev.Global == nil || ev.Global.Count != 1 || ev.Global.Full != expanded || strings.Contains(raw, "17:50") != expanded {
+			t.Fatalf("expanded=%v event %s", expanded, raw)
+		}
+	}
+	check(false)
+	for _, expanded := range []bool{true, false, true} {
+		body, _ := json.Marshal(map[string]any{"id": init.SubID, "view": "rules", "globalProcs": expanded})
+		req, _ := http.NewRequest(http.MethodPost, server.URL+"/api/events/view", bytes.NewReader(body))
+		req.Header.Set(tokenHeader, c.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatal(resp.Status)
+		}
+		check(expanded)
 	}
 }

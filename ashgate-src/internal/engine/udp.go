@@ -37,8 +37,9 @@ type udpFlow struct {
 	closed  bool
 	parent  string
 	stat    *ruleStat
-	// owner is the per-process share of stat's counters; nil for system DNS.
-	owner *subProcStat
+	// owner is the per-process share of stat's counters; nil for unattributed DNS.
+	owner         *subProcStat
+	statsReleased bool // guarded by Engine.mu
 	// sys marks system DNS (see dns.go): split by name per packet, and
 	// DNS over TCP through SOCKS5.
 	sys  bool
@@ -249,6 +250,18 @@ func (e *Engine) injectUDP(flow *udpFlow, payload []byte) error {
 	return inj.InjectInbound(pkt, flow.ifIdx, flow.sub)
 }
 
+// A socket may close while its final queued datagrams are still draining.
+func (flow *udpFlow) releaseStatsLocked() {
+	if flow.stat == nil || flow.statsReleased {
+		return
+	}
+	flow.statsReleased = true
+	flow.stat.flows.Add(-1)
+	if flow.owner != nil {
+		flow.stat.releaseProc(flow.owner)
+	}
+}
+
 func (e *Engine) retireUDP(flow *udpFlow) {
 	flow.mu.Lock()
 	if flow.closed {
@@ -272,12 +285,7 @@ func (e *Engine) retireUDP(flow *udpFlow) {
 	if dec {
 		e.active.Add(-1)
 		e.udpFlows.Add(-1)
-		if flow.stat != nil {
-			flow.stat.flows.Add(-1)
-		}
-		if flow.owner != nil {
-			flow.owner.flows.Add(-1)
-		}
+		flow.releaseStatsLocked()
 	}
 	e.mu.Unlock()
 	if dec {
@@ -562,6 +570,9 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 	}
 	if !sameProxyTransport(flow.proxy, wantProxy) {
 		return false
+	}
+	if wantStat == nil {
+		wantStat = snap.globalStat
 	}
 	if wantStat != flow.stat {
 		return false

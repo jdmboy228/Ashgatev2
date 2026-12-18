@@ -452,6 +452,9 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 	if flow.stat != nil {
 		flow.stat.down.Add(n)
 	}
+	if flow.owner != nil {
+		flow.owner.down.Add(n)
+	}
 	if flow.orig.Port == 53 {
 		e.noteFlowDNSAnswer(resp, flow)
 	}

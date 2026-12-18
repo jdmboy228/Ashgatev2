@@ -41,7 +41,7 @@ type tcpFlow struct {
 	live     bool
 	parent   string
 	stat     *ruleStat
-	// sub is the per-process share of stat's counters; nil for system DNS.
+	// sub is the per-process share of stat's counters; nil for unattributed DNS.
 	sub *subProcStat
 	mu  sync.Mutex
 	// settled is set when the relay got its first bytes back or ended; a
@@ -265,7 +265,7 @@ func (e *Engine) closeFlowLocked(flow *tcpFlow) {
 			flow.stat.flows.Add(-1)
 		}
 		if flow.sub != nil {
-			flow.sub.flows.Add(-1)
+			flow.stat.releaseProc(flow.sub)
 		}
 	}
 	flow.mu.Lock()
@@ -302,7 +302,7 @@ func (e *Engine) dropFlowLocked(flow *tcpFlow) {
 			flow.stat.flows.Add(-1)
 		}
 		if flow.sub != nil {
-			flow.sub.flows.Add(-1)
+			flow.stat.releaseProc(flow.sub)
 		}
 	}
 	flow.mu.Lock()

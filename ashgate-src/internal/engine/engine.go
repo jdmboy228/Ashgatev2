@@ -357,9 +357,10 @@ type snapshot struct {
 	// strict is set when an enabled rule sends a program through a proxy.
 	// A packet whose program stays unknown may then be that program's, and
 	// is dropped instead of sent direct.
-	strict  bool
-	global  string
-	servers atomic.Pointer[map[packet.Addr]struct{}]
+	strict     bool
+	global     string
+	globalStat *ruleStat
+	servers    atomic.Pointer[map[packet.Addr]struct{}]
 }
 
 // New compiles cfg and returns an engine. The relay addresses come from cfg.
@@ -624,9 +625,16 @@ func (e *Engine) Apply(cfg *config.Config) error {
 		}
 	}
 	prevSnap := e.snap.Load()
-	e.snap.Store(snap)
 	// Publish the new route and invalidate old NAT mappings under the same lock.
 	switchRoute := prevSnap != nil && (prevSnap.global != snap.global || (snap.global != "" && !sameProxyTransport(prevSnap.proxies[snap.global], snap.proxies[snap.global])))
+	if snap.global != "" {
+		if prevSnap != nil && !switchRoute {
+			snap.globalStat = prevSnap.globalStat
+		} else {
+			snap.globalStat = &ruleStat{generation: globalGeneration.Add(1), procs: make(map[string]*subProcStat)}
+		}
+	}
+	e.snap.Store(snap)
 	if switchRoute {
 		for _, f := range e.byClient {
 			e.closeFlowLocked(f)
@@ -1475,10 +1483,7 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "error", Error: err.Error()})
 		return Result{Action: ActionDrop}
 	}
-	var sub *subProcStat
-	if !sys {
-		sub = stat.procFor(proc, kind)
-	}
+	stat, sub := snap.flowStats(stat, proc, kind)
 	flow := &tcpFlow{
 		ver:        h.Ver,
 		app:        h.Src,
@@ -1625,10 +1630,7 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "http proxy cannot carry this udp flow"})
 		return Result{Action: ActionDrop}
 	}
-	var sub *subProcStat
-	if !sys {
-		sub = stat.procFor(proc, kind)
-	}
+	stat, sub := snap.flowStats(stat, proc, kind)
 	relay := h.Dst
 	if !forcedDst.IsZero() {
 		relay = forcedDst

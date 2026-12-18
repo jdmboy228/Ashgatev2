@@ -2,6 +2,7 @@ package engine
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,16 +35,18 @@ type ruleErrState struct {
 // ruleStat counts the traffic of one rule, including child processes that
 // inherited it. The window shows it on the rule's row.
 type ruleStat struct {
-	flows     atomic.Int64
-	up, down  atomic.Int64
-	errGen    *atomic.Uint64
-	errPtr    atomic.Pointer[ruleErrState]
-	procsList atomic.Pointer[[]subProcEntry]
-	mu        sync.Mutex
-	err       string
-	errAt     time.Time
-	// procs splits the counters by the processes that produced them. It is
-	// bounded to maxSubProcs entries and guarded by mu.
+	// Nonzero only for the current global route. Its process map is owned by Engine.mu.
+	generation uint64
+	flows      atomic.Int64
+	up, down   atomic.Int64
+	errGen     *atomic.Uint64
+	errPtr     atomic.Pointer[ruleErrState]
+	procsList  atomic.Pointer[[]subProcEntry]
+	mu         sync.Mutex
+	err        string
+	errAt      time.Time
+	// App rules retain up to maxSubProcs entries under mu. The global
+	// route retains only active instances, under Engine.mu.
 	procs map[string]*subProcStat
 }
 
@@ -53,6 +56,8 @@ const maxSubProcs = 64
 
 // subProcStat is one process's share of a rule's traffic.
 type subProcStat struct {
+	instance string
+	pid      uint32
 	name     string
 	path     string
 	kind     string
@@ -409,6 +414,75 @@ func (e *Engine) RuleStats() map[string]RuleStat {
 		}
 		out[k] = st
 		s.mu.Unlock()
+	}
+	return out
+}
+
+var globalGeneration atomic.Uint64
+
+// flowStats runs after exemptions and drops. Only the fallback route and
+// global DNS lack an application stat, even when both use the same proxy.
+// Creation and last-flow removal are serialized by Engine.mu.
+func (s *snapshot) flowStats(stat *ruleStat, proc rules.Process, kind string) (*ruleStat, *subProcStat) {
+	if stat != nil {
+		return stat, stat.procFor(proc, kind)
+	}
+	stat = s.globalStat
+	if stat == nil || proc.PID == 0 {
+		return stat, nil
+	}
+	key := strconv.FormatUint(uint64(proc.PID), 10) + ":" + strconv.FormatInt(proc.Started, 10)
+	sub := stat.procs[key]
+	if sub == nil {
+		sub = &subProcStat{instance: key, pid: proc.PID, name: display(proc), path: proc.Path}
+		stat.procs[key] = sub
+	}
+	return stat, sub
+}
+
+func (s *ruleStat) releaseProc(p *subProcStat) {
+	if p.flows.Add(-1) == 0 && p.instance != "" {
+		delete(s.procs, p.instance)
+	}
+}
+
+type GlobalProcess struct {
+	Key, Name, Path string
+	PID             uint32
+	Flows, Up, Down int64
+}
+
+// GlobalTraffic contains counters for a single activation of the fallback route.
+type GlobalTraffic struct {
+	Proxy           string
+	Generation      uint64
+	Flows, Up, Down int64
+	Count           int
+	Procs           []GlobalProcess
+}
+
+// GlobalTraffic copies active instances into caller-owned scratch space.
+// Collapsed views only read aggregate counters and the map length.
+func (e *Engine) GlobalTraffic(details bool, buf []GlobalProcess) GlobalTraffic {
+	if snap := e.snap.Load(); snap == nil || snap.globalStat == nil {
+		return GlobalTraffic{}
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	snap := e.snap.Load()
+	if snap == nil || snap.globalStat == nil || e.logClosed.Load() {
+		return GlobalTraffic{}
+	}
+	s := snap.globalStat
+	out := GlobalTraffic{Proxy: snap.global, Generation: s.generation, Flows: s.flows.Load(), Up: s.up.Load(), Down: s.down.Load(), Count: len(s.procs)}
+	if details {
+		if cap(buf) < out.Count {
+			buf = make([]GlobalProcess, 0, out.Count)
+		}
+		out.Procs = buf[:0]
+		for key, p := range s.procs {
+			out.Procs = append(out.Procs, GlobalProcess{Key: key, Name: p.name, Path: p.path, PID: p.pid, Flows: p.flows.Load(), Up: p.up.Load(), Down: p.down.Load()})
+		}
 	}
 	return out
 }

@@ -334,7 +334,7 @@ function apStatus(r) {
   const eff = apEffective(r);
   const st = apStat(r);
   const ks = apRuleKS(r);
-  if (!eff.enabled) return { dot: "off", line: "Отключено · —", sub: "Трафик идёт напрямую, мимо правила" };
+  if (!eff.enabled) return { dot: "off", line: "Отключено · —", sub: apDefaultRoute() };
   if (eff.action === "direct") return { dot: "info", line: "Напрямую", sub: "Без прокси, по правилу" };
   if (eff.action === "block") return { dot: "warn", line: "Блокируется", sub: "Трафик приложения отбрасывается" };
   if (!state.running) {
@@ -409,6 +409,7 @@ function apFindRuleByKey(ruleKey) {
 
 function apApplyTrafficDelta(delta) {
   if (!state || !delta) return;
+  if (delta.global) apApplyGlobalTraffic(delta.global);
   if (delta.active !== undefined) state.active = delta.active;
   if (delta.tcpFlows !== undefined) state.tcpFlows = delta.tcpFlows;
   if (delta.udpFlows !== undefined) state.udpFlows = delta.udpFlows;
@@ -543,16 +544,129 @@ function apApplyTrafficDelta(delta) {
   }
 }
 
+// Global traffic belongs to a running route, independently of state snapshots
+// and the sortable/filterable rule list. Process keys include the start time.
+let apGlobal = { proxy: "", expanded: false, rows: new Map() };
+function apWantsGlobalProcs() {
+  return page === "rules" && apGlobal.expanded && !!state?.running && apGlobal.proxy === cfg().globalProxy;
+}
+function apSyncGlobalMode() {
+  const proxy = (state.running && cfg().globalProxy) || "";
+  if (proxy === apGlobal.proxy) return;
+  const unsubscribe = apGlobal.expanded && page === "rules";
+  apGlobal = { proxy, expanded: false, rows: new Map() };
+  if (unsubscribe) notifyView();
+}
+function apDefaultRoute() {
+  return apGlobal.proxy ? "По общему маршруту" : "Напрямую, в обход правила";
+}
+function apGlobalCountersHTML() {
+  return `<div class="global-stats"><div><span class="dn"></span><span class="up"></span></div><div class="global-total"></div></div>`;
+}
+function apGlobalHTML() {
+  return `<div class="global-fold" id="ap-global" inert><div>
+    <section class="global-card">
+      <div class="global-summary">
+        <div class="global-identity">${icon("globe", 24)}<div><strong>Весь компьютер</strong><div class="global-name"></div></div></div>
+        ${apGlobalCountersHTML()}
+        <button type="button" class="global-toggle" data-act="ap-global-procs" aria-expanded="false" aria-controls="global-list">${icon("chevr", 12)}<span></span></button>
+      </div>
+      <div class="global-fold" id="global-detail" inert><div>
+        <div id="global-list" role="list" aria-label="Активные процессы"></div>
+        <div class="global-empty">Нет активных процессов</div>
+      </div></div>
+    </section>
+    <h2>Исключения и правила приложений</h2>
+  </div></div>`;
+}
+function apGlobalCounters(el, s) {
+  const flows = s.flows || 0;
+  apSetText(el.querySelector(".dn"), "↓ " + apRate(s.downRate));
+  apSetText(el.querySelector(".up"), "↑ " + apRate(s.upRate));
+  apSetText(el.querySelector(".global-total"), flows + " " + plural(flows, "поток", "потока", "потоков") +
+    " · " + bytes((s.up || 0) + (s.down || 0)) + " всего");
+}
+function apGlobalFold(el, open) {
+  if (el.inert === !open) return;
+  el.inert = !open;
+  el.classList.toggle("open", open);
+}
+function apPaintGlobal() {
+  const card = document.getElementById("ap-global");
+  const counters = card?.querySelector(".global-summary");
+  if (!counters) return;
+  const { proxy, expanded, rows } = apGlobal;
+  apGlobalFold(card, !!proxy);
+  if (!proxy) return;
+  const list = card.querySelector("#global-list");
+  if (list._rows !== rows) {
+    list.replaceChildren(...rows.values());
+    list._rows = rows;
+  }
+  apSetText(card.querySelector(".global-name"), proxy);
+  card.querySelector(".global-toggle").setAttribute("aria-expanded", String(expanded));
+  apGlobalFold(card.querySelector("#global-detail"), expanded);
+  apPaintGlobalSummary(card, counters);
+}
+function apPaintGlobalSummary(card, counters) {
+  const summary = apGlobal.summary || {};
+  const count = summary.count || 0;
+  apGlobalCounters(counters, summary);
+  apSetText(card.querySelector(".global-toggle").querySelector("span"), count + " " + apProcWord(count));
+  apSetText(card.querySelector(".global-empty"), count ? "Загрузка процессов…" : "Нет активных процессов");
+}
+function apApplyGlobalTraffic(g) {
+  apSyncGlobalMode();
+  if (!apGlobal.proxy || g.proxy !== apGlobal.proxy) return;
+  const { procs, removed, full, ...summary } = g;
+  apGlobal.summary = summary;
+  if (page !== "rules") return;
+  const card = document.getElementById("ap-global");
+  if (!card) return;
+  apPaintGlobalSummary(card, card.querySelector(".global-summary"));
+  if (!apWantsGlobalProcs()) return;
+  const list = document.getElementById("global-list");
+  if (!list) return;
+  const rows = apGlobal.rows;
+  function drop(key) {
+    rows.get(key)?.remove();
+    rows.delete(key);
+  }
+  // A full update also removes all rows absent from the incoming set.
+  if (full) for (const key of rows.keys()) {
+    if (!procs || !Object.hasOwn(procs, key)) drop(key);
+  }
+  for (const key of removed || []) drop(key);
+  for (const [key, p] of Object.entries(procs || {})) {
+    let row = rows.get(key);
+    if (!row) {
+      row = document.createElement("div");
+      row.className = "global-process";
+      row.setAttribute("role", "listitem");
+      rows.set(key, row);
+      list.appendChild(row);
+    }
+    if (row.title !== (p.path || p.name) || row.dataset.name !== p.name) {
+      row.title = p.path || p.name;
+      row.dataset.name = p.name;
+      row.innerHTML = `<div class="global-identity">${appIconHTML(row.title)}<span class="global-name">${esc(p.name || baseName(p.path))}</span><small>PID ${esc(p.pid)}</small></div>${apGlobalCountersHTML()}`;
+    }
+    apGlobalCounters(row, p);
+  }
+}
+
 // ---------- page ----------
 
 function appsHTML() {
   const empty = nothingConfigured();
   const apps = !!(cfg().rules || []).length;
   const hide = empty ? " hidden" : "";
-  return `<div class="head"><div><h1>Приложения</h1><p class="sub">Выберите программы для маршрутизации. Остальные приложения работают напрямую.</p></div>
+  return `<div class="head"><div><h1>Приложения</h1></div>
   <div class="head-actions" id="ap-head"><label class="field search ap-search"${apps ? "" : " hidden"}>${icon("search")}<input id="ap-q" placeholder="Поиск" value="${esc(apQuery)}" autocomplete="off"></label>
   <button class="btn secondary" data-act="ap-windows" type="button"${hide}>${icon("window")}Из окон</button>
   <button class="btn pri" data-act="ap-add" type="button"${hide}>${icon("plus")}Добавить</button>${headMore(empty)}</div></div>
+  <div id="ap-routing"></div>
+  ${apGlobalHTML()}
   <div id="ap-body"></div>`;
 }
 function apSyncHead() {
@@ -588,7 +702,7 @@ function apSkeletonHTML() {
     <div class="ap-none" data-ap-none="active" hidden></div>
   </div>
   <div class="ap-sec off" data-ap-sec="inactive">
-    <div class="ap-sec-h"><span class="t">Отключённые и неактивные</span><span class="c" data-ap-count></span><span class="note">Трафик направляется напрямую в обход прокси</span></div>
+    <div class="ap-sec-h"><span class="t">Отключённые и неактивные</span><span class="c" data-ap-count></span><span class="note"></span></div>
     <div class="ap-list" data-ap-list="inactive"></div>
     <div class="ap-none" data-ap-none="inactive" hidden></div>
   </div>
@@ -606,6 +720,9 @@ function fillApps() {
   const host = document.getElementById("ap-body");
   if (!host) return;
   apSyncHead();
+  apSyncGlobalMode();
+  setHTML(document.getElementById("ap-routing"), routingHTML(cfg(), (cfg().proxies || []).map((p) => p.name)));
+  apPaintGlobal();
   const rules = cfg().rules || [];
   if (!rules.length) {
     if (apQuery) {
@@ -615,10 +732,13 @@ function fillApps() {
     }
     apClosePopover();
     const emptyAll = nothingConfigured();
-    const mode = emptyAll ? "empty-all" : "empty-apps";
+    const mode = cfg().globalProxy ? "empty-global" : emptyAll ? "empty-all" : "empty-apps";
     if (host._apMode !== mode) {
       const acts = emptyAll ? `<div class="row"><button class="btn pri" type="button" data-act="ap-add">${icon("plus")}Добавить приложение</button><button class="btn" type="button" data-act="ap-windows">${icon("window")}Из окон</button></div>` : "";
-      setHTML(host, `<div class="ap-empty"><h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p>${acts}</div>`);
+      const message = cfg().globalProxy
+        ? "<h3>Отдельных правил пока нет</h3><p>Добавьте приложение, чтобы выбрать для него другой прокси, прямое подключение или блокировку.</p>"
+        : "<h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p>";
+      setHTML(host, `<div class="ap-empty">${message}${acts}</div>`);
       host._apMode = mode;
     }
     return;
@@ -670,7 +790,10 @@ function fillApps() {
     }
   }
   const secB = host.querySelector('[data-ap-sec="inactive"]');
-  if (secB) setText(secB.querySelector("[data-ap-count]"), String(Math.max(0, inactiveCount)));
+  if (secB) {
+    setText(secB.querySelector("[data-ap-count]"), String(Math.max(0, inactiveCount)));
+    setText(secB.querySelector(".note"), apDefaultRoute());
+  }
 
   const listA = host.querySelector('[data-ap-list="active"]');
   const listB = host.querySelector('[data-ap-list="inactive"]');
@@ -1381,7 +1504,7 @@ function apGroupCardHTML(u) {
   const anyAlive = members.some((r) => apOn(r.enabled) && apAlive(r));
   const count = `${members.length} ${plural(members.length, "приложение", "приложения", "приложений")}`;
   let tele;
-  if (!on) tele = `<div class="l1">Группа отключена · —</div><div class="l2">Приложения группы работают напрямую</div>`;
+  if (!on) tele = `<div class="l1">Группа отключена · —</div><div class="l2">${apDefaultRoute()}</div>`;
   else if (g.action !== "proxy") tele = `<div class="l1">${g.action === "direct" ? "Напрямую" : "Блокируется"}</div><div class="l2">${count}</div>`;
   else if (!state.running) tele = `<div class="l1">Перехват выключен</div><div class="l2">${count}</div>`;
   else if (!anyAlive) tele = `<div class="l1">Не запущено</div><div class="l2">Правила сработают при запуске</div>`;
@@ -1423,6 +1546,13 @@ function appsClick(id, act) {
   const keepOpen = id === "ap-route" || id === "ap-menu" || id === "ap-children" || id === "ap-ks" || id === "ap-proto";
   if (!keepOpen) apClosePopover();
   switch (id) {
+    case "ap-global-procs":
+      if (page !== "rules" || !apGlobal.proxy) return;
+      apGlobal.expanded = !apGlobal.expanded;
+      if (apGlobal.expanded) apGlobal.rows = new Map();
+      apPaintGlobal();
+      notifyView();
+      return;
     case "ap-add": return apOpenAdd();
     case "ap-windows": return apOpenWindows();
     case "ap-route":

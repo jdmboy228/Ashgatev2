@@ -159,6 +159,14 @@ func (s *Session) RuleStats() map[string]engine.RuleStat {
 	return s.eng.RuleStats()
 }
 
+// GlobalTraffic samples only the selected machine-wide route.
+func (s *Session) GlobalTraffic(details bool, buf []engine.GlobalProcess) engine.GlobalTraffic {
+	if s == nil || s.eng == nil || !s.Running() {
+		return engine.GlobalTraffic{}
+	}
+	return s.eng.GlobalTraffic(details, buf)
+}
+
 // RuleTrafficSnapshot returns a lock-free snapshot of global and per-rule
 // traffic counters.
 func (s *Session) RuleTrafficSnapshot() engine.RuleTrafficSnap {

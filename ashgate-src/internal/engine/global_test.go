@@ -118,6 +118,7 @@ func TestGlobalConcurrentProxySwitch(t *testing.T) {
 		}
 	}()
 	for i := 0; i < 200; i++ {
+		e.GlobalTraffic(i%2 == 0, nil)
 		u, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 55000), packet.V4(1, 2, 3, 4, 443), []byte("quic"))
 		r := e.HandlePacket(u, Meta{}, true)
 		if r.Action != ActionDrop && (r.Action != ActionUDP || r.UDP.ProxyName != "socks") {
@@ -150,5 +151,93 @@ func TestGlobalApplicationOverrides(t *testing.T) {
 			t.Errorf("%+v: %+v", tc, r)
 		}
 		e.Close()
+	}
+}
+
+func TestGlobalTrafficInstancesAndCleanup(t *testing.T) {
+	c := testConfig()
+	c.GlobalProxy = "socks"
+	e, _ := newEngine(t, c, fixedRes{}, &fakeDial{}, nil)
+	defer e.Close()
+	send := func(port uint16, proc rules.Process) Action {
+		e.resolver = fixedRes{p: proc, ok: true}
+		u, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, port), packet.V4(1, 2, 3, 4, 3478), []byte("data"))
+		return e.HandlePacket(u, Meta{}, true).Action
+	}
+	if send(9001, rules.Process{PID: 4, Name: "direct.exe"}) != ActionPass || send(9002, rules.Process{PID: 5, Name: "curl.exe"}) != ActionUDP {
+		t.Fatal("exception routing")
+	}
+	for i := 0; i < 100; i++ {
+		proc := rules.Process{Name: "worker.exe", Path: "worker.exe", PID: uint32(10 + i%80), Started: int64(i + 1)}
+		if send(uint16(10000+i), proc) != ActionUDP {
+			t.Fatal(i)
+		}
+	}
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	s := e.GlobalTraffic(false, nil)
+	if s.Count != 100 || s.Flows != 100 || s.Up != 400 || s.Procs != nil {
+		t.Fatalf("aggregate %+v", s)
+	}
+	if n := testing.AllocsPerRun(100, func() { e.GlobalTraffic(false, nil) }); n != 0 {
+		t.Fatalf("collapsed allocations %v", n)
+	}
+	detail := e.GlobalTraffic(true, nil)
+	if len(detail.Procs) != 100 {
+		t.Fatal(len(detail.Procs))
+	}
+	for _, p := range detail.Procs {
+		if p.Flows != 1 || p.Up != 4 || p.Name != "worker.exe" || p.Path == "" {
+			t.Fatal(p)
+		}
+	}
+	for i := 0; i < 100; i++ {
+		e.ForgetUDPPort(uint16(10000 + i))
+	}
+	if s = e.GlobalTraffic(true, nil); s.Count != 0 || s.Flows != 0 || s.Up != 400 {
+		t.Fatalf("after socket close %+v", s)
+	}
+	c.GlobalProxy = ""
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	if e.GlobalTraffic(true, nil).Generation != 0 {
+		t.Fatal("disabled route retained")
+	}
+	c.GlobalProxy = "socks"
+	if err := e.Apply(c); err != nil {
+		t.Fatal(err)
+	}
+	if s = e.GlobalTraffic(false, nil); s.Generation == detail.Generation || s.Up != 0 {
+		t.Fatal(s)
+	}
+}
+
+func TestGlobalMixedFlows(t *testing.T) {
+	c := testConfig()
+	c.GlobalProxy = "socks"
+	e, _ := newEngine(t, c, fixedRes{p: rules.Process{PID: 7, Name: "worker.exe", Started: 13}, ok: true}, &fakeDial{}, nil)
+	defer e.Close()
+	app, dst := packet.V4(10, 0, 0, 2, 40000), packet.V4(1, 2, 3, 4, 80)
+	p, _ := packet.BuildTCP(app, dst, 2)
+	if e.HandlePacket(p, Meta{}, true).Action != ActionModified {
+		t.Fatal("tcp")
+	}
+	r := e.HandlePacket(udpDNS(t, app, packet.V4(192, 168, 0, 1, 53), "example.com"), Meta{}, true)
+	if r.Action != ActionUDP {
+		t.Fatal("dns")
+	}
+	s := e.GlobalTraffic(true, nil)
+	if s.Count != 1 || s.Flows != 2 || s.Procs[0].Flows != 2 || s.Up == 0 || s.Procs[0].Up != s.Up {
+		t.Fatal(s)
+	}
+	e.retireUDP(r.UDP.flow)
+	if s = e.GlobalTraffic(false, nil); s.Count != 1 || s.Flows != 1 {
+		t.Fatal(s)
+	}
+	e.closeAll()
+	if s = e.GlobalTraffic(false, nil); s.Count != 0 || s.Flows != 0 {
+		t.Fatal(s)
 	}
 }
