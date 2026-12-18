@@ -135,7 +135,7 @@ func TestGlobalApplicationOverrides(t *testing.T) {
 		self uint32
 		want Action
 	}{
-		{"curl.exe", 0, ActionUDP}, // SOCKS rule overrides global HTTP.
+		{"curl.exe", 0, ActionDrop}, // Global HTTP cannot carry UDP.
 		{"direct.exe", 0, ActionPass},
 		{"ashgate.exe", 7, ActionPass},
 		{"ashgate.exe", 0, ActionDrop}, // A filename alone cannot exempt a process.
@@ -167,6 +167,10 @@ func TestGlobalTrafficInstancesAndCleanup(t *testing.T) {
 	if send(9001, rules.Process{PID: 4, Name: "direct.exe"}) != ActionPass || send(9002, rules.Process{PID: 5, Name: "curl.exe"}) != ActionUDP {
 		t.Fatal("exception routing")
 	}
+	if g := e.GlobalTraffic(true, nil); g.Count != 1 || g.Flows != 1 || g.Up != 4 || len(g.Procs) != 1 || g.Procs[0].PID != 5 {
+		t.Fatal(g)
+	}
+	e.ForgetUDPPort(9002)
 	for i := 0; i < 100; i++ {
 		proc := rules.Process{Name: "worker.exe", Path: "worker.exe", PID: uint32(10 + i%80), Started: int64(i + 1)}
 		if send(uint16(10000+i), proc) != ActionUDP {
@@ -177,7 +181,7 @@ func TestGlobalTrafficInstancesAndCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := e.GlobalTraffic(false, nil)
-	if s.Count != 100 || s.Flows != 100 || s.Up != 400 || s.Procs != nil {
+	if s.Count != 100 || s.Flows != 100 || s.Up != 404 || s.Procs != nil {
 		t.Fatalf("aggregate %+v", s)
 	}
 	if n := testing.AllocsPerRun(100, func() { e.GlobalTraffic(false, nil) }); n != 0 {
@@ -195,7 +199,7 @@ func TestGlobalTrafficInstancesAndCleanup(t *testing.T) {
 	for i := 0; i < 100; i++ {
 		e.ForgetUDPPort(uint16(10000 + i))
 	}
-	if s = e.GlobalTraffic(true, nil); s.Count != 0 || s.Flows != 0 || s.Up != 400 {
+	if s = e.GlobalTraffic(true, nil); s.Count != 0 || s.Flows != 0 || s.Up != 404 {
 		t.Fatalf("after socket close %+v", s)
 	}
 	c.GlobalProxy = ""
@@ -239,5 +243,41 @@ func TestGlobalMixedFlows(t *testing.T) {
 	e.closeAll()
 	if s = e.GlobalTraffic(false, nil); s.Count != 0 || s.Flows != 0 {
 		t.Fatal(s)
+	}
+}
+
+func TestGlobalTakesOverAppFlows(t *testing.T) {
+	c := testConfig()
+	c.Proxies[1].Type = "socks5"
+	e, _ := newEngine(t, c, fixedRes{p: rules.Process{PID: 7, Name: "curl.exe"}, ok: true}, &fakeDial{}, nil)
+	defer e.Close()
+	src, dst := packet.V4(10, 0, 0, 2, 31000), packet.V4(1, 2, 3, 4, 443)
+	send := func(want string) {
+		u, _ := packet.BuildUDP(src, dst, []byte("data"))
+		if r := e.HandlePacket(u, Meta{}, true); r.Action != ActionUDP || r.UDP.ProxyName != want {
+			t.Fatalf("want UDP via %s: %+v", want, r)
+		}
+		p, _ := packet.BuildTCP(src, dst, 2)
+		if e.HandlePacket(p, Meta{}, true).Action != ActionModified {
+			t.Fatal("TCP not redirected")
+		}
+	}
+	send("socks")
+	for _, name := range []string{"web", ""} {
+		c.GlobalProxy = name
+		if err := e.Apply(c); err != nil {
+			t.Fatal(err)
+		}
+		if e.Active() != 0 {
+			t.Fatal("obsolete app flows survived")
+		}
+		if name == "" {
+			send("socks")
+			continue
+		}
+		send(name)
+		if g := e.GlobalTraffic(true, nil); g.Count != 1 || g.Flows != 2 || len(g.Procs) != 1 || g.Procs[0].PID != 7 || g.Procs[0].Flows != 2 {
+			t.Fatalf("global traffic %+v", g)
+		}
 	}
 }

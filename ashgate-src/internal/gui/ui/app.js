@@ -579,6 +579,9 @@ function rememberGlobalProxy(name) {
   try { if (!DEMO) localStorage.setItem(GLOBAL_PROXY_KEY, name); } catch (e) { /* keep in memory */ }
 }
 function globalProxyLabel(name, missing) {
+  return `<span class="global-name">${esc(name)}</span>${globalCheckBadge(name, missing)}`;
+}
+function globalCheckBadge(name, missing) {
   const bridge = state.bridges?.[name];
   const check = state.checks?.[name];
   const v = probeView({ name });
@@ -588,7 +591,7 @@ function globalProxyLabel(name, missing) {
   } else if (check?.ok && check.ms != null && !probing[name]) {
     v.label = (v.kind === "warn" ? "медленно · " : "") + check.ms + " мс";
   }
-  return `<span class="global-name">${esc(name)}</span>${badge(v.label, v.kind)}`;
+  return badge(v.label, v.kind);
 }
 function routingHTML(c, names) {
   if (!names.length && !c.globalProxy) return `<button type="button" class="global-choice" data-act="start-empty-proxy" title="Сначала добавьте прокси">${icon("plus")}Добавить прокси</button>`;
@@ -602,7 +605,7 @@ function globalProxyDialog() {
   const missing = selected && !proxies.some((p) => p.name === selected);
   return `<div class="scrim"><div class="dialog" id="dlg" aria-labelledby="global-title">
     <h2 id="global-title">Выберите прокси для всего ПК</h2>
-    <p class="dsub">Правила отдельных приложений имеют приоритет.</p>
+    <p class="dsub">Приложения будут использовать выбранный прокси. Правила «Напрямую» и «Блокировать» сохранятся.</p>
     <div class="body global-choices">
       ${missing ? `<p class="confirm-text">Прокси «${esc(selected)}» недоступен. Выберите другой.</p>` : ""}
       ${proxies.length ? proxies.map((p, i) => `<button type="button" class="global-choice" data-act="global-set" data-name="${esc(p.name)}"${i ? "" : " autofocus"}>
@@ -2074,8 +2077,8 @@ function trayHTML() {
   </div>`;
 }
 
-async function post(path, body) {
-  const r = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+async function post(path, body, signal) {
+  const r = await apiFetch(path, { signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || "ошибка");
   return data;
@@ -2390,6 +2393,8 @@ function connectEvents() {
 
 function onWindowShown() {
   if (DEMO) return;
+  probeHidden = false;
+  autoProbe();
   if (!sseConnected && !sseAbort) {
     sseBackoff = 100;
     startEventStream();
@@ -3656,7 +3661,8 @@ function onClick(e) {
     return;
   }
   if (id === "probe-all") {
-    if (probeAllBusy) return;
+    if (probeAllBusy || Object.keys(probing).length) return;
+    nextProbe = Date.now() + probeInterval;
     probeAllBusy = true;
     const runs = (cfg().proxies || []).map((p) => [p.name, probeStart(p.name)]);
     fillProxies();
@@ -3866,7 +3872,55 @@ function probeForget(name) {
   editedProxies.add(name);
   refreshSeq++;
 }
+const probeInterval = 150000;
+let nextProbe = 0, probeHidden = false;
+function paintChecks() {
+  if (page === "proxies") fillProxies();
+  if (page === "rules") apPaintGlobal();
+  if (modal?.kind === "global-proxy") {
+    for (const button of document.querySelectorAll('.global-choices [data-act="global-set"]')) {
+      const name = button.dataset.name;
+      const label = button.querySelector(".badge");
+      if (label) label.outerHTML = globalCheckBadge(name);
+    }
+  }
+}
+async function autoProbe() {
+  if (DEMO || !state || document.hidden || probeHidden || probeAllBusy || cfgSaving || Date.now() < nextProbe || Object.keys(probing).length) return;
+  const queue = (cfg().proxies || []).map(p => p.name);
+  if (!queue.length) return;
+  nextProbe = Date.now() + probeInterval;
+  probeAllBusy = true;
+  async function worker() {
+    while (queue.length && !document.hidden && !probeHidden) {
+      const name = queue.shift();
+      const id = probeStart(name);
+      paintChecks();
+      try {
+        const report = await post("/api/probe", { name, auto: true }, AbortSignal.timeout(11000));
+        if (report.deferred) {
+          probeHidden = true;
+          nextProbe = 0;
+          return;
+        }
+        if (probing[name] === id) (state.checks ||= {})[name] = report;
+      } catch {
+        // Keep the last reading on transport failure. Retry on the next cycle.
+      } finally {
+        probeEnd(name, id);
+        paintChecks();
+      }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
+  } finally {
+    probeAllBusy = false;
+    paintChecks();
+  }
+}
 function probeNamed(name) {
+  if (probeAllBusy || probing[name]) return;
   const id = probeStart(name);
   if (page === "proxies") fillProxies();
   if (DEMO) { setTimeout(() => { probeEnd(name, id); fillProxies(); }, 600); return; }
@@ -4187,6 +4241,8 @@ async function main() {
     if (!sseConnected && !sseAbort) onWindowShown();
   });
   await connectEvents();
+  autoProbe();
+  setInterval(autoProbe, 15000);
   // Without proxies there is nothing to route yet: start on the Proxies tab.
   if (state && !(cfg().proxies || []).length) { page = "proxies"; built = ""; render(); notifyView(); }
 }

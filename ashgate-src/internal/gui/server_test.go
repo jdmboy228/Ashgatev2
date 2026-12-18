@@ -2903,3 +2903,12 @@ func TestLogsExportRejectsUNCAndUnsafePaths(t *testing.T) {
 		}
 	}
 }
+
+func TestHiddenWindowDefersAutomaticProbe(t *testing.T) {
+	c := newController(filepath.Join(t.TempDir(), "config.json"), config.Default(), nil, hooks{visible: func() bool { return false }})
+	defer c.shutdown()
+	code, body := apiPost(t, c, "/api/probe", `{"name":"missing","auto":true}`)
+	if code != 200 || !strings.Contains(string(body), "deferred") {
+		t.Fatalf("%d: %s", code, body)
+	}
+}

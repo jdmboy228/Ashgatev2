@@ -61,7 +61,8 @@ test("Apps and sidebar switch the same route, prompt on first use and remember a
   const storage = new Map();
   const { ctx, ids, press, saves, card } = ui(snapshot(), storage);
   assert.match(ids.page.innerHTML, /<h1>Приложения.*?id="ap-shield".*?id="ap-global".*?id="ap-routing".*?id="ap-body"/s);
-  assert.match(ids.page.innerHTML, /id="ap-routing".*Весь ПК.*⇄.*По приложениям.*Исключения и правила приложений/s);
+  assert.match(ids.page.innerHTML, /id="ap-routing".*Весь ПК.*⇄.*По приложениям.*ap-rules-zone/s);
+  assert.doesNotMatch(ids.page.innerHTML, /Исключения и правила приложений/);
   assert.doesNotMatch(ctx.settingsHTML(), /route-mode|global-proxy/);
   await press("seg", { key: "route-mode", value: "global" });
   assert.match(ids.modal.innerHTML, /Выберите прокси.*P1.*42 мс.*P2.*351 мс/s);
@@ -206,12 +207,12 @@ test("divider and sidebar share pressed state and restart the wave only on direc
   const { ctx, press, divider, buttons, ids, card, event } = ui(snapshot("", ["P1"]));
   assert.equal(divider.dataset.wave, undefined);
   const timers = new Map();
-  ctx.setTimeout = (fn, delay) => { if (delay === 650) timers.set(fn, delay); return fn; };
+  ctx.setTimeout = (fn, delay) => { if (delay === 1100) timers.set(fn, delay); return fn; };
   ctx.clearTimeout = fn => timers.delete(fn);
   const check = mode => {
     assert.equal(divider.dataset.mode, mode);
     assert.equal(card.dataset.mode, mode);
-    assert.equal(card.classList.live, mode === "global");
+    assert.equal(card.classList.live, undefined); // .live belongs to the event toolbar.
     assert.equal(divider.dataset.wave, mode);
     assert.equal(timers.size, 1);
     for (const button of buttons) {
@@ -232,7 +233,7 @@ test("divider and sidebar share pressed state and restart the wave only on direc
   finish();
   assert.equal(divider.dataset.wave, undefined);
   const css = source("app.css");
-  assert.match(css, /prefers-reduced-motion: no-preference[^}]*data-wave="global"[^}]*data-wave="apps"[^}]*animation: ap-wave 300ms 80ms/);
+  assert.match(css, /prefers-reduced-motion: no-preference[^}]*data-wave="global"[^}]*data-wave="apps"[^}]*animation: ap-wave 880ms 60ms/);
   assert.match(css, /@keyframes ap-wave[^@]*translateY[^@]*scaleX/);
 });
 
@@ -260,4 +261,41 @@ test("compact header and process pill keep name space on narrow pages", () => {
   assert.match(css, /ap-search input:focus[^}]*position: absolute/);
   assert.match(css, /@container page \(max-width: 939px\)\s*\{\s*\.ap-name \.nm:has\(\.ap-sub-pill\)[^}]*flex-direction: column/);
   assert.match(source("apps.js"), /class="ap-sub-pill/);
+});
+
+test("automatic checks pause when hidden, bound concurrency and update global latency", async () => {
+  const { ctx, card } = ui(snapshot("P1", ["P1","P2","P3","P4"]));
+  let calls = 0, active = 0, peak = 0;
+  ctx.fetch = async (path, opts) => {
+    assert.equal(path, "/api/probe");
+    assert.ok(opts.signal);
+    calls++;
+    peak = Math.max(peak, ++active);
+    await Promise.resolve();
+    active--;
+    return { ok: true, json: async () => ({ ok: true, ms: 73 }) };
+  };
+  ctx.document.hidden = true;
+  await ctx.autoProbe();
+  assert.equal(calls, 0);
+  ctx.document.hidden = false;
+  const batch = ctx.autoProbe();
+  assert.match(card.querySelector(".global-selector").innerHTML, /проверка…/);
+  await ctx.autoProbe();
+  await batch;
+  await ctx.autoProbe();
+  assert.equal(calls, 4);
+  assert.equal(peak, 3);
+  assert.match(card.querySelector(".global-selector").innerHTML, /73 мс/);
+  assert.match(ctx.globalProxyDialog(), /73 мс/);
+});
+
+test("global mode ignores stale app counters and keeps explicit exceptions", () => {
+  const {ctx, event} = ui(snapshot("P1"));
+  const r = { process: "curl.exe", action: "proxy", enabled: true, proxy: "P2" };
+  event("rule_traffic", {rules: {"curl.exe": {flows: 3, up: 456}}});
+  assert.equal(ctx.apStatus(r).line, "Весь ПК");
+  assert.equal(ctx.apStat(r), null);
+  assert.equal(ctx.apStatus({...r, action:"block"}).line, "Блокируется");
+  assert.equal(ctx.apStatus({...r, action:"direct"}).line, "Напрямую");
 });

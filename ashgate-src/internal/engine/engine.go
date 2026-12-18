@@ -1820,15 +1820,13 @@ func (e *Engine) rememberBlock(h *packet.Header) {
 	e.blockUDP.add(udpKey{Src: h.Src, Dst: h.Dst})
 }
 
-// App and auto rules win. Even when WFP protection is disabled, never
-// continue an old direct TCP connection or fall back from unsupported UDP.
+// Global routing owns proxied flows. Keep direct, block and TCP-only restrictions.
+// Even without WFP, never continue old direct TCP or bypass unsupported UDP.
 func (s *snapshot) withFallback(d rules.Decision) rules.Decision {
-	if s.global != "" && d.Action == "" {
+	if s.global != "" && (d.Action == "" || d.Action == "proxy") {
 		d.Action = "proxy"
 		d.Proxy = s.global
 		d.RuleIndex = -1
-	}
-	if s.global != "" && d.Action == "proxy" {
 		d.KillSwitch = true
 	}
 	return d

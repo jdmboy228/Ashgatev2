@@ -296,6 +296,7 @@ function apAlive(r) {
   return !a || a[apKey(r.process)] !== false;
 }
 function apStat(r) {
+  if (cfg().globalProxy) return null;
   return (state.ruleStats || {})[apKey(r.process)] || null;
 }
 function apRate(n) {
@@ -342,6 +343,7 @@ function apStatus(r) {
       ? { dot: "warn", line: "Перехват выключен", sub: "Kill switch: приложение без сети" }
       : { dot: "off", line: "Перехват выключен", sub: "Сейчас идёт напрямую" };
   }
+  if (cfg().globalProxy) return { dot: "off", line: "Весь ПК", sub: "—" };
   if (st && st.error && !st.flows) {
     return {
       dot: "err", bad: true, badge: ks ? "Трафик заблокирован" : "Ошибка прокси",
@@ -417,6 +419,7 @@ function apApplyTrafficDelta(delta) {
   if (delta.bytesDown !== undefined) state.bytesDown = delta.bytesDown;
   if (typeof paintSideTraffic === "function") paintSideTraffic();
 
+  if (cfg().globalProxy) return;
   const rulesObj = delta.rules || {};
   state.ruleStats = state.ruleStats || {};
   const now = Date.now();
@@ -599,7 +602,7 @@ function apPaintMode() {
   if (previous) {
     clearTimeout(divider._fade);
     divider.dataset.wave = mode;
-    divider._fade = setTimeout(() => { delete divider.dataset.wave; }, 650);
+    divider._fade = setTimeout(() => { delete divider.dataset.wave; }, 1100);
   }
 }
 function apGlobalCounters(el, s) {
@@ -620,7 +623,6 @@ function apPaintGlobal() {
   if (!counters) return;
   const { proxy, expanded, rows } = apGlobal;
   card.dataset.mode = cfg().globalProxy ? "global" : "apps";
-  card.classList.toggle("live", !!proxy);
   setHTML(card.querySelector(".global-selector"), routingHTML(cfg(), (cfg().proxies || []).map(p => p.name)));
   apSetText(card.querySelector(".global-status"), state.running ? "" : "Остановлен");
   const list = card.querySelector("#global-list");
@@ -697,7 +699,6 @@ function appsHTML() {
   <button class="btn pri" data-act="ap-add" aria-label="Добавить" title="Добавить" type="button"${hide}>${icon("plus")}Добавить</button>${headMore(empty)}</div></div>
   ${apGlobalHTML()}
   <div class="ap-rules-zone">
-    <h2 class="ap-rules-title">Исключения и правила приложений</h2>
     <div id="ap-body"></div>
   </div>`;
 }
@@ -768,7 +769,7 @@ function fillApps() {
     if (host._apMode !== mode) {
       const acts = emptyAll ? `<div class="row"><button class="btn pri" type="button" data-act="ap-add">${icon("plus")}Добавить приложение</button><button class="btn" type="button" data-act="ap-windows">${icon("window")}Из окон</button></div>` : "";
       const message = cfg().globalProxy
-        ? "<h3>Отдельных правил пока нет</h3><p>Добавьте приложение, чтобы выбрать для него другой прокси, прямое подключение или блокировку.</p>"
+        ? "<h3>Отдельных правил пока нет</h3><p>Можно настроить прямое подключение или блокировку. Отдельные прокси заработают в режиме «По приложениям».</p>"
         : "<h3>Приложений ещё нет</h3><p>Добавьте программу по названию — путь к exe найдётся сам — или выберите её среди открытых окон.</p>";
       setHTML(host, `<div class="ap-empty">${message}${acts}</div>`);
       host._apMode = mode;
@@ -1436,10 +1437,11 @@ function apSubRowHTML(i, m, row, quiet) {
   const origin = kind === "companion" ? "привязан" : kind === "folder" ? "папка" : kind === "auto" ? "авто" : "дочерний";
   const label = apMemberName(m);
   const full = m.path || m.pattern || m.name || "";
-  const hot = (m.flows || 0) > 0;
+  const hot = !cfg().globalProxy && (m.flows || 0) > 0;
   const cls = hot ? "hot" : m.alive ? "alive" : "off";
   let stateText;
-  if (hot || (m.up || 0) + (m.down || 0) > 0) {
+  if (cfg().globalProxy) stateText = "—";
+  else if (hot || (m.up || 0) + (m.down || 0) > 0) {
     const flPart = m.flows ? m.flows + " пот. · " : "";
     stateText = `<span data-num="flows">${esc(flPart)}</span><span data-num="bytes">${esc(fmtBytes((m.up || 0) + (m.down || 0)))}</span>`;
   } else stateText = esc(m.alive ? "запущен" : "не запущен");
@@ -1539,6 +1541,7 @@ function apGroupCardHTML(u) {
   if (!on) tele = `<div class="l1">Группа отключена</div><div class="l2">${apInactiveRouteText()}</div>`;
   else if (g.action !== "proxy") tele = `<div class="l1">${g.action === "direct" ? "Напрямую" : "Блокируется"}</div><div class="l2">${count}</div>`;
   else if (!state.running) tele = `<div class="l1">Перехват выключен</div><div class="l2">${count}</div>`;
+  else if (cfg().globalProxy) tele = `<div class="l1">Весь ПК</div><div class="l2">—</div>`;
   else if (!anyAlive) tele = `<div class="l1">Не запущено</div><div class="l2">Правила сработают при запуске</div>`;
   else if (flows) tele = `<div class="l1"><span class="dn">↓ <span data-num="dn">${esc(apRate(down))}</span></span><span class="dim">·</span><span class="up">↑ <span data-num="up">${esc(apRate(up))}</span></span></div><div class="l2"><span data-num="flows">${flows} ${plural(flows, "поток", "потока", "потоков")}</span> · <span data-num="bytes">${esc(bytes(total))}</span></div>`;
   else tele = `<div class="l1">Ждёт входящий трафик</div><div class="l2">${total ? bytes(total) + " за сессию" : `${count} · в фоне`}</div>`;

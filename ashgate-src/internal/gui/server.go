@@ -819,11 +819,15 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 	case "/api/probe":
 		c.post(w, r, func() (any, error) {
 			var body struct {
+				Auto  bool          `json:"auto"`
 				Name  string        `json:"name"`
 				Proxy *config.Proxy `json:"proxy"`
 			}
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
+			}
+			if body.Auto && c.isHidden() {
+				return map[string]bool{"deferred": true}, nil
 			}
 			start := time.Now()
 			var rep probe.Report
