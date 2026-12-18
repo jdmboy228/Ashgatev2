@@ -296,7 +296,7 @@ function ruPresetText() {
 }
 // ruShieldPill is the protected-traffic counter of the Apps tab.
 function ruShieldPill(n) {
-  return `<div class="ru-shield-pill" title="Соединения к российским адресам, которые защита РФ отправила напрямую, мимо моста">${icon("shield", 14)}<span>Защищено (РФ напрямую): ${n}</span></div>`;
+  return `<div class="ru-shield-pill" title="Соединения к российским адресам, которые защита РФ отправила напрямую, мимо моста">${icon("shield", 14)}<span>Защищено (РФ напрямую): ${n}</span><span class="ru-short">РФ напрямую · ${n}</span></div>`;
 }
 function ruLeakBanner(st) {
   const n = Number(st.ruViaProxy) || 0;
@@ -329,7 +329,8 @@ function paintRUBanners() {
   const parts = [];
   if (ruViaProxyCount() > 0) parts.push(ruLeakBanner(st));
   if (st.yandexDoHBlocked) parts.push(ruDoHBanner());
-  if (ruProtectionOn() && (Number(st.protectedCount) || 0) > 0) parts.push(ruShieldPill(Number(st.protectedCount)));
+  const count = Number(st.protectedCount) || 0;
+  setHTML(document.getElementById("ap-shield"), ruProtectionOn() && count > 0 ? ruShieldPill(count) : "");
   setHTML(host, parts.join(""));
 }
 function sysDNSBannerHTML() {
@@ -344,7 +345,7 @@ function ensureSysDNSBanner() {
   if (!host) return;
   let el = document.getElementById("sysdns-banner");
   if (!el) {
-    const head = document.getElementById("ap-routing") || host.querySelector(".head");
+    const head = host.querySelector(".head");
     if (!head) return;
     el = document.createElement("div");
     el.id = "sysdns-banner";
@@ -590,11 +591,10 @@ function globalProxyLabel(name, missing) {
   return `<span class="global-name">${esc(name)}</span>${badge(v.label, v.kind)}`;
 }
 function routingHTML(c, names) {
-  const name = c.globalProxy;
-  const modes = segCtrl("route-mode", ["По приложениям", "Весь ПК"], ["apps", "global"], name ? 1 : 0);
-  if (!name) return modes + (names.length ? "" : `<button type="button" class="btn ghost" data-act="start-empty-proxy" title="Сначала добавьте прокси">${icon("plus")}Добавить прокси</button>`);
-  return modes + `<button type="button" class="global-choice" data-act="global-pick" aria-haspopup="dialog" title="Весь компьютер · ${esc(name)}">
-    ${icon("server")}${globalProxyLabel(name, !names.includes(name))}${icon("chev", 12)}</button>`;
+  if (!names.length && !c.globalProxy) return `<button type="button" class="global-choice" data-act="start-empty-proxy" title="Сначала добавьте прокси">${icon("plus")}Добавить прокси</button>`;
+  const name = c.globalProxy || lastGlobalProxy || (names.length === 1 ? names[0] : "");
+  return `<button type="button" class="global-choice" data-act="global-pick" aria-haspopup="dialog" title="Весь компьютер · ${esc(name || "Выберите прокси")}">
+    ${name ? globalProxyLabel(name, !names.includes(name)) : "Выберите прокси"}${icon("chev", 12)}</button>`;
 }
 function globalProxyDialog() {
   const proxies = cfg().proxies || [];

@@ -14,8 +14,8 @@ const snapshot = (globalProxy = "", names = ["P1", "P2"], running = true) => ({
 // Retain references to the individual counters and rows across real SSE handlers.
 function element(parts = {}) {
   return {
-    children: [], dataset: {}, innerHTML: "", textContent: "", attrs: {},
-    classList: { toggle() {} }, setAttribute(key, value) { this.attrs[key] = value; },
+    children: [], inert: false, dataset: {}, innerHTML: "", textContent: "", attrs: {},
+    classList: { toggle(key, on) { this[key] = on; } }, setAttribute(key, value) { this.attrs[key] = value; },
     querySelector: s => parts[s] || null, querySelectorAll: () => [],
     replaceChildren(...children) { this.children = children; },
     appendChild(child) { this.children.push(child); child.parent = this; },
@@ -26,9 +26,13 @@ const counters = () => element({ ".dn": element(), ".up": element(), ".global-to
 function ui(initial, storage = new Map()) {
   const calls = [], summary = counters(), list = element(), detail = element(), count = element();
   const toggle = element({ span: count });
-  const card = element({ ".global-summary": summary, ".global-name": element(), ".global-toggle": toggle,
+  const card = element({ ".global-summary": summary, ".global-selector": element(), ".global-status": element(), ".global-toggle": toggle,
     "#global-detail": detail, "#global-list": list, ".global-empty": element() });
-  const ids = { "ap-global": card, "global-list": list, "ap-routing": element(), "ap-body": element(),
+  const divider = element(), buttons = [element(), element()];
+  buttons[0].dataset.value = "global";
+  buttons[1].dataset.value = "apps";
+  divider.querySelectorAll = selector => selector === "button" ? buttons : [];
+  const ids = { "ap-shield": element(), "ap-global": card, "global-list": list, "ap-routing": divider, "ap-body": element(),
     page: element(), app: element(), tray: element(), modal: element(), menu: element(), "side-card": element(),
     "sysdns-banner": element(), "ru-banners": element(), toast: element() };
   const ctx = vm.createContext({
@@ -46,7 +50,7 @@ function ui(initial, storage = new Map()) {
   const event = (name, data) => ctx.handleSSEEvent(name, JSON.stringify(data));
   event("init", { state: initial, subId: "first" });
   return {
-    ctx, ids, summary, count, toggle, card, detail, list, calls, event,
+    ctx, ids, buttons, divider, summary, count, toggle, card, detail, list, calls, event,
     view: () => calls.filter(c => c.url === "/api/events/view").at(-1).body,
     saves: () => calls.filter(c => c.url === "/api/config").map(c => c.body.config.globalProxy),
     press: (act, extra = {}) => ctx.onClick({ target: { closest: s => s === "[data-act]" ? { dataset: { act, ...extra } } : null } }),
@@ -56,8 +60,8 @@ function ui(initial, storage = new Map()) {
 test("Apps and sidebar switch the same route, prompt on first use and remember a renamed choice", async () => {
   const storage = new Map();
   const { ctx, ids, press, saves, card } = ui(snapshot(), storage);
-  assert.match(ids.page.innerHTML, /<h1>Приложения.*?id="ap-routing".*?id="ap-global".*?id="ap-body"/s);
-  assert.match(ids["ap-routing"].innerHTML, /По приложениям.*Весь ПК/);
+  assert.match(ids.page.innerHTML, /<h1>Приложения.*?id="ap-shield".*?id="ap-global".*?id="ap-routing".*?id="ap-body"/s);
+  assert.match(ids.page.innerHTML, /id="ap-routing".*Весь ПК.*⇄.*По приложениям.*Исключения и правила приложений/s);
   assert.doesNotMatch(ctx.settingsHTML(), /route-mode|global-proxy/);
   await press("seg", { key: "route-mode", value: "global" });
   assert.match(ids.modal.innerHTML, /Выберите прокси.*P1.*42 мс.*P2.*351 мс/s);
@@ -65,12 +69,14 @@ test("Apps and sidebar switch the same route, prompt on first use and remember a
   await press("global-set", { name: "P2" });
   assert.equal(card.inert, false);
   assert.match(ids["side-card"].innerHTML, /global-toggle.*Весь компьютер · P2.*side-power/s);
-  assert.match(ids["ap-routing"].innerHTML, /P2.*медленно · 351 мс/);
+  assert.match(card.querySelector(".global-selector").innerHTML, /P2.*медленно · 351 мс/);
   assert.match(ids["ap-body"].innerHTML, /Отдельных правил пока нет/);
   ctx.applySettings(ctx.cfg(), { dnsMode: "proxy" });
   assert.equal(ctx.cfg().globalProxy, "P2");
   await press("global-toggle");
-  assert.equal(card.inert, true);
+  assert.equal(card.inert, false);
+  assert.equal(card.querySelector(".global-toggle").disabled, true);
+  assert.match(card.querySelector(".global-selector").innerHTML, /P2/);
   ctx.cfg().proxies[1].name = "New";
   ctx.renameProxyRefs("P2", "New");
   await press("global-toggle");
@@ -92,7 +98,11 @@ test("no proxy offers quick add, a sole proxy activates directly, stale choices 
   const single = ui(snapshot("", ["P1"], false));
   await single.press("global-toggle");
   assert.deepEqual(single.saves(), ["P1"]);
-  assert.equal(single.card.inert, true);
+  assert.equal(single.card.inert, false);
+  assert.equal(single.toggle.disabled, true);
+  assert.equal(single.card.querySelector(".global-status").textContent, "Остановлен");
+  assert.equal(single.summary.querySelector(".dn").textContent, "↓ —");
+  assert.match(single.card.querySelector(".global-selector").innerHTML, /P1/);
   assert.ok(!single.calls.some(c => c.url === "/api/start"));
   await single.press("global-toggle");
   single.event("state", snapshot("", ["P2"]));
@@ -118,7 +128,7 @@ test("rejected route changes restore the active proxy and keep the last saved ch
   await press("global-set", { name: "P2" });
   assert.equal(ids.toast.textContent, "Не сохранено");
   assert.equal(ctx.cfg().globalProxy, "P1");
-  assert.equal(card.querySelector(".global-name").textContent, "P1");
+  assert.match(card.querySelector(".global-selector").innerHTML, /class="global-name">P1</);
   const again = ui(snapshot(), storage);
   await again.press("global-toggle");
   assert.deepEqual(again.saves(), ["P1"]);
@@ -181,7 +191,8 @@ test("expanded subscription follows view and reconnect, cleared on stop, mode or
     assert.equal(list.children.length, 1);
     event("state", next);
     assert.equal(view().globalProcs, false);
-    assert.equal(card.inert, !next.running || !next.config.globalProxy);
+    assert.equal(card.inert, false);
+    assert.equal(card.querySelector(".global-toggle").disabled, !next.running || !next.config.globalProxy);
     event("rule_traffic", { global });
     event("state", snapshot("P1"));
     assert.equal(detail.inert, true);
@@ -189,4 +200,64 @@ test("expanded subscription follows view and reconnect, cleared on stop, mode or
     assert.equal(count.textContent, "0 процессов");
     press("ap-global-procs");
   }
+});
+
+test("divider and sidebar share pressed state and restart the wave only on direction changes", async () => {
+  const { ctx, press, divider, buttons, ids, card, event } = ui(snapshot("", ["P1"]));
+  assert.equal(divider.dataset.wave, undefined);
+  const timers = new Map();
+  ctx.setTimeout = (fn, delay) => { if (delay === 650) timers.set(fn, delay); return fn; };
+  ctx.clearTimeout = fn => timers.delete(fn);
+  const check = mode => {
+    assert.equal(divider.dataset.mode, mode);
+    assert.equal(card.dataset.mode, mode);
+    assert.equal(card.classList.live, mode === "global");
+    assert.equal(divider.dataset.wave, mode);
+    assert.equal(timers.size, 1);
+    for (const button of buttons) {
+      assert.equal(button.attrs["aria-pressed"], String(button.dataset.value === mode));
+      assert.equal(button.classList.on, button.dataset.value === mode);
+    }
+    assert.ok(ids["side-card"].innerHTML.includes(`data-act="global-toggle" aria-pressed="${mode === "global"}"`));
+  };
+  await press("global-toggle");
+  check("global");
+  await press("seg", { key: "route-mode", value: "apps" });
+  check("apps");
+  await press("seg", { key: "route-mode", value: "global" });
+  check("global");
+  const [finish] = timers.keys();
+  event("state", snapshot("P1", ["P1"]));
+  assert.ok(timers.has(finish));
+  finish();
+  assert.equal(divider.dataset.wave, undefined);
+  const css = source("app.css");
+  assert.match(css, /prefers-reduced-motion: no-preference[^}]*data-wave="global"[^}]*data-wave="apps"[^}]*animation: ap-wave 300ms 80ms/);
+  assert.match(css, /@keyframes ap-wave[^@]*translateY[^@]*scaleX/);
+});
+
+test("disabled rule uses a text description independently of the add form route", () => {
+  for (const proxy of ["", "P1"]) {
+    const { ctx } = ui(snapshot(proxy));
+    const status = ctx.apStatus({ enabled: false, process: "off.exe", action: "proxy", proxy: "P1" });
+    assert.equal(status.sub, proxy ? "По общему маршруту" : "Напрямую, в обход правила");
+    assert.match(ctx.apTelemetry(status), /Отключено/);
+    assert.doesNotMatch(ctx.apTelemetry(status), /\[object Object\]/);
+    assert.equal(ctx.apDefaultRoute().proxy, "P1");
+  }
+});
+
+test("shield count stays in the heading, empty selector offers add", () => {
+  const { ids, card } = ui({ ...snapshot("", []), ruStats: { protectedCount: 17 } });
+  assert.match(ids["ap-shield"].innerHTML, /Защищено .+17.*РФ напрямую · 17/);
+  assert.doesNotMatch(ids["ru-banners"].innerHTML, /ru-shield-pill/);
+  assert.match(card.querySelector(".global-selector").innerHTML, /start-empty-proxy.*Добавить прокси/);
+});
+
+test("compact header and process pill keep name space on narrow pages", () => {
+  const css = source("app.css");
+  assert.match(css, /apps-head > div[^}]*flex-wrap: nowrap/);
+  assert.match(css, /ap-search input:focus[^}]*position: absolute/);
+  assert.match(css, /@container page \(max-width: 939px\)\s*\{\s*\.ap-name \.nm:has\(\.ap-sub-pill\)[^}]*flex-direction: column/);
+  assert.match(source("apps.js"), /class="ap-sub-pill/);
 });
