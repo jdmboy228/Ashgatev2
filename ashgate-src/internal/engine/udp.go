@@ -500,7 +500,9 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 				}
 			}
 		}
-		if dec.Action == "" && (rules.IsSystemDNS(flow.proc.Name) || flow.proc.PID == 4 || (flow.proc.Name == "" && flow.proc.Path == "")) {
+		globalDNS := snap.global != "" && dec.Action != "block" && (dns || flow.orig.Port == 853 || isDoHServer(flow.orig))
+		dec = snap.withFallback(dec)
+		if globalDNS || (dec.Action == "" && (rules.IsSystemDNS(flow.proc.Name) || flow.proc.PID == 4 || (flow.proc.Name == "" && flow.proc.Path == ""))) {
 			switch {
 			case dns:
 				if snap.sysProxy == nil {

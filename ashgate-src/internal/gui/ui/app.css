@@ -169,6 +169,7 @@ nav { display: flex; flex-direction: column; gap: 4px; }
 .side-power:hover { background: var(--acc-h); }
 .side-power:active { opacity: .85; }
 .side-power:disabled { opacity: .6; cursor: default; }
+.side-route { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 11px; color: var(--tx2); }
 .side-state { display: flex; align-items: center; gap: 4px; font-size: 11px; line-height: 14px; color: var(--tx2); }
 .side-state .dot { width: 6px; height: 6px; border-radius: 50%; background: var(--tx3); }
 .side-card.run .side-state .dot { background: var(--ok); }

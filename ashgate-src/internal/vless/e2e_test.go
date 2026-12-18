@@ -412,10 +412,13 @@ func TestFixedSOCKSCurl(t *testing.T) {
 	t.Cleanup(stop)
 
 	origin := httpOrigin(t, "ashgate-fixed")
+	// Request a fixed port pair without taking over a developer's listener.
+	fixedPort := mustFreeConsecutivePair(t, 10808)
+	socksAddr, httpAddr := "127.0.0.1:"+itoa(fixedPort), "127.0.0.1:"+itoa(fixedPort+1)
 	params := vless.Params{UUID: uuid, Network: "tcp", Security: "none"}
 	cfg := config.Default()
 	cfg.Proxies = []config.Proxy{{
-		Name: "aeza", Type: "vless", SOCKSPort: 10808,
+		Name: "aeza", Type: "vless", SOCKSPort: fixedPort,
 		Address: net.JoinHostPort("127.0.0.1", itoa(srvPort)),
 		VLESS:   &params,
 	}}
@@ -429,7 +432,7 @@ func TestFixedSOCKSCurl(t *testing.T) {
 	}
 	a := st["aeza"]
 	local := cfg.Proxies[0].Local
-	if !a.Up || a.Published != "127.0.0.1:10808" || a.HTTP != "127.0.0.1:10809" || local == a.Published || !strings.HasPrefix(local, "127.0.0.1:") {
+	if !a.Up || a.Published != socksAddr || a.HTTP != httpAddr || local == a.Published || !strings.HasPrefix(local, "127.0.0.1:") {
 		t.Fatalf("local %s status %+v", local, a)
 	}
 	// No login in the config: the published port gets one for this start.
@@ -438,22 +441,22 @@ func TestFixedSOCKSCurl(t *testing.T) {
 	}
 	login := a.PubUser + ":" + a.PubPass + "@"
 
-	body := curlOut(t, "http://"+origin+"/", "--socks5-hostname", login+"127.0.0.1:10808")
+	body := curlOut(t, "http://"+origin+"/", "--socks5-hostname", login+socksAddr)
 	if !strings.Contains(body, "ashgate-fixed") {
 		t.Fatalf("socks body %q", body)
 	}
-	httpBody := curlOut(t, "http://"+origin+"/", "-x", "http://"+login+"127.0.0.1:10809")
+	httpBody := curlOut(t, "http://"+origin+"/", "-x", "http://"+login+httpAddr)
 	if !strings.Contains(httpBody, "ashgate-fixed") {
 		t.Fatalf("http body %q", httpBody)
 	}
-	for _, args := range [][]string{{"--socks5-hostname", "127.0.0.1:10808"}, {"--socks5-hostname", local}, {"-x", "http://127.0.0.1:10809"}} {
+	for _, args := range [][]string{{"--socks5-hostname", socksAddr}, {"--socks5-hostname", local}, {"-x", "http://127.0.0.1:10809"}} {
 		cmd := exec.Command("curl", append([]string{"-fsS", "--max-time", "8"}, append(args, "http://"+origin+"/")...)...)
 		if out, err := cmd.CombinedOutput(); err == nil {
 			t.Fatalf("no login accepted via %v: %s", args, out)
 		}
 	}
 	// UDP ASSOCIATE is off on every SOCKS5 inbound.
-	for _, addr := range []string{"127.0.0.1:10808", local} {
+	for _, addr := range []string{socksAddr, local} {
 		user, pass := a.PubUser, a.PubPass
 		if addr == local {
 			user, pass = cfg.Proxies[0].LocalAuthUser, cfg.Proxies[0].LocalAuthPass
@@ -489,7 +492,7 @@ func TestFixedSOCKSCurl(t *testing.T) {
 
 	direct, derr := exec.Command("curl", "-fsS", "--max-time", "12", "https://example.com").CombinedOutput()
 	if derr == nil && strings.Contains(string(direct), "Example Domain") {
-		out := curlOut(t, "https://example.com", "--socks5-hostname", login+"127.0.0.1:10808")
+		out := curlOut(t, "https://example.com", "--socks5-hostname", login+socksAddr)
 		if !strings.Contains(out, "Example Domain") {
 			t.Fatalf("proxied example.com: %q", out)
 		}
@@ -497,7 +500,8 @@ func TestFixedSOCKSCurl(t *testing.T) {
 		t.Logf("direct internet unavailable, local origin was used: %v", derr)
 	}
 
-	authPort := 10818
+	authPort := mustFreeConsecutivePair(t, 10818)
+	authAddr := "127.0.0.1:" + itoa(authPort)
 	cfg.Proxies[0].SOCKSPort = authPort
 	cfg.Proxies[0].LocalUser = "dolphin"
 	cfg.Proxies[0].LocalPass = "secret"
@@ -505,14 +509,14 @@ func TestFixedSOCKSCurl(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !st["aeza"].Up || st["aeza"].Published != "127.0.0.1:10818" || st["aeza"].PubUser != "" {
+	if !st["aeza"].Up || st["aeza"].Published != authAddr || st["aeza"].PubUser != "" {
 		t.Fatalf("%+v %s", st["aeza"], cfg.Proxies[0].Local)
 	}
-	authed := curlOut(t, "http://"+origin+"/", "--socks5-hostname", "dolphin:secret@127.0.0.1:10818")
+	authed := curlOut(t, "http://"+origin+"/", "--socks5-hostname", "dolphin:secret@"+authAddr)
 	if !strings.Contains(authed, "ashgate-fixed") {
 		t.Fatalf("auth body %q", authed)
 	}
-	bad := exec.Command("curl", "-fsS", "--max-time", "8", "--socks5-hostname", "dolphin:wrong@127.0.0.1:10818", "http://"+origin+"/")
+	bad := exec.Command("curl", "-fsS", "--max-time", "8", "--socks5-hostname", "dolphin:wrong@"+authAddr, "http://"+origin+"/")
 	if err := bad.Run(); err == nil {
 		t.Fatal("wrong password was accepted")
 	}

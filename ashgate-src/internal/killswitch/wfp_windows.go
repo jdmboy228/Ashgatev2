@@ -429,6 +429,9 @@ func fwpmFilterDeleteById0(engine uintptr, id uint64) error {
 // disk yet, falls back to QueryDosDeviceW so an uninstalled or updating program
 // is still proactively blocked without failing the entire WFP transaction.
 func appIDFromPath(path string) ([]byte, error) {
+	if path == GlobalTarget {
+		return []byte(GlobalTarget), nil
+	}
 	p16, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return nil, err
@@ -524,6 +527,16 @@ func prepareAppTargetChunks(targets []appTarget, maxPerFilter int) [][]appTarget
 	seen := make(map[string]struct{}, len(targets))
 	unique := make([]appTarget, 0, len(targets))
 	for _, t := range targets {
+		// A machine-wide filter already covers every application. Never mix
+		// its synthetic identity with real ALE_APP_ID conditions.
+		if t.path == GlobalTarget {
+			var scopes [][]appTarget
+			for key := range globalScopes {
+				name := GlobalTarget + key
+				scopes = append(scopes, []appTarget{{path: name, appID: []byte(name)}})
+			}
+			return scopes
+		}
 		if len(t.appID) == 0 {
 			continue
 		}
@@ -647,6 +660,14 @@ func buildDesiredFilters(chunks [][]appTarget) (map[wfpFilterKey]struct{}, []wfp
 	for _, chunk := range chunks {
 		ck := canonicalTargetsKey(chunk)
 		for _, layer := range wfpBlockLayers {
+			if scope, ok := globalScopes[strings.TrimPrefix(chunk[0].path, GlobalTarget)]; ok {
+				if layer != fwpmLayerALEAuthConnectV4 && layer != fwpmLayerALEAuthConnectV6 {
+					continue
+				}
+				if scope.port == 0 && scope.lo.Is4() != (layer == fwpmLayerALEAuthConnectV4) {
+					continue
+				}
+			}
 			k := wfpFilterKey{layer: layer, appIDs: ck}
 			wantKeys[k] = struct{}{}
 			desired = append(desired, wfpDesiredFilter{layer: layer, targets: chunk, key: k})
@@ -1128,6 +1149,30 @@ func parseWFPFilter(f *fwpmFilter0) wfpFilterEntry {
 		dupAppID := false
 		loopbackCount := 0
 		conds := unsafe.Slice(f.filterCondition, f.numFilterConditions)
+		scope, global := globalScopes[strings.TrimPrefix(e.description, GlobalTarget)]
+		if global && strings.HasPrefix(e.description, GlobalTarget) {
+			if len(conds) != 3 {
+				return e
+			}
+			var self, remote bool
+			for i := range conds {
+				c := &conds[i]
+				switch {
+				case c.fieldKey == fwpmConditionALEAppID && c.matchType == fwpMatchNotEqual && c.conditionValue.typ == fwpByteBlobType && c.conditionValue.value != 0:
+					blob := (*fwpByteBlob)(cPtr(&c.conditionValue.value))
+					id, err := ownAppID()
+					self = err == nil && blob.data != nil && bytes.Equal(id, unsafe.Slice(blob.data, blob.size))
+				case c.fieldKey == fwpmConditionFlags && c.matchType == fwpMatchFlagsNoneSet && c.conditionValue.typ == fwpUint32 && uint32(c.conditionValue.value) == fwpConditionFlagIsLoopback:
+					e.hasLoopback = true
+				default:
+					remote = scope.matches(c)
+				}
+			}
+			e.validConditions = self && remote && e.hasLoopback
+			e.appIDs = [][]byte{[]byte(e.description)}
+			e.programs = []string{e.description}
+			return e
+		}
 		for i := range conds {
 			c := &conds[i]
 			switch {
@@ -1363,6 +1408,23 @@ func addFilterGroup(engine uintptr, provKey, layer windows.GUID, targets []appTa
 			value: uintptr(fwpConditionFlagIsLoopback),
 		},
 	}
+	// Use identical scope for standby, live permit and emergency filters.
+	// Exempt only the current executable (including embedded Xray).
+	var bounds *addressRange
+	if strings.HasPrefix(desc, GlobalTarget) {
+		scope, ok := globalScopes[strings.TrimPrefix(desc, GlobalTarget)]
+		if !ok {
+			return 0, errors.New("invalid global scope")
+		}
+		id, err := ownAppID()
+		if err != nil {
+			return 0, err
+		}
+		appBlobs[0] = fwpByteBlob{size: uint32(len(id)), data: &id[0]}
+		conds[0].matchType = fwpMatchNotEqual
+		bounds = new(addressRange)
+		conds = append(conds, scope.condition(bounds))
+	}
 	w := weight
 	filter := fwpmFilter0{
 		displayData:         fwpmDisplayData0{name: name16, description: desc16},
@@ -1386,6 +1448,7 @@ func addFilterGroup(engine uintptr, provKey, layer windows.GUID, targets []appTa
 	runtime.KeepAlive(desc16)
 	runtime.KeepAlive(provData)
 	runtime.KeepAlive(targets)
+	runtime.KeepAlive(bounds)
 	runtime.KeepAlive(appBlobs)
 	runtime.KeepAlive(conds)
 	runtime.KeepAlive(&provKey)

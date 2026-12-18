@@ -40,6 +40,9 @@ type Inbound struct {
 // Routing is what a bridge does with Ashgate's own traffic besides
 // proxying it.
 type Routing struct {
+	// TunnelDNS also resolves Direct names over the tunnel. Only the subsequent
+	// connection may bypass the proxy under the RU/domain policy.
+	TunnelDNS bool `json:"tunnelDNS,omitempty"`
 	// Direct lists domains that leave through Xray's "direct" outbound,
 	// so capture and protected published listeners do not tunnel them.
 	Direct []string `json:"direct,omitempty"`
@@ -491,7 +494,7 @@ func clientJSON(c ClientConfig, includeRUCIDRs, includePrivateSOCKS bool) ([]byt
 			if len(c.Routing.ExcludeDomains) > 0 {
 				dnsRules = append(dnsRules, map[string]any{"action": "direct", "domain": domainRules(c.Routing.ExcludeDomains)})
 			}
-			if len(c.Routing.Direct) > 0 {
+			if !c.Routing.TunnelDNS && len(c.Routing.Direct) > 0 {
 				dnsRules = append(dnsRules, map[string]any{"action": "return", "domain": domainRules(c.Routing.Direct)})
 			}
 			dnsRules = append(dnsRules, map[string]any{"action": "direct"})
@@ -516,7 +519,7 @@ func clientJSON(c ClientConfig, includeRUCIDRs, includePrivateSOCKS bool) ([]byt
 				"finalQuery":   true,
 			})
 		}
-		if len(c.Routing.Direct) > 0 {
+		if !c.Routing.TunnelDNS && len(c.Routing.Direct) > 0 {
 			servers = append(servers, map[string]any{
 				"address":      "localhost",
 				"domains":      domainRules(c.Routing.Direct),

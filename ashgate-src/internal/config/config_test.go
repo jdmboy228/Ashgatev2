@@ -1199,3 +1199,26 @@ func TestDeepCopyHelper(t *testing.T) {
 		t.Fatal("DeepCopy mutated original")
 	}
 }
+
+func TestGlobalProxyValidation(t *testing.T) {
+	c := Default()
+	if c.GlobalProxy != "" {
+		t.Fatal("old config must use selected apps")
+	}
+	c.GlobalProxy = "missing"
+	if c.Validate() == nil {
+		t.Fatal("missing proxy accepted")
+	}
+	c.Proxies = []Proxy{{Name: "missing", Type: "http", Address: "127.0.0.1:8080"}}
+	if err := c.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got Config
+	if err := json.Unmarshal(b, &got); err != nil || got.GlobalProxy != c.GlobalProxy {
+		t.Fatal("global route not preserved", err)
+	}
+}

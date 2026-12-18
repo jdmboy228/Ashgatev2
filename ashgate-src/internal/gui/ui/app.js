@@ -524,7 +524,8 @@ function paintChrome() {
   // The button is rebuilt only when the state flips; the live details go
   // into its tooltip in place, so clicks on it are not lost.
   setHTML(side, `<button class="side-power" id="side-power" type="button" aria-label="${powerLabel}"${powerBusy ? " disabled" : ""}>${icon("power", 20)}</button>
-    <div class="side-state"><i class="dot"></i><span>${powerLabel}</span></div>`);
+    <div class="side-state"><i class="dot"></i><span>${powerLabel}</span></div>
+    ${cfg().globalProxy ? `<div class="side-route" title="${esc(cfg().globalProxy)}">Весь ПК · ${esc(cfg().globalProxy)}</div>` : ""}`);
   paintSideTraffic();
 }
 
@@ -566,6 +567,21 @@ function logHTML() {
   <div id="log-direct-strip"></div>
   <div id="log-table"></div>`;
 }
+function routingHTML(c, names) {
+  const active = !!c.globalProxy;
+  const bridge = state && state.bridges && state.bridges[c.globalProxy];
+  const missing = active && (!names.includes(c.globalProxy) || !!(bridge && bridge.error && !bridge.up));
+  const modes = segCtrl("route-mode", ["Выбранные приложения", "Весь компьютер"], ["apps", "global"], active ? 1 : 0);
+  const hint = !names.length ? "Сначала добавьте прокси на вкладке «Прокси»." :
+    "Правила приложений имеют приоритет. Локальная сеть и защита RU сохраняются. DNS идёт через общий прокси, неподдерживаемый UDP блокируется.";
+  return group("Маршрутизация", [
+    row("globe", "Режим", hint, modes),
+    row("server", "Прокси для всего компьютера", missing ? "Прокси недоступен. Выберите другой." :
+      active ? "Весь компьютер · " + c.globalProxy : "Используется в режиме «Весь компьютер».",
+      select("global-proxy", names, c.globalProxy, !active || !names.length, missing ? "Недоступен" : "", "Прокси для всего компьютера"), missing),
+  ]);
+}
+
 function settingsHTML() {
   const c = cfg();
   const dnsOn = c.dns.mode !== "original";
@@ -575,15 +591,16 @@ function settingsHTML() {
   const selProxy = c.dns.systemResolverProxy || "";
   return `<div class="head"><div><h1>Настройки</h1><p class="sub">Применяются сразу · ${esc(state.path || "config.json")}</p></div>
   <div class="head-actions"><button class="btn ghost" data-act="open-folder" type="button">${icon("folder")}Открыть папку</button></div></div>
-  ${group("DNS", [
+  ${routingHTML(c, names)}
+  ${group(c.globalProxy ? "DNS · настройки для выбранных приложений" : "DNS", [
     row("globe", "DNS приложений через прокси", "Порт 53 выбранных приложений уходит через прокси их правила", toggle("dns", dnsOn, "DNS приложений через прокси")),
     row("server", "DNS-серверы", "Куда отправлять эти запросы", `<input class="mono" id="dns-servers" aria-label="DNS-серверы" value="${esc((c.dns.servers || []).join(", "))}" ${dnsOn ? "" : "disabled"}>`),
     row("sliders", "DNS Windows через туннель", "Имена, которые программы спрашивают у Windows (svchost.exe), идут через прокси, кроме исключений. Пока туннель не работает, они не разрешаются", `${select("sys-proxy", names, selProxy, !sys, "Авто", "Прокси для DNS Windows")}${toggle("sys", sys, "DNS Windows через туннель")}`),
   ])}
   ${group("Защита от утечек", [
-    row("shield", "Kill switch", "Приложения с правилом «прокси» и их дочерние процессы никогда не выходят в сеть напрямую. Пока перехват выключен или Ashgate закрыт, Брандмауэр Windows отключает их от сети", toggle("kill", !!c.killSwitch, "Kill switch"), true),
+    row("shield", "Kill switch", c.globalProxy ? "При сбое перехвата блокирует сеть для всего компьютера. После штатной остановки остаётся защита отдельных приложений." : "Приложения с правилом «прокси» и их дочерние процессы никогда не выходят в сеть напрямую. Пока перехват выключен или Ashgate закрыт, Брандмауэр Windows отключает их от сети", toggle("kill", !!c.killSwitch, "Kill switch"), true),
   ])}
-  ${group("UDP и сеть", [
+  ${group(c.globalProxy ? "UDP и сеть · настройки для выбранных приложений" : "UDP и сеть", [
     row("swap", "UDP, который прокси не умеет", "Для HTTP-прокси: QUIC и игры. «Блокировать» не даёт обойти прокси", segCtrl("udp", ["Блокировать", "Напрямую"], ["block", "direct"], udp)),
     row("link", "Не проксировать частные сети", "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7 — напрямую", toggle("bypass", !!c.bypassPrivate, "Не проксировать частные сети")),
   ])}
@@ -3273,10 +3290,11 @@ function renameProxyRefs(from, to) {
   const c = cfg();
   for (const r of c.rules || []) if (r.proxy === from) r.proxy = to;
   for (const g of c.groups || []) if (g.proxy === from) g.proxy = to;
+  if (c.globalProxy === from) c.globalProxy = to;
   if (c.dns && c.dns.systemResolverProxy === from) c.dns.systemResolverProxy = to;
 }
 function proxyInUse(name) {
-  return (cfg().rules || []).some((r) => r.proxy === name) || (cfg().groups || []).some((g) => g.proxy === name) ||
+  return cfg().globalProxy === name || (cfg().rules || []).some((r) => r.proxy === name) || (cfg().groups || []).some((g) => g.proxy === name) ||
     (cfg().dns.systemResolver !== "direct" && cfg().dns.systemResolverProxy === name);
 }
 // dnsServer adds the default port to a bare IP: "1.1.1.1" -> "1.1.1.1:53".
@@ -3303,6 +3321,9 @@ function cleanDomains(text) {
 function readSettings() {
   const on = (k) => document.querySelector(`[data-key="${k}"]`).classList.contains("on");
   const s = {};
+  const route = document.querySelector('[data-key="route-mode"].on');
+  const global = document.getElementById("global-proxy");
+  s.globalProxy = route && route.dataset.value === "global" ? (global.value || cfg().globalProxy) : "";
   s.dnsMode = on("dns") ? "proxy" : "original";
   const dnsInput = document.getElementById("dns-servers");
   s.servers = dnsInput.value.split(/[,\s]+/).map(dnsServer).filter(Boolean);
@@ -3338,6 +3359,8 @@ function readSettings() {
   return s;
 }
 function applySettings(c, s) {
+  if (s.globalProxy) c.globalProxy = s.globalProxy;
+  else if (s.globalProxy === "") delete c.globalProxy;
   c.dns = c.dns || {};
   c.dns.mode = s.dnsMode;
   c.dns.servers = s.servers;
@@ -3658,6 +3681,14 @@ function onClick(e) {
   }
   if (id === "seg") {
     const key = act.dataset.key || "";
+    if (key === "route-mode") {
+      const global = document.getElementById("global-proxy");
+      if (act.dataset.value === "global" && !global.value) {
+        showToast("Сначала добавьте прокси");
+        return;
+      }
+      global.disabled = act.dataset.value !== "global";
+    }
     const before = document.querySelector(`[data-key="${key}"].on`);
     const oldVal = before ? before.dataset.value : "";
     act.parentElement.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === act));
@@ -3866,7 +3897,7 @@ function deleteProxy(i) {
   if (!p) return;
   const name = p.name;
   if (proxyInUse(name)) {
-    showAlert("Прокси используется", "«" + name + "» указан в приложении, группе или системном резолвере. Сначала смените их, потом удаляйте прокси.");
+    showAlert("Прокси используется", "«" + name + "» выбран для всего компьютера, приложения, группы или системного резолвера. Сначала смените их, потом удаляйте прокси.");
     return;
   }
   askConfirm("Удалить прокси?", "«" + name + "» исчезнет из списка. Это нельзя отменить.", "Удалить", true, () => {
@@ -3971,6 +4002,7 @@ function bootChrome() {
   document.body.addEventListener("change", (e) => {
     if (e.target.closest("#modal")) { apInput(e.target); proxyInput(e.target, true); ruFillDialogWarning(); ruDialogTyped(); return; }
     if (e.target.id === "log-level") { setLogLevel(e.target.value); return; }
+    if (page === "settings" && e.target.id === "global-proxy") queueSettings(false, true);
     if (page === "settings" && e.target.closest(".page") && (e.target.id === "dns-servers" || e.target.id === "sys-proxy" || e.target.id === "direct-domains" || e.target.id === "ru-exclude")) {
       const setting = e.target.id;
       const saved = setting === "dns-servers"

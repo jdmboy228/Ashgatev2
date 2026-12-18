@@ -92,7 +92,7 @@ function createUi() {
       get config() { return state.config; },
       visible() { return (cfg().rules || []).filter((r) => apMatches(r)).map((r) => r.process); },
       render() { render(); },
-      startStop, onClick, appsInput, appsClick, apAddRule, fillProxies, fillApps, bootChrome, deleteProxy, proxiesHTML,
+      startStop, onClick, appsInput, appsClick, apAddRule, fillProxies, fillApps, bootChrome, deleteProxy, proxiesHTML, routingHTML, renameProxyRefs, proxyInUse,
     };
   `, ctx);
   return { api: ctx.__api, doc, dom: ctx.__dom, calls, bodyListeners };
@@ -251,4 +251,17 @@ test("прокси: удаление последнего и отложенны�
   other2.api.fillApps();
   assert.equal(other2.dom.proxyHead.innerHTML, "PROXIES");
   assert.equal(other2.dom.proxyAdd.hidden, false);
+});
+
+test("global routing handles empty lists, proxy renames and deletion", () => {
+  const { api } = createUi();
+  api.state([], []);
+  assert.match(api.routingHTML(api.config, []), /Сначала добавьте прокси/);
+  api.state([P], []);
+  api.config.globalProxy = "P1";
+  assert.ok(api.proxyInUse("P1"));
+  api.renameProxyRefs("P1", "New");
+  assert.equal(api.config.globalProxy, "New");
+  assert.match(api.routingHTML(api.config, ["New"]), /Весь компьютер · New/);
+  assert.match(api.routingHTML(api.config, []), /Прокси недоступен/);
 });
