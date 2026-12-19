@@ -59,7 +59,8 @@ func Parse(body []byte) (entries []Entry, skipped int) {
 		if line == "" {
 			continue
 		}
-		if !strings.HasPrefix(strings.ToLower(line), "vless://") {
+		const prefix = "vless://"
+		if len(line) < len(prefix) || !strings.EqualFold(line[:len(prefix)], prefix) {
 			skipped++
 			continue
 		}
