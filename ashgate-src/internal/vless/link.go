@@ -304,7 +304,6 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return nil, badLink("поле extra должно быть JSON-объектом")
 	}
-	clean := make(map[string]json.RawMessage, len(obj))
 	for k, v := range obj {
 		v = bytes.TrimSpace(v)
 		if k == "h2Params" {
@@ -313,6 +312,7 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 		if (k == "downloadSettings" || k == "extra") && bytes.Equal(v, []byte("null")) {
 			// Real 3x-ui XHTTP exports often include "downloadSettings": null.
 			// Omit null no-ops while continuing to reject any non-null value.
+			delete(obj, k)
 			continue
 		}
 		if !allowedExtraKeys[k] {
@@ -320,6 +320,7 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 		}
 		if k == "xmux" {
 			if bytes.Equal(v, []byte("null")) {
+				delete(obj, k)
 				continue
 			}
 			cleanXmux, err := sanitizeXmux(v)
@@ -327,9 +328,10 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 				return nil, err
 			}
 			if len(cleanXmux) == 0 {
+				delete(obj, k)
 				continue
 			}
-			clean[k] = cleanXmux
+			obj[k] = cleanXmux
 			continue
 		}
 		if !bytes.Equal(v, []byte("null")) {
@@ -337,12 +339,12 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 				return nil, err
 			}
 		}
-		clean[k] = v
+		obj[k] = v
 	}
-	if len(clean) == 0 {
+	if len(obj) == 0 {
 		return nil, nil
 	}
-	out, err := json.Marshal(clean)
+	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, badLink("поле extra не является JSON")
 	}
