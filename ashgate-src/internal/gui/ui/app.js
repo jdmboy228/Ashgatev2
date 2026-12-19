@@ -296,7 +296,7 @@ function ruPresetText() {
 }
 // ruShieldPill is the protected-traffic counter of the Apps tab.
 function ruShieldPill(n) {
-  return `<div class="ru-shield-pill" title="Соединения к российским адресам, которые защита РФ отправила напрямую, мимо моста">${icon("shield", 14)}<span>Защищено (РФ напрямую): ${n}</span></div>`;
+  return `<div class="ru-shield-pill" title="Соединения к российским адресам, которые защита РФ отправила напрямую, мимо моста">${icon("shield", 14)}<span>Защищено (РФ напрямую): ${n}</span><span class="ru-short">РФ напрямую · ${n}</span></div>`;
 }
 function ruLeakBanner(st) {
   const n = Number(st.ruViaProxy) || 0;
@@ -329,7 +329,8 @@ function paintRUBanners() {
   const parts = [];
   if (ruViaProxyCount() > 0) parts.push(ruLeakBanner(st));
   if (st.yandexDoHBlocked) parts.push(ruDoHBanner());
-  if (ruProtectionOn() && (Number(st.protectedCount) || 0) > 0) parts.push(ruShieldPill(Number(st.protectedCount)));
+  const count = Number(st.protectedCount) || 0;
+  setHTML(document.getElementById("ap-shield"), ruProtectionOn() && count > 0 ? ruShieldPill(count) : "");
   setHTML(host, parts.join(""));
 }
 function sysDNSBannerHTML() {
@@ -523,7 +524,10 @@ function paintChrome() {
   side.className = "side-card" + (running ? " run" : "");
   // The button is rebuilt only when the state flips; the live details go
   // into its tooltip in place, so clicks on it are not lost.
-  setHTML(side, `<button class="side-power" id="side-power" type="button" aria-label="${powerLabel}"${powerBusy ? " disabled" : ""}>${icon("power", 20)}</button>
+  const proxy = cfg().globalProxy;
+  const routeTip = proxy ? "Весь компьютер · " + proxy : "Весь ПК" + (lastGlobalProxy ? " · " + lastGlobalProxy : "");
+  setHTML(side, `<button class="side-route" type="button" data-act="global-toggle" aria-pressed="${!!proxy}" title="${esc(routeTip)}" aria-label="${esc(routeTip)}">${icon("globe", 20)}Весь ПК</button>
+    <button class="side-power" id="side-power" type="button" aria-label="${powerLabel}"${powerBusy ? " disabled" : ""}>${icon("power", 20)}</button>
     <div class="side-state"><i class="dot"></i><span>${powerLabel}</span></div>`);
   paintSideTraffic();
 }
@@ -566,6 +570,90 @@ function logHTML() {
   <div id="log-direct-strip"></div>
   <div id="log-table"></div>`;
 }
+const GLOBAL_PROXY_KEY = "ashgate.lastGlobalProxy";
+let lastGlobalProxy = "";
+try { if (!DEMO) lastGlobalProxy = localStorage.getItem(GLOBAL_PROXY_KEY) || ""; } catch (e) { /* storage disabled */ }
+function rememberGlobalProxy(name) {
+  if (!name || name === lastGlobalProxy) return;
+  lastGlobalProxy = name;
+  try { if (!DEMO) localStorage.setItem(GLOBAL_PROXY_KEY, name); } catch (e) { /* keep in memory */ }
+}
+function globalProxyLabel(name, missing) {
+  return `<span class="global-name">${esc(name)}</span>${globalCheckBadge(name, missing)}`;
+}
+function globalCheckBadge(name, missing) {
+  const bridge = state.bridges?.[name];
+  const check = state.checks?.[name];
+  const v = probeView({ name });
+  if (missing || (bridge?.error && !bridge.up)) {
+    v.kind = "err";
+    v.label = "Прокси недоступен · выберите другой";
+  } else if (check?.ok && check.ms != null && !probing[name]) {
+    v.label = (v.kind === "warn" ? "медленно · " : "") + check.ms + " мс";
+  }
+  return badge(v.label, v.kind);
+}
+function routingHTML(c, names) {
+  if (!names.length && !c.globalProxy) return `<button type="button" class="global-choice" data-act="start-empty-proxy" title="Сначала добавьте прокси">${icon("plus")}Добавить прокси</button>`;
+  const name = c.globalProxy || lastGlobalProxy || (names.length === 1 ? names[0] : "");
+  return `<button type="button" class="global-choice" data-act="global-pick" aria-haspopup="dialog" title="Весь компьютер · ${esc(name || "Выберите прокси")}">
+    ${name ? globalProxyLabel(name, !names.includes(name)) : "Выберите прокси"}${icon("chev", 12)}</button>`;
+}
+function globalProxyDialog() {
+  const proxies = cfg().proxies || [];
+  const selected = cfg().globalProxy || lastGlobalProxy;
+  const missing = selected && !proxies.some((p) => p.name === selected);
+  return `<div class="scrim"><div class="dialog" id="dlg" aria-labelledby="global-title">
+    <h2 id="global-title">Выберите прокси для всего ПК</h2>
+    <p class="dsub">Приложения будут использовать выбранный прокси. Правила «Напрямую» и «Блокировать» сохранятся.</p>
+    <div class="body global-choices">
+      ${missing ? `<p class="confirm-text">Прокси «${esc(selected)}» недоступен. Выберите другой.</p>` : ""}
+      ${proxies.length ? proxies.map((p, i) => `<button type="button" class="global-choice" data-act="global-set" data-name="${esc(p.name)}"${i ? "" : " autofocus"}>
+        ${apRouteIcon("proxy", p)}${globalProxyLabel(p.name)}${cfg().globalProxy === p.name ? icon("check") : ""}</button>`).join("") : "Сначала добавьте прокси."}
+    </div>
+    <div class="footer"><button type="button" class="btn" data-act="start-empty-proxy">${icon("plus")}Добавить прокси</button><button type="button" class="btn" data-act="cancel">Отмена</button></div>
+  </div></div>`;
+}
+function pickGlobalProxy() {
+  modal = { kind: "global-proxy" };
+  renderModal();
+}
+function toggleGlobalProxy(enable) {
+  const proxies = cfg().proxies || [];
+  const current = cfg().globalProxy;
+  const has = (name) => proxies.some((p) => p.name === name);
+  // An absent selection needs an explicit replacement, even with one candidate.
+  if (enable === false) return setGlobalProxy("");
+  if (current && !has(current)) return pickGlobalProxy();
+  if (current) {
+    if (!enable) return setGlobalProxy("");
+    return;
+  }
+  if (lastGlobalProxy && has(lastGlobalProxy)) return setGlobalProxy(lastGlobalProxy);
+  if (!lastGlobalProxy && proxies.length === 1) return setGlobalProxy(proxies[0].name);
+  pickGlobalProxy();
+}
+async function setGlobalProxy(name) {
+  if (name && !(cfg().proxies || []).some((p) => p.name === name)) return pickGlobalProxy();
+  const prev = cfg().globalProxy || "";
+  if (prev === name) return;
+  if (settingsPending) flushSettings();
+  if (!name) rememberGlobalProxy(prev);
+  cfg().globalProxy = name;
+  render();
+  try {
+    if (!DEMO) await saveConfig({ quiet: true });
+    if (cfg().globalProxy === name) rememberGlobalProxy(name);
+  } catch (err) {
+    if (cfg().globalProxy === name) {
+      cfg().globalProxy = prev;
+      render();
+    }
+    showToast(err.message);
+    await refresh();
+  }
+}
+
 function settingsHTML() {
   const c = cfg();
   const dnsOn = c.dns.mode !== "original";
@@ -575,15 +663,15 @@ function settingsHTML() {
   const selProxy = c.dns.systemResolverProxy || "";
   return `<div class="head"><div><h1>Настройки</h1><p class="sub">Применяются сразу · ${esc(state.path || "config.json")}</p></div>
   <div class="head-actions"><button class="btn ghost" data-act="open-folder" type="button">${icon("folder")}Открыть папку</button></div></div>
-  ${group("DNS", [
+  ${group(c.globalProxy ? "DNS · настройки для выбранных приложений" : "DNS", [
     row("globe", "DNS приложений через прокси", "Порт 53 выбранных приложений уходит через прокси их правила", toggle("dns", dnsOn, "DNS приложений через прокси")),
     row("server", "DNS-серверы", "Куда отправлять эти запросы", `<input class="mono" id="dns-servers" aria-label="DNS-серверы" value="${esc((c.dns.servers || []).join(", "))}" ${dnsOn ? "" : "disabled"}>`),
     row("sliders", "DNS Windows через туннель", "Имена, которые программы спрашивают у Windows (svchost.exe), идут через прокси, кроме исключений. Пока туннель не работает, они не разрешаются", `${select("sys-proxy", names, selProxy, !sys, "Авто", "Прокси для DNS Windows")}${toggle("sys", sys, "DNS Windows через туннель")}`),
   ])}
   ${group("Защита от утечек", [
-    row("shield", "Kill switch", "Приложения с правилом «прокси» и их дочерние процессы никогда не выходят в сеть напрямую. Пока перехват выключен или Ashgate закрыт, Брандмауэр Windows отключает их от сети", toggle("kill", !!c.killSwitch, "Kill switch"), true),
+    row("shield", "Kill switch", c.globalProxy ? "При сбое перехвата блокирует сеть для всего компьютера. После штатной остановки остаётся защита отдельных приложений." : "Приложения с правилом «прокси» и их дочерние процессы никогда не выходят в сеть напрямую. Пока перехват выключен или Ashgate закрыт, Брандмауэр Windows отключает их от сети", toggle("kill", !!c.killSwitch, "Kill switch"), true),
   ])}
-  ${group("UDP и сеть", [
+  ${group(c.globalProxy ? "UDP и сеть · настройки для выбранных приложений" : "UDP и сеть", [
     row("swap", "UDP, который прокси не умеет", "Для HTTP-прокси: QUIC и игры. «Блокировать» не даёт обойти прокси", segCtrl("udp", ["Блокировать", "Напрямую"], ["block", "direct"], udp)),
     row("link", "Не проксировать частные сети", "10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, fc00::/7 — напрямую", toggle("bypass", !!c.bypassPrivate, "Не проксировать частные сети")),
   ])}
@@ -747,7 +835,7 @@ function toggle(key, on, label, disabled) {
   return `<button class="toggle${on ? " on" : ""}" type="button" id="${key}" data-act="toggle" data-key="${key}" aria-pressed="${on ? "true" : "false"}" aria-label="${esc(label)}"${disabled ? " disabled" : ""}><i></i></button>`;
 }
 function segCtrl(key, labels, values, active) {
-  return `<div class="seg">${labels.map((l, i) => `<button type="button" data-act="seg" data-key="${key}" data-value="${values[i]}" class="${i === active ? "on" : ""}">${l}</button>`).join("")}</div>`;
+  return `<div class="seg">${labels.map((l, i) => `<button type="button" data-act="seg" data-key="${key}" data-value="${values[i]}" aria-pressed="${i === active}" class="${i === active ? "on" : ""}">${l}</button>`).join("")}</div>`;
 }
 // select lists proxy names; auto, when given, is a first option with an
 // empty value.
@@ -1199,6 +1287,7 @@ function fillLog() {
 
 function render() {
   if (!state) return;
+  apSyncGlobalMode();
   // The portal lives outside #page: leaving the Apps tab must close it.
   if (page !== "rules") {
     if (apOpen) apClosePopover();
@@ -1264,6 +1353,7 @@ function renderModal() {
   else if (modal.kind === "qr") root.innerHTML = qrDialog();
   else if (AP_MODALS[modal.kind]) root.innerHTML = AP_MODALS[modal.kind]();
   else if (modal.kind === "start-empty") root.innerHTML = startEmptyDialog();
+  else if (modal.kind === "global-proxy") root.innerHTML = globalProxyDialog();
   else if (modal.kind === "confirm" || modal.kind === "alert") root.innerHTML = confirmDialog();
   // Adds the RU warning to a rule dialog; harmless for other dialogs.
   ruMountDialogWarning(root);
@@ -1987,8 +2077,8 @@ function trayHTML() {
   </div>`;
 }
 
-async function post(path, body) {
-  const r = await apiFetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+async function post(path, body, signal) {
+  const r = await apiFetch(path, { signal, method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
   const data = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(data.error || "ошибка");
   return data;
@@ -2053,6 +2143,7 @@ function applyFullState(next, preserveNullEvents) {
   if (keep && next.checks) editedProxies.forEach((name) => delete next.checks[name]);
   state = next;
   if (keep) state.config = keep;
+  else rememberGlobalProxy(cfg().globalProxy);
   if (!paused) frozen = null;
   render();
   if (next.notice) showToast(next.notice);
@@ -2079,6 +2170,7 @@ function notifyView() {
     id: sseSubId,
     view: page,
     unmatched: page === "log" && !!logUnmatched,
+    globalProcs: apWantsGlobalProcs(),
   }).catch(() => {});
 }
 
@@ -2101,6 +2193,7 @@ function handleSSEEvent(name, raw) {
       setOffline(false);
       if (msg.direct) applyDirectPayload(msg.direct);
       applyFullState(msg.state, false);
+      notifyView();
       if (sseInitResolve) {
         const resolve = sseInitResolve;
         sseInitResolve = null;
@@ -2111,6 +2204,7 @@ function handleSSEEvent(name, raw) {
       refreshSeq++;
       if (msg.subId) sseSubId = msg.subId;
       applyFullState(msg.state, false);
+      notifyView();
       break;
     case "state":
       refreshSeq++;
@@ -2183,7 +2277,8 @@ async function startEventStream() {
   }
   const ac = new AbortController();
   sseAbort = ac;
-  const url = "/api/events?view=" + encodeURIComponent(page) + (page === "log" && logUnmatched ? "&unmatched=1" : "");
+  const url = "/api/events?view=" + encodeURIComponent(page) + (page === "log" && logUnmatched ? "&unmatched=1" : "")
+    + (apWantsGlobalProcs() ? "&globalProcs=1" : "");
   try {
     const res = await fetch(url, {
       headers: {
@@ -2298,6 +2393,8 @@ function connectEvents() {
 
 function onWindowShown() {
   if (DEMO) return;
+  probeHidden = false;
+  autoProbe();
   if (!sseConnected && !sseAbort) {
     sseBackoff = 100;
     startEventStream();
@@ -3273,10 +3370,12 @@ function renameProxyRefs(from, to) {
   const c = cfg();
   for (const r of c.rules || []) if (r.proxy === from) r.proxy = to;
   for (const g of c.groups || []) if (g.proxy === from) g.proxy = to;
+  if (c.globalProxy === from) c.globalProxy = to;
+  if (lastGlobalProxy === from) rememberGlobalProxy(to);
   if (c.dns && c.dns.systemResolverProxy === from) c.dns.systemResolverProxy = to;
 }
 function proxyInUse(name) {
-  return (cfg().rules || []).some((r) => r.proxy === name) || (cfg().groups || []).some((g) => g.proxy === name) ||
+  return cfg().globalProxy === name || (cfg().rules || []).some((r) => r.proxy === name) || (cfg().groups || []).some((g) => g.proxy === name) ||
     (cfg().dns.systemResolver !== "direct" && cfg().dns.systemResolverProxy === name);
 }
 // dnsServer adds the default port to a bare IP: "1.1.1.1" -> "1.1.1.1:53".
@@ -3376,12 +3475,22 @@ function onClick(e) {
     if (from !== to && !DEMO) notifyView();
     return;
   }
-  const act = e.target.closest("[data-act]");
+  let act = e.target.closest("[data-act]");
+  if (!act && !e.target.closest("button, a, input, select, textarea, label, [role=button], [role=switch]")) {
+    act = e.target.closest(".ap-card")?.querySelector(".ap-select");
+  }
   if (!act) return;
   const id = act.dataset.act;
   const i = Number(act.dataset.i);
   if (id === "copy-text") { copyText(act.dataset.text || "", act.dataset.shown); return; }
   if (id.startsWith("ap-")) { appsClick(id, act); return; }
+  if (id === "global-toggle") return toggleGlobalProxy();
+  if (id === "global-pick") return pickGlobalProxy();
+  if (id === "global-set") {
+    modal = null;
+    renderModal();
+    return setGlobalProxy(act.dataset.name);
+  }
   if (id === "goto") {
     if (settingsPending) flushSettings();
     const from = page;
@@ -3413,6 +3522,7 @@ function onClick(e) {
   if (id === "paste-vless") { pasteProxyLink(); return; }
   if (id === "ks-start") { if (!state.running) startStop(); return; }
   if (id === "start-empty-proxy" || id === "start-empty-app") {
+    if (settingsPending) flushSettings();
     modal = null;
     const from = page;
     const toProxy = id === "start-empty-proxy";
@@ -3554,7 +3664,8 @@ function onClick(e) {
     return;
   }
   if (id === "probe-all") {
-    if (probeAllBusy) return;
+    if (probeAllBusy || Object.keys(probing).length) return;
+    nextProbe = Date.now() + probeInterval;
     probeAllBusy = true;
     const runs = (cfg().proxies || []).map((p) => [p.name, probeStart(p.name)]);
     fillProxies();
@@ -3658,9 +3769,13 @@ function onClick(e) {
   }
   if (id === "seg") {
     const key = act.dataset.key || "";
+    if (key === "route-mode") return toggleGlobalProxy(act.dataset.value === "global");
     const before = document.querySelector(`[data-key="${key}"].on`);
     const oldVal = before ? before.dataset.value : "";
-    act.parentElement.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b === act));
+    act.parentElement.querySelectorAll("button").forEach((b) => {
+      b.classList.toggle("on", b === act);
+      b.setAttribute("aria-pressed", String(b === act));
+    });
     if (page === "settings") {
       uiLog("ui.setting.change", "setting " + key, { target: key, old: oldVal, new: act.dataset.value, meta: { setting: key } });
       queueSettings(false, true);
@@ -3760,7 +3875,55 @@ function probeForget(name) {
   editedProxies.add(name);
   refreshSeq++;
 }
+const probeInterval = 150000;
+let nextProbe = 0, probeHidden = false;
+function paintChecks() {
+  if (page === "proxies") fillProxies();
+  if (page === "rules") apPaintGlobal();
+  if (modal?.kind === "global-proxy") {
+    for (const button of document.querySelectorAll('.global-choices [data-act="global-set"]')) {
+      const name = button.dataset.name;
+      const label = button.querySelector(".badge");
+      if (label) label.outerHTML = globalCheckBadge(name);
+    }
+  }
+}
+async function autoProbe() {
+  if (DEMO || !state || document.hidden || probeHidden || probeAllBusy || cfgSaving || Date.now() < nextProbe || Object.keys(probing).length) return;
+  const queue = (cfg().proxies || []).map(p => p.name);
+  if (!queue.length) return;
+  nextProbe = Date.now() + probeInterval;
+  probeAllBusy = true;
+  async function worker() {
+    while (queue.length && !document.hidden && !probeHidden) {
+      const name = queue.shift();
+      const id = probeStart(name);
+      paintChecks();
+      try {
+        const report = await post("/api/probe", { name, auto: true }, AbortSignal.timeout(11000));
+        if (report.deferred) {
+          probeHidden = true;
+          nextProbe = 0;
+          return;
+        }
+        if (probing[name] === id) (state.checks ||= {})[name] = report;
+      } catch {
+        // Keep the last reading on transport failure. Retry on the next cycle.
+      } finally {
+        probeEnd(name, id);
+        paintChecks();
+      }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(3, queue.length) }, worker));
+  } finally {
+    probeAllBusy = false;
+    paintChecks();
+  }
+}
 function probeNamed(name) {
+  if (probeAllBusy || probing[name]) return;
   const id = probeStart(name);
   if (page === "proxies") fillProxies();
   if (DEMO) { setTimeout(() => { probeEnd(name, id); fillProxies(); }, 600); return; }
@@ -3866,7 +4029,7 @@ function deleteProxy(i) {
   if (!p) return;
   const name = p.name;
   if (proxyInUse(name)) {
-    showAlert("Прокси используется", "«" + name + "» указан в приложении, группе или системном резолвере. Сначала смените их, потом удаляйте прокси.");
+    showAlert("Прокси используется", "«" + name + "» выбран для всего компьютера, приложения, группы или системного резолвера. Сначала смените их, потом удаляйте прокси.");
     return;
   }
   askConfirm("Удалить прокси?", "«" + name + "» исчезнет из списка. Это нельзя отменить.", "Удалить", true, () => {
@@ -4081,6 +4244,8 @@ async function main() {
     if (!sseConnected && !sseAbort) onWindowShown();
   });
   await connectEvents();
+  autoProbe();
+  setInterval(autoProbe, 15000);
   // Without proxies there is nothing to route yet: start on the Proxies tab.
   if (state && !(cfg().proxies || []).length) { page = "proxies"; built = ""; render(); notifyView(); }
 }

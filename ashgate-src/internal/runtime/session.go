@@ -33,9 +33,10 @@ type Session struct {
 	started time.Time
 	onRU    func(vless.RUTrafficEvent)
 
-	applyMu sync.Mutex
-	mu      sync.Mutex
-	err     error
+	applyMu       sync.Mutex
+	protocolGuard func(bool) error
+	mu            sync.Mutex
+	err           error
 	// failed is closed when capture fails; see Failed.
 	failed chan struct{}
 }
@@ -62,7 +63,7 @@ func (s *Session) Fail(err error) {
 // engine attached (for example, a test double from NewFakeSession).
 var ErrNoEngine = errors.New("движок не запущен")
 
-// Apply installs a new configuration. Existing TCP flows keep their proxy.
+// Apply installs a new configuration. Global route changes also retire old flows.
 func (s *Session) Apply(cfg *config.Config) error {
 	return s.apply(cfg, true)
 }
@@ -102,7 +103,20 @@ func (s *Session) apply(cfg *config.Config, syncBridges bool) error {
 	} else if !syncBridges {
 		copyWiredProxyLocals(cp, cfg)
 	}
+	// Install the drop filter before publishing global routing. Release it
+	// only after the selected-app snapshot has replaced that route.
+	if s.protocolGuard != nil && cp.GlobalProxy != "" {
+		if err := s.protocolGuard(true); err != nil {
+			// Signal the existing failure watcher before tearing down capture.
+			s.setErr(err)
+			s.cancel()
+			return err
+		}
+	}
 	applyErr := s.eng.Apply(cp)
+	if applyErr == nil && s.protocolGuard != nil && cp.GlobalProxy == "" {
+		applyErr = s.protocolGuard(false)
+	}
 	if applyErr == nil {
 		// New or moved proxy servers must stay direct right away; the
 		// periodic refresh is slow on purpose (see bypassEvery).
@@ -143,6 +157,14 @@ func (s *Session) RuleStats() map[string]engine.RuleStat {
 		return nil
 	}
 	return s.eng.RuleStats()
+}
+
+// GlobalTraffic samples only the selected machine-wide route.
+func (s *Session) GlobalTraffic(details bool, buf []engine.GlobalProcess) engine.GlobalTraffic {
+	if s == nil || s.eng == nil || !s.Running() {
+		return engine.GlobalTraffic{}
+	}
+	return s.eng.GlobalTraffic(details, buf)
 }
 
 // RuleTrafficSnapshot returns a lock-free snapshot of global and per-rule
@@ -484,6 +506,7 @@ func RoutingFor(cfg *config.Config) vless.Routing {
 		excludeIPs = append(excludeIPs, p.String())
 	}
 	rt := vless.Routing{
+		TunnelDNS:        cfg.GlobalProxy != "",
 		Direct:           cfg.EffectiveBypassDomains(),
 		ExcludeDomains:   cfg.ExcludedBypassDomains(),
 		ExcludeIPs:       excludeIPs,

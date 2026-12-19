@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -134,6 +135,9 @@ func (c *controller) ksLoop() {
 // mask rule matches, and running processes that inherit such a rule from
 // a parent. missing lists rules with no known executable.
 func killTargets(cfg *config.Config) (paths, missing []string) {
+	if globalKill(cfg) {
+		return []string{killswitch.GlobalTarget}, nil
+	}
 	eff := cfg.EffectiveRules()
 	set := rules.Compile(eff)
 	seen := map[string]bool{}
@@ -205,8 +209,15 @@ func killTargets(cfg *config.Config) (paths, missing []string) {
 	return paths, missing
 }
 
+func globalKill(cfg *config.Config) bool {
+	return cfg != nil && cfg.GlobalProxy != "" && cfg.KillSwitch
+}
+
 // killWanted reports whether any enabled proxy rule has the kill switch.
 func killWanted(cfg *config.Config) bool {
+	if globalKill(cfg) {
+		return true
+	}
 	for _, r := range cfg.EffectiveRules() {
 		if r.IsEnabled() && r.Action == "proxy" && r.RuleKillSwitch() {
 			return true
@@ -497,7 +508,7 @@ func sameKillRules(a, b *config.Config) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return reflect.DeepEqual(a.EffectiveRules(), b.EffectiveRules())
+	return globalKill(a) == globalKill(b) && reflect.DeepEqual(a.EffectiveRules(), b.EffectiveRules())
 }
 
 func joinKillErr(base, next error) error {
@@ -610,6 +621,17 @@ func (c *controller) armOrFallbackLocked(fw *killswitch.Firewall, sess *rt.Sessi
 	return err
 }
 
+// A deliberate stop releases only the machine-wide scope. Per-app
+// protection keeps its usual lifetime, including after a clean exit.
+// A failed capture retains the global scope until an explicit stop.
+func (c *controller) killConfigLocked() *config.Config {
+	cfg := cloneCfg(c.cfg)
+	if !c.globalSession && cfg != nil {
+		cfg.GlobalProxy = ""
+	}
+	return cfg
+}
+
 // syncKill applies the kill switch for the current state: while capture runs
 // with KS enabled, Windows pre-arms standby persistent hard blocks shadowed by
 // process-scoped dynamic soft permits. If permit setup fails, persistent
@@ -620,7 +642,7 @@ func (c *controller) syncKill() error {
 		return nil
 	}
 	c.mu.Lock()
-	cfg := cloneCfg(c.cfg)
+	cfg := c.killConfigLocked()
 	c.mu.Unlock()
 	wanted := killWanted(cfg)
 
@@ -637,7 +659,7 @@ func (c *controller) syncKill() error {
 	defer c.ksMu.Unlock()
 
 	c.mu.Lock()
-	nowCfg := cloneCfg(c.cfg)
+	nowCfg := c.killConfigLocked()
 	sess, running := c.currentActiveLocked()
 	prevMissing := append([]string(nil), c.ksMissing...)
 	prevErr := c.ksErr
@@ -681,7 +703,7 @@ func (c *controller) syncKill() error {
 		// guard startup, fail closed and never lift firewall rules.
 		c.mu.Lock()
 		stillRunning := c.captureActiveLocked(sess)
-		stillCfg := cloneCfg(c.cfg)
+		stillCfg := c.killConfigLocked()
 		c.mu.Unlock()
 		stillWanted := killWanted(stillCfg)
 		switch {
@@ -763,14 +785,14 @@ func (c *controller) blockNow() {
 	if fw == nil {
 		return
 	}
+	c.ksMu.Lock()
+	defer c.ksMu.Unlock()
 	c.mu.Lock()
-	cfg := cloneCfg(c.cfg)
+	cfg := c.killConfigLocked()
 	c.mu.Unlock()
 	if !killWanted(cfg) {
 		return
 	}
-	c.ksMu.Lock()
-	defer c.ksMu.Unlock()
 	c.ksClean = false
 	// Close process-scoped dynamic soft permits first so any pre-armed standby
 	// persistent hard blocks cut off traffic immediately before Block() commits
@@ -781,7 +803,7 @@ func (c *controller) blockNow() {
 	targets := make([]string, 0, len(saved)+len(blocked))
 	targets = append(targets, saved...)
 	targets = append(targets, blocked...)
-	if len(targets) == 0 {
+	if globalKill(cfg) || len(targets) == 0 || slices.Contains(targets, killswitch.GlobalTarget) {
 		targets, _ = killTargets(cfg)
 	}
 	err := fw.Block(targets)
@@ -806,7 +828,7 @@ func (c *controller) blockFast() error {
 		return nil
 	}
 	c.mu.Lock()
-	cfg := cloneCfg(c.cfg)
+	cfg := c.killConfigLocked()
 	c.mu.Unlock()
 	if !killWanted(cfg) {
 		// Nothing is blocked when the kill switch is off, so the guard must
@@ -874,13 +896,21 @@ func (c *controller) knownKillTargets(cfg *config.Config) []string {
 			}
 		}
 	}
-	return mergeTargetPaths(saved, blocked, discovered, auto, fastKillTargets(cfg))
+	paths := mergeTargetPaths(saved, blocked, discovered, auto, fastKillTargets(cfg))
+	// A guard file may predate a clean stop or a switch back to app rules.
+	if !globalKill(cfg) {
+		paths = slices.DeleteFunc(paths, func(p string) bool { return p == killswitch.GlobalTarget })
+	}
+	return paths
 }
 
 // fastKillTargets lists the paths named directly by kill-switch rules:
 // absolute paths as written, and glob patterns expanded on disk. It never
 // enumerates installed applications.
 func fastKillTargets(cfg *config.Config) []string {
+	if globalKill(cfg) {
+		return []string{killswitch.GlobalTarget}
+	}
 	var out []string
 	for _, r := range cfg.EffectiveRules() {
 		if !r.IsEnabled() || r.Action != "proxy" || !r.RuleKillSwitch() {

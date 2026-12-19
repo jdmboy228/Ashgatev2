@@ -460,8 +460,15 @@ func normalizePath(p string) string {
 	return filepath.FromSlash(filepath.Clean(p))
 }
 
+// GlobalTarget cannot collide with a Windows executable path. The guard
+// persists it alongside ordinary targets and uses the same WFP transaction.
+const GlobalTarget = "<all-applications>"
+
 // valid accepts absolute Windows paths to an .exe with backslash separators.
 func valid(p string) bool {
+	if p == GlobalTarget {
+		return true
+	}
 	low := strings.ToLower(p)
 	return strings.HasSuffix(low, ".exe") && len(p) > 3 && p[1] == ':' && p[2] == '\\' &&
 		!strings.ContainsAny(p, "\"\r\n/")

@@ -31,6 +31,7 @@ type sseSession interface {
 	Running() bool
 	TrafficStamp() engine.TrafficStamp
 	RuleTrafficSnapshot() engine.RuleTrafficSnap
+	GlobalTraffic(bool, []engine.GlobalProcess) engine.GlobalTraffic
 	RUStats() engine.RUStats
 	SystemDNSHealth() engine.SystemDNSHealth
 	DirectSince(sinceGen uint64) ([]engine.DirectProc, []logbuf.Event, uint64, bool)
@@ -50,6 +51,8 @@ type sseSub struct {
 	id           string
 	view         string
 	unmatched    bool
+	globalProcs  bool
+	globalReady  bool
 	logGen       uint64
 	ch           chan sseFrame
 	needResync   atomic.Bool
@@ -147,6 +150,7 @@ type ruleTrafficDelta struct {
 }
 
 type ruleTrafficEvent struct {
+	Global    *globalDelta                `json:"global,omitempty"`
 	TS        int64                       `json:"ts"`
 	Active    int64                       `json:"active"`
 	TCPFlows  int                         `json:"tcpFlows"`
@@ -513,6 +517,7 @@ func (c *controller) serveEvents(w http.ResponseWriter, r *http.Request) {
 
 	subID := fmt.Sprintf("s-%d", c.hub.nextSubID.Add(1))
 	sub := newSSESub(subID, view, unmatched, c.hub.getSubBufCap())
+	sub.globalProcs = view == "rules" && r.URL.Query().Get("globalProcs") == "1"
 
 	// Serialize initial snapshot against logLoop so no log events are missed or
 	// duplicated between init and subsequent log frames.
@@ -614,6 +619,7 @@ func (c *controller) serveEvents(w http.ResponseWriter, r *http.Request) {
 		resyncSnap := c.snapshotFor(0, curView == "rules")
 		c.hub.mu.Lock()
 		sub.logGen = resyncSnap.Generation
+		sub.globalReady = false
 		c.hub.mu.Unlock()
 		raw, err := marshalSSEData(resyncPayload{
 			SubID: sub.id,
@@ -678,9 +684,10 @@ func (c *controller) handleEventsView(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var body struct {
-		ID        string `json:"id"`
-		View      string `json:"view"`
-		Unmatched bool   `json:"unmatched"`
+		ID          string `json:"id"`
+		View        string `json:"view"`
+		Unmatched   bool   `json:"unmatched"`
+		GlobalProcs bool   `json:"globalProcs"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, err)
@@ -702,6 +709,11 @@ func (c *controller) handleEventsView(w http.ResponseWriter, r *http.Request) {
 	c.hub.mu.Lock()
 	sub, ok := c.hub.subs[body.ID]
 	if ok {
+		details := view == "rules" && body.GlobalProcs
+		if sub.view != view || sub.globalProcs != details {
+			sub.globalReady = false
+		}
+		sub.globalProcs = details
 		sub.view = view
 		sub.unmatched = body.Unmatched
 		prevLogGen = sub.logGen
@@ -1378,6 +1390,7 @@ func (h *eventHub) trafficLoop() {
 	defer func() { stopHubTimer(timer) }()
 
 	var ruleTracker ruleTrafficTracker
+	var global globalTracker
 	var lastRulesAt time.Time
 	var lastNonRulesJSON []byte
 	var lastNonRulesAt time.Time
@@ -1396,6 +1409,9 @@ func (h *eventHub) trafficLoop() {
 
 		hasRulesSub := h.hasRulesSubscriber()
 		hasNonRulesSub := h.hasNonRulesSubscriber()
+		if !hasRulesSub {
+			global = globalTracker{}
+		}
 		if !hasRulesSub && !hasNonRulesSub {
 			stopHubTimer(timer)
 			select {
@@ -1415,6 +1431,7 @@ func (h *eventHub) trafficLoop() {
 			stopHubTimer(timer)
 			if !running {
 				ruleTracker.reset(nil)
+				global = globalTracker{}
 				lastRulesAt = time.Time{}
 				lastNonRulesJSON = nil
 				lastNonRulesAt = time.Time{}
@@ -1433,11 +1450,8 @@ func (h *eventHub) trafficLoop() {
 		now := time.Now()
 		if hasRules && (lastRulesAt.IsZero() || now.Sub(lastRulesAt) >= rulesEvery) {
 			lastRulesAt = now
-			if ev, ok := ruleTracker.sample(sess, now, rulesEvery); ok {
-				h.broadcast("rule_traffic", ev, func(sub *sseSub) bool {
-					return sub.view == "rules"
-				})
-			}
+			ev, changed := ruleTracker.sample(sess, now, rulesEvery)
+			h.sendRuleTraffic(&global, sess, now, ev, changed)
 		}
 		if hasNonRules && (lastNonRulesAt.IsZero() || now.Sub(lastNonRulesAt) >= nonRulesEvery) {
 			lastNonRulesAt = now

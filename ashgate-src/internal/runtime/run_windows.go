@@ -146,6 +146,33 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	logging.Info(parent, "windivert", logging.EventDriverStart, "WinDivert driver started",
 		"handles", len(opened), "relay4", cp.Relay.TCP4, "relay6", cp.Relay.TCP6)
 
+	var guard windivert.Handle
+	protocolGuard := func(enable bool) error {
+		if enable && guard == 0 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			h, err := windivert.Open(unsupportedFilter, windivert.LayerNetwork, 1, windivert.FlagDrop)
+			if err != nil {
+				return fmt.Errorf("global protocol filter: %w", err)
+			}
+			guard = h
+		} else if !enable && guard != 0 {
+			if err := guard.Close(); err != nil {
+				return err
+			}
+			guard = 0
+		}
+		return nil
+	}
+	if err := protocolGuard(cp.GlobalProxy != ""); err != nil {
+		return nil, err
+	}
+	defer func() {
+		if !ok {
+			_ = protocolGuard(false)
+		}
+	}()
 	div := &divert{h: netH}
 	eng.SetInjector(div)
 
@@ -167,7 +194,7 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 	udp := newUDPQueue(udpShards, udpShardDepth, logs, func(d engine.UDPDatagram) {
 		_ = eng.ForwardUDP(ctx, d)
 	})
-	s := &Session{eng: eng, cancel: cancel, done: make(chan struct{}), bridges: bridges, bctx: ctx, relay: cp.Relay, udp: udp, started: time.Now(), onRU: onRU}
+	s := &Session{protocolGuard: protocolGuard, eng: eng, cancel: cancel, done: make(chan struct{}), bridges: bridges, bctx: ctx, relay: cp.Relay, udp: udp, started: time.Now(), onRU: onRU}
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go readEvents(ctx, cancel, s, "сокетов", sockH, res, eng, &wg)
@@ -239,6 +266,9 @@ func start(parent context.Context, cfg *config.Config, logs *logbuf.Buffer, brid
 		eng.Wait()
 		res.Close()
 		_ = div.close()
+		s.applyMu.Lock()
+		_ = protocolGuard(false)
+		s.applyMu.Unlock()
 		_ = sockH.Close()
 		_ = flowH.Close()
 		// The driver does not unload by itself. Stop it before releasing

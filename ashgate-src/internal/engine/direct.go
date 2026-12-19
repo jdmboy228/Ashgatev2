@@ -299,14 +299,14 @@ func (t *directTracker) pushEventLocked(ev logbuf.Event) {
 
 // pruneMatched forgets the programs a rule now names. Apply calls it, so a
 // program just added as a companion disappears from the list at once.
-func (t *directTracker) pruneMatched(rs *rules.Set) {
+func (t *directTracker) pruneMatched(rs *rules.Set, global bool) {
 	if t == nil || rs == nil {
 		return
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	for k, e := range t.procs {
-		if rs.Match(rules.Process{Name: e.name, Path: e.path}).Action != "" {
+		if global || rs.Match(rules.Process{Name: e.name, Path: e.path}).Action != "" {
 			e.evicted.Store(true)
 			delete(t.procs, k)
 		}

@@ -157,10 +157,11 @@ type controller struct {
 	// Kill switch: ksMu serialises firewall changes; stopping is set while
 	// a Stop is in progress so a sync does not lift the block early;
 	// closed prevents new sessions from starting during shutdown.
-	ksMu      sync.Mutex
-	stopping  bool
-	closed    bool
-	guardStop func()
+	ksMu          sync.Mutex
+	stopping      bool
+	globalSession bool
+	closed        bool
+	guardStop     func()
 	// Guard watchdog & rate-limited restart state (guarded by ksMu).
 	guardGen          uint64
 	guardStartedAt    time.Time
@@ -818,11 +819,15 @@ func (c *controller) apiWithAuth(w http.ResponseWriter, r *http.Request, auth ap
 	case "/api/probe":
 		c.post(w, r, func() (any, error) {
 			var body struct {
+				Auto  bool          `json:"auto"`
 				Name  string        `json:"name"`
 				Proxy *config.Proxy `json:"proxy"`
 			}
 			if err := readJSON(r, &body); err != nil {
 				return nil, err
+			}
+			if body.Auto && c.isHidden() {
+				return map[string]bool{"deferred": true}, nil
 			}
 			start := time.Now()
 			var rep probe.Report
@@ -1990,6 +1995,7 @@ func (c *controller) start() error {
 		return errors.New("Ashgate завершает работу")
 	}
 	c.sess = sess
+	c.globalSession = true
 	c.errText = ""
 	c.ksDiscovered = nil
 	c.ksStopSynced = nil
@@ -2109,6 +2115,9 @@ func (c *controller) stopLocked() error {
 	}
 	c.clearUpdateResume()
 	if !sess.Running() {
+		c.mu.Lock()
+		c.globalSession = false
+		c.mu.Unlock()
 		err := c.stopBlock()
 		c.mu.Lock()
 		if c.sess == sess {
@@ -2174,11 +2183,18 @@ func (c *controller) stopLocked() error {
 		return errors.New("движок не остановился за 8 секунд")
 	}
 	c.mu.Lock()
+	release := c.sess == sess && globalKill(c.cfg)
 	if c.sess == sess {
+		c.globalSession = false
 		c.ksDiscovered = nil
 		c.stopKillFlushLocked()
 	}
 	c.mu.Unlock()
+	if release {
+		if err := c.syncKill(); err != nil {
+			return err
+		}
+	}
 	c.notifyState()
 	c.notifyTrayNow()
 	if c.hub != nil {
@@ -2316,7 +2332,11 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 	running := sess != nil && sess.Running()
 	c.mu.Unlock()
 	wired, syncErr := c.syncBridgesWired(rcfg)
-	c.kickKill()
+	if running && globalKill(rcfg) && !globalKill(old) {
+		if err := c.syncKill(); err != nil && syncErr == nil {
+			syncErr = err
+		}
+	}
 	if running {
 		var err error
 		if c.bridges != nil {
@@ -2327,6 +2347,13 @@ func (c *controller) replaceLockedFullCtx(ctx context.Context, next *config.Conf
 		if err != nil && syncErr == nil {
 			syncErr = err
 		}
+	}
+	if globalKill(old) && !globalKill(rcfg) {
+		if err := c.syncKill(); err != nil && syncErr == nil {
+			syncErr = err
+		}
+	} else {
+		c.kickKill()
 	}
 	if syncErr != nil {
 		return &applyWarning{msg: ruConfig(syncErr)}
@@ -2395,6 +2422,9 @@ func configDiffChanges(old, next *config.Config) []string {
 	}
 	if old.BypassPrivate != next.BypassPrivate {
 		add("bypassPrivate: %t → %t", old.BypassPrivate, next.BypassPrivate)
+	}
+	if old.GlobalProxy != next.GlobalProxy {
+		add("globalProxy: %s → %s", old.GlobalProxy, next.GlobalProxy)
 	}
 	if old.KillSwitch != next.KillSwitch {
 		add("killSwitch: %t → %t", old.KillSwitch, next.KillSwitch)
@@ -3585,7 +3615,7 @@ func testTokenWeakensProtection(old, next *config.Config, owned map[string]testR
 	if oldNorm.DNS.SystemTunnel() && !next.DNS.SystemTunnel() {
 		return true
 	}
-	if oldNorm.DNS.Mode != next.DNS.Mode || oldNorm.DNS.SystemResolverProxy != next.DNS.SystemResolverProxy || !slices.Equal(oldNorm.DNS.Servers, next.DNS.Servers) {
+	if oldNorm.GlobalProxy != next.GlobalProxy || oldNorm.DNS.Mode != next.DNS.Mode || oldNorm.DNS.SystemResolverProxy != next.DNS.SystemResolverProxy || !slices.Equal(oldNorm.DNS.Servers, next.DNS.Servers) {
 		return true
 	}
 	if !slices.Equal(oldNorm.DirectDomains, next.DirectDomains) {

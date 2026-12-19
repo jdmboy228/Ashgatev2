@@ -29,6 +29,8 @@ const MaskedSecret = "••••••••"
 
 // Config is the on-disk configuration.
 type Config struct {
+	// GlobalProxy is the fallback route. Empty preserves selected-app routing.
+	GlobalProxy    string `json:"globalProxy,omitempty"`
 	Version        int    `json:"version"`
 	Relay          Relay  `json:"relay"`
 	DNS            DNS    `json:"dns"`
@@ -43,9 +45,9 @@ type Config struct {
 	// Disabled by default and removed when turned off or on exit.
 	AllowLocalTests bool    `json:"allowLocalTests,omitempty"`
 	Log             Log     `json:"log"`
-	UI         UI      `json:"ui,omitempty"`
-	Proxies    []Proxy `json:"proxies"`
-	Rules      []Rule  `json:"rules"`
+	UI              UI      `json:"ui,omitempty"`
+	Proxies         []Proxy `json:"proxies"`
+	Rules           []Rule  `json:"rules"`
 	// Groups bundle rules under one switch and one route; see Rule.Group.
 	Groups []Group `json:"groups,omitempty"`
 	// DirectDomains go direct even when an app's rule sends it through
@@ -576,6 +578,11 @@ func (c *Config) Validate() error {
 	default:
 		return fmt.Errorf("dns.systemResolver must be tunnel or direct, got %q", c.DNS.SystemResolver)
 	}
+	if c.GlobalProxy != "" {
+		if _, ok := names[c.GlobalProxy]; !ok {
+			return fmt.Errorf("Прокси для всего компьютера %q не найден", c.GlobalProxy)
+		}
+	}
 	if c.DNS.SystemResolverProxy != "" {
 		if _, ok := names[c.DNS.SystemResolverProxy]; !ok {
 			return fmt.Errorf("dns.systemResolverProxy %q is not a configured proxy", c.DNS.SystemResolverProxy)
@@ -761,7 +768,7 @@ func (c *Config) ProxyByName(name string) (Proxy, bool) {
 // verbatim so a newer or older file can round-trip.
 var knownConfigKeys = map[string]bool{
 	"version": true, "relay": true, "dns": true, "bypassPrivate": true,
-	"udpUnsupported": true, "killSwitch": true, "allowLocalTests": true, "log": true, "ui": true, "proxies": true, "rules": true,
+	"globalProxy": true, "udpUnsupported": true, "killSwitch": true, "allowLocalTests": true, "log": true, "ui": true, "proxies": true, "rules": true,
 	"groups": true, "directDomains": true, "revision": true,
 	"ruProtection": true, "ruProtectPublished": true, "ruBypassExclude": true,
 }

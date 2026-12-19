@@ -154,3 +154,13 @@ func TestDirectDomainDNSStaysOffTunnelConfig(t *testing.T) {
 		t.Fatalf("dns-out rules = %s, want %s", rulesJSON, want)
 	}
 }
+
+func TestGlobalDNSKeepsDirectRoutesOffLocalResolver(t *testing.T) {
+	raw, err := ClientJSON(ClientConfig{Server: "203.0.113.10", ServerPort: 443, Params: Params{UUID: "b7e2c1a0-4f3a-4c2b-9a11-111111111111", Network: "tcp", Security: "none"}, Port: 1080, User: "u", Pass: "p", Routing: Routing{TunnelDNS: true, Direct: []string{"ru"}, DNS: []string{"https://1.1.1.1/dns-query"}, Raw: "1.1.1.1:53"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), "localhost") || strings.Contains(string(raw), `"return"`) || !strings.Contains(string(raw), "domain:ru") {
+		t.Fatal("DNS or direct domain policy lost", string(raw))
+	}
+}

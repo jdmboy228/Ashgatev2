@@ -83,6 +83,7 @@ func metaOf(ep Endpoint) endpointMeta {
 		InboundPort:     ep.Inbound.Port,
 		InboundAuthHash: inboundAuthHash(ep.Inbound),
 		Routing: Routing{
+			TunnelDNS:        ep.Routing.TunnelDNS,
 			Direct:           append([]string(nil), ep.Routing.Direct...),
 			ExcludeDomains:   append([]string(nil), ep.Routing.ExcludeDomains...),
 			ExcludeIPs:       append([]string(nil), ep.Routing.ExcludeIPs...),
@@ -542,6 +543,9 @@ func diffEndpoint(old endpointMeta, next Endpoint) []string {
 	}
 	if old.Routing.ProtectPublished != next.Routing.ProtectPublished {
 		fields = append(fields, "routing.protect_published")
+	}
+	if old.Routing.TunnelDNS != next.Routing.TunnelDNS {
+		fields = append(fields, "routing.tunnel_dns")
 	}
 	if !slices.Equal(old.Routing.DNS, next.Routing.DNS) {
 		fields = append(fields, "routing.dns")

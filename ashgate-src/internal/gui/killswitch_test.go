@@ -2263,3 +2263,57 @@ func TestKS02DynamicArmErrorFailsClosed(t *testing.T) {
 		}
 	})
 }
+
+func TestGlobalKillScope(t *testing.T) {
+	cfg := &config.Config{GlobalProxy: "web", KillSwitch: true}
+	c := &controller{cfg: cfg, globalSession: true}
+	if !killWanted(c.killConfigLocked()) {
+		t.Fatal("no global guard")
+	}
+	paths, _ := killTargets(cfg)
+	if !reflect.DeepEqual(paths, []string{killswitch.GlobalTarget}) || !reflect.DeepEqual(paths, fastKillTargets(cfg)) {
+		t.Fatal(paths)
+	}
+	c.globalSession = false
+	if killWanted(c.killConfigLocked()) || cfg.GlobalProxy == "" {
+		t.Fatal("clean stop did not release scope")
+	}
+}
+
+func TestGlobalPrearmCleanStop(t *testing.T) {
+	b := &fakePrearmKSBackend{}
+	c, fw, _, _ := newPrearmTestController(t, b)
+	c.cfg.GlobalProxy = "p"
+	c.cfg.Rules = nil
+	c.ksTargets = nil
+	done := make(chan struct{})
+	var once sync.Once
+	sess := rt.NewFakeSession(func() {
+		once.Do(func() {
+			if b.HasDynamicPermits() {
+				t.Error("capture stopped before disarm")
+			}
+			close(done)
+		})
+	}, done)
+	c.startSession = func(context.Context, *config.Config, *logbuf.Buffer, *vless.Manager) (*rt.Session, error) {
+		return sess, nil
+	}
+	defer c.shutdown()
+	if err := c.start(); err != nil {
+		t.Fatal(err)
+	}
+	if !fw.Armed() || !reflect.DeepEqual(b.armCalls[0], []string{killswitch.GlobalTarget}) {
+		t.Fatalf("global arm %v", b.armCalls)
+	}
+	if err := c.stop(); err != nil {
+		t.Fatal(err)
+	}
+	if fw.Armed() || len(fw.Blocked()) != 0 {
+		t.Fatal("global WFP filter left after clean stop")
+	}
+	c.blockNow()
+	if len(fw.Blocked()) != 0 || len(c.knownKillTargets(c.killConfigLocked())) != 0 {
+		t.Fatal("late failure restored stale global scope")
+	}
+}

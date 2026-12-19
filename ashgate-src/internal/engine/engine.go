@@ -155,8 +155,7 @@ type Engine struct {
 	verbose  atomic.Bool
 
 	snap atomic.Pointer[snapshot]
-	// servers holds the proxies' own IP:port; see RefreshBypass.
-	servers     atomic.Pointer[map[packet.Addr]struct{}]
+	// Hostname cache for RefreshBypass.
 	bypassMu    sync.Mutex
 	bypassHosts map[string][]net.IP
 	inj         atomic.Pointer[Injector]
@@ -358,7 +357,10 @@ type snapshot struct {
 	// strict is set when an enabled rule sends a program through a proxy.
 	// A packet whose program stays unknown may then be that program's, and
 	// is dropped instead of sent direct.
-	strict bool
+	strict     bool
+	global     string
+	globalStat *ruleStat
+	servers    atomic.Pointer[map[packet.Addr]struct{}]
 }
 
 // New compiles cfg and returns an engine. The relay addresses come from cfg.
@@ -395,7 +397,7 @@ func New(cfg *config.Config, opt Options) (*Engine, error) {
 			ZeroTTL:    rubypass.ResolvedIPMinTTL,
 			MaxTTL:     rubypass.ResolvedIPMaxTTL,
 		}),
-		ruRL:       logging.NewRateLimiter(logRateWindow, logRateKeys),
+		ruRL: logging.NewRateLimiter(logRateWindow, logRateKeys),
 	}
 	e.direct.init()
 	if e.alloc == nil {
@@ -582,8 +584,8 @@ func (e *Engine) injector() Injector {
 	return *p
 }
 
-// Apply installs a new rule set. Existing TCP flows keep their proxy,
-// while failed or invalidated UDP flows are retired.
+// Apply installs a new rule set. Changing the global route closes old flows.
+// Ordinary edits preserve established TCP connections.
 func (e *Engine) Apply(cfg *config.Config) error {
 	if err := cfg.Validate(); err != nil {
 		return err
@@ -623,7 +625,21 @@ func (e *Engine) Apply(cfg *config.Config) error {
 		}
 	}
 	prevSnap := e.snap.Load()
+	// Publish the new route and invalidate old NAT mappings under the same lock.
+	switchRoute := prevSnap != nil && (prevSnap.global != snap.global || (snap.global != "" && !sameProxyTransport(prevSnap.proxies[snap.global], snap.proxies[snap.global])))
+	if snap.global != "" {
+		if prevSnap != nil && !switchRoute {
+			snap.globalStat = prevSnap.globalStat
+		} else {
+			snap.globalStat = &ruleStat{generation: globalGeneration.Add(1), procs: make(map[string]*subProcStat)}
+		}
+	}
 	e.snap.Store(snap)
+	if switchRoute {
+		for _, f := range e.byClient {
+			e.closeFlowLocked(f)
+		}
+	}
 	if prevSnap == nil || !sameExcludeNames(prevSnap.excludeNames, snap.excludeNames) {
 		e.excludedIPs.clear()
 	}
@@ -645,14 +661,18 @@ func (e *Engine) Apply(cfg *config.Config) error {
 	// Prune under e.mu after publishing snap and clearing direct caches so no
 	// concurrent decide() on the old snapshot can re-insert a matched program.
 	// Lock order (e.mu -> direct.mu) matches decide() -> direct.record().
-	e.direct.pruneMatched(snap.rules)
+	e.direct.pruneMatched(snap.rules, snap.global != "")
 	var stale []*udpFlow
+	if switchRoute {
+		stale = e.draining
+		e.draining = nil
+	}
 	for k, f := range e.udp {
 		f.mu.Lock()
 		failed := f.sess == nil && !f.failedAt.IsZero()
 		closed := f.closed
 		f.mu.Unlock()
-		if failed || !e.udpFlowMatchesLocked(f, snap) {
+		if switchRoute || failed || !e.udpFlowMatchesLocked(f, snap) {
 			delete(e.udp, k)
 			stale = append(stale, f)
 			if f.sys && !closed && snap.dns.SystemTunnel() && snap.sysProxy != nil && f.proxy.Name == snap.sysProxy.Name {
@@ -665,7 +685,11 @@ func (e *Engine) Apply(cfg *config.Config) error {
 			}
 		}
 	}
+	flowChanged := e.takeFlowChangeLocked()
 	e.mu.Unlock()
+	if flowChanged {
+		e.notifyFlowChange()
+	}
 	for _, f := range stale {
 		e.retireUDP(f)
 	}
@@ -783,12 +807,12 @@ func (e *Engine) RefreshBypass(ctx context.Context) {
 		}
 	}
 	e.bypassHosts = nextHosts
-	e.servers.Store(&m)
+	snap.servers.Store(&m)
 }
 
 // proxyServer reports dst as a proxy server's IP:port; see RefreshBypass.
 func (e *Engine) proxyServer(dst packet.Addr) bool {
-	m := e.servers.Load()
+	m := e.snap.Load().servers.Load()
 	if m == nil {
 		return false
 	}
@@ -827,7 +851,7 @@ func compile(cfg *config.Config) (*snapshot, error) {
 		}
 		proxies[p.Name] = p
 	}
-	strict := false
+	strict := cfg.GlobalProxy != ""
 	for _, r := range cfg.EffectiveRules() {
 		if r.IsEnabled() && r.Action == "proxy" {
 			strict = true
@@ -838,7 +862,8 @@ func compile(cfg *config.Config) (*snapshot, error) {
 		proxies:         proxies,
 		dns:             cfg.DNS,
 		udpUnsupported:  cfg.UDPUnsupported,
-		bypassPrivate:   cfg.BypassPrivate,
+		global:          cfg.GlobalProxy,
+		bypassPrivate:   cfg.BypassPrivate || cfg.GlobalProxy != "",
 		relay4:          r4,
 		relay6:          r6,
 		ruleKeys:        keys,
@@ -850,7 +875,22 @@ func compile(cfg *config.Config) (*snapshot, error) {
 		ruProtection:    cfg.RUProtectionEnabled(),
 		strict:          strict,
 	}
-	if p, ok := systemProxy(cfg, proxies); ok {
+	// Publish literal endpoints with the route, before async hostname refresh.
+	endpoints := make(map[packet.Addr]struct{})
+	for _, p := range proxies {
+		if addr, err := netip.ParseAddrPort(p.Address); err == nil {
+			endpoints[packet.FromIP(addr.Addr().AsSlice(), addr.Port())] = struct{}{}
+		}
+	}
+	snap.servers.Store(&endpoints)
+	if snap.global != "" {
+		p := proxies[snap.global]
+		snap.sysProxy = &p
+		snap.dns.Mode = "proxy"
+		snap.dns.SystemResolver = "tunnel"
+		snap.dns.SystemResolverProxy = snap.global
+		snap.udpUnsupported = "block"
+	} else if p, ok := systemProxy(cfg, proxies); ok {
 		snap.sysProxy = &p
 	}
 	return snap, nil
@@ -895,6 +935,9 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 			return Result{Action: ActionDrop}
 		}
 		return Result{Action: ActionPass}
+	}
+	if snap := e.snap.Load(); snap != nil && snap.global != "" && (h.Frag || h.L4Off == 0) {
+		return Result{Action: ActionDrop}
 	}
 	if h.L4Off == 0 {
 		return e.laterFragment(&h, final)
@@ -1123,6 +1166,9 @@ func (e *Engine) fastPath(pkt []byte, h *packet.Header) (Result, bool) {
 
 func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Process, found, final bool) (Result, func(string), string) {
 	snap := e.snap.Load()
+	if snap.global != "" && h.Frag {
+		return Result{Action: ActionDrop}, nil, ""
+	}
 	if h.Frag && h.PayloadOff == 0 {
 		return Result{Action: ActionPass}, nil, ""
 	}
@@ -1132,7 +1178,8 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	// port another program used a moment ago must not pass a routed
 	// program's query.
 	dns := h.Dst.Port == 53
-	if destinationBypass(h.Dst, snap.bypassPrivate && !dns, dns) {
+	resolver := dns || (snap.global != "" && encryptedDNS(h))
+	if destinationBypass(h.Dst, snap.bypassPrivate && !resolver, resolver) {
 		if dns {
 			e.logDNSRoute(logging.EventDNSQueryDirect, "DNS query sent directly", h, proc, "direct", "destination bypass")
 		}
@@ -1140,11 +1187,15 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		e.rememberDirectExceptDNS(h, nil)
 		return Result{Action: ActionPass}, nil, ""
 	}
+	dhcp := h.Proto == packet.ProtoUDP && ((h.Src.Port == 68 && h.Dst.Port == 67) || (h.Src.Port == 546 && h.Dst.Port == 547))
+	if snap.global != "" && !resolver && (e.proxyServer(h.Dst) || dhcp) {
+		return Result{Action: ActionPass}, nil, ""
+	}
 	if !found {
 		if !final && (h.Proto == packet.ProtoUDP || h.Proto == packet.ProtoTCP) {
 			return Result{Action: ActionUnknown}, nil, ""
 		}
-		if e.proxyServer(h.Dst) {
+		if e.proxyServer(h.Dst) && snap.global == "" {
 			e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "proxy server address")
 			e.rememberDirectExceptDNS(h, nil)
 			return Result{Action: ActionPass}, nil, ""
@@ -1229,6 +1280,15 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 	var ksPath string
 	if dec.Action == "proxy" && dec.KillSwitch && proc.Path != "" {
 		ksFn, ksPath = e.noteKillTargetLocked(proc.Path)
+	}
+	if snap.global != "" && dec.Action != "block" {
+		if dns {
+			return e.systemDNS(pkt, h, meta, proc, snap), ksFn, ksPath
+		}
+		if encryptedDNS(h) {
+			return e.systemEncryptedDNS(pkt, h, meta, proc, snap), ksFn, ksPath
+		}
+		dec = snap.withFallback(dec)
 	}
 	parent := dec.Parent
 	var stat *ruleStat
@@ -1423,10 +1483,7 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "error", Error: err.Error()})
 		return Result{Action: ActionDrop}
 	}
-	var sub *subProcStat
-	if !sys {
-		sub = stat.procFor(proc, kind)
-	}
+	stat, sub := snap.flowStats(stat, proc, kind)
 	flow := &tcpFlow{
 		ver:        h.Ver,
 		app:        h.Src,
@@ -1573,10 +1630,7 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "http proxy cannot carry this udp flow"})
 		return Result{Action: ActionDrop}
 	}
-	var sub *subProcStat
-	if !sys {
-		sub = stat.procFor(proc, kind)
-	}
+	stat, sub := snap.flowStats(stat, proc, kind)
 	relay := h.Dst
 	if !forcedDst.IsZero() {
 		relay = forcedDst
@@ -1667,6 +1721,9 @@ func (e *Engine) noteDownloadChildNoticeLocked(h *packet.Header, proc rules.Proc
 }
 
 func (e *Engine) pickDNS(snap *snapshot) (packet.Addr, bool) {
+	if snap.global != "" && snap.ruProtection {
+		return e.pickForeignDNS(snap)
+	}
 	return dnsRelay(snap.dnsServers, e.dnsRR.Add(1))
 }
 
@@ -1761,6 +1818,18 @@ func (e *Engine) rememberBlock(h *packet.Header) {
 		return
 	}
 	e.blockUDP.add(udpKey{Src: h.Src, Dst: h.Dst})
+}
+
+// Global routing owns proxied flows. Keep direct, block and TCP-only restrictions.
+// Even without WFP, never continue old direct TCP or bypass unsupported UDP.
+func (s *snapshot) withFallback(d rules.Decision) rules.Decision {
+	if s.global != "" && (d.Action == "" || d.Action == "proxy") {
+		d.Action = "proxy"
+		d.Proxy = s.global
+		d.RuleIndex = -1
+		d.KillSwitch = true
+	}
+	return d
 }
 
 // destinationBypass reports a destination that never leaves the machine or

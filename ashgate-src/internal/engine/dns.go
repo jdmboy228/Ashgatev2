@@ -105,7 +105,7 @@ func (s excludeNameSet) matches(name string) bool {
 }
 
 func (s *snapshot) isBypassDomain(name string) bool {
-	return s.bypassNames.bypass(name) && !s.excludeNames.matches(name)
+	return s.global == "" && s.bypassNames.bypass(name) && !s.excludeNames.matches(name)
 }
 
 func (s *snapshot) isExcludedIP(addr netip.Addr) bool {
@@ -414,6 +414,12 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	flow.mu.Lock()
+	closed := flow.closed
+	flow.mu.Unlock()
+	if closed {
+		return nil
+	}
 	server := flow.relay.String()
 	var resp []byte
 	var err error
@@ -445,6 +451,9 @@ func (e *Engine) forwardDNSTCP(ctx context.Context, flow *udpFlow, payload []byt
 	e.bytesDown.Add(n)
 	if flow.stat != nil {
 		flow.stat.down.Add(n)
+	}
+	if flow.owner != nil {
+		flow.owner.down.Add(n)
 	}
 	if flow.orig.Port == 53 {
 		e.noteFlowDNSAnswer(resp, flow)
@@ -522,9 +531,9 @@ func (e *Engine) failDNSWithError(flow *udpFlow, query []byte, err error) {
 // SystemDNSHealth reports whether system DNS queries (systemResolver == "tunnel")
 // are succeeding or failing through the configured tunnel proxy.
 type SystemDNSHealth struct {
-	Enabled             bool      `json:"enabled"`             // systemResolver == "tunnel"
-	Proxy               string    `json:"proxy,omitempty"`     // resolved sysProxy name
-	Degraded            bool      `json:"degraded"`            // true when tunnel system DNS is failing
+	Enabled             bool      `json:"enabled"`         // systemResolver == "tunnel"
+	Proxy               string    `json:"proxy,omitempty"` // resolved sysProxy name
+	Degraded            bool      `json:"degraded"`        // true when tunnel system DNS is failing
 	ConsecutiveFailures int       `json:"consecutiveFailures"`
 	LastError           string    `json:"lastError,omitempty"`
 	LastFailureAt       time.Time `json:"lastFailureAt,omitempty"`

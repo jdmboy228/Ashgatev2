@@ -34,6 +34,7 @@ const (
 	EventSocketClose     uint8 = 7
 
 	FlagSniff    uint64 = 0x1
+	FlagDrop     uint64 = 0x2
 	FlagRecvOnly uint64 = 0x4
 
 	ParamQueueLength = 0

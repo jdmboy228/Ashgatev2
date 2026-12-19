@@ -53,6 +53,9 @@ func (e *Engine) ForgetUDPPort(port uint16) {
 	for k, f := range e.udp {
 		if k.Src.Port == port {
 			delete(e.udp, k)
+			if f.stat != nil && f.stat.generation != 0 {
+				f.releaseStatsLocked()
+			}
 			e.draining = append(e.draining, f)
 		}
 	}
