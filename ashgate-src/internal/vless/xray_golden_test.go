@@ -30,6 +30,7 @@ func TestXrayGoldenTransports(t *testing.T) {
 		{"grpc_multi_tls", Params{Network: "grpc", Security: "tls", SNI: "example.com", ServiceName: "test", Authority: "vpn.example.test", Mode: "multi"}},
 		{"httpupgrade", Params{Network: "httpupgrade", Host: "example.com", Path: "/upgrade"}},
 		{"xhttp_reality", Params{Network: "xhttp", Security: "reality", SNI: "example.com", PublicKey: strings.Repeat("A", 43), SpiderX: "/test", Mode: "stream-one", Path: "/stream"}},
+		{"xhttp_auto", Params{Network: "xhttp", Security: "tls", SNI: "example.com", Mode: "auto"}},
 		{"xhttp_stream_up", Params{Network: "xhttp", Security: "tls", SNI: "example.com", Mode: "stream-up"}},
 		{"xhttp_tls_extra", Params{Network: "xhttp", Security: "tls", SNI: "example.com", Host: "vpn.example.test", Path: "/packet", Mode: "packet-up", Extra: json.RawMessage(`{"xPaddingBytes":"200-400","xmux":{"maxConnections":3}}`)}},
 	} {
