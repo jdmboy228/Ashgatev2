@@ -2429,7 +2429,7 @@ func configDiffChanges(old, next *config.Config) []string {
 	if old.DNS.Mode != next.DNS.Mode {
 		add("dns.mode: %s → %s", old.DNS.Mode, next.DNS.Mode)
 	}
-	if !sameStrings(old.DNS.Servers, next.DNS.Servers) {
+	if !slices.Equal(old.DNS.Servers, next.DNS.Servers) {
 		add("dns.servers: %s → %s", strings.Join(old.DNS.Servers, ", "), strings.Join(next.DNS.Servers, ", "))
 	}
 	if resolverMode(old.DNS.SystemResolver) != resolverMode(next.DNS.SystemResolver) {
@@ -2458,7 +2458,7 @@ func configDiffChanges(old, next *config.Config) []string {
 	if old.UI.Theme != next.UI.Theme {
 		add("ui.theme: %s → %s", old.UI.Theme, next.UI.Theme)
 	}
-	if !sameStrings(old.DirectDomains, next.DirectDomains) {
+	if !slices.Equal(old.DirectDomains, next.DirectDomains) {
 		add("directDomains: %d → %d", len(old.DirectDomains), len(next.DirectDomains))
 	}
 	if old.RUProtectionEnabled() != next.RUProtectionEnabled() {
@@ -2467,7 +2467,7 @@ func configDiffChanges(old, next *config.Config) []string {
 	if old.RUProtectPublishedEnabled() != next.RUProtectPublishedEnabled() {
 		add("ruProtectPublished: %t → %t", old.RUProtectPublishedEnabled(), next.RUProtectPublishedEnabled())
 	}
-	if !sameStrings(old.RUBypassExclude, next.RUBypassExclude) {
+	if !slices.Equal(old.RUBypassExclude, next.RUBypassExclude) {
 		add("ruBypassExclude: %d → %d", len(old.RUBypassExclude), len(next.RUBypassExclude))
 	}
 	diffProxies(old.Proxies, next.Proxies, add)
@@ -2665,18 +2665,6 @@ func groupRoute(g config.Group) string {
 		return "proxy:" + g.Proxy
 	}
 	return g.Action
-}
-
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
 }
 
 func sameStringMap(a, b map[string]string) bool {
