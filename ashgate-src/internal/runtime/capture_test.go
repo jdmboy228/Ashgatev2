@@ -382,3 +382,49 @@ func TestConsumeRecyclesBatch(t *testing.T) {
 		t.Fatal("batch was not recycled")
 	}
 }
+
+type benchPassEngine struct{}
+
+func (benchPassEngine) HandlePacket([]byte, engine.Meta, bool) engine.Result {
+	return engine.Result{Action: engine.ActionPass}
+}
+
+type benchBatchOut struct{ bytes int64 }
+
+func (*benchBatchOut) send([]byte, *windivert.Address) error {
+	panic("unexpected single send")
+}
+
+func (out *benchBatchOut) sendBatch(batch *windivert.Batch) (int, error) {
+	out.bytes += int64(len(batch.Buf))
+	return len(batch.Buf), nil
+}
+
+// One operation processes a full receive batch without driver I/O.
+func BenchmarkCaptureHandlePass(b *testing.B) {
+	var in netBatch
+	payload := make([]byte, 1200)
+	for i := range recvBatch {
+		pkt, err := packet.BuildUDP(packet.V4(10, 0, 0, 1, uint16(41000+i)), packet.V4(192, 0, 2, 1, 443), payload)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var addr windivert.Address
+		addr.SetOutbound(true)
+		in.pkts = append(in.pkts, pkt)
+		in.addrs = append(in.addrs, addr)
+	}
+	out := &benchBatchOut{}
+	c := newCapture(benchPassEngine{}, out, nil)
+	c.handle(in)
+	out.bytes = 0
+	size := int64(len(in.pkts[0]) * len(in.pkts))
+	b.SetBytes(size)
+	b.ReportAllocs()
+	for b.Loop() {
+		c.handle(in)
+	}
+	if want := int64(b.N) * size; out.bytes != want {
+		b.Fatalf("batched %d bytes, want %d", out.bytes, want)
+	}
+}
