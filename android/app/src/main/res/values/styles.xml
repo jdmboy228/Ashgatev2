@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- «Тишина» has only a dark theme, so values-night is the same. -->
 <resources>
-    <color name="accent">@color/ag_accent</color>
     <style name="AppTheme" parent="android:Theme.Material.NoActionBar">
         <item name="android:windowBackground">@color/ag_bg</item>
         <item name="android:statusBarColor">@color/ag_bg</item>

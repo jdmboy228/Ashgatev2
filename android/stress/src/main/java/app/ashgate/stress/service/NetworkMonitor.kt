@@ -139,10 +139,6 @@ class NetworkMonitor(context: Context) {
         transitionListeners.remove(listener)
     }
 
-    fun eventsSince(sinceMs: Long): List<TransitionEvent> = synchronized(events) {
-        events.filter { it.timestampMs >= sinceMs }
-    }
-
     fun latestEventSince(sinceMs: Long): TransitionEvent? = synchronized(events) {
         events.lastOrNull { it.timestampMs >= sinceMs }
     }

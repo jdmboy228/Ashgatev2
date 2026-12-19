@@ -34,9 +34,6 @@ object LogSettings {
         return previous
     }
 
-    /** True when the user explicitly chose a level. */
-    fun isCustomLevel(ctx: Context): Boolean = prefs(ctx).contains(KEY_LEVEL)
-
     private fun prefs(ctx: Context) =
         ctx.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
 }
