@@ -687,12 +687,23 @@ func ruCIDRs() []string {
 // domainRules turns plain domains into Xray rules that also match
 // subdomains: "gosuslugi.ru" covers "www.gosuslugi.ru".
 func domainRules(domains []string) []string {
+	const prefix = "domain:"
 	out := make([]string, 0, len(domains))
+	size := 0
 	for _, d := range domains {
 		d = strings.TrimSpace(d)
 		if d != "" {
-			out = append(out, "domain:"+d)
+			out = append(out, d)
+			size += len(prefix) + len(d)
 		}
+	}
+	var rules strings.Builder
+	rules.Grow(size)
+	for i, d := range out {
+		start := rules.Len()
+		rules.WriteString(prefix)
+		rules.WriteString(d)
+		out[i] = rules.String()[start:]
 	}
 	return out
 }
