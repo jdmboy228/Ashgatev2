@@ -117,7 +117,10 @@ func TestBlockNowUsesSavedTargets(t *testing.T) {
 		t.Fatalf("blocked %v without the kill switch", got)
 	}
 	c.mu.Lock()
-	c.cfg.KillSwitch = true
+	// ksNeedsPoll may still be reading the previous config after releasing mu.
+	next := cloneCfg(c.cfg)
+	next.KillSwitch = true
+	c.cfg = next
 	c.mu.Unlock()
 	c.blockNow()
 	if got := strings.Join(fw.Blocked(), "|"); got != `C:\Apps\app.exe|C:\Apps\child.exe` {
