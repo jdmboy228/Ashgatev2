@@ -92,6 +92,17 @@
                     android:textColor="@color/ag_text2"
                     android:textSize="@dimen/ag_ts_subline" />
 
+                <TextView
+                    android:id="@+id/vpn_details"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="@dimen/ag_title_to_sub"
+                    android:accessibilityLiveRegion="polite"
+                    android:gravity="center_horizontal"
+                    android:textColor="@color/ag_text2"
+                    android:textSize="@dimen/ag_ts_subline"
+                    android:visibility="gone" />
+
                 <Space
                     android:layout_width="match_parent"
                     android:layout_height="0dp"

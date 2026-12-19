@@ -26,6 +26,7 @@ class MainActivity : Activity() {
     private lateinit var glow: View
     private lateinit var dot: View
     private lateinit var status: TextView
+    private lateinit var vpnDetails: TextView
     private lateinit var title: TextView
     private lateinit var sub: TextView
     private lateinit var profile: TextView
@@ -65,6 +66,8 @@ class MainActivity : Activity() {
         glow = findViewById(R.id.glow)
         dot = findViewById(R.id.dot)
         status = findViewById(R.id.status)
+        vpnDetails = findViewById(R.id.vpn_details)
+        Fonts.set(Fonts.medium(this), vpnDetails)
         title = findViewById(R.id.title)
         sub = findViewById(R.id.sub)
         profile = findViewById(R.id.profile)
@@ -300,8 +303,13 @@ class MainActivity : Activity() {
         TunnelService.listener = onState
         showRows()
         showLogLevel()
-        showState(animate = false)
         loadInBackground()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Android VPN settings can change without a tunnel transition.
+        showState(animate = false)
     }
 
     /** Opening the saved data (the Keystore) and listing the apps both take a moment. */
@@ -395,13 +403,41 @@ class MainActivity : Activity() {
         findViewById<TextView>(R.id.logs_level)?.text = AppLog.minLevel.shortName
     }
 
+    private fun showVpnDetails(details: VpnStatus) {
+        val proxy = when (details.proxy) {
+            ProxyStatus.STOPPED -> R.string.proxy_stopped
+            ProxyStatus.STARTING -> R.string.proxy_starting
+            ProxyStatus.RUNNING -> R.string.proxy_running
+            ProxyStatus.CHECK_FAILED -> R.string.proxy_unverified
+        }
+        val alwaysOn = when (details.alwaysOn) {
+            true -> R.string.always_on_enabled
+            false -> R.string.always_on_disabled
+            null -> R.string.always_on_unknown
+        }
+        val lockdown = when (details.lockdown) {
+            Lockdown.ENABLED -> R.string.lockdown_enabled
+            Lockdown.DISABLED -> R.string.lockdown_disabled
+            Lockdown.UNKNOWN -> R.string.lockdown_unknown
+        }
+        vpnDetails.text = getString(
+            R.string.vpn_summary,
+            getString(if (details.interfaceUp) R.string.vpn_up else R.string.vpn_down),
+            getString(proxy), getString(alwaysOn), getString(lockdown),
+        )
+    }
+
     private fun showState(animate: Boolean) {
         val state = TunnelService.state
+        val details = TunnelService.statusForUi(state)
+        val failed = details.proxy == ProxyStatus.CHECK_FAILED
+        vpnDetails.visibility = if (state == State.OFF) View.GONE else View.VISIBLE
+        if (state != State.OFF) showVpnDetails(details)
         val word = getString(
             when (state) {
-                State.OFF -> R.string.state_off
+                State.OFF -> if (TunnelService.revoked) R.string.state_revoked else R.string.state_off
                 State.STARTING -> R.string.state_starting
-                State.ON -> R.string.state_on
+                State.ON -> if (failed) R.string.state_check_failed else R.string.state_on
                 State.BLOCKED -> R.string.state_blocked
             },
         )
@@ -411,7 +447,7 @@ class MainActivity : Activity() {
                 when (state) {
                     State.OFF -> R.color.ag_text3
                     State.STARTING -> R.color.ag_text2
-                    State.ON -> R.color.ag_success
+                    State.ON -> if (failed) R.color.ag_error else R.color.ag_success
                     State.BLOCKED -> R.color.ag_error
                 },
             ),
@@ -421,14 +457,14 @@ class MainActivity : Activity() {
         showPulse(
             visible && state == State.STARTING && (Build.VERSION.SDK_INT < 26 || ValueAnimator.areAnimatorsEnabled()),
         )
-        showGlow(state == State.ON, animate)
+        showGlow(state == State.ON && !failed, animate)
         swap(
             title,
             getString(
                 when (state) {
                     State.OFF -> R.string.title_off
                     State.STARTING -> R.string.title_starting
-                    State.ON -> R.string.title_on
+                    State.ON -> if (details.interfaceUp) R.string.title_on else R.string.title_off
                     State.BLOCKED -> R.string.title_blocked
                 },
             ),
@@ -438,7 +474,8 @@ class MainActivity : Activity() {
         swap(toggleText, getString(if (state == State.OFF) R.string.connect else R.string.disconnect), null, animate)
 
         val message = when (state) {
-            State.OFF -> notice ?: TunnelService.error
+            State.OFF -> if (TunnelService.revoked) getString(R.string.vpn_revoked) else notice ?: TunnelService.error
+            State.ON -> if (failed) getString(R.string.proxy_unverified) else null
             // Why the tunnel is down while the picked apps are cut off.
             State.BLOCKED -> TunnelService.error ?: getString(R.string.blocked_note)
             else -> null
