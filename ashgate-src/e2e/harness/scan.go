@@ -26,8 +26,10 @@ const DumpDir = `C:\ashgate-e2e\dumps`
 
 // EnableWERDumps makes Windows keep a minidump if ashgate.exe crashes.
 func EnableWERDumps() error {
-	_ = os.MkdirAll(DumpDir, 0o755)
-	_, err := PS(`$k='HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\ashgate.exe';` +
+	if err := os.MkdirAll(DumpDir, 0o755); err != nil {
+		return err
+	}
+	_, err := PS(`$ErrorActionPreference="Stop"; $k='HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\ashgate.exe';` +
 		`New-Item -Path $k -Force | Out-Null;` +
 		`Set-ItemProperty -Path $k -Name DumpFolder -Value '` + DumpDir + `' -Type ExpandString;` +
 		`Set-ItemProperty -Path $k -Name DumpType -Value 1 -Type DWord;` +

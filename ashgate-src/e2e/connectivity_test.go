@@ -83,9 +83,9 @@ func transfer(t *testing.T, env *harness.Env, s *harness.Session, label, inbound
 	t.Helper()
 	since := time.Now()
 	url := harness.URL(harness.TargetTCP)
-	down := harness.RunClient(s.Client, "get", "-url", url, "-n", fmt.Sprint(16<<20), "-seed", label+"-down", "-stall", "10s")
-	up := harness.RunClient(s.Client, "put", "-url", url, "-n", fmt.Sprint(16<<20), "-seed", label+"-up")
-	par := harness.RunClient(s.Client, "par", "-url", url, "-n", fmt.Sprint(4<<20), "-streams", "8", "-seed", label+"-par", "-stall", "10s")
+	down := harness.RunClient(t, s.Client, "get", "-url", url, "-n", fmt.Sprint(16<<20), "-seed", label+"-down", "-stall", "10s")
+	up := harness.RunClient(t, s.Client, "put", "-url", url, "-n", fmt.Sprint(16<<20), "-seed", label+"-up")
+	par := harness.RunClient(t, s.Client, "par", "-url", url, "-n", fmt.Sprint(4<<20), "-streams", "8", "-seed", label+"-par", "-stall", "10s")
 	for name, r := range map[string]harness.ClientResult{"16 MB download": down, "16 MB upload": up, "8×4 MB parallel": par} {
 		if !r.OK {
 			t.Errorf("%s %s: %s", label, name, r)
@@ -98,7 +98,7 @@ func transfer(t *testing.T, env *harness.Env, s *harness.Session, label, inbound
 	env.Metric("throughput."+label+".up_MBps", up.MBps, "MB/s", "higher")
 	env.Metric("throughput."+label+".parallel_MBps", par.MBps, "MB/s", "higher")
 	var on []string
-	for _, a := range s.Fx.AccessSince(since, harness.TargetTCP) {
+	for _, a := range s.Fx.AccessSince(t, since, harness.TargetTCP) {
 		on = append(on, a.Inbound)
 	}
 	if len(on) == 0 {
@@ -150,13 +150,13 @@ func TestConnectivity(t *testing.T) {
 	t.Run("ThroughputXHTTP", func(t *testing.T) { transfer(t, env, s, "xhttp", "in-xhttp") })
 
 	t.Run("FailoverToRAW", func(t *testing.T) {
-		c, err := harness.StartCapture(env, "failover")
+		c, err := harness.StartCapture(t, env, "failover")
 		if err != nil {
 			t.Fatal(err)
 		}
 		// A program in use: a small page twice a second. Failover judges
 		// the server by such traffic; an idle tunnel is not checked.
-		tr := harness.StartTraffic(s.Client, 500*time.Millisecond)
+		tr := harness.StartTraffic(t, s.Client, 500*time.Millisecond)
 		time.Sleep(3 * time.Second)
 		// A censor: the XHTTP port accepts but nothing comes back.
 		s.Fx.XHTTP.Set(harness.GateBlackhole)
@@ -175,7 +175,10 @@ func TestConnectivity(t *testing.T) {
 			})
 		}
 		reqs := tr.Stop()
-		pkts, _ := c.Stop()
+		pkts, stopErr := c.Stop()
+		if stopErr != nil {
+			t.Fatalf("pktmon: %v", stopErr)
+		}
 		env.WriteJSON("connectivity/failover-requests.json", reqs)
 		if err != nil {
 			t.Fatalf("no failover: %v", err)
@@ -217,7 +220,7 @@ func TestConnectivity(t *testing.T) {
 		}
 		// The new tunnel comes up a moment after the switch is shown.
 		err = harness.Eventually(15*time.Second, time.Second, func() error {
-			if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "2000000", "-stall", "5s"); !r.OK {
+			if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "2000000", "-stall", "5s"); !r.OK {
 				return errors.New(r.String())
 			}
 			return nil
@@ -229,7 +232,7 @@ func TestConnectivity(t *testing.T) {
 
 	t.Run("NoFlapping", func(t *testing.T) {
 		// A program keeps using the primary: it must stay.
-		tr := harness.StartTraffic(s.Client, time.Second)
+		tr := harness.StartTraffic(t, s.Client, time.Second)
 		time.Sleep(20 * time.Second)
 		reqs := tr.Stop()
 		if failed, all := harness.Failed(reqs, time.Time{}, time.Now()); failed > 0 {
@@ -251,7 +254,7 @@ func TestConnectivity(t *testing.T) {
 		if strings.Contains(harness.ActiveServer(a), "XHTTP") {
 			from, to, gate = "XHTTP", "RAW", s.Fx.XHTTP
 		}
-		tr := harness.StartTraffic(s.Client, 500*time.Millisecond)
+		tr := harness.StartTraffic(t, s.Client, 500*time.Millisecond)
 		time.Sleep(2 * time.Second)
 		gate.Set(harness.GateRefuse)
 		defer gate.Set(harness.GatePass)
@@ -278,7 +281,7 @@ func TestConnectivity(t *testing.T) {
 		if d > 10*time.Second {
 			t.Errorf("requests got through %s %s after the %s port began to refuse, want ≤ 10 s", to, d.Round(100*time.Millisecond), from)
 		}
-		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "2000000"); !r.OK {
+		if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "2000000"); !r.OK {
 			t.Errorf("after switching to %s: %s", to, r)
 		}
 	})
@@ -297,25 +300,31 @@ func TestConnectivity(t *testing.T) {
 			t.Fatalf("add SOCKS5/HTTP proxies: %v", err)
 		}
 		time.Sleep(2 * time.Second)
-		c, err := harness.StartCapture(env, "socks-http")
+		c, err := harness.StartCapture(t, env, "socks-http")
 		if err != nil {
 			t.Fatal(err)
 		}
 		url := harness.URL(harness.TargetTCP)
 		res := map[string]harness.ClientResult{
-			"socks get":  harness.RunClient(socksApp, "get", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "socks"),
-			"socks put":  harness.RunClient(socksApp, "put", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "socks-up"),
-			"socks udp":  harness.RunClient(socksApp, "udp", "-addr", harness.TargetUDP),
-			"http get":   harness.RunClient(httpApp, "get", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "http"),
-			"http put":   harness.RunClient(httpApp, "put", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "http-up"),
-			"http dnstc": harness.RunClient(httpApp, "dns", "-server", "1.1.1.1:53", "-name", "x.e2e-http.example"),
+			"socks get":  harness.RunClient(t, socksApp, "get", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "socks"),
+			"socks put":  harness.RunClient(t, socksApp, "put", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "socks-up"),
+			"socks udp":  harness.RunClient(t, socksApp, "udp", "-addr", harness.TargetUDP),
+			"http get":   harness.RunClient(t, httpApp, "get", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "http"),
+			"http put":   harness.RunClient(t, httpApp, "put", "-url", url, "-n", fmt.Sprint(4<<20), "-seed", "http-up"),
+			"http dnstc": harness.RunClient(t, httpApp, "dns", "-server", "1.1.1.1:53", "-name", "x.e2e-http.example"),
 		}
-		httpUDP := harness.RunClient(httpApp, "udp", "-addr", harness.TargetUDP, "-timeout", "4s")
-		pkts, _ := c.Stop()
+		httpUDP := harness.RunClient(t, httpApp, "udp", "-addr", harness.TargetUDP, "-timeout", "4s")
+		pkts, stopErr := c.Stop()
+		if stopErr != nil {
+			t.Fatalf("pktmon: %v", stopErr)
+		}
 		for name, r := range res {
 			if !r.OK {
 				t.Errorf("%s: %s", name, r)
 			}
+		}
+		if httpUDP.Sent == 0 {
+			t.Errorf("no UDP probe sent: %s", httpUDP)
 		}
 		if httpUDP.OK {
 			t.Errorf("UDP of an app on an HTTP proxy got an answer: it must be blocked (udpUnsupported: block)")

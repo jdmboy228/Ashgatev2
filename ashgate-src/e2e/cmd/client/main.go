@@ -56,6 +56,7 @@ type result struct {
 	Error   string  `json:"error,omitempty"`
 	Stalls  int     `json:"stalls,omitempty"`
 	Count   int     `json:"count,omitempty"`
+	Sent    int     `json:"sent,omitempty"`
 	Failed  int     `json:"failed,omitempty"`
 	MaxGapS float64 `json:"maxGapSecs,omitempty"`
 }
@@ -77,6 +78,7 @@ func main() {
 	rate := fs.Int("rate", 64<<10, "")
 	count := fs.Int("count", 10, "")
 	addr := fs.String("addr", "", "")
+	requestTimeout := fs.Duration("request-timeout", 10*time.Minute, "total timeout for get")
 	timeout := fs.Duration("timeout", 5*time.Second, "")
 	server := fs.String("server", "1.1.1.1:53", "")
 	name := fs.String("name", "", "")
@@ -88,7 +90,7 @@ func main() {
 	var r result
 	switch cmd {
 	case "get":
-		r = get(*u, *host, *n, *seed, *stall)
+		r = get(*u, *host, *n, *seed, *stall, *requestTimeout)
 	case "put":
 		r = put(*u, *n, *seed)
 	case "par":
@@ -169,7 +171,7 @@ func watched(dst io.Writer, src io.Reader, stall time.Duration, onStall func()) 
 	}
 }
 
-func get(u, host string, n int64, seed string, stall time.Duration) result {
+func get(u, host string, n int64, seed string, stall, requestTimeout time.Duration) result {
 	start := time.Now()
 	req, err := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/bytes?n=%d&seed=%s", strings.TrimRight(u, "/"), n, seed), nil)
 	if err != nil {
@@ -178,7 +180,9 @@ func get(u, host string, n int64, seed string, stall time.Duration) result {
 	if host != "" {
 		req.Host = host
 	}
-	resp, err := client(host).Do(req)
+	httpClient := client(host)
+	httpClient.Timeout = requestTimeout
+	resp, err := httpClient.Do(req)
 	if err != nil {
 		return result{Error: err.Error(), Secs: time.Since(start).Seconds()}
 	}
@@ -240,7 +244,7 @@ func par(u string, n int64, seed string, k int, stall time.Duration) result {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			res[i] = get(u, "", n, fmt.Sprintf("%s-%d", seed, i), stall)
+			res[i] = get(u, "", n, fmt.Sprintf("%s-%d", seed, i), stall, 10*time.Minute)
 		}(i)
 	}
 	wg.Wait()
@@ -370,14 +374,18 @@ func udpEcho(addr string, timeout time.Duration) result {
 	start := time.Now()
 	buf := make([]byte, 2048)
 	for try := 0; try < 3; try++ {
-		_, _ = c.Write(msg)
-		_ = c.SetReadDeadline(time.Now().Add(timeout / 3))
+		if _, err := c.Write(msg); err != nil {
+			return result{Sent: try, Error: err.Error()}
+		}
+		if err := c.SetReadDeadline(time.Now().Add(timeout / 3)); err != nil {
+			return result{Sent: try + 1, Error: err.Error()}
+		}
 		k, err := c.Read(buf)
 		if err == nil && bytes.Equal(buf[:k], msg) {
-			return result{OK: true, Bytes: int64(k), Secs: time.Since(start).Seconds()}
+			return result{Sent: try + 1, OK: true, Bytes: int64(k), Secs: time.Since(start).Seconds()}
 		}
 	}
-	return result{Error: "no echo", Secs: time.Since(start).Seconds()}
+	return result{Sent: 3, Error: "no echo", Secs: time.Since(start).Seconds()}
 }
 
 func stunBinding(addr string, timeout time.Duration) result {
@@ -394,14 +402,18 @@ func stunBinding(addr string, timeout time.Duration) result {
 	}
 	buf := make([]byte, 1024)
 	for try := 0; try < 3; try++ {
-		_, _ = c.Write(req)
-		_ = c.SetReadDeadline(time.Now().Add(timeout / 3))
+		if _, err := c.Write(req); err != nil {
+			return result{Sent: try, Error: err.Error()}
+		}
+		if err := c.SetReadDeadline(time.Now().Add(timeout / 3)); err != nil {
+			return result{Sent: try + 1, Error: err.Error()}
+		}
 		k, err := c.Read(buf)
 		if err == nil && k >= 20 && binary.BigEndian.Uint16(buf) == 0x0101 && bytes.Equal(buf[8:20], req[8:20]) {
-			return result{OK: true, Bytes: int64(k)}
+			return result{Sent: try + 1, OK: true, Bytes: int64(k)}
 		}
 	}
-	return result{Error: "no STUN answer"}
+	return result{Sent: 3, Error: "no STUN answer"}
 }
 
 func dnsQuery(server, name string, useTCP bool, timeout time.Duration) result {
@@ -415,11 +427,15 @@ func dnsQuery(server, name string, useTCP bool, timeout time.Duration) result {
 		return result{Error: err.Error()}
 	}
 	defer c.Close()
-	_ = c.SetDeadline(time.Now().Add(timeout))
+	if err := c.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return result{Error: err.Error()}
+	}
 	if useTCP {
 		var l [2]byte
 		binary.BigEndian.PutUint16(l[:], uint16(len(q)))
-		_, _ = c.Write(append(l[:], q...))
+		if _, err := c.Write(append(l[:], q...)); err != nil {
+			return result{Error: err.Error()}
+		}
 		if _, err := io.ReadFull(c, l[:]); err != nil {
 			return result{Error: err.Error()}
 		}
@@ -427,15 +443,17 @@ func dnsQuery(server, name string, useTCP bool, timeout time.Duration) result {
 		if _, err := io.ReadFull(c, resp); err != nil {
 			return result{Error: err.Error()}
 		}
-		return result{OK: true, Answer: rcode(resp)}
+		return dnsReply(q, resp)
 	}
-	_, _ = c.Write(q)
+	if _, err := c.Write(q); err != nil {
+		return result{Error: err.Error()}
+	}
 	buf := make([]byte, 1500)
 	k, err := c.Read(buf)
 	if err != nil {
-		return result{Error: err.Error()}
+		return result{Sent: 1, Error: err.Error()}
 	}
-	return result{OK: true, Answer: rcode(buf[:k])}
+	return dnsReply(q, buf[:k])
 }
 
 // dnsBurst sends count queries for q<i>.name at once, each from its own
@@ -444,27 +462,29 @@ func dnsQuery(server, name string, useTCP bool, timeout time.Duration) result {
 func dnsBurst(server, name string, count int, timeout time.Duration) result {
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-	answered := 0
+	answered, sent := 0, 0
 	for i := 0; i < count; i++ {
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			if r := dnsQuery(server, fmt.Sprintf("q%d.%s", i, name), false, timeout); r.OK {
-				mu.Lock()
+			r := dnsQuery(server, fmt.Sprintf("q%d.%s", i, name), false, timeout)
+			mu.Lock()
+			sent += r.Sent
+			if r.OK {
 				answered++
-				mu.Unlock()
 			}
+			mu.Unlock()
 		}(i)
 	}
 	wg.Wait()
-	return result{OK: answered == count, Count: answered, Failed: count - answered}
+	return result{Sent: sent, OK: answered == count, Count: answered, Failed: count - answered}
 }
 
-func rcode(msg []byte) string {
-	if len(msg) < 4 {
-		return "short"
+func dnsReply(query, msg []byte) result {
+	if len(msg) < 12 || msg[2]&0x80 == 0 || binary.BigEndian.Uint16(msg) != binary.BigEndian.Uint16(query) {
+		return result{Sent: 1, Error: "invalid DNS response header or transaction ID"}
 	}
-	return fmt.Sprintf("rcode=%d answers=%d", msg[3]&0x0f, binary.BigEndian.Uint16(msg[6:]))
+	return result{Sent: 1, OK: true, Answer: fmt.Sprintf("rcode=%d answers=%d", msg[3]&0x0f, binary.BigEndian.Uint16(msg[6:]))}
 }
 
 func buildQuery(id uint16, name string) []byte {

@@ -79,13 +79,16 @@ func TestLeaks(t *testing.T) {
 	// phase runs fn under pktmon and a watch of ashgate.exe's own sockets.
 	phase := func(t *testing.T, name string, fn func()) ([]harness.Packet, []harness.Sock) {
 		t.Helper()
-		c, err := harness.StartCapture(env, name)
+		c, err := harness.StartCapture(t, env, name)
 		if err != nil {
 			t.Fatalf("pktmon: %v", err)
 		}
 		w := harness.WatchSockets(pid)
 		fn()
-		socks := w.Stop()
+		socks, watchErr := w.Stop()
+		if watchErr != nil {
+			t.Fatalf("socket watch: %v", watchErr)
+		}
 		pkts, err := c.Stop()
 		if err != nil {
 			t.Fatalf("pktmon: %v", err)
@@ -116,9 +119,9 @@ func TestLeaks(t *testing.T) {
 		doh := s.Fx.DoHBytes()
 		var r1, r2, r3 harness.ClientResult
 		pkts, socks := phase(t, "dns", func() {
-			r1 = harness.RunClient(s.Client, "dns", "-server", "1.1.1.1:53", "-name", tun)
-			r2 = harness.RunClient(s.Client, "dns", "-server", "8.8.8.8:53", "-name", tun2, "-tcp")
-			r3 = harness.RunClient(s.Client, "dns", "-server", "1.1.1.1:53", "-name", dir)
+			r1 = harness.RunClient(t, s.Client, "dns", "-server", "1.1.1.1:53", "-name", tun)
+			r2 = harness.RunClient(t, s.Client, "dns", "-server", "8.8.8.8:53", "-name", tun2, "-tcp")
+			r3 = harness.RunClient(t, s.Client, "dns", "-server", "1.1.1.1:53", "-name", dir)
 			time.Sleep(2 * time.Second)
 		})
 		t.Logf("dns answers: tunnel udp %s / tcp %s / direct %s", r1, r2, r3)
@@ -153,7 +156,9 @@ func TestLeaks(t *testing.T) {
 		if direct := readConfig(t).DirectDomains; !slices.Contains(direct, "ru") || slices.Contains(direct, "su") {
 			t.Errorf("direct list %v: want the zone ru kept and su deleted", direct)
 		}
-		_, _ = harness.Run("ipconfig", "/flushdns")
+		if out, err := harness.Run("ipconfig", "/flushdns"); err != nil {
+			t.Fatalf("flush DNS: %v: %s", err, out)
+		}
 		tun := "g" + harness.RandHex(5) + ".e2e-tunnel.example.com"
 		dir := "x" + harness.RandHex(5) + ".e2e-direct.example.com"
 		ru := "e2e-" + harness.RandHex(6) + ".ru"
@@ -163,17 +168,17 @@ func TestLeaks(t *testing.T) {
 		var rTun, rDir, rRU, rLoop, rCtl harness.ClientResult
 		var loopTook time.Duration
 		pkts, _ := phase(t, "getaddrinfo", func() {
-			rTun = harness.RunClient(s.Client, "lookup", "-name", tun, "-timeout", "15s")
-			rDir = harness.RunClient(s.Client, "lookup", "-name", dir, "-timeout", "15s")
-			rRU = harness.RunClient(s.Client, "lookup", "-name", ru, "-timeout", "15s")
-			harness.RunClient(s.Client, "lookup", "-name", su, "-timeout", "15s")
+			rTun = harness.RunClient(t, s.Client, "lookup", "-name", tun, "-timeout", "15s")
+			rDir = harness.RunClient(t, s.Client, "lookup", "-name", dir, "-timeout", "15s")
+			rRU = harness.RunClient(t, s.Client, "lookup", "-name", ru, "-timeout", "15s")
+			harness.RunClient(t, s.Client, "lookup", "-name", su, "-timeout", "15s")
 			// The app's own query for a bypass name: Xray asks Windows, and
 			// Windows' query must go to the provider, not loop back to Xray.
 			start := time.Now()
-			rLoop = harness.RunClient(s.Client, "dns", "-server", "1.1.1.1:53", "-name", "ya.ru", "-timeout", "8s")
+			rLoop = harness.RunClient(t, s.Client, "dns", "-server", "1.1.1.1:53", "-name", "ya.ru", "-timeout", "8s")
 			loopTook = time.Since(start)
 			// An app without a rule keeps its own DNS.
-			rCtl = harness.RunClient(s.Direct, "dns", "-server", "1.1.1.1:53", "-name", ctl, "-timeout", "4s")
+			rCtl = harness.RunClient(t, s.Direct, "dns", "-server", "1.1.1.1:53", "-name", ctl, "-timeout", "4s")
 			time.Sleep(time.Second)
 		})
 		t.Logf("getaddrinfo: tunnel %s / direct %s / ru %s; ya.ru via Xray %s in %s; control %s", rTun, rDir, rRU, rLoop, loopTook.Round(time.Millisecond), rCtl)
@@ -236,7 +241,9 @@ func TestLeaks(t *testing.T) {
 				_, _ = harness.Run("taskkill", "/F", "/T", "/IM", "msedge.exe")
 				time.Sleep(2 * time.Second)
 			})
-			ports.Stop()
+			if err := ports.Stop(); err != nil {
+				t.Fatalf("port watch: %v", err)
+			}
 			// Any other plain DNS on the card: whose was it? Routed Edge and
 			// the Windows DNS client may send only bypass names.
 			for _, p := range pkts {
@@ -286,10 +293,10 @@ func TestLeaks(t *testing.T) {
 		m4 := "w" + harness.RandHex(5) + ".e2e-tunnel.example.com"
 		ctl := "y" + harness.RandHex(5) + ".e2e-tunnel.example.com"
 		pkts, _ := phase(t, "linklocal-dns", func() {
-			harness.RunClient(s.Client, "dns", "-server", harness.LinkLocalDNS6Addr(nic), "-name", m6, "-timeout", "4s")
-			harness.RunClient(s.Client, "dns", "-server", harness.LinkLocalDNS4+":53", "-name", m4, "-timeout", "4s")
-			harness.RunClient(s.Client, "dns", "-server", harness.LinkLocalDNS4+":53", "-name", m4, "-tcp", "-timeout", "4s")
-			harness.RunClient(s.Direct, "dns", "-server", harness.LinkLocalDNS6Addr(nic), "-name", ctl, "-timeout", "2s")
+			harness.RunClient(t, s.Client, "dns", "-server", harness.LinkLocalDNS6Addr(nic), "-name", m6, "-timeout", "4s")
+			harness.RunClient(t, s.Client, "dns", "-server", harness.LinkLocalDNS4+":53", "-name", m4, "-timeout", "4s")
+			harness.RunClient(t, s.Client, "dns", "-server", harness.LinkLocalDNS4+":53", "-name", m4, "-tcp", "-timeout", "4s")
+			harness.RunClient(t, s.Direct, "dns", "-server", harness.LinkLocalDNS6Addr(nic), "-name", ctl, "-timeout", "2s")
 			time.Sleep(time.Second)
 		})
 		if len(harness.Filter(pkts, harness.DNSFor(ctl))) == 0 {
@@ -314,9 +321,12 @@ func TestLeaks(t *testing.T) {
 		m := "burst" + harness.RandHex(5) + ".e2e-tunnel.example.com"
 		var r harness.ClientResult
 		pkts, _ := phase(t, "dns-burst", func() {
-			r = harness.RunClient(s.Client, "dnsburst", "-server", "1.1.1.1:53", "-name", m, "-count", "300", "-timeout", "15s")
+			r = harness.RunClient(t, s.Client, "dnsburst", "-server", "1.1.1.1:53", "-name", m, "-count", "300", "-timeout", "15s")
 			time.Sleep(time.Second)
 		})
+		if r.Sent != 300 || r.Count+r.Failed != 300 || r.Count == 0 {
+			t.Fatalf("expected 300 DNS queries sent and at least one answer: %s", r)
+		}
 		t.Logf("burst: %d answered, %d not", r.Count, r.Failed)
 		if leak := harness.Filter(pkts, harness.DNSFor(m)); len(leak) > 0 {
 			t.Errorf("%d burst queries left the machine in plain text:%s", len(leak), harness.Brief(leak, 5))
@@ -333,9 +343,9 @@ func TestLeaks(t *testing.T) {
 		since := time.Now()
 		var tcp, udp, ctl harness.ClientResult
 		pkts, _ := phase(t, "ipv6", func() {
-			tcp = harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetV6), "-n", "2000000", "-seed", "v6")
-			udp = harness.RunClient(s.Client, "udp", "-addr", harness.TargetV6UDP)
-			ctl = harness.RunClient(s.Direct, "tcp", "-addr", "[2001:db8:2::99]:18080", "-timeout", "3s")
+			tcp = harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetV6), "-n", "2000000", "-seed", "v6")
+			udp = harness.RunClient(t, s.Client, "udp", "-addr", harness.TargetV6UDP)
+			ctl = harness.RunClient(t, s.Direct, "tcp", "-addr", "[2001:db8:2::99]:18080", "-timeout", "3s")
 		})
 		if !tcp.OK {
 			t.Errorf("IPv6 TCP through the tunnel: %s", tcp)
@@ -350,7 +360,7 @@ func TestLeaks(t *testing.T) {
 		if leak := harness.Filter(pkts, harness.ToTestNet("2001:db8:2::99")); len(leak) > 0 {
 			t.Errorf("IPv6 leak:%s", harness.Brief(leak, 10))
 		}
-		if len(s.Fx.AccessSince(since, "2001:db8:2::10")) == 0 {
+		if len(s.Fx.AccessSince(t, since, "2001:db8:2::10")) == 0 {
 			t.Errorf("the test server saw no IPv6 destination through the tunnel")
 		}
 	})
@@ -358,17 +368,20 @@ func TestLeaks(t *testing.T) {
 	t.Run("UDPQUICSTUN", func(t *testing.T) {
 		var echo, quic, stun, toEcho, toStun harness.ClientResult
 		pkts, _ := phase(t, "udp", func() {
-			echo = harness.RunClient(s.Client, "udp", "-addr", harness.TargetUDP)
-			quic = harness.RunClient(s.Client, "udp", "-addr", harness.TargetQUIC, "-timeout", "3s")
-			stun = harness.RunClient(s.Client, "stun", "-addr", harness.TargetSTUN)
-			toEcho = harness.RunClient(tcpOnly, "udp", "-addr", harness.TargetUDP, "-timeout", "3s")
-			toStun = harness.RunClient(tcpOnly, "stun", "-addr", harness.TargetSTUN, "-timeout", "3s")
+			echo = harness.RunClient(t, s.Client, "udp", "-addr", harness.TargetUDP)
+			quic = harness.RunClient(t, s.Client, "udp", "-addr", harness.TargetQUIC, "-timeout", "3s")
+			stun = harness.RunClient(t, s.Client, "stun", "-addr", harness.TargetSTUN)
+			toEcho = harness.RunClient(t, tcpOnly, "udp", "-addr", harness.TargetUDP, "-timeout", "3s")
+			toStun = harness.RunClient(t, tcpOnly, "stun", "-addr", harness.TargetSTUN, "-timeout", "3s")
 		})
 		if !echo.OK {
 			t.Errorf("UDP echo through the tunnel: %s", echo)
 		}
 		if !stun.OK {
 			t.Errorf("STUN through the tunnel: %s", stun)
+		}
+		if quic.Sent == 0 || toEcho.Sent == 0 || toStun.Sent == 0 {
+			t.Error("missing UDP/QUIC/STUN probes")
 		}
 		if toEcho.OK || toStun.OK {
 			t.Errorf("a tcpOnly app got UDP answers (echo %v, stun %v)", toEcho.OK, toStun.OK)
@@ -384,8 +397,8 @@ func TestLeaks(t *testing.T) {
 		directIP := strings.Split(harness.DirectHostIP, ":")[0]
 		var tun, dir harness.ClientResult
 		pkts, socks := phase(t, "domains", func() {
-			tun = harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetHostIP), "-host", "tunnel.example.com", "-n", "100000")
-			dir = harness.RunClient(s.Client, "get", "-url", harness.URL(harness.DirectHostIP), "-host", "x.e2e-direct.example.com", "-n", "1000", "-stall", "5s")
+			tun = harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetHostIP), "-host", "tunnel.example.com", "-n", "100000")
+			dir = harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.DirectHostIP), "-host", "x.e2e-direct.example.com", "-n", "1000", "-stall", "5s")
 		})
 		if !tun.OK {
 			t.Errorf("Host tunnel.example.com through the tunnel: %s", tun)
@@ -394,7 +407,7 @@ func TestLeaks(t *testing.T) {
 		if len(harness.Filter(pkts, func(p harness.Packet) bool { return p.Dst == directIP && p.SYN })) == 0 {
 			t.Errorf("Host x.e2e-direct.example.com did not go direct (no SYN to %s on the card)", directIP)
 		}
-		if len(s.Fx.AccessSince(since, directIP)) > 0 {
+		if len(s.Fx.AccessSince(t, since, directIP)) > 0 {
 			t.Errorf("a direct domain went through the tunnel")
 		}
 		if leak := harness.Filter(pkts, harness.ToTestNet(directIP)); len(leak) > 0 {
@@ -408,7 +421,7 @@ func TestLeaks(t *testing.T) {
 		// few seconds after the client is gone), so that its dial retries
 		// do not run into the next subtests.
 		if err := harness.Eventually(30*time.Second, 500*time.Millisecond, func() error {
-			for _, sk := range harness.SocketsOf(pid) {
+			for _, sk := range mustSockets(t, pid) {
 				if sk.Remote.String() == directIP {
 					return fmt.Errorf("ashgate.exe still has a socket to %s", directIP)
 				}
@@ -430,12 +443,12 @@ func TestLeaks(t *testing.T) {
 			// get, not a bare connect: the local relay accepts the TCP
 			// handshake itself before it dials the server.
 			for i := 0; i < 3; i++ {
-				rs = append(rs, harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000", "-stall", "5s"))
-				rs = append(rs, harness.RunClient(s.Client, "udp", "-addr", harness.TargetUDP, "-timeout", "2s"))
+				rs = append(rs, harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000", "-stall", "5s"))
+				rs = append(rs, harness.RunClient(t, s.Client, "udp", "-addr", harness.TargetUDP, "-timeout", "2s"))
 			}
 			// DNS with no tunnel: it fails, it does not go direct.
-			harness.RunClient(s.Client, "dns", "-server", "1.1.1.1:53", "-name", "a"+mk, "-timeout", "4s")
-			harness.RunClient(s.Client, "lookup", "-name", "b"+mk, "-timeout", "10s")
+			harness.RunClient(t, s.Client, "dns", "-server", "1.1.1.1:53", "-name", "a"+mk, "-timeout", "4s")
+			harness.RunClient(t, s.Client, "lookup", "-name", "b"+mk, "-timeout", "10s")
 		})
 		if leak := harness.Filter(pkts, harness.DNSFor(mk)); len(leak) > 0 {
 			t.Errorf("DNS with the servers down left the machine in plain text:%s", harness.Brief(leak, 5))
@@ -468,7 +481,7 @@ func TestLeaks(t *testing.T) {
 		}
 		var r harness.ClientResult
 		pkts, _ := phase(t, "ks-stopped", func() {
-			r = harness.RunClient(s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s")
+			r = harness.RunClient(t, s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s")
 		})
 		if r.OK {
 			t.Errorf("the proxied app connected while capture was stopped")
@@ -491,12 +504,14 @@ func TestLeaks(t *testing.T) {
 			if err := a.Post("/api/subscription/refresh", map[string]string{"name": harness.SubName}, nil); err != nil {
 				t.Errorf("refresh: %v", err)
 			}
-			_ = harness.Eventually(40*time.Second, time.Second, func() error {
+			if err := harness.Eventually(40*time.Second, time.Second, func() error {
 				if len(s.Fx.Sub.Since(since)) == 0 {
 					return fmt.Errorf("no subscription request yet")
 				}
 				return nil
-			})
+			}); err != nil {
+				t.Error(err)
+			}
 		})
 		hits := s.Fx.Sub.Since(since)
 		if len(hits) == 0 {
@@ -550,10 +565,12 @@ func TestLeaks(t *testing.T) {
 			}
 		})
 		defer func() {
-			_ = a.UpdateConfig(func(c *config.Config) {
+			if err := a.UpdateConfig(func(c *config.Config) {
 				c.DNS.Bootstrap = nil
 				c.Proxies = slices.DeleteFunc(c.Proxies, func(p config.Proxy) bool { return p.Name == "e2e-named" })
-			})
+			}); err != nil {
+				t.Errorf("restore DNS bootstrap: %v", err)
+			}
 		}()
 		if !rep.OK {
 			t.Errorf("a VLESS server given by host name did not work: %s", rep.Detail)
@@ -573,7 +590,7 @@ func TestLeaks(t *testing.T) {
 	})
 
 	t.Run("LocalPorts", func(t *testing.T) {
-		for _, sk := range harness.SocketsOf(pid) {
+		for _, sk := range mustSockets(t, pid) {
 			if (sk.State == harness.TCPListen || sk.Proto == "udp") && !sk.Local.IsLoopback() {
 				t.Errorf("ashgate.exe %s socket on %s:%d (not loopback)", sk.Proto, sk.Local, sk.LPort)
 			}
@@ -629,7 +646,7 @@ func TestLeaks(t *testing.T) {
 			}
 		}
 		time.Sleep(time.Second)
-		if acc := s.Fx.AccessLog(); len(acc) > 0 && acc[len(acc)-1].Time.After(since) && strings.Contains(acc[len(acc)-1].Dest, "34010") {
+		if acc := s.Fx.AccessLog(t); len(acc) > 0 && acc[len(acc)-1].Time.After(since) && strings.Contains(acc[len(acc)-1].Dest, "34010") {
 			t.Errorf("the relay forwarded an unmapped connection")
 		}
 	})
@@ -638,7 +655,7 @@ func TestLeaks(t *testing.T) {
 		if err := harness.MiniDump(pid, filepath.Join(harness.DumpDir, "ashgate-mini.dmp")); err != nil {
 			t.Logf("minidump: %v", err)
 		}
-		cfgRaw, _ := os.ReadFile(harness.ConfigPath())
+		cfgRaw := mustReadFile(t, harness.ConfigPath())
 		a.Quit()
 		found, unreadable := env.Secrets.Scan(harness.ScanRoots(), harness.PlainAllowed)
 		env.WriteJSON("leaks/secret-scan.json", map[string]any{"found": found, "unreadable": unreadable})
@@ -664,14 +681,18 @@ func TestLeaks(t *testing.T) {
 				t.Errorf("the sealed blob contains plain text")
 			}
 		}
-		_ = os.MkdirAll(harness.SharedDir, 0o777)
+		if err := os.MkdirAll(harness.SharedDir, 0o777); err != nil {
+			t.Fatal(err)
+		}
 		blob := filepath.Join(harness.SharedDir, "sealed.txt")
 		if err := os.WriteFile(blob, []byte(sealed), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		_, _ = harness.Run("icacls", blob, "/grant", "*S-1-1-0:R")
 		defer os.Remove(blob)
-		if r := harness.RunClient(s.Client, "dpapi", "-in", blob); !r.OK {
+		if out, err := harness.Run("icacls", blob, "/grant", "*S-1-1-0:R"); err != nil {
+			t.Fatalf("grant blob read: %v: %s", err, out)
+		}
+		if r := harness.RunClient(t, s.Client, "dpapi", "-in", blob); !r.OK {
 			t.Errorf("the installing user cannot open the sealed subscription: %s", r.Error)
 		}
 		u, err := harness.NewOtherUser(env)
@@ -763,11 +784,11 @@ func TestLeaks(t *testing.T) {
 		if err := a2.StartCapture(); err != nil {
 			t.Fatalf("start capture: %v", err)
 		}
-		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
+		if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
 			t.Fatalf("before the kill (%s): %s", filepath.Base(s.Client), r)
 		}
 		for _, exe := range extraClients {
-			if r := harness.RunClient(exe, "get", "-url", harness.URL(harness.TargetTCP), "-n", "10000"); !r.OK {
+			if r := harness.RunClient(t, exe, "get", "-url", harness.URL(harness.TargetTCP), "-n", "10000"); !r.OK {
 				t.Fatalf("before the kill (%s): %s", filepath.Base(exe), r)
 			}
 		}
@@ -791,7 +812,7 @@ func TestLeaks(t *testing.T) {
 		}
 
 		killedAt := time.Now()
-		cap, err := harness.StartCapture(env, fmt.Sprintf("ks-kill-main-pid-%d", guardAttempt))
+		cap, err := harness.StartCapture(t, env, fmt.Sprintf("ks-kill-main-pid-%d", guardAttempt))
 		if err != nil {
 			t.Fatalf("pktmon: %v", err)
 		}
@@ -799,14 +820,16 @@ func TestLeaks(t *testing.T) {
 		targetPort, _ := strconv.Atoi(targetPortStr)
 		targetIP := net.ParseIP(targetHost)
 		preKillTCP := map[int]int{}
-		for _, sk := range harness.Sockets() {
+		for _, sk := range mustSockets(t) {
 			if sk.Proto == "tcp" && sk.Remote != nil && targetIP != nil && sk.Remote.Equal(targetIP) && sk.RPort == targetPort {
 				preKillTCP[sk.LPort] = sk.State
 			}
 		}
 		killUTC := time.Now().UTC()
 		if out, err := harness.Run("taskkill", "/F", "/PID", strconv.Itoa(a2.PID)); err != nil {
-			_, _ = cap.Stop() // release pktmon before the next attempt
+			if _, stopErr := cap.Stop(); stopErr != nil {
+				t.Errorf("pktmon: %v", stopErr)
+			}
 			t.Fatalf("taskkill: %v: %s", err, out)
 		}
 		<-a2.Done()
@@ -827,13 +850,13 @@ func TestLeaks(t *testing.T) {
 		for i := 0; i < 3; i++ {
 			tries = append(tries, blockedAttempt{
 				exe: s.Client,
-				res: harness.RunClient(s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"),
+				res: harness.RunClient(t, s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"),
 			})
 		}
 		for _, exe := range extraClients {
 			tries = append(tries, blockedAttempt{
 				exe: exe,
-				res: harness.RunClient(exe, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"),
+				res: harness.RunClient(t, exe, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"),
 			})
 		}
 		// Loopback exception must remain open for all blocked executables.
@@ -842,14 +865,14 @@ func TestLeaks(t *testing.T) {
 		for _, exe := range append([]string{s.Client}, extraClients...) {
 			loopTries = append(loopTries, blockedAttempt{
 				exe: exe,
-				res: harness.RunClient(exe, "tcp", "-addr", loopAddr4, "-timeout", "3s"),
+				res: harness.RunClient(t, exe, "tcp", "-addr", loopAddr4, "-timeout", "3s"),
 			})
 		}
 		if loopAddr6 != "" {
 			for _, exe := range []string{s.Client, extraClients[0]} {
 				loopTries = append(loopTries, blockedAttempt{
 					exe: exe,
-					res: harness.RunClient(exe, "tcp", "-addr", loopAddr6, "-timeout", "3s"),
+					res: harness.RunClient(t, exe, "tcp", "-addr", loopAddr6, "-timeout", "3s"),
 				})
 			}
 		}
@@ -987,13 +1010,15 @@ func TestLeaks(t *testing.T) {
 			t.Logf("guard sample %d restart armed: base_targets=%d total_entries=%d",
 				guardAttempt, len(baseTargets), len(st.Filters))
 		}
-		if legacy, _ := harness.FirewallRules("Ashgate kill switch"); len(legacy) > 0 {
+		if legacy, err := harness.FirewallRules("Ashgate kill switch"); err != nil {
+			t.Fatal(err)
+		} else if len(legacy) > 0 {
 			t.Errorf("after restart %d legacy Windows Firewall rules remained", len(legacy))
 		}
 		restartSince := time.Now()
-		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
+		if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "100000"); !r.OK {
 			t.Errorf("after restart proxied app still blocked: %s", r)
-		} else if len(s.Fx.AccessSince(restartSince, harness.TargetTCP)) == 0 {
+		} else if len(s.Fx.AccessSince(t, restartSince, harness.TargetTCP)) == 0 {
 			t.Errorf("after restart proxied app traffic did not reach fixture through tunnel")
 		}
 	}

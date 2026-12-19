@@ -202,6 +202,10 @@ class TunnelService : VpnService() {
         var state = State.OFF
             private set
 
+        @Volatile
+        var revoked = false
+            private set
+
         /** Why the last connect failed, for the main screen. */
         @Volatile
         var error: String? = null
@@ -220,6 +224,18 @@ class TunnelService : VpnService() {
         /** The current active service instance; an older instance being destroyed must not touch global state. */
         @Volatile
         private var active: TunnelService? = null
+
+        internal fun statusForUi(state: State): VpnStatus {
+            val service = active
+            var alwaysOn: Boolean? = null
+            var lockdown: Boolean? = null
+            if (service != null && Build.VERSION.SDK_INT >= 29) {
+                // A failed system query is unknown, even when Always-on is enabled.
+                alwaysOn = runCatching { service.isAlwaysOn }.getOrNull()
+                lockdown = runCatching { service.isLockdownEnabled }.getOrNull()
+            }
+            return vpnStatus(state, service?.tun != null, service?.checkFailed == true, alwaysOn, lockdown)
+        }
 
         /**
          * Asks the service to bring the tunnel up. [opId] correlates the
@@ -246,6 +262,9 @@ class TunnelService : VpnService() {
          */
         private fun set(s: State, e: String? = null, reason: String? = null, level: LogLevel = LogLevel.INFO) {
             val previousState = state
+            if (s != State.OFF || reason != TunnelLogRules.SERVICE_DESTROYED) {
+                revoked = reason == TunnelLogRules.VPN_REVOKED
+            }
             val previousError = error
             state = s
             error = e
@@ -269,7 +288,16 @@ class TunnelService : VpnService() {
         }
     }
 
-    /** The VPN interface; touched only on [worker], like the fields below. */
+    @Volatile
+    private var checkFailed = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (active === this && state == State.ON) listener?.invoke()
+        }
+
+    /** Only the worker owns the descriptor. The UI observes its presence. */
+    @Volatile
     private var tun: ParcelFileDescriptor? = null
 
     /**
@@ -717,6 +745,7 @@ class TunnelService : VpnService() {
         }
         val old = tun
         tun = fd
+        listener?.invoke()
         closeQuietly(old)
         AppLog.i(
             LogComponent.TUNNEL,
@@ -812,6 +841,7 @@ class TunnelService : VpnService() {
         cancelBlockedRetry()
         watch()
         foreground(NoteMode.ON, profile.optString("name"))
+        checkFailed = false
         set(State.ON, reason = reason)
         // A hint must never turn a successful ON into BLOCKED.
         try {
@@ -1108,6 +1138,7 @@ class TunnelService : VpnService() {
                     if (destroyed || active !== this || seq != commandSeq.get() || state != State.ON) {
                         return@Runnable
                     }
+                    checkFailed = true
                     // "The core is not running" is a local failure; it must
                     // restart the core instead of being deferred as a network
                     // problem.
@@ -1201,6 +1232,7 @@ class TunnelService : VpnService() {
                     return@Runnable
                 }
                 if (!destroyed && active === this && seq == commandSeq.get() && state == State.ON) {
+                    checkFailed = false
                     healthOkStreak++
                     healthFailures = 0
                     healthDeferrals = 0

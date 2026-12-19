@@ -25,7 +25,8 @@ type Session struct {
 
 // SessionOpts tunes NewSession.
 type SessionOpts struct {
-	NoCapture bool
+	NoCapture   bool
+	GlobalProxy string // fallback for clients without a rule, with global kill switch
 	// Extra rules (exe path → proxy name) next to the client's.
 	Rules map[string]string
 	Opts  map[string]RuleOpts
@@ -36,7 +37,7 @@ func NewSession(t *testing.T, o SessionOpts) *Session {
 	t.Helper()
 	env := LoadEnv(t)
 	if err := EnsureFirewallOn(); err != nil {
-		t.Logf("firewall: %v", err)
+		t.Fatalf("firewall: %v", err)
 	}
 	fx, err := StartFixture(env)
 	if err != nil {
@@ -62,7 +63,7 @@ func NewSession(t *testing.T, o SessionOpts) *Session {
 	for k, v := range o.Opts {
 		opts[k] = v
 	}
-	SetRules(t, s.App, rules, opts)
+	setRouting(t, s.App, o.GlobalProxy, rules, opts)
 	if !o.NoCapture {
 		s.Started = time.Now()
 		if err := s.App.StartCapture(); err != nil {

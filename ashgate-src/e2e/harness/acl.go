@@ -112,9 +112,13 @@ func NewOtherUser(env *Env) (OtherUser, error) {
 		return u, fmt.Errorf("net user /add: %v: %s", err, out)
 	}
 	if err := os.MkdirAll(SharedDir, 0o777); err != nil {
+		u.Delete()
 		return u, err
 	}
-	_, _ = Run("icacls", SharedDir, "/grant", "*S-1-1-0:(OI)(CI)M")
+	if out, err := Run("icacls", SharedDir, "/grant", "*S-1-1-0:(OI)(CI)M"); err != nil {
+		u.Delete()
+		return u, fmt.Errorf("shared directory ACL: %w: %s", err, out)
+	}
 	return u, nil
 }
 
@@ -198,7 +202,9 @@ func enablePrivileges(names ...string) {
 // RunAsSystem runs exe as LocalSystem through a one-off scheduled task.
 func RunAsSystem(exe string, args ...string) (ClientResult, error) {
 	out := filepath.Join(SharedDir, fmt.Sprintf("sys-%d.json", time.Now().UnixNano()))
-	_ = os.MkdirAll(SharedDir, 0o777)
+	if err := os.MkdirAll(SharedDir, 0o777); err != nil {
+		return ClientResult{}, err
+	}
 	// Every path here is under C:\ashgate-e2e (no spaces), so no quoting
 	// has to survive schtasks /TR.
 	cmdLine := fmt.Sprintf(`cmd.exe /c %s %s > %s`, exe, strings.Join(args, " "), out)

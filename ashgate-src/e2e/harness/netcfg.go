@@ -45,7 +45,7 @@ func SetupFakeIPv6(nic NIC) (undo func(), err error) {
 // and cut the runner off.) Undo removes it.
 func AddTestRoute(nic NIC) (undo func(), err error) {
 	idx := strconv.Itoa(nic.Index)
-	out, err := PS(fmt.Sprintf(`$g = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex %[1]s | Select-Object -First 1).NextHop;`+
+	out, err := PS(fmt.Sprintf(`$ErrorActionPreference="Stop"; $g = (Get-NetRoute -DestinationPrefix '0.0.0.0/0' -InterfaceIndex %[1]s | Select-Object -First 1).NextHop;`+
 		`New-NetRoute -InterfaceIndex %[1]s -DestinationPrefix 203.0.113.0/24 -NextHop $g -PolicyStore ActiveStore | Out-Null`, idx))
 	if err != nil {
 		return func() {}, fmt.Errorf("test route: %v: %s", err, out)
@@ -58,6 +58,6 @@ func AddTestRoute(nic NIC) (undo func(), err error) {
 // EnsureFirewallOn turns on every Windows Firewall profile: the kill switch
 // blocks programs through it while capture is stopped.
 func EnsureFirewallOn() error {
-	_, err := PS(`Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True`)
+	_, err := PS(`$ErrorActionPreference="Stop"; Set-NetFirewallProfile -Profile Domain,Public,Private -Enabled True`)
 	return err
 }

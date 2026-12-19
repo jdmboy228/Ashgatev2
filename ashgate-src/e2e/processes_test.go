@@ -52,16 +52,22 @@ func noRemoteDebugging(t *testing.T, env *harness.Env) {
 	}
 	time.Sleep(3 * time.Second)
 	wv = webviews(uint32(a.PID))
+	if len(wv) == 0 {
+		t.Fatal("WebView2 exited before socket inspection")
+	}
 	var pids []uint32
 	for _, p := range wv {
 		pids = append(pids, p.PID)
 	}
-	for _, s := range harness.SocketsOf(pids...) {
+	for _, s := range mustSockets(t, pids...) {
 		if s.Proto == "tcp" && s.State == harness.TCPListen {
 			t.Errorf("WebView2 process %d listens on %s:%d in a normal launch", s.PID, s.Local, s.LPort)
 		}
 	}
-	lines, _ := harness.PS(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object { $_.CommandLine }`)
+	lines, err := harness.PS(`Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'" | ForEach-Object { $_.CommandLine }`)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if strings.Contains(lines, "remote-debugging") {
 		t.Errorf("a WebView2 process has remote debugging on its command line in a normal launch")
 	}
@@ -81,7 +87,7 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		if _, ok := harness.MainWindow(pid); !ok {
 			t.Errorf("no visible Ashgate window")
 		}
-		for _, sk := range harness.SocketsOf(pid) {
+		for _, sk := range mustSockets(t, pid) {
 			if sk.State == harness.TCPListen && !sk.Local.IsLoopback() {
 				t.Errorf("ashgate.exe listens on %s:%d (not loopback)", sk.Local, sk.LPort)
 			}
@@ -103,7 +109,7 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 			t.Errorf("WinDivert service %q after Start", st)
 		}
 		want := map[string]bool{"127.0.0.1:34010": false, "[::1]:34010": false}
-		for _, sk := range harness.SocketsOf(pid) {
+		for _, sk := range mustSockets(t, pid) {
 			if sk.Proto == "tcp" && sk.State == harness.TCPListen && sk.LPort == 34010 {
 				want[net.JoinHostPort(sk.Local.String(), "34010")] = true
 			}
@@ -126,13 +132,13 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 	})
 
 	t.Run("OnlyMatchingApps", func(t *testing.T) {
-		c, err := harness.StartCapture(env, "only-matching")
+		c, err := harness.StartCapture(t, env, "only-matching")
 		if err != nil {
 			t.Fatalf("pktmon: %v", err)
 		}
 		since := time.Now()
-		r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "2000000")
-		d := harness.RunClient(s.Direct, "tcp", "-addr", harness.ControlIP, "-timeout", "4s")
+		r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "2000000")
+		d := harness.RunClient(t, s.Direct, "tcp", "-addr", harness.ControlIP, "-timeout", "4s")
 		pkts, err := c.Stop()
 		if err != nil {
 			t.Fatal(err)
@@ -150,7 +156,7 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		if leak := harness.Filter(pkts, harness.ToTestNet(strings.Split(harness.ControlIP, ":")[0])); len(leak) > 0 {
 			t.Errorf("proxied traffic on the network card:%s", harness.Brief(leak, 10))
 		}
-		if len(s.Fx.AccessSince(since, harness.TargetTCP)) == 0 {
+		if len(s.Fx.AccessSince(t, since, harness.TargetTCP)) == 0 {
 			t.Errorf("the test server saw no tunnel connection to %s", harness.TargetTCP)
 		}
 		ev := a.MustState().Events
@@ -184,10 +190,10 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		if err := a.StartCapture(); err != nil {
 			t.Fatal(err)
 		}
-		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000"); !r.OK {
+		if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000"); !r.OK {
 			t.Fatalf("before the crash: %s", r)
 		}
-		c, err := harness.StartCapture(env, "crash")
+		c, err := harness.StartCapture(t, env, "crash")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -197,9 +203,12 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		ruleIn := time.Since(crashAt)
 		var tries []harness.ClientResult
 		for i := 0; i < 3; i++ {
-			tries = append(tries, harness.RunClient(s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"))
+			tries = append(tries, harness.RunClient(t, s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s"))
 		}
-		pkts, _ := c.Stop()
+		pkts, stopErr := c.Stop()
+		if stopErr != nil {
+			t.Fatalf("pktmon: %v", stopErr)
+		}
 		if ruleErr != nil {
 			t.Errorf("after the crash the guard did not restore the firewall rules: %v", ruleErr)
 		} else {
@@ -227,7 +236,7 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		if err := a.StartCapture(); err != nil {
 			t.Fatalf("restart after crash: %v", err)
 		}
-		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000"); !r.OK {
+		if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000"); !r.OK {
 			t.Errorf("after restart: %s", r)
 		}
 	})
@@ -237,14 +246,14 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		// What the app can lose is the server: cut both off.
 		env.Note("info", "kill xray.exe: not applicable, Xray-core runs inside ashgate.exe; tested by killing ashgate.exe and by cutting the servers")
 		before := a.MustState().Subs[harness.SubName]
-		c, err := harness.StartCapture(env, "server-stall")
+		c, err := harness.StartCapture(t, env, "server-stall")
 		if err != nil {
 			t.Fatal(err)
 		}
 		s.Fx.XHTTP.Set(harness.GateBlackhole)
 		s.Fx.RAW.Set(harness.GateBlackhole)
 		stallAt := time.Now()
-		r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "200000", "-stall", "8s")
+		r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "200000", "-stall", "8s")
 		// The client's request went unanswered for 2 s, and so did the
 		// check that this started: the app says so by switching servers.
 		detected := time.Now()
@@ -260,7 +269,10 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 			}
 			return errors.New("no switch or reason yet")
 		})
-		pkts, _ := c.Stop()
+		pkts, stopErr := c.Stop()
+		if stopErr != nil {
+			t.Fatalf("pktmon: %v", stopErr)
+		}
 		if r.OK {
 			t.Errorf("the client got data with both servers cut off")
 		}
@@ -280,7 +292,7 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		s.Fx.RAW.Set(harness.GatePass)
 		back := time.Now()
 		err = harness.Eventually(5*time.Minute, 5*time.Second, func() error {
-			if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "200000", "-stall", "8s"); !r.OK {
+			if r := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "200000", "-stall", "8s"); !r.OK {
 				return errors.New(r.Error)
 			}
 			return nil
@@ -303,27 +315,30 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		c, err := harness.StartCapture(env, "net-change")
+		c, err := harness.StartCapture(t, env, "net-change")
 		if err != nil {
 			t.Fatal(err)
 		}
 		undo, err := harness.AddTestRoute(nic)
 		if err != nil {
-			t.Log(err)
+			t.Fatal(err)
 		}
 		time.Sleep(3 * time.Second)
-		r1 := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000")
+		r1 := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000")
 		undo()
 		undo6, err := harness.SetupFakeIPv6(nic)
 		if err != nil {
-			t.Log(err)
+			t.Fatal(err)
 		}
 		time.Sleep(2 * time.Second)
-		r2 := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000")
+		r2 := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000")
 		undo6()
 		time.Sleep(2 * time.Second)
-		r3 := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000")
-		pkts, _ := c.Stop()
+		r3 := harness.RunClient(t, s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "500000")
+		pkts, stopErr := c.Stop()
+		if stopErr != nil {
+			t.Fatalf("pktmon: %v", stopErr)
+		}
 		for i, r := range []harness.ClientResult{r1, r2, r3} {
 			if !r.OK {
 				t.Errorf("after network change %d: %s", i+1, r)
@@ -339,7 +354,7 @@ func testProcessesSession(t *testing.T, env *harness.Env, testStart time.Time) {
 
 	t.Run("Quit", func(t *testing.T) {
 		var ports []harness.Sock
-		for _, sk := range harness.SocketsOf(pid) {
+		for _, sk := range mustSockets(t, pid) {
 			if sk.State == harness.TCPListen || sk.Proto == "udp" {
 				ports = append(ports, sk)
 			}

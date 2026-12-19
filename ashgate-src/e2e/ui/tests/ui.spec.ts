@@ -78,7 +78,8 @@ async function nav(id: "rules" | "proxies" | "log" | "settings") {
   expect(text.length, `page ${id} is blank`).toBeGreaterThan(20);
 }
 
-const dlg = () => page.locator("#modal form#dlg");
+// The global proxy picker uses a div. Both it and form dialogs make #app inert.
+const dlg = () => page.locator("#modal #dlg");
 async function closeDialog() {
   if (await dlg().count()) {
     const cancel = dlg().locator('[data-act="cancel"]');
@@ -86,6 +87,7 @@ async function closeDialog() {
     else await page.keyboard.press("Escape");
   }
   await expect(dlg()).toHaveCount(0);
+  await expect(page.locator("#app")).toHaveJSProperty("inert", false);
 }
 
 async function noFieldErrors(where: string) {
@@ -142,6 +144,21 @@ async function dismissMenus() {
 function ruleUnit(name: string) {
   return page.locator(".ap-unit-wrap", { has: page.locator(".ap-card:not(.group)", { hasText: name }) }).first();
 }
+
+// Pointer selection is delegated from the non-interactive part of the card.
+// The transparent button exposes the same state to keyboard users.
+async function selectRulePair() {
+  const cards = page.locator('.ap-card:has(> [data-act="ap-select"])');
+  await expect(cards).toHaveCount(2);
+  for (const card of await cards.all()) {
+    const select = card.locator('[data-act="ap-select"]');
+    await expect(select).toHaveAttribute("aria-pressed", "false");
+    await card.locator(".ap-name .nm > span").click();
+    await expect(select).toHaveAttribute("aria-pressed", "true");
+    await expect(card).toHaveClass(/\bpicked\b/);
+  }
+}
+
 // activeOrder is the text of the active units in display order: the page
 // sorts them by tier (traffic, waiting, not running), alphabetically inside
 // a tier, so no timer can shuffle equal cards.
@@ -214,6 +231,17 @@ async function liveness(scope: string, label: string) {
     // A menu opened by the previous button must not cover the next one.
     await dismissMenus();
     if (!(await b.isVisible()) || (await b.isDisabled()) || (await b.evaluate((el, s) => el.matches(s), skip))) continue;
+    if (await b.getAttribute("data-act") === "ap-select") {
+      await expect(b).toHaveAttribute("aria-pressed", "false");
+      await b.focus();
+      await expect(b).toBeFocused();
+      await page.keyboard.press("Space");
+      await expect(b).toHaveAttribute("aria-pressed", "true");
+      await expect(b).toBeFocused();
+      await page.keyboard.press("Space");
+      await expect(b).toHaveAttribute("aria-pressed", "false");
+      continue;
+    }
     const name = ((await b.getAttribute("aria-label")) || (await b.innerText()) || (await b.getAttribute("data-act")) || "button").trim();
     let requests = 0;
     const onReq = () => { requests++; };
@@ -243,7 +271,7 @@ async function liveness(scope: string, label: string) {
     if (await dlg().count()) await closeDialog();
     await dismissMenus();
     if (await page.locator("#menu:visible").count()) await page.mouse.click(5, 300);
-    if (await b.evaluate((el) => el.matches('.toggle, .ap-switch, [data-act="pause"], [data-act="errors-only"], [data-act="ap-select"]')).catch(() => false)) {
+    if (await b.evaluate((el) => el.matches('.toggle, .ap-switch, [data-act="pause"], [data-act="errors-only"]')).catch(() => false)) {
       await b.click().catch(() => {});
       await page.waitForTimeout(500);
     }
@@ -477,7 +505,7 @@ test.describe.serial("Ashgate window", () => {
     await closeDialog();
 
     // Group: select both rules, name the group, rename it.
-    for (const c of await page.locator('.ap-card [data-act="ap-select"]').all()) await c.click();
+    await selectRulePair();
     const gnew = page.locator('[data-act="ap-group-new"]').first();
     if (await gnew.isVisible()) {
       await gnew.click();
@@ -690,7 +718,7 @@ test.describe.serial("Ashgate window", () => {
     await page.setViewportSize({ width: SIZES[0][0], height: SIZES[0][1] });
 
     // The group menu is the same portal popover and has no priority items.
-    for (const c of await page.locator('.ap-card [data-act="ap-select"]').all()) await c.click();
+    await selectRulePair();
     const gnew = page.locator('[data-act="ap-group-new"]').first();
     await expect(gnew, "no «group» button after selecting two rules").toBeVisible();
     await gnew.click();
@@ -822,7 +850,7 @@ test.describe.serial("Ashgate window", () => {
     await expectAbove("ashgate-e2e-servers", "ashgate-e2e-client", "the waiting app must stay above the stopped one");
 
     // A group with a waiting app in it waits too.
-    for (const c of await page.locator('.ap-card [data-act="ap-select"]').all()) await c.click();
+    await selectRulePair();
     const gnew = page.locator('[data-act="ap-group-new"]').first();
     await expect(gnew, "no «group» button after selecting two rules").toBeVisible();
     await gnew.click();

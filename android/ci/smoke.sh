@@ -215,7 +215,7 @@ adb shell input keyevent KEYCODE_BACK
 scroll_top
 tap text "Подключить"
 expect text "НЕТ СОЕДИНЕНИЯ"
-expect text "Трафик заблокирован"
+expect text "Выбранные приложения без сети"
 sleep "$STATE_WAIT_SLEEP"
 ip_addr_out=$(adb shell ip addr)
 if ! printf '%s\n' "$ip_addr_out" | grep -q "10.111.222.1"; then
