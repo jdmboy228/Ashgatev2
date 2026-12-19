@@ -54,7 +54,8 @@ func (e Entry) Label() string {
 // vless:// links, or that the link parser rejects, are skipped; the order
 // of the rest is kept.
 func Parse(body []byte) (entries []Entry, skipped int) {
-	for _, line := range strings.Split(decode(body), "\n") {
+	lines := strings.Split(decode(body), "\n")
+	for i, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -67,6 +68,10 @@ func Parse(body []byte) (entries []Entry, skipped int) {
 		if err != nil {
 			skipped++
 			continue
+		}
+		if entries == nil {
+			// Bound the reservation even if all remaining lines are invalid.
+			entries = make([]Entry, 0, min(len(lines)-i, 128))
 		}
 		entries = append(entries, Entry{Link: line, Name: p.Name, Address: p.Address, Params: p.Params})
 	}
