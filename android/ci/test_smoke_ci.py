@@ -34,7 +34,7 @@ SAMPLE_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
   <node text="" resource-id="io.ashgate.android:id/name" bounds="[10,140][210,180]" />
   <node text="Подключить" bounds="[300,100][500,200]" />
   <node text="НЕТ СОЕДИНЕНИЯ" bounds="[10,140][210,180]" />
-  <node text="Трафик заблокирован" bounds="[10,140][210,180]" />
+  <node text="Выбранные приложения без сети" bounds="[10,140][210,180]" />
   <node text="Отключить" bounds="[600,100][800,200]" />
 </hierarchy>
 """

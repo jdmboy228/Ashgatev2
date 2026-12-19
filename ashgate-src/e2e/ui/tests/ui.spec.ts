@@ -78,7 +78,8 @@ async function nav(id: "rules" | "proxies" | "log" | "settings") {
   expect(text.length, `page ${id} is blank`).toBeGreaterThan(20);
 }
 
-const dlg = () => page.locator("#modal form#dlg");
+// The global proxy picker uses a div. Both it and form dialogs make #app inert.
+const dlg = () => page.locator("#modal #dlg");
 async function closeDialog() {
   if (await dlg().count()) {
     const cancel = dlg().locator('[data-act="cancel"]');
@@ -86,6 +87,7 @@ async function closeDialog() {
     else await page.keyboard.press("Escape");
   }
   await expect(dlg()).toHaveCount(0);
+  await expect(page.locator("#app")).toHaveJSProperty("inert", false);
 }
 
 async function noFieldErrors(where: string) {
@@ -231,9 +233,12 @@ async function liveness(scope: string, label: string) {
     if (!(await b.isVisible()) || (await b.isDisabled()) || (await b.evaluate((el, s) => el.matches(s), skip))) continue;
     if (await b.getAttribute("data-act") === "ap-select") {
       await expect(b).toHaveAttribute("aria-pressed", "false");
-      await b.press("Space");
+      await b.focus();
+      await expect(b).toBeFocused();
+      await page.keyboard.press("Space");
       await expect(b).toHaveAttribute("aria-pressed", "true");
-      await b.press("Space");
+      await expect(b).toBeFocused();
+      await page.keyboard.press("Space");
       await expect(b).toHaveAttribute("aria-pressed", "false");
       continue;
     }
