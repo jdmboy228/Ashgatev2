@@ -480,7 +480,6 @@ func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, badLink("поле extra.xmux должно быть JSON-объектом")
 	}
-	clean := make(map[string]json.RawMessage, len(obj))
 	var maxConnUpper, maxConcUpper int64
 	for k, v := range obj {
 		if !allowedXmuxKeys[k] {
@@ -488,6 +487,7 @@ func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 		}
 		v = bytes.TrimSpace(v)
 		if bytes.Equal(v, []byte("null")) {
+			delete(obj, k)
 			continue
 		}
 		if bounds, ok := xmuxRangeBounds[k]; ok {
@@ -507,15 +507,15 @@ func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 				return nil, badLink("неверное значение extra.xmux.hKeepAlivePeriod")
 			}
 		}
-		clean[k] = v
+		obj[k] = v
 	}
 	if maxConnUpper > 0 && maxConcUpper > 0 {
 		return nil, badLink("в extra.xmux нельзя указывать maxConnections и maxConcurrency одновременно")
 	}
-	if len(clean) == 0 {
+	if len(obj) == 0 {
 		return nil, nil
 	}
-	out, err := json.Marshal(clean)
+	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, badLink("неверное значение extra.xmux")
 	}
