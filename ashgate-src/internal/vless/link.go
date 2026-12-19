@@ -591,6 +591,11 @@ func badLink(detail string) error {
 
 func normalizeUUID(s string) (string, error) {
 	s = strings.TrimSpace(strings.ToLower(s))
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' &&
+		isHex(s[:8]) && isHex(s[9:13]) && isHex(s[14:18]) && isHex(s[19:23]) && isHex(s[24:]) {
+		// The username may be a substring of the entire link.
+		return strings.Clone(s), nil
+	}
 	hexOnly := strings.ReplaceAll(s, "-", "")
 	if len(hexOnly) != 32 || !isHex(hexOnly) {
 		return "", badLink("неверный UUID")
