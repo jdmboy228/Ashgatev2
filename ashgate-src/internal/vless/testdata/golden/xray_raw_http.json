@@ -1,0 +1,61 @@
+{
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "fake-private",
+            "user": "private-test"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "ashgate"
+    }
+  ],
+  "log": {
+    "loglevel": "info"
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "192.0.2.1",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "00000000-0000-4000-8000-000000000001"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "rawSettings": {
+          "header": {
+            "type": "http"
+          }
+        },
+        "security": "none"
+      },
+      "tag": "proxy"
+    }
+  ],
+  "policy": {
+    "levels": {
+      "0": {
+        "connIdle": 1800,
+        "downlinkOnly": 5,
+        "uplinkOnly": 2
+      }
+    }
+  }
+}

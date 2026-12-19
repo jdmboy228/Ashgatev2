@@ -1,0 +1,412 @@
+{
+  "apps": {
+    "Add": [
+      {
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      }
+    ],
+    "Delete": null,
+    "Reused": 0
+  },
+  "apps_to_global_standby": {
+    "Add": [
+      {
+        "Field": "{C35A604D-D22B-4E1A-91B4-68F674EE674B}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 0,
+        "Port": 53,
+        "Targets": [
+          "<all-applications>dns"
+        ]
+      },
+      {
+        "Field": "{C35A604D-D22B-4E1A-91B4-68F674EE674B}",
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Match": 0,
+        "Port": 53,
+        "Targets": [
+          "<all-applications>dns"
+        ]
+      },
+      {
+        "Field": "{C35A604D-D22B-4E1A-91B4-68F674EE674B}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 0,
+        "Port": 853,
+        "Targets": [
+          "<all-applications>dot"
+        ]
+      },
+      {
+        "Field": "{C35A604D-D22B-4E1A-91B4-68F674EE674B}",
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Match": 0,
+        "Port": 853,
+        "Targets": [
+          "<all-applications>dot"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 5,
+        "Range": [
+          "0.0.0.0",
+          "9.255.255.255"
+        ],
+        "Targets": [
+          "<all-applications>v4-0"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 5,
+        "Range": [
+          "11.0.0.0",
+          "126.255.255.255"
+        ],
+        "Targets": [
+          "<all-applications>v4-1"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 5,
+        "Range": [
+          "128.0.0.0",
+          "169.253.255.255"
+        ],
+        "Targets": [
+          "<all-applications>v4-2"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 5,
+        "Range": [
+          "169.255.0.0",
+          "172.15.255.255"
+        ],
+        "Targets": [
+          "<all-applications>v4-3"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 5,
+        "Range": [
+          "172.32.0.0",
+          "192.167.255.255"
+        ],
+        "Targets": [
+          "<all-applications>v4-4"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Match": 5,
+        "Range": [
+          "192.169.0.0",
+          "223.255.255.255"
+        ],
+        "Targets": [
+          "<all-applications>v4-5"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Match": 5,
+        "Range": [
+          "::2",
+          "fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+        ],
+        "Targets": [
+          "<all-applications>v6-0"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Match": 5,
+        "Range": [
+          "fe00::",
+          "fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+        ],
+        "Targets": [
+          "<all-applications>v6-1"
+        ]
+      },
+      {
+        "Field": "{B235AE9A-1D64-49B8-A44C-5FF3D9095045}",
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Match": 5,
+        "Range": [
+          "fec0::",
+          "feff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"
+        ],
+        "Targets": [
+          "<all-applications>v6-2"
+        ]
+      }
+    ],
+    "Delete": [
+      10,
+      11,
+      12,
+      13
+    ],
+    "Reused": 0
+  },
+  "global_only_release": {
+    "Add": null,
+    "Delete": [
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112
+    ],
+    "Reused": 0
+  },
+  "global_to_apps": {
+    "Add": [
+      {
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      }
+    ],
+    "Delete": [
+      100,
+      101,
+      102,
+      103,
+      104,
+      105,
+      106,
+      107,
+      108,
+      109,
+      110,
+      111,
+      112
+    ],
+    "Reused": 0
+  },
+  "guard_lingering_permits": {
+    "Add": [
+      {
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe",
+          "C:\\Apps\\worker.exe"
+        ]
+      }
+    ],
+    "Delete": [
+      10,
+      11,
+      12,
+      13
+    ],
+    "GuardPath": "emergency_commit",
+    "PermitsSeen": 4,
+    "Reused": 0
+  },
+  "guard_missing_targets": {
+    "Add": null,
+    "Delete": null,
+    "GuardPath": "standby_noop",
+    "Reused": 13
+  },
+  "guard_stale_snapshot": {
+    "Add": [
+      {
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      }
+    ],
+    "Delete": null,
+    "GuardPath": "emergency_commit",
+    "Reused": 4
+  },
+  "guard_standby": {
+    "Add": null,
+    "Delete": null,
+    "GuardPath": "standby_noop",
+    "Reused": 4
+  },
+  "refresh_permits": {
+    "Add": null,
+    "Delete": null,
+    "Reused": 4
+  },
+  "replace_owned_permits": {
+    "Add": [
+      {
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      }
+    ],
+    "Delete": [
+      20,
+      21,
+      22,
+      23
+    ],
+    "Reused": 0
+  },
+  "transfer_additive": {
+    "Add": [
+      {
+        "Layer": "ALE_AUTH_CONNECT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_CONNECT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V4",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      },
+      {
+        "Layer": "ALE_AUTH_RECV_ACCEPT_V6",
+        "Targets": [
+          "C:\\Apps\\app.exe"
+        ]
+      }
+    ],
+    "Delete": null,
+    "Reused": 0
+  }
+}

@@ -1,0 +1,147 @@
+{
+  "dns": {
+    "queryStrategy": "UseIP",
+    "servers": [
+      {
+        "address": "localhost",
+        "domains": [
+          "domain:example.com"
+        ],
+        "finalQuery": true,
+        "skipFallback": true
+      },
+      "https://example.com/dns-query"
+    ]
+  },
+  "inbounds": [
+    {
+      "listen": "127.0.0.1",
+      "port": 1080,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "fake-private",
+            "user": "private-test"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "sniffing": {
+        "destOverride": [
+          "http",
+          "tls",
+          "quic"
+        ],
+        "enabled": true,
+        "routeOnly": true
+      },
+      "tag": "ashgate"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 2080,
+      "protocol": "socks",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "fake-published",
+            "user": "published-test"
+          }
+        ],
+        "auth": "password",
+        "udp": false
+      },
+      "tag": "published"
+    },
+    {
+      "listen": "127.0.0.1",
+      "port": 2081,
+      "protocol": "http",
+      "settings": {
+        "accounts": [
+          {
+            "pass": "fake-published",
+            "user": "published-test"
+          }
+        ]
+      },
+      "tag": "published-http"
+    }
+  ],
+  "log": {
+    "loglevel": "info"
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "192.0.2.1",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "00000000-0000-4000-8000-000000000001"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "fingerprint": "firefox",
+          "serverName": "vpn.example.test"
+        }
+      },
+      "tag": "proxy"
+    },
+    {
+      "protocol": "dns",
+      "settings": {
+        "nonIPQuery": "reject"
+      },
+      "tag": "dns-out"
+    },
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ],
+  "policy": {
+    "levels": {
+      "0": {
+        "connIdle": 1800,
+        "downlinkOnly": 5,
+        "uplinkOnly": 2
+      }
+    }
+  },
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "inboundTag": [
+          "ashgate"
+        ],
+        "outboundTag": "dns-out",
+        "port": "53",
+        "type": "field"
+      },
+      {
+        "domain": [
+          "domain:example.com"
+        ],
+        "inboundTag": [
+          "ashgate"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      }
+    ]
+  }
+}

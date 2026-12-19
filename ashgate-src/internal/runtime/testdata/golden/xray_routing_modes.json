@@ -1,0 +1,46 @@
+{
+  "apps": {
+    "direct": {
+      "example.com": true,
+      "proxy.example.com": false,
+      "ru": true
+    },
+    "dns": [
+      "tcp://192.0.2.53:53",
+      "tcp://198.51.100.53:5353"
+    ],
+    "excludeDomains": [
+      "proxy.example.com"
+    ],
+    "excludeIPs": [
+      "198.51.100.0/24",
+      "203.0.113.1/32"
+    ],
+    "protectPublished": true,
+    "raw": "192.0.2.53:53",
+    "ruProtection": true,
+    "tunnelDNS": false
+  },
+  "global_proxy": {
+    "direct": {
+      "example.com": true,
+      "proxy.example.com": false,
+      "ru": true
+    },
+    "dns": [
+      "tcp://192.0.2.53:53",
+      "tcp://198.51.100.53:5353"
+    ],
+    "excludeDomains": [
+      "proxy.example.com"
+    ],
+    "excludeIPs": [
+      "198.51.100.0/24",
+      "203.0.113.1/32"
+    ],
+    "protectPublished": true,
+    "raw": "192.0.2.53:53",
+    "ruProtection": true,
+    "tunnelDNS": true
+  }
+}

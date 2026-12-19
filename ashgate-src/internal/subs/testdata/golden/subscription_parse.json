@@ -1,0 +1,261 @@
+{
+  "all_invalid": {
+    "entries": null,
+    "skipped": 3
+  },
+  "bad_base64": {
+    "entries": null,
+    "skipped": 2
+  },
+  "blank": {
+    "entries": null,
+    "skipped": 0
+  },
+  "empty": {
+    "entries": null,
+    "skipped": 0
+  },
+  "encoded_other_scheme": {
+    "entries": null,
+    "skipped": 2
+  },
+  "encoded_without_scheme": {
+    "entries": null,
+    "skipped": 1
+  },
+  "json_array": {
+    "entries": null,
+    "skipped": 1
+  },
+  "mixed_duplicates": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=ws&path=%2Fa%3Fb%3D1%26c%3D2#%D0%A2%D0%B5%D1%81%D1%82+1",
+        "Name": "Тест 1",
+        "Params": {
+          "encryption": "none",
+          "network": "ws",
+          "path": "/a?b=1&c=2",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test",
+        "Name": "",
+        "Params": {
+          "encryption": "none",
+          "network": "tcp",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:8443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:8443?type=xhttp&security=tls&extra=%7B%22noSSEHeader%22%3Atrue%7D#Two",
+        "Name": "Two",
+        "Params": {
+          "encryption": "none",
+          "extra": {
+            "noSSEHeader": true
+          },
+          "fp": "firefox",
+          "network": "xhttp",
+          "security": "tls",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=ws&path=%2Fa%3Fb%3D1%26c%3D2#%D0%A2%D0%B5%D1%81%D1%82+1",
+        "Name": "Тест 1",
+        "Params": {
+          "encryption": "none",
+          "network": "ws",
+          "path": "/a?b=1&c=2",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 3
+  },
+  "mixed_encoding": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test",
+        "Name": "",
+        "Params": {
+          "encryption": "none",
+          "network": "tcp",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 1
+  },
+  "raw_standard": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=ws&path=%2Fa%3Fb%3D1%26c%3D2#%D0%A2%D0%B5%D1%81%D1%82+1",
+        "Name": "Тест 1",
+        "Params": {
+          "encryption": "none",
+          "network": "ws",
+          "path": "/a?b=1&c=2",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:8443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:8443?type=xhttp&security=tls&extra=%7B%22noSSEHeader%22%3Atrue%7D#Two????",
+        "Name": "Two",
+        "Params": {
+          "encryption": "none",
+          "extra": {
+            "noSSEHeader": true
+          },
+          "fp": "firefox",
+          "network": "xhttp",
+          "security": "tls",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 0
+  },
+  "raw_url": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=ws&path=%2Fa%3Fb%3D1%26c%3D2#%D0%A2%D0%B5%D1%81%D1%82+1",
+        "Name": "Тест 1",
+        "Params": {
+          "encryption": "none",
+          "network": "ws",
+          "path": "/a?b=1&c=2",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:8443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:8443?type=xhttp&security=tls&extra=%7B%22noSSEHeader%22%3Atrue%7D#Two????",
+        "Name": "Two",
+        "Params": {
+          "encryption": "none",
+          "extra": {
+            "noSSEHeader": true
+          },
+          "fp": "firefox",
+          "network": "xhttp",
+          "security": "tls",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 0
+  },
+  "single": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test",
+        "Name": "",
+        "Params": {
+          "encryption": "none",
+          "network": "tcp",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 0
+  },
+  "standard": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=ws&path=%2Fa%3Fb%3D1%26c%3D2#%D0%A2%D0%B5%D1%81%D1%82+1",
+        "Name": "Тест 1",
+        "Params": {
+          "encryption": "none",
+          "network": "ws",
+          "path": "/a?b=1&c=2",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:8443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:8443?type=xhttp&security=tls&extra=%7B%22noSSEHeader%22%3Atrue%7D#Two????",
+        "Name": "Two",
+        "Params": {
+          "encryption": "none",
+          "extra": {
+            "noSSEHeader": true
+          },
+          "fp": "firefox",
+          "network": "xhttp",
+          "security": "tls",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 0
+  },
+  "uppercase": {
+    "entries": [
+      {
+        "Address": "VPN.EXAMPLE.TEST:443",
+        "Link": "VLESS://00000000-0000-4000-8000-000000000001@VPN.EXAMPLE.TEST",
+        "Name": "",
+        "Params": {
+          "encryption": "none",
+          "network": "tcp",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 0
+  },
+  "url": {
+    "entries": [
+      {
+        "Address": "vpn.example.test:443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=ws&path=%2Fa%3Fb%3D1%26c%3D2#%D0%A2%D0%B5%D1%81%D1%82+1",
+        "Name": "Тест 1",
+        "Params": {
+          "encryption": "none",
+          "network": "ws",
+          "path": "/a?b=1&c=2",
+          "security": "none",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      },
+      {
+        "Address": "vpn.example.test:8443",
+        "Link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test:8443?type=xhttp&security=tls&extra=%7B%22noSSEHeader%22%3Atrue%7D#Two????",
+        "Name": "Two",
+        "Params": {
+          "encryption": "none",
+          "extra": {
+            "noSSEHeader": true
+          },
+          "fp": "firefox",
+          "network": "xhttp",
+          "security": "tls",
+          "uuid": "00000000-0000-4000-8000-000000000001"
+        }
+      }
+    ],
+    "skipped": 0
+  }
+}

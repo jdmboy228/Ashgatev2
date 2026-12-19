@@ -1,0 +1,56 @@
+{
+  "ArmTargets": [
+    [
+      "<all-applications>"
+    ]
+  ],
+  "Operations": [
+    "arm",
+    "sync",
+    "clear"
+  ],
+  "Stages": [
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 0,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": true,
+      "Phase": "global before stop"
+    },
+    {
+      "Blocked": [
+        "<all-applications>"
+      ],
+      "GuardStarts": 1,
+      "GuardStops": 1,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": false,
+      "Phase": "capture stopping"
+    },
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 1,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": false,
+      "Phase": "stopped"
+    },
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 1,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": false,
+      "Phase": "late failure"
+    }
+  ]
+}

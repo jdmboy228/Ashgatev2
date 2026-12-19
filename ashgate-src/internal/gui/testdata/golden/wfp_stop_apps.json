@@ -1,0 +1,115 @@
+{
+  "ArmTargets": [
+    [
+      "C:\\Apps\\app.exe"
+    ],
+    [
+      "<all-applications>"
+    ],
+    [
+      "C:\\Apps\\app.exe"
+    ],
+    [
+      "<all-applications>"
+    ]
+  ],
+  "Operations": [
+    "arm",
+    "arm",
+    "arm",
+    "arm",
+    "sync",
+    "sync",
+    "sync",
+    "disarm",
+    "sync"
+  ],
+  "Stages": [
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 0,
+      "GuardTargets": [
+        "C:\\Apps\\app.exe"
+      ],
+      "Permits": true,
+      "Phase": "apps"
+    },
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 0,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": true,
+      "Phase": "global"
+    },
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 0,
+      "GuardTargets": [
+        "C:\\Apps\\app.exe"
+      ],
+      "Permits": true,
+      "Phase": "back to apps"
+    },
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 0,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": true,
+      "Phase": "global before stop"
+    },
+    {
+      "Blocked": null,
+      "GuardStarts": 1,
+      "GuardStops": 0,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": true,
+      "Phase": "stop rejected"
+    },
+    {
+      "Blocked": [
+        "<all-applications>"
+      ],
+      "GuardStarts": 1,
+      "GuardStops": 1,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": false,
+      "Phase": "capture stopping"
+    },
+    {
+      "Blocked": [
+        "C:\\Apps\\app.exe"
+      ],
+      "GuardStarts": 1,
+      "GuardStops": 1,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": false,
+      "Phase": "stopped"
+    },
+    {
+      "Blocked": [
+        "C:\\Apps\\app.exe"
+      ],
+      "GuardStarts": 1,
+      "GuardStops": 1,
+      "GuardTargets": [
+        "<all-applications>"
+      ],
+      "Permits": false,
+      "Phase": "late failure"
+    }
+  ]
+}

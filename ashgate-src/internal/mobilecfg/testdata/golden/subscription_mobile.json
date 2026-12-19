@@ -1,0 +1,54 @@
+{
+  "filtered": {
+    "error": "В подписке нет серверов VLESS через XHTTP",
+    "profiles": null
+  },
+  "invalid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный UUID",
+    "profiles": null
+  },
+  "mixed": {
+    "profiles": [
+      {
+        "host": "vpn.example.test",
+        "kind": "vless",
+        "link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=xhttp&security=tls#A%2FB",
+        "name": "A-B",
+        "port": 443
+      },
+      {
+        "host": "vpn.example.test",
+        "kind": "vless",
+        "link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=xhttp&security=tls",
+        "name": "vpn.example.test",
+        "port": 443
+      },
+      {
+        "host": "vpn.example.test",
+        "kind": "vless",
+        "link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=xhttp&security=tls#A%2FB",
+        "name": "A-B",
+        "port": 443
+      }
+    ]
+  },
+  "plain": {
+    "error": "Ссылка без защиты (security=none): UUID и трафик шли бы открытым текстом. Нужна ссылка с reality или tls",
+    "profiles": null
+  },
+  "tcp": {
+    "error": "Поддерживается только VLESS через XHTTP",
+    "profiles": null
+  },
+  "unnamed": {
+    "profiles": [
+      {
+        "host": "vpn.example.test",
+        "kind": "vless",
+        "link": "vless://00000000-0000-4000-8000-000000000001@vpn.example.test?type=xhttp&security=tls",
+        "name": "vpn.example.test",
+        "port": 443
+      }
+    ]
+  }
+}
