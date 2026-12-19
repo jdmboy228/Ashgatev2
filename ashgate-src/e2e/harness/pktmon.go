@@ -3,6 +3,9 @@
 package harness
 
 import (
+	"bufio"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"github.com/google/gopacket"
@@ -20,6 +24,7 @@ import (
 
 // Packet is one captured packet, reduced to what the leak checks need.
 type Packet struct {
+	control string
 	Time    time.Time `json:"time"`
 	Proto   string    `json:"proto"` // tcp, udp, icmp, other
 	Src     string    `json:"src"`
@@ -55,17 +60,22 @@ var pktmonMu sync.Mutex
 // the runner sends and receives. Loopback never reaches a network card,
 // so the tunnel itself (127.0.0.1) is not in it.
 type Capture struct {
-	etl  string
-	Name string
-	env  *Env
+	marker  string
+	stopped bool
+	etl     string
+	Name    string
+	env     *Env
 }
 
 // StartCapture starts pktmon for one test phase.
-func StartCapture(env *Env, name string) (*Capture, error) {
+func StartCapture(t testing.TB, env *Env, name string) (*Capture, error) {
 	pktmonMu.Lock()
 	c := &Capture{etl: env.Path("pcap", name+".etl"), Name: name, env: env}
-	_, _ = Run("pktmon", "stop")
-	_, _ = Run("pktmon", "filter", "remove")
+	_, _ = Run("pktmon", "stop") // no active session is normal
+	if out, err := Run("pktmon", "filter", "remove"); err != nil {
+		pktmonMu.Unlock()
+		return nil, fmt.Errorf("pktmon filter remove: %w: %s", err, out)
+	}
 	out, err := Run("pktmon", "start", "--capture", "--pkt-size", "0", "--file-name", c.etl, "--file-size", "256")
 	if err != nil {
 		pktmonMu.Unlock()
@@ -73,17 +83,66 @@ func StartCapture(env *Env, name string) (*Capture, error) {
 	}
 	// pktmon needs a moment before the first packet is logged.
 	time.Sleep(1500 * time.Millisecond)
+	t.Cleanup(func() {
+		if !c.stopped {
+			if _, err := c.Stop(); err != nil {
+				t.Errorf("cleanup capture %s: %v", name, err)
+			}
+		}
+	})
+	marker, err := sendControl()
+	if err != nil {
+		c.stopped = true
+		defer pktmonMu.Unlock()
+		_, stopErr := Run("pktmon", "stop")
+		return nil, errors.Join(fmt.Errorf("pktmon control: %w", err), stopErr, os.Remove(c.etl))
+	}
+	c.marker = marker
 	return c, nil
+}
+
+// Link-local multicast stays on the LAN and is outside the tunnel and
+// TEST-NET leak predicates, including in whole-computer mode.
+const controlIP = "224.0.0.1"
+const controlPort = 49199
+
+func sendControl() (string, error) {
+	conn, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.ParseIP(controlIP), Port: controlPort})
+	if err != nil {
+		return "", err
+	}
+	defer conn.Close()
+	token := make([]byte, 16)
+	if _, err := rand.Read(token); err != nil {
+		return "", err
+	}
+	if _, err := conn.Write(token); err != nil {
+		return "", err
+	}
+	return string(token), nil
+}
+
+func checkControl(pkts []Packet, marker string) error {
+	for _, p := range pkts {
+		if marker != "" && p.control == marker {
+			return nil
+		}
+	}
+	return fmt.Errorf("pktmon: missing control datagram in %d packets", len(pkts))
 }
 
 // Stop ends the capture and returns its packets.
 func (c *Capture) Stop() ([]Packet, error) {
+	c.stopped = true
 	defer pktmonMu.Unlock()
+	endMarker, markerErr := sendControl()
 	time.Sleep(1500 * time.Millisecond)
 	if out, err := Run("pktmon", "stop"); err != nil {
 		return nil, fmt.Errorf("pktmon stop: %v: %s", err, out)
 	}
 	pcap := strings.TrimSuffix(c.etl, ".etl") + ".pcapng"
+	defer os.Remove(c.etl)
+	defer os.Remove(pcap)
 	out, err := Run("pktmon", "etl2pcap", c.etl, "--out", pcap)
 	if err != nil {
 		// Older builds call the command pcapng.
@@ -95,12 +154,19 @@ func (c *Capture) Stop() ([]Packet, error) {
 	pkts, err := ReadPcapng(pcap)
 	// The raw capture holds the runner's own traffic; keep only the
 	// summary as an artifact.
-	_ = os.Remove(c.etl)
-	_ = os.Remove(pcap)
 	if err != nil {
 		return nil, err
 	}
 	c.env.WriteJSON(filepath.Join("pcap", c.Name+".json"), interesting(pkts))
+	if err := checkControl(pkts, c.marker); err != nil {
+		return nil, err
+	}
+	if markerErr != nil {
+		return nil, fmt.Errorf("pktmon closing control: %w", markerErr)
+	}
+	if err := checkControl(pkts, endMarker); err != nil {
+		return nil, fmt.Errorf("end of capture: %w", err)
+	}
 	return pkts, nil
 }
 
@@ -116,6 +182,51 @@ func interesting(pkts []Packet) []Packet {
 	return out
 }
 
+// pcapgo can return io.EOF even inside a block (e.g. missing padding
+// or trailer). Verify block boundaries before accepting EOF as success.
+func validateBlocks(src io.Reader) error {
+	r := bufio.NewReader(src)
+	var order binary.ByteOrder
+	for {
+		var head [12]byte
+		if _, err := io.ReadFull(r, head[:]); err != nil {
+			if err == io.EOF && order != nil {
+				return nil
+			}
+			return fmt.Errorf("pcapng header: %w", err)
+		}
+		if binary.LittleEndian.Uint32(head[:4]) == 0x0a0d0d0a {
+			switch binary.LittleEndian.Uint32(head[8:]) {
+			case 0x1a2b3c4d:
+				order = binary.LittleEndian
+			case 0x4d3c2b1a:
+				order = binary.BigEndian
+			default:
+				return fmt.Errorf("invalid pcapng byte order")
+			}
+		}
+		if order == nil {
+			return fmt.Errorf("missing pcapng section header")
+		}
+		size := order.Uint32(head[4:8])
+		if size < 12 || size%4 != 0 {
+			return fmt.Errorf("invalid pcapng block size %d", size)
+		}
+		trailer := head[8:]
+		if size > 12 {
+			if _, err := r.Discard(int(size) - 16); err != nil {
+				return fmt.Errorf("pcapng block: %w", err)
+			}
+			if _, err := io.ReadFull(r, trailer); err != nil {
+				return fmt.Errorf("pcapng trailer: %w", err)
+			}
+		}
+		if order.Uint32(trailer) != size {
+			return fmt.Errorf("pcapng block length mismatch")
+		}
+	}
+}
+
 // ReadPcapng parses a pcapng file.
 func ReadPcapng(path string) ([]Packet, error) {
 	f, err := os.Open(path)
@@ -123,7 +234,13 @@ func ReadPcapng(path string) ([]Packet, error) {
 		return nil, err
 	}
 	defer f.Close()
-	r, err := pcapgo.NewNgReader(f, pcapgo.DefaultNgReaderOptions)
+	if err := validateBlocks(f); err != nil {
+		return nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, err
+	}
+	r, err := pcapgo.NewNgReader(f, pcapgo.NgReaderOptions{WantMixedLinkType: true})
 	if err != nil {
 		return nil, err
 	}
@@ -131,18 +248,24 @@ func ReadPcapng(path string) ([]Packet, error) {
 	seen := map[dupKey]time.Time{}
 	for {
 		data, ci, err := r.ReadPacketData()
-		if errors.Is(err, io.EOF) {
+		if err == io.EOF && data == nil {
 			break
 		}
 		if err != nil {
-			// A truncated last block is normal when pktmon stops.
-			break
+			return nil, fmt.Errorf("pcapng packet: %w", err)
 		}
-		lt := layers.LinkTypeEthernet
-		if intf, err := r.Interface(ci.InterfaceIndex); err == nil {
-			lt = layers.LinkType(intf.LinkType)
+		if ci.CaptureLength != ci.Length {
+			return nil, fmt.Errorf("partial packet %d/%d", ci.CaptureLength, ci.Length)
 		}
-		if p, ok := decode(data, lt); ok {
+		intf, err := r.Interface(ci.InterfaceIndex)
+		if err != nil {
+			return nil, fmt.Errorf("pcapng interface: %w", err)
+		}
+		p, err := decode(data, intf.LinkType)
+		if err != nil {
+			return nil, fmt.Errorf("pcapng packet: %w", err)
+		}
+		if p.Dst != "" {
 			p.Time = ci.Timestamp
 			// pktmon logs one packet once per network component it passes;
 			// keep the first sighting.
@@ -178,7 +301,7 @@ func sum(b []byte) uint32 {
 	return h
 }
 
-func decode(data []byte, lt layers.LinkType) (Packet, bool) {
+func decode(data []byte, lt layers.LinkType) (Packet, error) {
 	var first gopacket.Decoder = lt
 	if lt == layers.LinkTypeRaw || lt == 101 {
 		if len(data) > 0 && data[0]>>4 == 6 {
@@ -197,7 +320,13 @@ func decode(data []byte, lt layers.LinkType) (Packet, bool) {
 		ip := pk.Layer(layers.LayerTypeIPv6).(*layers.IPv6)
 		p.Src, p.Dst = ip.SrcIP.String(), ip.DstIP.String()
 	default:
-		return p, false
+		if eth := pk.Layer(layers.LayerTypeEthernet); eth != nil {
+			typ := eth.(*layers.Ethernet).EthernetType
+			if typ != layers.EthernetTypeIPv4 && typ != layers.EthernetTypeIPv6 {
+				return p, nil
+			}
+		}
+		return p, fmt.Errorf("undecodable frame (link type %d)", lt)
 	}
 	p.Proto = "other"
 	if l := pk.Layer(layers.LayerTypeTCP); l != nil {
@@ -216,27 +345,46 @@ func decode(data []byte, lt layers.LinkType) (Packet, bool) {
 	} else if l := pk.Layer(layers.LayerTypeUDP); l != nil {
 		u := l.(*layers.UDP)
 		p.Proto, p.SrcPort, p.DstPort = "udp", int(u.SrcPort), int(u.DstPort)
+		if p.Dst == controlIP && p.DstPort == controlPort {
+			p.control = string(u.Payload)
+		}
 	} else if pk.Layer(layers.LayerTypeICMPv4) != nil || pk.Layer(layers.LayerTypeICMPv6) != nil {
 		p.Proto = "icmp"
 	}
+	if p.Proto == "other" && pk.ErrorLayer() != nil {
+		return p, fmt.Errorf("decode transport: %w", pk.ErrorLayer().Error())
+	}
 	if p.SrcPort == 53 || p.DstPort == 53 {
-		if l := pk.Layer(layers.LayerTypeDNS); l != nil {
-			for _, q := range l.(*layers.DNS).Questions {
-				p.DNS = append(p.DNS, strings.ToLower(string(q.Name)))
-			}
-		} else if p.Proto == "tcp" {
-			// DNS over TCP: a 2-byte length, then the message.
-			if app := pk.ApplicationLayer(); app != nil && len(app.Payload()) > 2 {
-				var d layers.DNS
-				if d.DecodeFromBytes(app.Payload()[2:], gopacket.NilDecodeFeedback) == nil {
-					for _, q := range d.Questions {
-						p.DNS = append(p.DNS, strings.ToLower(string(q.Name)))
-					}
+		var payload []byte
+		switch p.Proto {
+		case "tcp":
+			payload = pk.Layer(layers.LayerTypeTCP).(*layers.TCP).Payload
+		case "udp":
+			payload = pk.Layer(layers.LayerTypeUDP).(*layers.UDP).Payload
+		}
+		for len(payload) > 0 {
+			msg := payload
+			payload = nil
+			if p.Proto == "tcp" {
+				if len(msg) < 2 {
+					return Packet{}, fmt.Errorf("short DNS length")
 				}
+				n := int(binary.BigEndian.Uint16(msg))
+				if n > len(msg)-2 {
+					return Packet{}, fmt.Errorf("incomplete DNS over TCP")
+				}
+				msg, payload = msg[2:2+n], msg[2+n:]
+			}
+			var d layers.DNS
+			if err := d.DecodeFromBytes(msg, gopacket.NilDecodeFeedback); err != nil {
+				return Packet{}, fmt.Errorf("decode DNS: %w", err)
+			}
+			for _, q := range d.Questions {
+				p.DNS = append(p.DNS, strings.ToLower(string(q.Name)))
 			}
 		}
 	}
-	return p, true
+	return p, nil
 }
 
 // Filter returns the packets that match fn.
@@ -298,6 +446,7 @@ type SockWatch struct {
 	stop chan struct{}
 	done chan struct{}
 	mu   sync.Mutex
+	err  error
 	seen map[string]Sock
 }
 
@@ -309,7 +458,12 @@ func WatchSockets(pids ...uint32) *SockWatch {
 		t := time.NewTicker(100 * time.Millisecond)
 		defer t.Stop()
 		for {
-			for _, s := range SocketsOf(pids...) {
+			socks, err := SocketsOf(pids...)
+			if err != nil {
+				w.err = err
+				return
+			}
+			for _, s := range socks {
 				if s.Proto != "tcp" || s.State == TCPListen || s.Remote == nil || s.Remote.IsUnspecified() {
 					continue
 				}
@@ -329,14 +483,17 @@ func WatchSockets(pids ...uint32) *SockWatch {
 }
 
 // Stop ends the watch and returns every remote endpoint seen.
-func (w *SockWatch) Stop() []Sock {
+func (w *SockWatch) Stop() ([]Sock, error) {
 	close(w.stop)
 	<-w.done
+	if w.err != nil {
+		return nil, w.err
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	out := make([]Sock, 0, len(w.seen))
 	for _, s := range w.seen {
 		out = append(out, s)
 	}
-	return out
+	return out, nil
 }

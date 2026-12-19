@@ -60,7 +60,10 @@ func originOf(c net.Conn) string {
 	if local == nil || remote == nil {
 		return "?"
 	}
-	pid := OwnerOf(remote, local)
+	pid, err := OwnerOf(remote, local)
+	if err != nil {
+		return "unknown owner: " + err.Error()
+	}
 	switch {
 	case pid == 0:
 		return "?"

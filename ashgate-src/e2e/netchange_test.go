@@ -16,15 +16,24 @@ import (
 // down and up while capture runs. It is its own job because the runner can
 // lose its connection to GitHub while the card is off.
 func TestNetworkChange(t *testing.T) {
+	testNetworkChange(t, harness.SessionOpts{})
+}
+
+func testNetworkChange(t *testing.T, opts harness.SessionOpts) {
+	t.Helper()
 	env := harness.LoadEnv(t)
 	harness.EnsureQuit(env.Exe)
-	s := harness.NewSession(t, harness.SessionOpts{})
+	s := harness.NewSession(t, opts)
+	client := s.Client
+	if opts.GlobalProxy != "" {
+		client = s.Direct
+	}
 	a := s.App
 	nic, err := harness.MainNIC()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
+	if r := harness.RunClient(t, client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
 		t.Fatalf("before the change: %s", r)
 	}
 	// Safety net: a SYSTEM task turns the card back on after 20 s even if
@@ -34,42 +43,81 @@ func TestNetworkChange(t *testing.T) {
 	if out, err := harness.Run("schtasks", "/Create", "/TN", task, "/SC", "ONCE", "/ST", "23:59", "/RU", "SYSTEM", "/TR", tr, "/F"); err != nil {
 		t.Fatalf("safety task: %v: %s", err, out)
 	}
-	defer harness.Run("schtasks", "/Delete", "/TN", task, "/F")
+	defer func() {
+		if out, err := harness.Run("schtasks", "/Delete", "/TN", task, "/F"); err != nil {
+			t.Errorf("delete safety task: %v: %s", err, out)
+		}
+	}()
 
-	c, err := harness.StartCapture(env, "adapter-flap")
+	c, err := harness.StartCapture(t, env, "adapter-flap")
 	if err != nil {
 		t.Fatal(err)
 	}
 	if out, err := harness.Run("schtasks", "/Run", "/TN", task); err != nil {
 		t.Fatalf("safety task run: %v: %s", err, out)
 	}
-	if out, err := harness.PS(fmt.Sprintf(`Get-NetAdapter -InterfaceIndex %d | Disable-NetAdapter -Confirm:$false`, nic.Index)); err != nil {
-		t.Fatalf("disable adapter: %v: %s", err, out)
+	setEnabled := func(action string) error {
+		_, err := harness.PS(fmt.Sprintf(`Get-NetAdapter -InterfaceIndex %d -ErrorAction Stop | %s-NetAdapter -Confirm:$false -ErrorAction Stop`, nic.Index, action))
+		return err
 	}
-	downAt := time.Now()
-	// While the card is off: the proxied app must not get anywhere.
-	during := harness.RunClient(s.Client, "tcp", "-addr", harness.TargetTCP, "-timeout", "3s")
-	time.Sleep(7 * time.Second)
-	_, _ = harness.PS(fmt.Sprintf(`Get-NetAdapter -InterfaceIndex %d | Enable-NetAdapter -Confirm:$false`, nic.Index))
-	err = harness.Eventually(60*time.Second, time.Second, func() error {
-		out, _ := harness.PS(fmt.Sprintf(`(Get-NetAdapter -InterfaceIndex %d).Status`, nic.Index))
-		if !strings.EqualFold(strings.TrimSpace(out), "Up") {
-			return errors.New("adapter " + out)
+	checkStatus := func(want string) error {
+		out, err := harness.PS(fmt.Sprintf(`(Get-NetAdapter -InterfaceIndex %d -ErrorAction Stop).Status`, nic.Index))
+		if err != nil {
+			return err
+		}
+		if !strings.EqualFold(strings.TrimSpace(out), want) {
+			return fmt.Errorf("adapter %s, want %s", out, want)
 		}
 		return nil
-	})
-	if err != nil {
+	}
+	restored := false
+	defer func() {
+		if !restored {
+			if err := setEnabled("Enable"); err != nil {
+				t.Errorf("restore adapter: %v", err)
+			}
+		}
+	}()
+	if err := setEnabled("Disable"); err != nil {
+		t.Fatalf("disable adapter: %v", err)
+	}
+	if err := harness.Eventually(8*time.Second, time.Second, func() error { return checkStatus("Disabled") }); err != nil {
+		t.Fatal(err)
+	}
+	downAt := time.Now()
+	// The fixture runs on loopback, so disconnect its upstreams too. A TCP
+	// handshake with a local redirector alone cannot prove connectivity.
+	s.Fx.XHTTP.Set(harness.GateRefuse)
+	s.Fx.RAW.Set(harness.GateRefuse)
+	during := harness.RunClient(t, client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000", "-request-timeout", "3s")
+	if err := checkStatus("Disabled"); err != nil {
+		t.Fatalf("during request: %v", err)
+	}
+	if during.OK || during.Error == "" {
+		t.Errorf("expected a failed request while offline: %s", during)
+	}
+	time.Sleep(7 * time.Second)
+	if err := setEnabled("Enable"); err != nil {
+		t.Fatalf("enable adapter: %v", err)
+	}
+	if err := harness.Eventually(60*time.Second, time.Second, func() error { return checkStatus("Up") }); err != nil {
 		t.Fatalf("adapter did not come back: %v", err)
 	}
+	restored = true
+	s.Fx.XHTTP.Set(harness.GatePass)
+	s.Fx.RAW.Set(harness.GatePass)
 	upAt := time.Now()
 	t.Logf("card off for %s; proxied attempt while off: %s", upAt.Sub(downAt).Round(time.Second), during)
 	err = harness.Eventually(60*time.Second, 2*time.Second, func() error {
-		if r := harness.RunClient(s.Client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000", "-stall", "8s"); !r.OK {
+		if r := harness.RunClient(t, client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000", "-stall", "8s"); !r.OK {
 			return errors.New(r.Error)
 		}
 		return nil
 	})
-	pkts, _ := c.Stop()
+	pkts, stopErr := c.Stop()
+	if stopErr != nil {
+		t.Fatalf("pktmon: %v", stopErr)
+	}
 	if err != nil {
 		t.Errorf("proxied app did not recover within 60 s of the card coming back: %v", err)
 	} else {

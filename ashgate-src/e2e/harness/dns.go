@@ -126,6 +126,7 @@ func LinkLocalDNS6Addr(nic NIC) string {
 // PortWatch records which process owns each local UDP port while it runs,
 // so a DNS packet on the card can be traced to its sender.
 type PortWatch struct {
+	err        error
 	stop, done chan struct{}
 	mu         sync.Mutex
 	owner      map[int]string // port -> image paths seen, "|"-joined
@@ -140,7 +141,12 @@ func WatchUDPPorts() *PortWatch {
 		t := time.NewTicker(50 * time.Millisecond)
 		defer t.Stop()
 		for {
-			for _, s := range Sockets() {
+			socks, err := Sockets()
+			if err != nil {
+				w.err = err
+				return
+			}
+			for _, s := range socks {
 				if s.Proto != "udp" || s.PID == 0 {
 					continue
 				}
@@ -172,9 +178,10 @@ func WatchUDPPorts() *PortWatch {
 }
 
 // Stop ends the watch.
-func (w *PortWatch) Stop() {
+func (w *PortWatch) Stop() error {
 	close(w.stop)
 	<-w.done
+	return w.err
 }
 
 // Owner is every image seen on port ("" if none was).

@@ -103,6 +103,7 @@ type ClientResult struct {
 	Answer  string  `json:"answer"`
 	Error   string  `json:"error"`
 	Stalls  int     `json:"stalls"`
+	Sent    int     `json:"sent"`
 	Count   int     `json:"count"`
 	Failed  int     `json:"failed"`
 	MaxGapS float64 `json:"maxGapSecs"`
@@ -113,12 +114,34 @@ func (r ClientResult) String() string {
 	return string(b)
 }
 
-// RunClient runs one client command and parses its output.
-func RunClient(exe string, args ...string) ClientResult {
-	out, err := exec.Command(exe, args...).Output()
-	var r ClientResult
-	if jerr := json.Unmarshal(lastLine(out), &r); jerr != nil {
-		r.Error = fmt.Sprintf("client output %q: %v / %v", strings.TrimSpace(string(out)), err, jerr)
+// A network refusal is a valid result with exit code 1. A broken probe
+// must fail even tests which expect the request to be blocked.
+func clientResult(out []byte, runErr error) (ClientResult, error) {
+	var exit *exec.ExitError
+	if runErr != nil && (!errors.As(runErr, &exit) || exit.ExitCode() != 1) {
+		return ClientResult{}, fmt.Errorf("client process: %w", runErr)
+	}
+	var wire struct {
+		ClientResult
+		Success *bool `json:"ok"`
+	}
+	if err := json.Unmarshal(lastLine(out), &wire); err != nil {
+		return ClientResult{}, fmt.Errorf("decode client result: %w", err)
+	}
+	if wire.Success == nil || *wire.Success != (runErr == nil) || strings.HasPrefix(wire.Error, "unknown command ") {
+		return ClientResult{}, fmt.Errorf("invalid client status (process error: %v)", runErr)
+	}
+	wire.OK = *wire.Success
+	return wire.ClientResult, nil
+}
+
+func RunClient(t testing.TB, exe string, args ...string) ClientResult {
+	t.Helper()
+	r, err := clientResult(exec.Command(exe, args...).Output())
+	if err != nil {
+		// Some probes run in worker goroutines, where FailNow is unsafe.
+		t.Errorf("%s: %v", filepath.Base(exe), err)
+		return ClientResult{Error: err.Error()}
 	}
 	return r
 }
@@ -223,7 +246,16 @@ type RuleOpts struct {
 // SetRules replaces every rule with one per (exe path → proxy) pair.
 func SetRules(t testing.TB, a *App, rules map[string]string, o map[string]RuleOpts) {
 	t.Helper()
+	setRouting(t, a, "", rules, o)
+}
+
+func setRouting(t testing.TB, a *App, global string, rules map[string]string, o map[string]RuleOpts) {
+	t.Helper()
 	err := a.UpdateConfig(func(c *config.Config) {
+		c.GlobalProxy = global
+		if global != "" {
+			c.KillSwitch = true
+		}
 		c.Rules = nil
 		for path, proxy := range rules {
 			on := true
@@ -254,7 +286,7 @@ func Bool(v bool) *bool { return &v }
 func WaitTunnel(t testing.TB, client string, timeout time.Duration) {
 	t.Helper()
 	err := Eventually(timeout, time.Second, func() error {
-		if r := RunClient(client, "get", "-url", URL(TargetTCP), "-n", "1000", "-stall", "5s"); !r.OK {
+		if r := RunClient(t, client, "get", "-url", URL(TargetTCP), "-n", "1000", "-stall", "5s"); !r.OK {
 			return errors.New(r.String())
 		}
 		return nil

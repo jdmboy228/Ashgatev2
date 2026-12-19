@@ -68,7 +68,9 @@ func exists(p string) bool { _, err := os.Stat(p); return err == nil }
 func TestInstall(t *testing.T) {
 	env := harness.LoadEnv(t)
 	harness.EnsureQuit(env.Exe)
-	_ = harness.EnsureFirewallOn()
+	if err := harness.EnsureFirewallOn(); err != nil {
+		t.Fatal(err)
+	}
 
 	t.Run("FreshInstall", func(t *testing.T) {
 		d := harness.Install(t, env, env.Setup)
@@ -282,7 +284,7 @@ func TestInstall(t *testing.T) {
 			if harness.ServiceState("WinDivert") != "RUNNING" {
 				return errors.New("WinDivert not running")
 			}
-			for _, s := range harness.SocketsOf(pid) {
+			for _, s := range mustSockets(t, pid) {
 				if s.Proto == "tcp" && s.State == harness.TCPListen && s.LPort == 34010 {
 					return nil
 				}
@@ -525,7 +527,9 @@ func checkNothingLeft(t *testing.T, env *harness.Env) {
 			left("WFP kill-switch provider")
 		}
 	}
-	if r, _ := harness.FirewallRules("Ashgate kill switch"); len(r) > 0 {
+	if r, err := harness.FirewallRules("Ashgate kill switch"); err != nil {
+		t.Fatal(err)
+	} else if len(r) > 0 {
 		left(fmt.Sprintf("%d legacy firewall rules \"Ashgate kill switch\"", len(r)))
 	}
 	if k, err := registry.OpenKey(registry.LOCAL_MACHINE, `SYSTEM\CurrentControlSet\Control\Session Manager`, registry.QUERY_VALUE); err == nil {

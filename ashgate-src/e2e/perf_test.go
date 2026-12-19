@@ -235,7 +235,7 @@ func TestPerf(t *testing.T) {
 		for _, c := range []struct{ label, exe string }{{"xhttp", xApp}, {"raw", rApp}} {
 			before, _ := harness.Sample(pid)
 			start := time.Now()
-			r := harness.RunClient(c.exe, "par", "-url", harness.URL(harness.TargetTCP), "-n", fmt.Sprint(25<<20),
+			r := harness.RunClient(t, c.exe, "par", "-url", harness.URL(harness.TargetTCP), "-n", fmt.Sprint(25<<20),
 				"-streams", "8", "-seed", "load-"+c.label, "-stall", "15s")
 			el := time.Since(start)
 			after, _ := harness.Sample(pid)
@@ -297,7 +297,7 @@ func TestPerf(t *testing.T) {
 					return
 				case <-time.After(5 * time.Second):
 				}
-				if r := harness.RunClient(xApp, "churn", "-url", harness.URL(harness.TargetTCP), "-count", "10"); !r.OK {
+				if r := harness.RunClient(t, xApp, "churn", "-url", harness.URL(harness.TargetTCP), "-count", "10"); !r.OK {
 					churnFail.Add(1)
 				}
 			}
@@ -307,7 +307,7 @@ func TestPerf(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			hold = harness.RunClient(rApp, "hold", "-url", harness.URL(harness.TargetTCP),
+			hold = harness.RunClient(t, rApp, "hold", "-url", harness.URL(harness.TargetTCP),
 				"-secs", fmt.Sprint(holdSecs), "-rate", fmt.Sprint(128<<10), "-seed", "hold", "-stall", "10s")
 		}()
 		type sample struct {

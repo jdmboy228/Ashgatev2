@@ -71,7 +71,7 @@ func testUpgrade(t *testing.T, env *harness.Env) {
 	if err := old.StartCapture(); err != nil {
 		t.Fatalf("old version: start capture: %v", err)
 	}
-	if r := harness.RunClient(client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
+	if r := harness.RunClient(t, client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
 		t.Errorf("old version: proxied client failed: %s", r)
 	}
 	// Close and reopen once so window.json exists, then capture on again.
@@ -81,8 +81,8 @@ func testUpgrade(t *testing.T, env *harness.Env) {
 	if err := old.StartCapture(); err != nil {
 		t.Fatalf("old version: start capture: %v", err)
 	}
-	cfgBefore, _ := os.ReadFile(harness.ConfigPath())
-	winBefore, _ := os.ReadFile(filepath.Join(harness.ProgramData(), "window.json"))
+	cfgBefore := mustReadFile(t, harness.ConfigPath())
+	winBefore := mustReadFile(t, filepath.Join(harness.ProgramData(), "window.json"))
 
 	// Upgrade while the old window runs with capture on.
 	harness.Install(t, env, env.Setup)
@@ -96,11 +96,11 @@ func testUpgrade(t *testing.T, env *harness.Env) {
 	if !strings.Contains(out, version.Version) {
 		t.Errorf("after upgrade `ashgate version` = %q, want %s", out, version.Version)
 	}
-	cfgAfter, _ := os.ReadFile(harness.ConfigPath())
+	cfgAfter := mustReadFile(t, harness.ConfigPath())
 	if !bytes.Equal(cfgBefore, cfgAfter) {
 		t.Errorf("the installer changed config.json")
 	}
-	if winAfter, _ := os.ReadFile(filepath.Join(harness.ProgramData(), "window.json")); !bytes.Equal(winBefore, winAfter) {
+	if winAfter := mustReadFile(t, filepath.Join(harness.ProgramData(), "window.json")); !bytes.Equal(winBefore, winAfter) {
 		t.Errorf("the installer changed window.json")
 	}
 	if !exists(filepath.Join(harness.ProgramData(), "resume-capture")) {
@@ -117,17 +117,23 @@ func testUpgrade(t *testing.T, env *harness.Env) {
 	if err != nil {
 		t.Errorf("after upgrade: %v", err)
 	}
-	if r := harness.RunClient(client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
+	if r := harness.RunClient(t, client, "get", "-url", harness.URL(harness.TargetTCP), "-n", "1000000"); !r.OK {
 		t.Errorf("after upgrade: proxied client failed: %s", r)
 	}
-	if legacy, _ := harness.FirewallRules("Ashgate kill switch"); len(legacy) > 0 {
+	if legacy, err := harness.FirewallRules("Ashgate kill switch"); err != nil {
+		t.Fatal(err)
+	} else if len(legacy) > 0 {
 		t.Errorf("after upgrade: %d legacy Windows Firewall rules \"Ashgate kill switch\" were not cleaned up", len(legacy))
 	}
 	// The new version may add fields with defaults; nothing else may change.
-	cfgNew, _ := os.ReadFile(harness.ConfigPath())
+	cfgNew := mustReadFile(t, harness.ConfigPath())
 	var o, n any
-	_ = json.Unmarshal(cfgBefore, &o)
-	_ = json.Unmarshal(cfgNew, &n)
+	if err := json.Unmarshal(cfgBefore, &o); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(cfgNew, &n); err != nil {
+		t.Fatal(err)
+	}
 	if diff := subset(o, n, "config"); diff != "" {
 		t.Errorf("upgrade lost or changed settings: %s", diff)
 	}

@@ -318,10 +318,23 @@ func readTable(proc *windows.LazyProc, af, class uintptr) ([]byte, error) {
 func port(b []byte) int { return int(b[0])<<8 | int(b[1]) }
 
 // Sockets lists every TCP and UDP socket with its owning process.
-func Sockets() []Sock {
+// An error identifies each failed family. Never use partial tables as evidence.
+func Sockets() ([]Sock, error) {
+	var failures []error
+	table := func(name string, proc *windows.LazyProc, af, class uintptr, rowSize int) []byte {
+		b, err := readTable(proc, af, class)
+		if err == nil && (len(b) < 4 || uint64(binary.LittleEndian.Uint32(b)) > uint64((len(b)-4)/rowSize)) {
+			err = fmt.Errorf("truncated socket table (%d bytes)", len(b))
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", name, err))
+			return nil
+		}
+		return b
+	}
 	var out []Sock
 	const ownerPIDAll = 5 // TCP_TABLE_OWNER_PID_ALL
-	if b, err := readTable(pGetExtendedTcpTable, windows.AF_INET, ownerPIDAll); err == nil && len(b) >= 4 {
+	if b := table("tcp4", pGetExtendedTcpTable, windows.AF_INET, ownerPIDAll, 24); b != nil {
 		n := int(binary.LittleEndian.Uint32(b))
 		for i := 0; i < n && 4+(i+1)*24 <= len(b); i++ {
 			r := b[4+i*24:]
@@ -331,7 +344,7 @@ func Sockets() []Sock {
 				PID: binary.LittleEndian.Uint32(r[20:])})
 		}
 	}
-	if b, err := readTable(pGetExtendedTcpTable, windows.AF_INET6, ownerPIDAll); err == nil && len(b) >= 4 {
+	if b := table("tcp6", pGetExtendedTcpTable, windows.AF_INET6, ownerPIDAll, 56); b != nil {
 		n := int(binary.LittleEndian.Uint32(b))
 		const sz = 56
 		for i := 0; i < n && 4+(i+1)*sz <= len(b); i++ {
@@ -343,7 +356,7 @@ func Sockets() []Sock {
 		}
 	}
 	const udpOwnerPID = 1 // UDP_TABLE_OWNER_PID
-	if b, err := readTable(pGetExtendedUdpTable, windows.AF_INET, udpOwnerPID); err == nil && len(b) >= 4 {
+	if b := table("udp4", pGetExtendedUdpTable, windows.AF_INET, udpOwnerPID, 12); b != nil {
 		n := int(binary.LittleEndian.Uint32(b))
 		for i := 0; i < n && 4+(i+1)*12 <= len(b); i++ {
 			r := b[4+i*12:]
@@ -351,7 +364,7 @@ func Sockets() []Sock {
 				LPort: port(r[4:]), PID: binary.LittleEndian.Uint32(r[8:])})
 		}
 	}
-	if b, err := readTable(pGetExtendedUdpTable, windows.AF_INET6, udpOwnerPID); err == nil && len(b) >= 4 {
+	if b := table("udp6", pGetExtendedUdpTable, windows.AF_INET6, udpOwnerPID, 28); b != nil {
 		n := int(binary.LittleEndian.Uint32(b))
 		const sz = 28
 		for i := 0; i < n && 4+(i+1)*sz <= len(b); i++ {
@@ -360,36 +373,47 @@ func Sockets() []Sock {
 				LPort: port(r[20:]), PID: binary.LittleEndian.Uint32(r[24:])})
 		}
 	}
-	return out
+	if len(failures) > 0 {
+		return nil, errors.Join(failures...)
+	}
+	return out, nil
 }
 
 // SocketsOf filters Sockets by owner.
-func SocketsOf(pids ...uint32) []Sock {
+func SocketsOf(pids ...uint32) ([]Sock, error) {
+	socks, err := Sockets()
+	if err != nil {
+		return nil, err
+	}
 	want := map[uint32]bool{}
 	for _, p := range pids {
 		want[p] = true
 	}
 	var out []Sock
-	for _, s := range Sockets() {
+	for _, s := range socks {
 		if want[s.PID] {
 			out = append(out, s)
 		}
 	}
-	return out
+	return out, nil
 }
 
 // OwnerOf finds the process whose TCP socket has local address local and
 // peer remote: the other end of a connection a server accepted.
-func OwnerOf(local, remote *net.TCPAddr) uint32 {
-	for _, s := range Sockets() {
+func OwnerOf(local, remote *net.TCPAddr) (uint32, error) {
+	socks, err := Sockets()
+	if err != nil {
+		return 0, err
+	}
+	for _, s := range socks {
 		if s.Proto != "tcp" || s.LPort != local.Port || s.RPort != remote.Port {
 			continue
 		}
 		if s.Local.Equal(local.IP) || (s.Local.IsUnspecified()) {
-			return s.PID
+			return s.PID, nil
 		}
 	}
-	return 0
+	return 0, nil
 }
 
 // PortFree reports whether a TCP port can be bound on loopback.

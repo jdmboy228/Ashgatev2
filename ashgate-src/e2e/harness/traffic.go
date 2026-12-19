@@ -4,11 +4,11 @@ package harness
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os/exec"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 )
 
@@ -29,6 +29,7 @@ type Request struct {
 // answer. Failover judges a server by traffic like this; a tunnel nobody
 // uses is not checked at all.
 type Traffic struct {
+	tb   testing.TB
 	stop chan struct{}
 	wg   sync.WaitGroup
 	mu   sync.Mutex
@@ -36,8 +37,8 @@ type Traffic struct {
 }
 
 // StartTraffic starts the requests of the client exe.
-func StartTraffic(exe string, every time.Duration) *Traffic {
-	t := &Traffic{stop: make(chan struct{})}
+func StartTraffic(tb testing.TB, exe string, every time.Duration) *Traffic {
+	t := &Traffic{tb: tb, stop: make(chan struct{})}
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
@@ -65,12 +66,13 @@ func (t *Traffic) one(exe string) {
 	defer cancel()
 	out, err := exec.CommandContext(ctx, exe, "get", "-url", URL(TargetTCP), "-n", "20000", "-stall", "3s").Output()
 	r.End = time.Now()
-	var res ClientResult
-	switch jerr := json.Unmarshal(lastLine(out), &res); {
+	res, probeErr := clientResult(out, err)
+	switch {
 	case ctx.Err() != nil:
 		r.Error = "no answer, gave up"
-	case jerr != nil:
-		r.Error = fmt.Sprintf("client output %q: %v", strings.TrimSpace(string(out)), err)
+	case probeErr != nil:
+		t.tb.Errorf("traffic: %v", probeErr)
+		r.Error = probeErr.Error()
 	default:
 		r.OK, r.Error = res.OK, res.Error
 	}
@@ -128,7 +130,7 @@ func WaitActive(a *App, client, want string, timeout time.Duration) (time.Time, 
 	if strings.Contains(ActiveServer(a), want) {
 		return time.Now(), nil
 	}
-	tr := StartTraffic(client, time.Second)
+	tr := StartTraffic(a.t, client, time.Second)
 	defer tr.Stop()
 	var at time.Time
 	err := Eventually(timeout, 500*time.Millisecond, func() error {

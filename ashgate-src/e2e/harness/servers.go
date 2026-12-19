@@ -25,6 +25,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"testing"
 	"time"
 
 	"github.com/xtls/xray-core/core"
@@ -216,6 +217,9 @@ func (g *Gate) close() { _ = g.ln.Close(); g.Set(GateRefuse) }
 // Fixture is everything a connectivity test needs on the runner: two
 // Xray servers like a 3x-ui panel gives, the subscription, the targets.
 type Fixture struct {
+	// HTTPRedirect maps encrypted DNS destinations to local TLS fixtures.
+	HTTPRedirect sync.Map // string -> string
+
 	Dir       string
 	XHTTP     *Gate
 	RAW       *Gate
@@ -432,7 +436,12 @@ func StartFixture(env *Env) (*Fixture, error) {
 		f.Close()
 		return nil, err
 	}
-	f.HTTP.Dial = redirect
+	f.HTTP.Dial = func(network, addr string) (net.Conn, error) {
+		if local, ok := f.HTTPRedirect.Load(addr); ok {
+			return net.Dial(network, local.(string))
+		}
+		return redirect(network, addr)
+	}
 	return f, nil
 }
 
@@ -534,10 +543,11 @@ type Access struct {
 var accessRE = regexp.MustCompile(`^(\d{4}/\d\d/\d\d \d\d:\d\d:\d\d(?:\.\d+)?) from (\S+) accepted (tcp|udp):(\S+) \[(\S+) (?:->|>>) (\S+)\](?: email: (\S+))?`)
 
 // AccessLog parses the access log so far.
-func (f *Fixture) AccessLog() []Access {
+func (f *Fixture) AccessLog(tb testing.TB) []Access {
+	tb.Helper()
 	b, err := os.ReadFile(f.accessLog)
 	if err != nil {
-		return nil
+		tb.Fatalf("Xray access log: %v", err)
 	}
 	var out []Access
 	sc := bufio.NewScanner(bytes.NewReader(b))
@@ -547,16 +557,25 @@ func (f *Fixture) AccessLog() []Access {
 		if m == nil {
 			continue
 		}
-		t, _ := time.ParseInLocation("2006/01/02 15:04:05.999999", m[1], time.Local)
+		t, err := time.ParseInLocation("2006/01/02 15:04:05.999999", m[1], time.Local)
+		if err != nil {
+			tb.Fatalf("Xray access timestamp: %v", err)
+		}
 		out = append(out, Access{Time: t, Network: m[3], Dest: m[4], Inbound: m[5], Outbound: m[6], Email: m[7]})
+	}
+	if err := sc.Err(); err != nil {
+		tb.Fatalf("scan Xray access log: %v", err)
+	}
+	if len(out) == 0 {
+		tb.Fatal("no parseable Xray access records")
 	}
 	return out
 }
 
 // AccessSince returns the lines at or after t whose destination contains dest.
-func (f *Fixture) AccessSince(t time.Time, dest string) []Access {
+func (f *Fixture) AccessSince(tb testing.TB, t time.Time, dest string) []Access {
 	var out []Access
-	for _, a := range f.AccessLog() {
+	for _, a := range f.AccessLog(tb) {
 		if !a.Time.Before(t.Add(-time.Second)) && strings.Contains(a.Dest, dest) {
 			out = append(out, a)
 		}
