@@ -1,0 +1,341 @@
+{
+  "bad_escape": {
+    "error": "Не удалось разобрать ссылку VLESS"
+  },
+  "bad_key": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный публичный ключ (pbk)"
+  },
+  "bad_pin": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный отпечаток сертификата (pcs): нужен SHA-256 из 64 шестнадцатеричных цифр"
+  },
+  "bad_port": {
+    "error": "Не удалось разобрать ссылку VLESS"
+  },
+  "blank": {
+    "error": "Не удалось разобрать ссылку VLESS"
+  },
+  "compact_uuid": {
+    "parsed": {
+      "address": "192.0.2.1:1",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "defaults": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "duplicate_query": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "ws",
+        "path": "first",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "empty_name": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "empty_port": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "encryption": {
+    "error": "Не удалось разобрать ссылку VLESS: шифрование должно быть none"
+  },
+  "escaped_name": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "name": "Тест A 1-B",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "explicit_none": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "pbk": "invalid",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "flow": {
+    "error": "Не удалось разобрать ссылку VLESS: flow old не поддерживается (нужен xtls-rprx-vision)"
+  },
+  "grpc_alias": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "grpc",
+        "security": "none",
+        "serviceName": "alias",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "grpc_path": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "authority": "example.com",
+        "encryption": "none",
+        "mode": "multi",
+        "network": "grpc",
+        "security": "none",
+        "serviceName": "svc",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "grpc_precedence": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "grpc",
+        "path": "/keep",
+        "security": "none",
+        "serviceName": "first",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "inferred_reality": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "fp": "firefox",
+        "network": "tcp",
+        "pbk": "__________________________________________8",
+        "security": "reality",
+        "sni": "example.com",
+        "spx": "/",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "ipv6": {
+    "parsed": {
+      "address": "[2001:db8::1]:65535",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "leading_zero": {
+    "parsed": {
+      "address": "vpn.example.test:00443",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "long_sid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный short id (sid)"
+  },
+  "missing_host": {
+    "error": "Не удалось разобрать ссылку VLESS: в ссылке нет адреса сервера"
+  },
+  "missing_uuid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный UUID"
+  },
+  "no_key": {
+    "error": "Не удалось разобрать ссылку VLESS: для REALITY нужен публичный ключ (pbk)"
+  },
+  "no_service": {
+    "error": "Не удалось разобрать ссылку VLESS: для gRPC укажите serviceName"
+  },
+  "no_sni": {
+    "error": "Не удалось разобрать ссылку VLESS: для REALITY укажите SNI"
+  },
+  "nonhex_sid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный short id (sid)"
+  },
+  "nonhex_uuid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный UUID"
+  },
+  "odd_sid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный short id (sid)"
+  },
+  "overflow_port": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный порт"
+  },
+  "padded_url_key": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный публичный ключ (pbk)"
+  },
+  "pin_alias": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "fp": "firefox",
+        "network": "tcp",
+        "pcs": "efefefefefefefefefefefefefefefefefefefefefefefefefefefefefefefef",
+        "security": "tls",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "pins": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "fp": "random",
+        "network": "tcp",
+        "pcs": "abababababababababababababababababababababababababababababababab,cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
+        "security": "tls",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "raw": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "flow": "xtls-rprx-vision-udp443",
+        "headerType": "http",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "reality_aliases": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "fp": "firefox",
+        "network": "tcp",
+        "pbk": "__________________________________________8",
+        "security": "reality",
+        "sid": "0123456789ABCDEF",
+        "sni": "example.com",
+        "spx": "/a",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "scheme": {
+    "error": "Не удалось разобрать ссылку VLESS"
+  },
+  "security": {
+    "error": "Не удалось разобрать ссылку VLESS: защита bad не поддерживается"
+  },
+  "short_key": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный публичный ключ (pbk)"
+  },
+  "short_uuid": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный UUID"
+  },
+  "split": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "flow": "xtls-rprx-vision",
+        "fp": "firefox",
+        "network": "xhttp",
+        "security": "tls",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "transport": {
+    "error": "Не удалось разобрать ссылку VLESS: транспорт quic не поддерживается (нужен tcp/raw, xhttp, ws, grpc или httpupgrade)"
+  },
+  "unicode_limit": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "name": "ЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯЯ",
+      "vless": {
+        "encryption": "none",
+        "network": "tcp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "upgrade": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "allowInsecure": true,
+        "encryption": "none",
+        "host": "example.com",
+        "network": "httpupgrade",
+        "path": "/up",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "websocket": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "allowInsecure": true,
+        "alpn": "h2,http/1.1",
+        "encryption": "none",
+        "fp": "chrome",
+        "host": "example.com",
+        "network": "ws",
+        "path": "/a?b=+&c=2",
+        "security": "tls",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "zero_port": {
+    "error": "Не удалось разобрать ссылку VLESS: неверный порт"
+  }
+}

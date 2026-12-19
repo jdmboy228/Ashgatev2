@@ -1,0 +1,202 @@
+{
+  "array": {
+    "error": "Не удалось разобрать ссылку VLESS: поле extra должно быть JSON-объектом"
+  },
+  "bad_left": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingBytes"
+  },
+  "bad_right": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingBytes"
+  },
+  "bool": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.noGRPCHeader"
+  },
+  "buffer": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.scMaxBufferedPosts"
+  },
+  "conflict": {
+    "error": "Не удалось разобрать ссылку VLESS: в extra.xmux нельзя указывать maxConnections и maxConcurrency одновременно"
+  },
+  "download": {
+    "error": "Не удалось разобрать ссылку VLESS: недопустимый параметр extra: downloadSettings"
+  },
+  "empty": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "xhttp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "empty_range": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingBytes"
+  },
+  "escaped_size": {
+    "error": "Не удалось разобрать ссылку VLESS: поле extra слишком велико"
+  },
+  "get": {
+    "error": "Не удалось разобрать ссылку VLESS: extra.uplinkHTTPMethod=GET допустим только в режиме packet-up"
+  },
+  "header_count": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.headers: слишком много заголовков"
+  },
+  "headers_type": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.headers"
+  },
+  "host": {
+    "error": "Не удалось разобрать ссылку VLESS: в extra.headers нельзя переопределять заголовок Host"
+  },
+  "interval": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.scMinPostsIntervalMs"
+  },
+  "invalid": {
+    "error": "Не удалось разобрать ссылку VLESS: поле extra не является JSON"
+  },
+  "keepalive": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xmux.hKeepAlivePeriod"
+  },
+  "long_token": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingHeader"
+  },
+  "method": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingMethod"
+  },
+  "mode": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.mode"
+  },
+  "name": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное имя заголовка в extra.headers"
+  },
+  "nested": {
+    "error": "Не удалось разобрать ссылку VLESS: недопустимый параметр extra: extra"
+  },
+  "null": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "network": "xhttp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "null_fields": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "extra": {
+          "mode": null
+        },
+        "network": "xhttp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "null_value": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение заголовка в extra.headers"
+  },
+  "oversize": {
+    "error": "Не удалось разобрать ссылку VLESS: поле extra слишком велико"
+  },
+  "packet_get": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "extra": {
+          "uplinkHTTPMethod": "GET"
+        },
+        "mode": "packet-up",
+        "network": "xhttp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "padding": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingBytes"
+  },
+  "partial_range": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingBytes"
+  },
+  "placement": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingPlacement"
+  },
+  "post": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.scMaxEachPostBytes"
+  },
+  "range_type": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingBytes"
+  },
+  "server_only": {
+    "error": "Не удалось разобрать ссылку VLESS: параметр extra.h2Params используется только на сервере Xray и не применяется на клиенте"
+  },
+  "stream": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.scStreamUpServerSecs"
+  },
+  "token": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xPaddingKey"
+  },
+  "valid": {
+    "parsed": {
+      "address": "vpn.example.test:443",
+      "vless": {
+        "encryption": "none",
+        "extra": {
+          "headers": {
+            "X-Test": "a+b"
+          },
+          "mode": "auto",
+          "noGRPCHeader": false,
+          "noSSEHeader": true,
+          "scMaxBufferedPosts": 1024,
+          "scMaxEachPostBytes": 10485760,
+          "scMinPostsIntervalMs": "0",
+          "scStreamUpServerSecs": "0-3600",
+          "uplinkHTTPMethod": "POST",
+          "xPaddingBytes": "65536-1",
+          "xPaddingHeader": "X-Pad",
+          "xPaddingKey": "k",
+          "xPaddingMethod": "tokenish",
+          "xPaddingObfsMode": true,
+          "xPaddingPlacement": "queryInHeader",
+          "xmux": {
+            "cMaxReuseTimes": 100000,
+            "hKeepAlivePeriod": -1,
+            "hMaxRequestTimes": 100000,
+            "hMaxReusableSecs": 86400,
+            "maxConcurrency": 1024,
+            "maxConnections": 0
+          }
+        },
+        "network": "xhttp",
+        "security": "none",
+        "uuid": "00000000-0000-4000-8000-000000000001"
+      }
+    }
+  },
+  "value": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение заголовка в extra.headers"
+  },
+  "verb": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.uplinkHTTPMethod"
+  },
+  "verb_type": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.uplinkHTTPMethod"
+  },
+  "xmux_key": {
+    "error": "Не удалось разобрать ссылку VLESS: недопустимый параметр extra.xmux: bad"
+  },
+  "xmux_limit": {
+    "error": "Не удалось разобрать ссылку VLESS: неверное значение extra.xmux.maxConnections"
+  },
+  "xmux_type": {
+    "error": "Не удалось разобрать ссылку VLESS: поле extra.xmux должно быть JSON-объектом"
+  }
+}
