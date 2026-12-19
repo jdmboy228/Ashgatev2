@@ -568,9 +568,9 @@ func canonicalAppIDSet(appIDs [][]byte) string {
 	if len(appIDs) == 0 {
 		return ""
 	}
-	sorted := make([][]byte, len(appIDs))
-	copy(sorted, appIDs)
-	if len(sorted) > 1 {
+	sorted := appIDs
+	if !slices.IsSortedFunc(appIDs, bytes.Compare) {
+		sorted = slices.Clone(appIDs)
 		slices.SortFunc(sorted, bytes.Compare)
 	}
 	var total int
