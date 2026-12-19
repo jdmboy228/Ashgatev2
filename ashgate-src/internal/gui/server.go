@@ -645,12 +645,6 @@ const (
 
 var errForbidden = errors.New("forbidden")
 
-// authorized accepts requests addressed to the loopback listener that carry
-// a valid window or scoped local-test token.
-func (c *controller) authorized(r *http.Request) bool {
-	return c.authLevel(r) != authNone
-}
-
 // authLevel authenticates requests addressed to the loopback listener and
 // returns whether the caller presented the window token (authUI), the scoped
 // local-test token while AllowLocalTests is enabled (authTest), or neither

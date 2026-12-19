@@ -1153,15 +1153,6 @@ func webViewBaseDir() (string, error) {
 	return os.TempDir(), nil
 }
 
-// webViewDataDir is the WebView2 profile of the window, under webViewBaseDir.
-func webViewDataDir() (string, error) {
-	base, err := webViewBaseDir()
-	if err != nil {
-		return "", err
-	}
-	return filepath.Join(base, "Ashgate", "WebView2"), nil
-}
-
 // openRelRoot opens absPath anchored at its admin-owned volume root (e.g. C:\)
 // via volRoot.OpenRoot(rel) so Go opens every user-owned component with
 // OBJ_DONT_REPARSE and refuses NTFS junctions and escaping symlinks.

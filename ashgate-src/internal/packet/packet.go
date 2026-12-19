@@ -607,20 +607,6 @@ func fold(sum uint32) uint16 {
 	return ^uint16(sum)
 }
 
-func itoa(p uint16) string {
-	if p == 0 {
-		return "0"
-	}
-	var b [5]byte
-	i := len(b)
-	for p > 0 {
-		i--
-		b[i] = byte('0' + p%10)
-		p /= 10
-	}
-	return string(b[i:])
-}
-
 // Loopback reports 127.0.0.0/8 or ::1.
 func Loopback(a Addr) bool {
 	if a.Len == 4 {
