@@ -475,9 +475,7 @@ func clientJSON(c ClientConfig, includeRUCIDRs, includePrivateSOCKS bool) ([]byt
 		// pipelined download from stalling, so throughput wins over the few
 		// MiB it pins. The memory savings we keep are elsewhere (the
 		// WinDivert recycle cap and the soft GC limit).
-		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
-			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5,
-		}}},
+		"policy": json.RawMessage(`{"levels":{"0":{"connIdle":1800,"downlinkOnly":5,"uplinkOnly":2}}}`),
 	}
 	if len(c.Routing.DNS) > 0 {
 		dnsOut := map[string]any{"tag": tagDNS, "protocol": "dns"}
