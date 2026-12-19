@@ -1,0 +1,152 @@
+{
+  "dns": {
+    "queryStrategy": "UseIP",
+    "servers": [
+      {
+        "address": "https://example.com/dns-query",
+        "domains": [
+          "domain:proxy.example.com"
+        ],
+        "finalQuery": true,
+        "skipFallback": true
+      },
+      {
+        "address": "localhost",
+        "domains": [
+          "domain:ru",
+          "domain:example.com"
+        ],
+        "finalQuery": true,
+        "skipFallback": true
+      },
+      "https://example.com/dns-query",
+      "tcp://192.0.2.53:53"
+    ]
+  },
+  "inbounds": null,
+  "log": {
+    "loglevel": "info"
+  },
+  "outbounds": [
+    {
+      "protocol": "vless",
+      "settings": {
+        "vnext": [
+          {
+            "address": "192.0.2.1",
+            "port": 443,
+            "users": [
+              {
+                "encryption": "none",
+                "id": "00000000-0000-4000-8000-000000000001"
+              }
+            ]
+          }
+        ]
+      },
+      "streamSettings": {
+        "network": "raw",
+        "security": "tls",
+        "tlsSettings": {
+          "fingerprint": "firefox",
+          "serverName": "vpn.example.test"
+        }
+      },
+      "tag": "proxy"
+    },
+    {
+      "protocol": "dns",
+      "settings": {
+        "rewriteAddress": "192.0.2.53",
+        "rewriteNetwork": "tcp",
+        "rewritePort": 53,
+        "rules": [
+          {
+            "action": "hijack",
+            "qType": "1,28"
+          },
+          {
+            "action": "direct",
+            "domain": [
+              "domain:proxy.example.com"
+            ]
+          },
+          {
+            "action": "return",
+            "domain": [
+              "domain:ru",
+              "domain:example.com"
+            ]
+          },
+          {
+            "action": "direct"
+          }
+        ]
+      },
+      "streamSettings": {
+        "sockopt": {
+          "dialerProxy": "proxy"
+        }
+      },
+      "tag": "dns-out"
+    },
+    {
+      "protocol": "freedom",
+      "tag": "direct"
+    }
+  ],
+  "policy": {
+    "levels": {
+      "0": {
+        "connIdle": 1800,
+        "downlinkOnly": 5,
+        "uplinkOnly": 2
+      }
+    }
+  },
+  "routing": {
+    "domainStrategy": "AsIs",
+    "rules": [
+      {
+        "inboundTag": [
+          "ashgate"
+        ],
+        "outboundTag": "dns-out",
+        "port": "53",
+        "type": "field"
+      },
+      {
+        "domain": [
+          "domain:proxy.example.com"
+        ],
+        "inboundTag": [
+          "ashgate"
+        ],
+        "outboundTag": "proxy",
+        "type": "field"
+      },
+      {
+        "inboundTag": [
+          "ashgate"
+        ],
+        "ip": [
+          "198.51.100.0/24",
+          "203.0.113.1/32"
+        ],
+        "outboundTag": "proxy",
+        "type": "field"
+      },
+      {
+        "domain": [
+          "domain:ru",
+          "domain:example.com"
+        ],
+        "inboundTag": [
+          "ashgate"
+        ],
+        "outboundTag": "direct",
+        "type": "field"
+      }
+    ]
+  }
+}
