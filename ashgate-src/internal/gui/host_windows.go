@@ -451,40 +451,28 @@ func (h *host) browse() (string, error) {
 	if h.w == nil {
 		return "", errors.New("выбор файла доступен в окне Windows")
 	}
-	type result struct {
-		path string
-		err  error
-	}
-	ch := make(chan result, 1)
-	h.w.Dispatch(func() {
-		p, err := openExe(h.hwnd.Load())
-		ch <- result{p, err}
-	})
-	var done <-chan struct{}
-	if h.ctrl != nil {
-		done = h.ctrl.done
-	}
-	select {
-	case res := <-ch:
-		return res.path, res.err
-	case <-done:
-		return "", errors.New("окно закрывается")
-	}
+	return h.runFileDialog(openExe)
 }
 
-// saveZip asks where to save the diagnostic ZIP. It runs the dialog on the
-// UI thread, like browse, because the native dialog belongs to that thread.
+// saveZip asks where to save the diagnostic ZIP.
 func (h *host) saveZip(defaultName string) (string, error) {
 	if h.w == nil {
 		return "", errors.New("экспорт доступен в окне Windows")
 	}
+	return h.runFileDialog(func(owner uintptr) (string, error) {
+		return saveZip(owner, defaultName)
+	})
+}
+
+// Native file dialogs must run on the UI thread that owns the window.
+func (h *host) runFileDialog(show func(uintptr) (string, error)) (string, error) {
 	type result struct {
 		path string
 		err  error
 	}
 	ch := make(chan result, 1)
 	h.w.Dispatch(func() {
-		p, err := saveZip(h.hwnd.Load(), defaultName)
+		p, err := show(h.hwnd.Load())
 		ch <- result{p, err}
 	})
 	var done <-chan struct{}
