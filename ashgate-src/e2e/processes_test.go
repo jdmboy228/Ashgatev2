@@ -484,16 +484,3 @@ func waitKillRules(program string, timeout time.Duration) error {
 		return nil
 	})
 }
-
-func waitNoKillRules(timeout time.Duration) error {
-	return harness.Eventually(timeout, 100*time.Millisecond, func() error {
-		st, err := killswitch.InspectWFP()
-		if err != nil {
-			return err
-		}
-		if len(st.Filters) > 0 {
-			return fmt.Errorf("%d WFP kill-switch filters still present", len(st.Filters))
-		}
-		return nil
-	})
-}

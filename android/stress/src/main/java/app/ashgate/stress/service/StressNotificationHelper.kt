@@ -75,14 +75,9 @@ internal class StressNotificationHelper(
         }
     }
 
-    @Suppress("DEPRECATION")
     fun stopForegroundCompat() {
         try {
-            if (Build.VERSION.SDK_INT >= 24) {
-                service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
-            } else {
-                service.stopForeground(true)
-            }
+            service.stopForeground(Service.STOP_FOREGROUND_REMOVE)
         } catch (_: Exception) {
         }
     }

@@ -215,7 +215,7 @@ func (o *Op) End(err error, attrs ...any) {
 		duration = 0
 	}
 	result := ClassifyResult(err)
-	level := o.level
+	var level slog.Level
 	switch result {
 	case "ok":
 		level = o.level

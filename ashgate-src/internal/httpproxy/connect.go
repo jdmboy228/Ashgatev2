@@ -90,7 +90,7 @@ func dnsExchange(ctx context.Context, conn net.Conn, query []byte) ([]byte, erro
 		return nil, err
 	}
 	n := binary.BigEndian.Uint16(lenb[:])
-	if n == 0 || n > 65535 {
+	if n == 0 {
 		return nil, fmt.Errorf("http proxy: dns response length %d", n)
 	}
 	buf := make([]byte, n)

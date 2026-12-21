@@ -87,6 +87,27 @@ func TestPrepareAppTargetChunksAndCanonicalKeys(t *testing.T) {
 	}
 }
 
+func TestCanonicalAppIDSetBytes(t *testing.T) {
+	const want = "\x00\x00\x00\x00" +
+		"\x02\x00\x00\x00\x00\xff" +
+		"\x02\x00\x00\x00\x00\xff" +
+		"\x01\x00\x00\x00\xff"
+	for _, ids := range [][][]byte{
+		{nil, {0, 0xff}, {0, 0xff}, {0xff}},
+		{{0xff}, {0, 0xff}, nil, {0, 0xff}},
+	} {
+		before := slices.Clone(ids)
+		got := canonicalAppIDSet(ids)
+		if !slices.EqualFunc(ids, before, bytes.Equal) {
+			t.Fatal("canonicalAppIDSet reordered input")
+		}
+		ids[1][0] = 1
+		if got != want {
+			t.Fatalf("canonicalAppIDSet = %x, want %x", got, want)
+		}
+	}
+}
+
 func TestParseWFPFilterAndMatchesSpec(t *testing.T) {
 	id1 := encodeAppIDUTF16(`\device\harddiskvolume3\apps\one.exe`)
 	id2 := encodeAppIDUTF16(`\device\harddiskvolume3\apps\two.exe`)

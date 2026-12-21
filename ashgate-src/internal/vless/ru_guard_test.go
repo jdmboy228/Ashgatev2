@@ -43,11 +43,11 @@ type stubOutbound struct {
 	calls int
 }
 
-func (s *stubOutbound) Start() error                               { return nil }
-func (s *stubOutbound) Close() error                               { return nil }
-func (s *stubOutbound) Tag() string                                { return s.tag }
-func (s *stubOutbound) SenderSettings() *serial.TypedMessage       { return nil }
-func (s *stubOutbound) ProxySettings() *serial.TypedMessage        { return nil }
+func (s *stubOutbound) Start() error                                  { return nil }
+func (s *stubOutbound) Close() error                                  { return nil }
+func (s *stubOutbound) Tag() string                                   { return s.tag }
+func (s *stubOutbound) SenderSettings() *serial.TypedMessage          { return nil }
+func (s *stubOutbound) ProxySettings() *serial.TypedMessage           { return nil }
 func (s *stubOutbound) Dispatch(_ context.Context, _ *transport.Link) { s.calls++ }
 
 func makeDispatchCtx(inboundTag string, target xnet.Destination, routeDomain string) (context.Context, *session.Outbound) {
@@ -198,7 +198,7 @@ func TestRUGuardWrapOutboundRerouteAndObserver(t *testing.T) {
 	}
 
 	// 2. Cached RU IPv4 WITH sniffed non-RU domain -> stays on proxyH, no WARN.
-	ctx, ob = makeDispatchCtx("tun", xnet.TCPDestination(xnet.ParseAddress("185.53.177.10"), 443), "example.com")
+	ctx, _ = makeDispatchCtx("tun", xnet.TCPDestination(xnet.ParseAddress("185.53.177.10"), 443), "example.com")
 	wrapped.Dispatch(ctx, link)
 	if proxyH.calls != 1 || directH.calls != 1 {
 		t.Fatalf("sniffed non-RU domain on cached IP: proxy=%d direct=%d", proxyH.calls, directH.calls)

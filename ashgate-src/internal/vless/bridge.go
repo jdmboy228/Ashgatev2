@@ -475,9 +475,7 @@ func clientJSON(c ClientConfig, includeRUCIDRs, includePrivateSOCKS bool) ([]byt
 		// pipelined download from stalling, so throughput wins over the few
 		// MiB it pins. The memory savings we keep are elsewhere (the
 		// WinDivert recycle cap and the soft GC limit).
-		"policy": map[string]any{"levels": map[string]any{"0": map[string]any{
-			"connIdle": 1800, "uplinkOnly": 2, "downlinkOnly": 5,
-		}}},
+		"policy": json.RawMessage(`{"levels":{"0":{"connIdle":1800,"downlinkOnly":5,"uplinkOnly":2}}}`),
 	}
 	if len(c.Routing.DNS) > 0 {
 		dnsOut := map[string]any{"tag": tagDNS, "protocol": "dns"}
@@ -687,12 +685,23 @@ func ruCIDRs() []string {
 // domainRules turns plain domains into Xray rules that also match
 // subdomains: "gosuslugi.ru" covers "www.gosuslugi.ru".
 func domainRules(domains []string) []string {
+	const prefix = "domain:"
 	out := make([]string, 0, len(domains))
+	size := 0
 	for _, d := range domains {
 		d = strings.TrimSpace(d)
 		if d != "" {
-			out = append(out, "domain:"+d)
+			out = append(out, d)
+			size += len(prefix) + len(d)
 		}
+	}
+	var rules strings.Builder
+	rules.Grow(size)
+	for i, d := range out {
+		start := rules.Len()
+		rules.WriteString(prefix)
+		rules.WriteString(d)
+		out[i] = rules.String()[start:]
 	}
 	return out
 }

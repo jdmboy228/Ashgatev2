@@ -59,7 +59,8 @@ func Parse(body []byte) (entries []Entry, skipped int) {
 		if line == "" {
 			continue
 		}
-		if !strings.HasPrefix(strings.ToLower(line), "vless://") {
+		const prefix = "vless://"
+		if len(line) < len(prefix) || !strings.EqualFold(line[:len(prefix)], prefix) {
 			skipped++
 			continue
 		}
@@ -78,7 +79,13 @@ func decode(body []byte) string {
 	if strings.Contains(text, "://") {
 		return text
 	}
-	compact := strings.Join(strings.Fields(text), "")
+	compact := text
+	for i := 0; i < len(text); i++ {
+		if text[i] <= ' ' || text[i] >= 0x80 {
+			compact = strings.Join(strings.Fields(text), "")
+			break
+		}
+	}
 	for _, enc := range []*base64.Encoding{base64.StdEncoding, base64.RawStdEncoding, base64.URLEncoding, base64.RawURLEncoding} {
 		if raw, err := enc.DecodeString(compact); err == nil && bytes.Contains(raw, []byte("://")) {
 			return strings.TrimPrefix(string(raw), "\ufeff")

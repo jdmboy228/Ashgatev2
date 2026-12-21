@@ -169,13 +169,6 @@ class ProfilesActivity : Activity() {
         }
     }
 
-    /** «VLESS · XHTTP · host» or «SOCKS5 · host:port»: never the uuid or the password. */
-    private fun meta(p: JSONObject): String = when (p.optString("kind")) {
-        "vless" -> "VLESS · XHTTP · " + p.optString("host").ifEmpty { Uri.parse(p.optString("link")).host ?: "" }
-        "socks5" -> "SOCKS5 · ${p.optString("host")}:${p.optInt("port")}"
-        else -> "HTTP · ${p.optString("host")}:${p.optInt("port")}"
-    }
-
     private inner class Adapter : BaseAdapter() {
         override fun getCount() = profiles.size
 
@@ -197,7 +190,7 @@ class ProfilesActivity : Activity() {
                 setTextColor(getColor(if (selected) R.color.ag_text1 else R.color.ag_text2_strong))
             }
             v.findViewById<TextView>(R.id.meta).apply {
-                text = meta(p)
+                text = profileMeta(p)
                 typeface = Fonts.mono(context)
             }
             v.findViewById<View>(R.id.qr).onClick {
@@ -216,4 +209,11 @@ class ProfilesActivity : Activity() {
             return v
         }
     }
+}
+
+/** «VLESS · XHTTP · host» or «SOCKS5 · host:port»: never the uuid or the password. */
+internal fun profileMeta(p: JSONObject): String = when (p.optString("kind")) {
+    "vless" -> "VLESS · XHTTP · " + p.optString("host").ifEmpty { Uri.parse(p.optString("link")).host ?: "" }
+    "socks5" -> "SOCKS5 · ${p.optString("host")}:${p.optInt("port")}"
+    else -> "HTTP · ${p.optString("host")}:${p.optInt("port")}"
 }
