@@ -2,11 +2,11 @@ package packet
 
 import "encoding/binary"
 
-// RejectHTTPS builds an inbound-only error for a locally unavailable
+// RejectTransport builds an inbound-only error for a locally unavailable
 // transport. Never reflect fragments, resets or arbitrary UDP payloads.
-func RejectHTTPS(pkt []byte) []byte {
+func RejectTransport(pkt []byte) []byte {
 	var h Header
-	if Parse(pkt, &h) != nil || h.Frag || h.L4Off == 0 || h.Dst.Port != 443 || MulticastOrBroadcast(h.Dst) || MulticastOrBroadcast(h.Src) {
+	if Parse(pkt, &h) != nil || h.Frag || h.L4Off == 0 || MulticastOrBroadcast(h.Dst) || MulticastOrBroadcast(h.Src) {
 		return nil
 	}
 	if h.Proto == ProtoTCP {
@@ -18,6 +18,7 @@ func RejectHTTPS(pkt []byte) []byte {
 		if err != nil || Parse(rst, &out) != nil {
 			return nil
 		}
+		binary.BigEndian.PutUint32(rst[out.L4Off+4:], 0)
 		seq := binary.BigEndian.Uint32(pkt[h.L4Off+4:])
 		binary.BigEndian.PutUint32(rst[out.L4Off+8:], seq+1+uint32(h.PayloadLen))
 		binary.BigEndian.PutUint16(rst[out.L4Off+14:], 0)
@@ -28,7 +29,7 @@ func RejectHTTPS(pkt []byte) []byte {
 	}
 	// Quote just the IP and UDP headers to identify the socket. Bound
 	// extension headers so the error fits within the IPv6 minimum MTU.
-	if h.Proto != ProtoUDP || h.PayloadOff > 1280-48 {
+	if h.Proto != ProtoUDP || (h.Dst.Port != 443 && h.Dst.Port != 853) || h.PayloadOff > 1280-48 {
 		return nil
 	}
 	quote := pkt[:h.PayloadOff]
@@ -39,7 +40,15 @@ func RejectHTTPS(pkt []byte) []byte {
 		copy(b[12:16], h.Dst.IP[:4])
 		copy(b[16:20], h.Src.IP[:4])
 		b[20], b[21] = 3, 3
+		if h.IPEnd > 65535 {
+			return nil
+		}
 		copy(b[28:], quote)
+		// Offloaded outbound headers may still have zero length or checksum.
+		binary.BigEndian.PutUint16(b[30:], uint16(h.IPEnd))
+		if setIPv4Checksum(b[28:], h.IHL) != nil {
+			return nil
+		}
 		binary.BigEndian.PutUint16(b[22:], checksum(b[20:]))
 		binary.BigEndian.PutUint16(b[10:], checksum(b[:20]))
 		return b
@@ -50,7 +59,11 @@ func RejectHTTPS(pkt []byte) []byte {
 	copy(b[8:24], h.Dst.IP[:])
 	copy(b[24:40], h.Src.IP[:])
 	b[40], b[41] = 1, 4
+	if h.IPEnd-40 > 65535 {
+		return nil
+	}
 	copy(b[48:], quote)
+	binary.BigEndian.PutUint16(b[52:], uint16(h.IPEnd-40))
 	out := Header{Ver: 6, Proto: 58, L4Off: 40, IPEnd: len(b)}
 	binary.BigEndian.PutUint16(b[42:], transportChecksum(b, &out))
 	return b

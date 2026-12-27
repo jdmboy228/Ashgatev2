@@ -111,6 +111,9 @@ func (e *Engine) ForwardUDP(ctx context.Context, d UDPDatagram) error {
 func (e *Engine) forwardSOCKS(ctx context.Context, flow *udpFlow, d UDPDatagram) error {
 	sess, err := e.udpSession(ctx, flow, d.Payload)
 	if sess == nil {
+		if err != nil && ctx.Err() == nil && flow.proxy.Type == "socks5" {
+			e.rejectFailedAssociation(flow, d.Payload)
+		}
 		return err
 	}
 	// Sent outside flow.mu: the Janitor and Stop take it, and must not wait
@@ -125,6 +128,28 @@ func (e *Engine) forwardSOCKS(ctx context.Context, flow *udpFlow, d UDPDatagram)
 		return err
 	}
 	return nil
+}
+
+// A failed SOCKS association has no reply for the application. Signal
+// the socket once per dial, never on backoff drops or retired mappings.
+func (e *Engine) rejectFailedAssociation(flow *udpFlow, payload []byte) {
+	if flow.orig.Port != 443 && flow.orig.Port != 853 {
+		return
+	}
+	e.mu.Lock()
+	current := e.udp[flow.key] == flow
+	e.mu.Unlock()
+	inj := e.injector()
+	if !current || inj == nil {
+		return
+	}
+	pkt, err := packet.BuildUDP(flow.app, flow.orig, payload)
+	if err != nil {
+		return
+	}
+	if reply := packet.RejectTransport(pkt); reply != nil {
+		_ = inj.InjectInbound(reply, flow.ifIdx, flow.sub)
+	}
 }
 
 // udpSession returns the flow's session and opens it when there is none. It
@@ -566,6 +591,9 @@ func (e *Engine) udpFlowMatchesLocked(flow *udpFlow, snap *snapshot) bool {
 		return false
 	}
 	if wantProxy.Type != "socks5" && wantProxy.Type != "vless" && !dns {
+		return false
+	}
+	if flow.orig.Port == 443 && snap.visionNoQUIC[wantProxy.Name] {
 		return false
 	}
 	if !sameProxyTransport(flow.proxy, wantProxy) {

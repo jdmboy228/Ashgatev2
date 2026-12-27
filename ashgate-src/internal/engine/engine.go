@@ -53,13 +53,13 @@ type Meta struct {
 
 // Result is the classification of one packet.
 type Result struct {
-	Action      Action
-	Inbound     bool
-	IfIdx       uint32
-	SubIfIdx    uint32
-	UDP         *UDPDatagram
-	sendRST     bool
-	rejectHTTPS bool
+	Action          Action
+	Inbound         bool
+	IfIdx           uint32
+	SubIfIdx        uint32
+	UDP             *UDPDatagram
+	sendRST         bool
+	rejectTransport bool
 }
 
 // UDPDatagram is a proxied UDP payload. The capture loop passes it to ForwardUDP.
@@ -333,6 +333,7 @@ type allocKey struct {
 type snapshot struct {
 	rules          *rules.Set
 	proxies        map[string]config.Proxy
+	visionNoQUIC   map[string]bool
 	dns            config.DNS
 	udpUnsupported string
 	bypassPrivate  bool
@@ -839,11 +840,17 @@ func compile(cfg *config.Config) (*snapshot, error) {
 	for i, r := range cfg.Rules {
 		keys[i] = RuleKey(r.Process)
 	}
+	visionNoQUIC := make(map[string]bool)
 	proxies := make(map[string]config.Proxy, len(cfg.Proxies))
 	for _, p := range cfg.Proxies {
 		if p.Type == "vless" {
 			// The engine only dials the local VLESS bridge (Local/LocalAuth*);
 			// drop upstream VLESS secrets and share links from the live snapshot.
+			// Plain Vision refuses UDP/443 inside Xray. Keep just that
+			// capability before removing credentials from the snapshot.
+			if p.VLESS != nil && p.VLESS.DialFlow() == "xtls-rprx-vision" {
+				visionNoQUIC[p.Name] = true
+			}
 			p.Link = ""
 			p.VLESS = nil
 			p.LocalUser = ""
@@ -861,6 +868,7 @@ func compile(cfg *config.Config) (*snapshot, error) {
 	snap := &snapshot{
 		rules:           rules.Compile(cfg.EffectiveRules()),
 		proxies:         proxies,
+		visionNoQUIC:    visionNoQUIC,
 		dns:             cfg.DNS,
 		udpUnsupported:  cfg.UDPUnsupported,
 		global:          cfg.GlobalProxy,
@@ -1003,10 +1011,10 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 	if ksFn != nil {
 		ksFn(ksPath)
 	}
-	if res.rejectHTTPS {
-		res.rejectHTTPS = false
+	if res.rejectTransport {
+		res.rejectTransport = false
 		if inj := e.injector(); inj != nil {
-			if reply := packet.RejectHTTPS(pkt); reply != nil {
+			if reply := packet.RejectTransport(pkt); reply != nil {
 				_ = inj.InjectInbound(reply, meta.IfIdx, meta.SubIfIdx)
 			}
 		}
@@ -1441,7 +1449,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			e.rememberBlock(h)
 			e.dropFragment(h)
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
-			return Result{Action: ActionDrop, rejectHTTPS: h.Dst.Port == 443}, ksFn, ksPath
+			return Result{Action: ActionDrop, rejectTransport: h.Dst.Port == 443 || h.Dst.Port == 853}, ksFn, ksPath
 		}
 		if dnsRedirected {
 			e.ruStats.noteProtected()
@@ -1480,7 +1488,7 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked",
 				Error: "IPv6-приёмник не открыт: IPv6-соединения программ с правилом отброшены, они пойдут по IPv4"})
 		}
-		return Result{Action: ActionDrop, rejectHTTPS: h.Dst.Port == 443}
+		return Result{Action: ActionDrop, rejectTransport: true}
 	}
 	if h.Frag {
 		e.dropFragment(h)
@@ -1629,6 +1637,11 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "fragmented udp dropped"})
 		return Result{Action: ActionDrop}
 	}
+	if h.Dst.Port == 443 && snap.visionNoQUIC[p.Name] {
+		e.blockUDP.add(key)
+		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "VLESS Vision does not carry UDP/443"})
+		return Result{Action: ActionDrop, rejectTransport: true}
+	}
 	if p.Type != "socks5" && p.Type != "vless" && h.Dst.Port != 53 {
 		if snap.udpUnsupported == "direct" && !killSwitch {
 			e.addDirectUDP(key, nil)
@@ -1637,7 +1650,7 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		}
 		e.blockUDP.add(key)
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "http proxy cannot carry this udp flow"})
-		return Result{Action: ActionDrop, rejectHTTPS: h.Dst.Port == 443}
+		return Result{Action: ActionDrop, rejectTransport: h.Dst.Port == 443 || h.Dst.Port == 853}
 	}
 	stat, sub := snap.flowStats(stat, proc, kind)
 	relay := h.Dst

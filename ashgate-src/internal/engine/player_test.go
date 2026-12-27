@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/binary"
 	"net"
 	"net/netip"
@@ -8,15 +9,19 @@ import (
 
 	"ashgate/internal/packet"
 	"ashgate/internal/rules"
+	"ashgate/internal/vless"
 )
 
 func TestPlayerTransportFallback(t *testing.T) {
-	for _, mode := range []string{"app-tcp-only", "app-http", "global-http", "global-socks"} {
+	for _, mode := range []string{"app-tcp-only", "global-tcp-only", "app-http", "global-http", "global-socks"} {
 		t.Run(mode, func(t *testing.T) {
 			c := testConfig()
 			c.Rules[0].Process = "browser.exe"
 			switch mode {
 			case "app-tcp-only":
+				c.Rules[0].TCPOnly = true
+			case "global-tcp-only":
+				c.GlobalProxy = "socks"
 				c.Rules[0].TCPOnly = true
 			case "app-http":
 				c.Rules[0].Proxy = "web"
@@ -120,6 +125,76 @@ func TestTwitchRoutes(t *testing.T) {
 			if f := browser.byClient[tcpKey{Src: src, Dst: dst}]; f == nil || f.proxy.Name != "socks" {
 				t.Fatalf("wrong proxy for %s", name)
 			}
+		}
+	}
+}
+
+func TestVisionQUICSwitch(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		c := testConfig()
+		p := &c.Proxies[0]
+		p.Type = "vless"
+		p.Local = "127.0.0.1:45123"
+		p.VLESS = &vless.Params{UUID: "11111111-2222-4333-8444-555555555555", Network: "tcp", Security: "tls", SNI: "example.org", Flow: "xtls-rprx-vision-udp443"}
+		if global {
+			c.GlobalProxy = p.Name
+			c.Rules = nil
+		}
+		inj := &memInj{}
+		e, _ := newEngine(t, c, fixedRes{p: rules.Process{PID: 7, Name: "curl.exe"}, ok: true}, &fakeDial{}, inj)
+		src, dst := packet.V4(10, 0, 0, 2, 45001), packet.V4(203, 0, 113, 7, 443)
+		u, _ := packet.BuildUDP(src, dst, []byte("quic"))
+		if e.HandlePacket(u, Meta{}, true).Action != ActionUDP {
+			t.Fatal("UDP-enabled Vision blocked")
+		}
+		p.VLESS.Flow = "xtls-rprx-vision"
+		if err := e.Apply(c); err != nil {
+			t.Fatal(err)
+		}
+		if e.HandlePacket(u, Meta{}, true).Action != ActionDrop || inj.count() != 1 {
+			t.Fatal("plain Vision must reject QUIC locally after switch")
+		}
+		syn, _ := packet.BuildTCP(src, dst, 2)
+		if e.HandlePacket(syn, Meta{}, true).Action != ActionModified {
+			t.Fatal("Vision HTTPS escaped relay")
+		}
+		p.VLESS.Flow = "xtls-rprx-vision-udp443"
+		if err := e.Apply(c); err != nil {
+			t.Fatal(err)
+		}
+		if e.HandlePacket(u, Meta{}, true).Action != ActionUDP {
+			t.Fatal("stale block after switch")
+		}
+	}
+}
+
+func TestSOCKSAssociationFailureRejectsOnce(t *testing.T) {
+	inj := &memInj{}
+	e, _ := newEngine(t, testConfig(), fixedRes{p: rules.Process{PID: 7, Name: "curl.exe"}, ok: true}, &failUDP{}, inj)
+	u, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 45001), packet.V4(203, 0, 113, 7, 443), []byte("quic"))
+	for i := 0; i < 2; i++ {
+		r := e.HandlePacket(u, Meta{}, true)
+		if r.Action != ActionUDP {
+			t.Fatal("unexpected route")
+		}
+		if err := e.ForwardUDP(context.Background(), *r.UDP); (err != nil) != (i == 0) {
+			t.Fatalf("dial %d: %v", i, err)
+		}
+		if inj.count() != 1 || inj.packet(0)[20] != 3 {
+			t.Fatal("expected one ICMP error including backoff")
+		}
+	}
+}
+
+func TestGlobalEncryptedDNSRefusal(t *testing.T) {
+	c := testConfig()
+	c.GlobalProxy = "web"
+	inj := &memInj{}
+	e, _ := newEngine(t, c, svchost, &fakeDial{}, inj)
+	for i, port := range []uint16{443, 853} {
+		u, _ := packet.BuildUDP(packet.V4(10, 0, 0, 2, 45001), packet.V4(1, 1, 1, 1, port), []byte("query"))
+		if e.HandlePacket(u, Meta{}, true).Action != ActionDrop || inj.count() != i+1 {
+			t.Fatalf("encrypted UDP DNS on %d needs local rejection", port)
 		}
 	}
 }
