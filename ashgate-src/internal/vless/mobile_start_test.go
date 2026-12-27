@@ -47,6 +47,9 @@ func TestTunFailureDuringVerify(t *testing.T) {
 	if err := Verify(c); err != ErrTunDead {
 		t.Fatalf("Verify returned %v", err)
 	}
+	if err := CheckOnce(c); err != ErrTunDead {
+		t.Fatalf("CheckOnce returned %v", err)
+	}
 	if err := Check(c); err != ErrTunDead {
 		t.Fatalf("Check returned %v", err)
 	}

@@ -90,7 +90,8 @@ type mobileUDPReader struct {
 	direct  bool
 }
 
-func (r *mobileUDPReader) Interrupt() { _ = common.Interrupt(r.Reader) }
+func (r *mobileUDPReader) Close() error { return common.Close(r.Reader) }
+func (r *mobileUDPReader) Interrupt()   { _ = common.Interrupt(r.Reader) }
 
 func (r *mobileUDPReader) allows(d xnet.Destination) bool {
 	if d == r.initial {

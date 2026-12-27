@@ -1,6 +1,7 @@
 package mobilecfg
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/xtls/xray-core/infra/conf/serial"
 
 	"ashgate/internal/rubypass"
 	"ashgate/internal/vless"
@@ -638,4 +641,47 @@ func TestMobileRealitySpiderSettings(t *testing.T) {
 			t.Errorf("accepted %s", extra)
 		}
 	}
+}
+
+func TestMobileXHTTPKeepAlive(t *testing.T) {
+	for _, tc := range []struct {
+		extra string
+		want  float64
+	}{
+		{"", -1},
+		{`{"xmux":{"hKeepAlivePeriod":0}}`, 0},
+		{`{"xmux":{"hKeepAlivePeriod":123}}`, 123},
+	} {
+		link, _, _ := strings.Cut(xhttpLink, "#")
+		if tc.extra != "" {
+			link += "&extra=" + url.QueryEscape(tc.extra)
+		}
+		p, err := FromLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := XrayJSONCompact(p, "192.0.2.1", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// As in the mobile router tests, omit only the external geosite.dat dependency.
+		withoutGeosite := bytes.ReplaceAll(raw, []byte(`,"geosite:category-ru"`), nil)
+		if _, err := serial.LoadJSONConfig(bytes.NewReader(withoutGeosite)); err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if got := mobileXMux(doc)["hKeepAlivePeriod"]; got != tc.want {
+			t.Fatalf("period = %v, want %v", got, tc.want)
+		}
+	}
+}
+
+func mobileXMux(doc map[string]any) map[string]any {
+	proxy := doc["outbounds"].([]any)[0].(map[string]any)
+	stream := proxy["streamSettings"].(map[string]any)
+	xs := stream["xhttpSettings"].(map[string]any)
+	return xs["extra"].(map[string]any)["xmux"].(map[string]any)
 }

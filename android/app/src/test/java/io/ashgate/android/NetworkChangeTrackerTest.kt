@@ -8,6 +8,23 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NetworkChangeTrackerTest {
+    @Test
+    fun blockedValidationSharesCooldownWithTrackerRestarts() {
+        var now = 0L
+        val tracker = NetworkChangeTracker(settleMs = 0L, cooldownMs = 5_000L, clock = { now })
+        tracker.onAvailable("a", true)
+        assertFalse(tracker.claimBlockedRestart("other"))
+        assertTrue(tracker.claimBlockedRestart("a"))
+        assertFalse(tracker.claimBlockedRestart("a"))
+        assertFalse(tracker.onAvailable("b", true).restart)
+        now = 5_000L
+        assertTrue(tracker.tick()?.restart == true)
+        tracker.takePendingRestart()
+        assertFalse(tracker.claimBlockedRestart("b"))
+        now = 10_000L
+        assertTrue(tracker.claimBlockedRestart("b"))
+    }
+
     private var now = 0L
 
     private fun tracker(

@@ -20,6 +20,7 @@ import (
 	applog "github.com/xtls/xray-core/app/log"
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	xraylog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -739,6 +740,14 @@ func Verify(c io.Closer) error {
 // Check probes a running instance to verify that the tunnel is still alive.
 // A single failure is retried once after ProbePause before reporting an error.
 func Check(c io.Closer) error {
+	return checkAttempts(c, 2)
+}
+
+// CheckOnce leaves retries to the mobile caller. probeOnce still falls back
+// to the alternate host on a server error.
+func CheckOnce(c io.Closer) error { return checkAttempts(c, 1) }
+
+func checkAttempts(c io.Closer, attempts int) error {
 	r, ok := c.(*runInstance)
 	if !ok || r == nil || r.inst == nil {
 		return errors.New("VLESS: локальный мост не запущен")
@@ -747,7 +756,7 @@ func Check(c io.Closer) error {
 		return ErrTunDead
 	}
 	var lastErr error
-	for try := 0; try < 2; try++ {
+	for try := 0; try < attempts; try++ {
 		if try > 0 {
 			select {
 			case <-r.tr.ctx.Done():
@@ -827,6 +836,9 @@ type runInstance struct {
 
 // ErrTunDead indicates that the TUN reader stopped independently of the proxy.
 var ErrTunDead = errors.New("VLESS: локальный интерфейс TUN остановился")
+
+func (r *runInstance) ProxyTxBytes() int64 { return r.ru.proxyTxBytes.Load() }
+func (r *runInstance) ProxyRxBytes() int64 { return r.ru.proxyRxBytes.Load() }
 
 func (r *runInstance) TunDead() bool { return r.tunDead.Load() }
 
@@ -926,6 +938,8 @@ const (
 // rule with zero-alloc rubypass.ContainsAddr lookups, respecting target
 // inbounds and user exclusions.
 type ruGuard struct {
+	proxyTxBytes    atomic.Int64
+	proxyRxBytes    atomic.Int64
 	cache           *rubypass.ResolvedIPCache
 	directDomains   []string
 	allowDirectIPv6 bool
@@ -1223,6 +1237,61 @@ type guardedProxymanOutbound struct {
 	ru      *ruGuard
 }
 
+// Allocate wrappers once per link. The actual byte accounting only needs
+// the existing buffer lengths and an atomic add.
+func (g *ruGuard) countProxyTraffic(link *transport.Link) *transport.Link {
+	counted := *link
+	reader := proxyReader{link.Reader, &g.proxyTxBytes}
+	if tr, ok := link.Reader.(buf.TimeoutReader); ok {
+		counted.Reader = &proxyTimeoutReader{reader, tr}
+	} else {
+		counted.Reader = &reader
+	}
+	counted.Writer = &proxyWriter{link.Writer, &g.proxyRxBytes}
+	return &counted
+}
+
+type proxyReader struct {
+	buf.Reader
+	tx *atomic.Int64
+}
+
+func (r *proxyReader) Interrupt()   { _ = common.Interrupt(r.Reader) }
+func (r *proxyReader) Close() error { return common.Close(r.Reader) }
+func (r *proxyReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.Reader.ReadMultiBuffer()
+	r.tx.Add(int64(mb.Len()))
+	return mb, err
+}
+
+// VLESS can consume the first payload through a timed read.
+type proxyTimeoutReader struct {
+	proxyReader
+	timed buf.TimeoutReader
+}
+
+func (r *proxyTimeoutReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	mb, err := r.timed.ReadMultiBufferTimeout(d)
+	r.tx.Add(int64(mb.Len()))
+	return mb, err
+}
+
+type proxyWriter struct {
+	buf.Writer
+	rx *atomic.Int64
+}
+
+func (w *proxyWriter) Interrupt()   { _ = common.Interrupt(w.Writer) }
+func (w *proxyWriter) Close() error { return common.Close(w.Writer) }
+func (w *proxyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	n := mb.Len() // WriteMultiBuffer takes ownership.
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err == nil {
+		w.rx.Add(int64(n))
+	}
+	return err
+}
+
 func dispatchWithRUGuard(ctx context.Context, link *transport.Link, proxyH, directH, blockH xoutbound.Handler, ru *ruGuard) {
 	if reroute, blockInline := ru.prepareDispatch(ctx, directH, blockH); blockInline {
 		common.Interrupt(link.Writer)
@@ -1232,7 +1301,13 @@ func dispatchWithRUGuard(ctx context.Context, link *transport.Link, proxyH, dire
 		reroute.Dispatch(ctx, link)
 		return
 	}
-	proxyH.Dispatch(ctx, ru.guardUDP(ctx, link, false))
+	// Count only accepted app payloads, after the UDP destination guard.
+	// DNS and health probes use dns-in and must never signal app activity.
+	link = ru.guardUDP(ctx, link, false)
+	if in := session.InboundFromContext(ctx); ru != nil && !ru.desktopMode && in != nil && in.Tag == "tun" {
+		link = ru.countProxyTraffic(link)
+	}
+	proxyH.Dispatch(ctx, link)
 }
 
 func (o *guardedProxymanOutbound) Dispatch(ctx context.Context, link *transport.Link) {

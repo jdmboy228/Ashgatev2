@@ -8,6 +8,8 @@ package io.ashgate.android
  */
 internal class BlockedRetryPolicy(
     private val backoffMs: LongArray = DEFAULT_BACKOFF_MS,
+    private val minValidatedRestartIntervalMs: Long = 30_000L,
+    private val jitterFn: (Long) -> Long = { 0L },
 ) {
     /** Plan returned by [nextSchedule] for the next delayed retry timer. */
     data class SchedulePlan(
@@ -42,6 +44,30 @@ internal class BlockedRetryPolicy(
     )
 
     private var executedAttempts = 0
+    private var selectedNetId: String? = null
+    private var lastValidatedNetId: String? = null
+    private var lastValidatedMs = 0L
+    var pausedFatal = false
+        private set
+
+    fun pauseFatal() {
+        pausedFatal = true
+        deferredNoPhysical = false
+    }
+
+    /** Remember the path in use when entering BLOCKED, before any validation flap. */
+    fun rememberNetwork(netId: String?) {
+        if (selectedNetId == null) selectedNetId = netId
+    }
+
+    fun onNetworkSelected(netId: String) {
+        if (pausedFatal) return
+        if (netId != selectedNetId) {
+            executedAttempts = 0
+            selectedNetId = netId
+        }
+        deferredNoPhysical = false
+    }
 
     /** True when a blocked retry was paused/deferred because no physical network was known. */
     var deferredNoPhysical: Boolean = false
@@ -54,6 +80,9 @@ internal class BlockedRetryPolicy(
     /** Resets backoff and deferral state (on connect, ON, stop, or network switch). */
     fun reset() {
         executedAttempts = 0
+        selectedNetId = null
+        lastValidatedNetId = null
+        pausedFatal = false
         deferredNoPhysical = false
     }
 
@@ -65,9 +94,12 @@ internal class BlockedRetryPolicy(
         deferredNoPhysical = false
         val idx = executedAttempts.coerceAtMost(backoffMs.lastIndex)
         val attempt = executedAttempts + 1
+        val base = backoffMs[idx]
+        val bound = base * 15 / 100
+        val jitter = jitterFn(base).coerceIn(-bound, bound)
         return SchedulePlan(
             attempt = attempt,
-            delayMs = backoffMs[idx],
+            delayMs = (base + jitter).coerceAtMost(backoffMs.last()),
             maxDelayMs = backoffMs.last(),
         )
     }
@@ -87,6 +119,7 @@ internal class BlockedRetryPolicy(
         tunPresent: Boolean,
         routingDirty: Boolean = false,
     ): FireDecision {
+        if (pausedFatal) return FireDecision.Defer(attempt, delayMs, "fatal")
         if (trackerAvailable && !physicalKnown) {
             deferredNoPhysical = true
             return FireDecision.Defer(
@@ -100,7 +133,7 @@ internal class BlockedRetryPolicy(
         return FireDecision.Execute(
             attempt = attempt,
             delayMs = delayMs,
-            full = routingDirty || attempt > 2 || !tunPresent,
+            full = routingDirty || !tunPresent,
         )
     }
 
@@ -110,57 +143,55 @@ internal class BlockedRetryPolicy(
      * call transitioned into the deferred state.
      */
     fun onLostActiveWhileBlocked(): Boolean {
+        if (pausedFatal) return false
         val newlyDeferred = !deferredNoPhysical
         deferredNoPhysical = true
         return newlyDeferred
     }
 
-    /**
-     * Decides what a `BLOCKED` tunnel should do for a [NetworkChangeTracker.Decision].
-     *
-     * - [NetworkChangeTracker.Kind.VALIDATED]: unblocks with
-     *   [TunnelLogRules.NETWORK_VALIDATED] only when no restart is already
-     *   emitted or pending (`false -> true` transition on the selected network,
-     *   never on `SEEDED` or `SAME`).
-     * - [NetworkChangeTracker.Kind.SEEDED]: unblocks only if retries had previously
-     *   been deferred due to missing physical network (e.g. `fail()` happened while
-     *   offline before the monitor ever saw a network).
-     */
-    fun onBlockedNetworkEvent(decision: NetworkChangeTracker.Decision): NetworkAction {
-        if (decision.restart || decision.pendingRestart) {
-            if (decision.restart) reset()
-            return NetworkAction(shouldRestart = false)
+    /** Tracker-owned pending switches are consumed separately, after settling. */
+    fun onBlockedNetworkEvent(
+        decision: NetworkChangeTracker.Decision,
+        nowMs: Long = System.nanoTime() / 1_000_000L,
+        claimRestart: (String) -> Boolean = { true },
+    ): NetworkAction {
+        val ignore = NetworkAction(false)
+        if (pausedFatal || !decision.snapshot.known) return ignore
+        val id = decision.snapshot.netId ?: return ignore
+        if (decision.restart) {
+            onNetworkSelected(id)
+            return ignore
         }
+        if (decision.pendingRestart) return ignore
         return when (decision.kind) {
             NetworkChangeTracker.Kind.VALIDATED -> {
-                reset()
-                NetworkAction(
-                    shouldRestart = true,
-                    restartReason = TunnelLogRules.NETWORK_VALIDATED,
-                )
+                if (id == lastValidatedNetId && nowMs - lastValidatedMs < minValidatedRestartIntervalMs) {
+                    return ignore
+                }
+                if (!claimRestart(id)) return ignore
+                rememberNetwork(id)
+                lastValidatedNetId = id
+                lastValidatedMs = nowMs
+                deferredNoPhysical = false
+                NetworkAction(true, TunnelLogRules.NETWORK_VALIDATED)
             }
             NetworkChangeTracker.Kind.SEEDED -> {
-                if (!deferredNoPhysical) {
-                    NetworkAction(shouldRestart = false)
-                } else if (decision.snapshot.validated) {
-                    reset()
-                    NetworkAction(
-                        shouldRestart = true,
-                        restartReason = TunnelLogRules.NETWORK_CHANGE,
-                    )
+                val changed = selectedNetId != null && id != selectedNetId
+                val resume = changed || deferredNoPhysical
+                rememberNetwork(id)
+                if (!resume) return ignore
+                onNetworkSelected(id)
+                if ((changed || decision.snapshot.validated) && claimRestart(id)) {
+                    NetworkAction(true, TunnelLogRules.NETWORK_CHANGE)
                 } else {
-                    deferredNoPhysical = false
-                    NetworkAction(
-                        shouldRestart = false,
-                        shouldScheduleRetry = true,
-                    )
+                    NetworkAction(false, shouldScheduleRetry = true)
                 }
             }
-            else -> NetworkAction(shouldRestart = false)
+            else -> ignore
         }
     }
 
     companion object {
-        val DEFAULT_BACKOFF_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L)
+        val DEFAULT_BACKOFF_MS = longArrayOf(15_000L, 30_000L, 60_000L, 120_000L, 300_000L, 600_000L)
     }
 }

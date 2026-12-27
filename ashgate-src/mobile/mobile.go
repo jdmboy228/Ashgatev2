@@ -99,7 +99,7 @@ var (
 	// starting Xray. Production code always uses the vless implementations.
 	startCore  = vless.RunCompact
 	verifyCore = vless.Verify
-	checkCore  = vless.Check
+	checkCore  = vless.CheckOnce
 
 	// physicalIPv6 tracks whether the active physical network has a global
 	// unicast IPv6 address, set by Kotlin via SetPhysicalIPv6 before Start.
@@ -573,6 +573,26 @@ func IsTunDead() bool {
 	defer mu.Unlock()
 	r, ok := running.(interface{ TunDead() bool })
 	return ok && r.TunDead()
+}
+
+// ProxyTxBytes returns app bytes sent through the current proxy, or zero when stopped.
+func ProxyTxBytes() int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if r, ok := running.(interface{ ProxyTxBytes() int64 }); ok {
+		return r.ProxyTxBytes()
+	}
+	return 0
+}
+
+// ProxyRxBytes returns app bytes received through the current proxy, or zero when stopped.
+func ProxyRxBytes() int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if r, ok := running.(interface{ ProxyRxBytes() int64 }); ok {
+		return r.ProxyRxBytes()
+	}
+	return 0
 }
 
 func closeSession(r io.Closer, done chan struct{}) {

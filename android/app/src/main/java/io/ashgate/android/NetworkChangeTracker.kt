@@ -34,7 +34,7 @@ package io.ashgate.android
  *
  * - The VPN interface is itself a `Network`. Its callbacks are dropped
  *   ([Kind.IGNORED_VPN]) so they can never look like a physical switch.
- * - A local IP change on the same `Network` (DHCP renew, IPv6 prefix change)
+ * - A local IP change on the same `Network` (DHCP renew, global IPv6 loss)
  *   does not produce `onAvailable`; only the link-properties address
  *   signature reveals it ([Kind.ADDRESS_CHANGED]).
  *
@@ -180,6 +180,17 @@ class NetworkChangeTracker(
     /** The selected physical snapshot; safe to read from any thread. */
     @Synchronized
     fun snapshot(): PhysicalSnapshot = current
+
+    /** Share the tracker cooldown with extra BLOCKED restarts on validation or discovery. */
+    @Synchronized
+    fun claimBlockedRestart(netId: String): Boolean {
+        val now = clock()
+        if (!current.known || current.netId != netId || pending != null || cooldownRemainingMs(now) > 0L) {
+            return false
+        }
+        lastRestartMs = now
+        return true
+    }
 
     /** Transport of the selected network (`WIFI`, `CELLULAR`, ...), or "". */
     @Synchronized

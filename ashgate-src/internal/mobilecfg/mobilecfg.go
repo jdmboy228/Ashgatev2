@@ -488,6 +488,33 @@ func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, compact bool) ([]by
 	return json.Marshal(doc)
 }
 
+// Xray treats zero as a request for periodic H2/H3 pings. Disable them
+// on mobile unless the profile explicitly chose a period (including zero).
+func mobileXHTTPKeepAlive(xs map[string]any) error {
+	extra, _ := xs["extra"].(map[string]any)
+	if raw, ok := xs["extra"].(json.RawMessage); ok && len(raw) != 0 {
+		if err := json.Unmarshal(raw, &extra); err != nil {
+			return err
+		}
+	}
+	if extra == nil {
+		extra = make(map[string]any)
+	}
+	xmux, _ := extra["xmux"].(map[string]any)
+	for k := range xmux {
+		if strings.EqualFold(k, "hKeepAlivePeriod") {
+			return nil
+		}
+	}
+	if xmux == nil {
+		xmux = make(map[string]any)
+	}
+	xmux["hKeepAlivePeriod"] = -1
+	extra["xmux"] = xmux
+	xs["extra"] = extra
+	return nil
+}
+
 func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 	switch p.Kind {
 	case KindVLESS:
@@ -521,6 +548,11 @@ func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 			return nil, err
 		}
 		if stream, ok := out["streamSettings"].(map[string]any); ok {
+			if xs, ok := stream["xhttpSettings"].(map[string]any); ok {
+				if err := mobileXHTTPKeepAlive(xs); err != nil {
+					return nil, err
+				}
+			}
 			// Outbound normalizes an empty SpiderX to "/" for desktop.
 			// Xray defaults an omitted path to "/" with zero extra workers.
 			if reality, ok := stream["realitySettings"].(map[string]any); ok {

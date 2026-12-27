@@ -53,6 +53,10 @@ data class HealthContext(
     val tunDead: Boolean = false,
     /** `Mobile.check` said the core is not running while the TUN still exists. */
     val coreDead: Boolean = false,
+    val trafficTrackingAvailable: Boolean = false,
+    val proxyTxDelta: Long = 0L,
+    val proxyRxDelta: Long = 0L,
+    val previousCheckFailed: Boolean = false,
 )
 
 /**
@@ -63,7 +67,7 @@ data class HealthContext(
  * on the returned [HealthDecision], so the whole state machine is covered by
  * plain JVM tests.
  *
- * Deferrals are bounded. A network that is missing, unvalidated or still
+ * Outside Device Idle, network deferrals are bounded. A network that is missing, unvalidated or still
  * settling normally keeps returning DEFER, but after [deferralCountLimit]
  * consecutive deferrals, or [deferralAgeLimitMs] without a decision, the
  * policy treats the physical path as usable again: it probes, and a failure
@@ -79,6 +83,22 @@ class HealthCheckPolicy(
     private val deferralCountLimit: Int = DEFAULT_DEFERRAL_COUNT_LIMIT,
     private val deferralAgeLimitMs: Long = DEFAULT_DEFERRAL_AGE_LIMIT_MS,
 ) {
+    /** Null means passive evidence is insufficient. Local faults always take priority. */
+    fun passiveSkipReason(ctx: HealthContext): String? = when {
+        ctx.tunDead || ctx.coreDead || ctx.inDoze -> null
+        !ctx.trafficTrackingAvailable || ctx.previousCheckFailed || ctx.failures != 0 -> null
+        ctx.proxyRxDelta > 0L -> REASON_TRAFFIC_OK
+        ctx.proxyTxDelta == 0L && ctx.proxyRxDelta == 0L -> REASON_IDLE
+        else -> null
+    }
+
+    fun cancelledDelayMs(consecutive: Int): Long = when (consecutive) {
+        1 -> 2_000L
+        2 -> 5_000L
+        3 -> 15_000L
+        else -> 30_000L
+    }
+
     /**
      * True once the consecutive DEFERs are no longer allowed to hide the
      * tunnel state. The caller must then probe or restart, not defer.
@@ -97,6 +117,7 @@ class HealthCheckPolicy(
      */
     fun preflightDefer(ctx: HealthContext): HealthDecision? {
         if (ctx.tunDead || ctx.coreDead) return null
+        if (ctx.inDoze) return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_IN_DOZE)
         // The cap lets the probe run even when the snapshot still looks
         // unusable, so a permanently unvalidated network cannot hide a dead
         // tunnel forever.
@@ -150,6 +171,7 @@ class HealthCheckPolicy(
         if (ctx.coreDead) {
             return HealthDecision(HealthDecision.Action.SOFT_RESTART, 0L, REASON_CORE_DEAD)
         }
+        if (ctx.inDoze) return HealthDecision(HealthDecision.Action.DEFER, deferDelayMs, REASON_IN_DOZE)
         // Once the deferral budget is spent, the remaining network reasons are
         // no longer allowed to hide the tunnel: fall through to the ordinary
         // probe/restart branch as if the physical path were usable.
@@ -188,12 +210,16 @@ class HealthCheckPolicy(
     }
 
     /**
-     * Coarse class of a failed check, for logs only. Walks the cause chain so
+     * Class of a failed check for logging and recovery. Walks the cause chain so
      * a wrapped network error is still recognised.
      */
     fun classifyFailure(t: Throwable?): FailureClass = classifyFailureImpl(t)
 
     companion object {
+        const val REASON_IN_DOZE = "in_doze"
+        const val REASON_IDLE = "idle"
+        const val REASON_TRAFFIC_OK = "traffic_ok"
+
         /** A TUN descriptor is gone; rebuild the interface. */
         const val REASON_TUN_DEAD = "tun_dead"
 
@@ -221,8 +247,8 @@ class HealthCheckPolicy(
         /** The path is settling after a change. */
         const val DEFAULT_SETTLE_MS = 10_000L
 
-        /** Probes before a soft restart. */
-        const val DEFAULT_MAX_RETRIES = 3
+        /** Two retries after the initial failed probe. */
+        const val DEFAULT_MAX_RETRIES = 2
 
         /** Interval between ordinary probes after a failure. */
         const val DEFAULT_RETRY_DELAY_MS = 5_000L
@@ -238,6 +264,9 @@ class HealthCheckPolicy(
 
         /** Time after which the probe must run even if the network still looks unusable. */
         const val DEFAULT_DEFERRAL_AGE_LIMIT_MS = 60_000L
+
+        // A port number or a certificate authority error must not pause reconnects.
+        private val authError = Regex("""\b(auth|authentication|authorization|unauthorized|forbidden)\b|(?:^|\s)40[13]\b""")
 
         private const val MAX_DEPTH = 16
 
@@ -269,15 +298,15 @@ class HealthCheckPolicy(
                 "отмен" in m || "cancel" in m -> FailureClass.CANCELLED
                 "не запущен" in m || "not running" in m ||
                     "tun остановился" in m || "tun_dead" in m -> FailureClass.TUN
-                "unauthor" in m || "forbidden" in m || "auth" in m ||
-                    "авториз" in m || "аутентифик" in m ||
-                    "401" in m || "403" in m || "invalid uuid" in m -> FailureClass.AUTH
                 "unreachable" in m || "no route" in m || "no network" in m ||
                     "enetunreach" in m || "ehostunreach" in m || "нет сети" in m ||
                     "нет подключения к сети" in m ->
                     FailureClass.NO_NETWORK
                 "timed out" in m || "timeout" in m || "таймаут" in m ||
                     "нет ответа" in m -> FailureClass.TIMEOUT
+                authError.containsMatchIn(m) ||
+                    "авториз" in m || "аутентифик" in m ||
+                    "invalid uuid" in m -> FailureClass.AUTH
                 "refused" in m || "отказано" in m || "отклонил" in m ->
                     FailureClass.REFUSED
                 "unknown host" in m || "dns" in m || "resolve" in m ||
