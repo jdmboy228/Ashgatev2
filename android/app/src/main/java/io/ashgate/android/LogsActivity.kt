@@ -15,6 +15,10 @@ import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -43,7 +47,13 @@ class LogsActivity : Activity() {
     private var records: List<LogRecord> = emptyList()
 
     /** Grows on every reload, so a slow earlier read cannot replace a newer one. */
-    private var generation = 0
+    private val reloadGen = AtomicLong()
+    @Volatile private var stopped = true
+    private val reloadExecutor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
+    private var exporting = false
 
     private val adapter = Adapter()
 
@@ -89,7 +99,20 @@ class LogsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        stopped = false
         reload()
+    }
+
+    override fun onStop() {
+        stopped = true
+        reloadGen.incrementAndGet()
+        reloadExecutor.queue.clear()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        reloadExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     /** Reads the newest records that match the filters and updates the header. */
@@ -103,14 +126,20 @@ class LogsActivity : Activity() {
             R.string.logs_filter_component,
             componentFilter?.wireName ?: getString(R.string.logs_filter_all),
         )
-        val token = ++generation
+        if (stopped) return
+        val gen = reloadGen.incrementAndGet()
+        val cancelled = { gen != reloadGen.get() || stopped }
         val level = levelFilter
         val component = componentFilter
-        thread {
-            val loaded = AppLog.readRecent(MAX_RECORDS, exactLevel = level, component = component?.wireName)
+        reloadExecutor.execute {
+            if (cancelled()) return@execute
+            val loaded = AppLog.readRecent(
+                MAX_RECORDS, exactLevel = level, component = component?.wireName, isCancelled = cancelled,
+            )
+            if (cancelled()) return@execute
             val size = AppLog.store()?.totalSizeBytes() ?: 0L
             runOnUiThread {
-                if (isFinishing || isDestroyed || token != generation) return@runOnUiThread
+                if (isFinishing || isDestroyed || cancelled()) return@runOnUiThread
                 records = loaded
                 adapter.notifyDataSetChanged()
                 showStats(loaded.size, size)
@@ -208,6 +237,10 @@ class LogsActivity : Activity() {
 
     /** Builds the archive off the main thread and opens the share sheet. */
     private fun export() {
+        if (exporting) return
+        exporting = true
+        val button = findViewById<View>(R.id.btn_export)
+        button.isEnabled = false
         val opId = AppLog.newId()
         AppLog.d(
             LogComponent.UI,
@@ -234,6 +267,11 @@ class LogsActivity : Activity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     Toast.makeText(this, R.string.logs_export_failed, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                runOnUiThread {
+                    exporting = false
+                    if (!isDestroyed) button.isEnabled = true
                 }
             }
         }

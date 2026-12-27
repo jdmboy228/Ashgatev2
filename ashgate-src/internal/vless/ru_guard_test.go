@@ -43,11 +43,11 @@ type stubOutbound struct {
 	calls int
 }
 
-func (s *stubOutbound) Start() error                               { return nil }
-func (s *stubOutbound) Close() error                               { return nil }
-func (s *stubOutbound) Tag() string                                { return s.tag }
-func (s *stubOutbound) SenderSettings() *serial.TypedMessage       { return nil }
-func (s *stubOutbound) ProxySettings() *serial.TypedMessage        { return nil }
+func (s *stubOutbound) Start() error                                  { return nil }
+func (s *stubOutbound) Close() error                                  { return nil }
+func (s *stubOutbound) Tag() string                                   { return s.tag }
+func (s *stubOutbound) SenderSettings() *serial.TypedMessage          { return nil }
+func (s *stubOutbound) ProxySettings() *serial.TypedMessage           { return nil }
 func (s *stubOutbound) Dispatch(_ context.Context, _ *transport.Link) { s.calls++ }
 
 func makeDispatchCtx(inboundTag string, target xnet.Destination, routeDomain string) (context.Context, *session.Outbound) {
@@ -309,5 +309,33 @@ func TestRUGuardRealXrayFastFailBlackhole(t *testing.T) {
 	}
 	if elapsed > 250*time.Millisecond {
 		t.Fatalf("blackhole close took %v, expected < 250ms", elapsed)
+	}
+}
+
+func TestLogHookInfoPreservesTunAndDNS(t *testing.T) {
+	old := xhttpActiveCount.Swap(1)
+	debug := debugLogEnabled.Load()
+	t.Cleanup(func() { xhttpActiveCount.Store(old); SetDebugLogging(debug) })
+	h := logHook{}
+	SetDebugLogging(true)
+	if h.Severity() != xraylog.Severity_Debug {
+		t.Fatal("active XHTTP should capture debug")
+	}
+	SetDebugLogging(false)
+	if h.Severity() != xraylog.Severity_Info {
+		t.Fatal("INFO should suppress XHTTP debug")
+	}
+	events := captureLogObserver(t)
+	r := &runInstance{inst: &instance{}, tr: newRunTracker(), ru: newRUGuard(nil)}
+	setActiveRun(r)
+	t.Cleanup(func() { clearActiveRun(r) })
+	h.Handle(&xraylog.GeneralMessage{Severity: xraylog.Severity_Info, Content: "[tun] failed to read a packet"})
+	h.Handle(&xraylog.AccessMessage{})
+	h.Handle(&xraylog.DNSLog{Domain: "wbbasket.net.", Result: []net.IP{net.ParseIP("185.53.177.10")}})
+	if !r.tunDead.Load() || !r.ru.cache.IsDirectRU(netip.MustParseAddr("185.53.177.10")) {
+		t.Fatal("INFO suppressed a functional event")
+	}
+	if len(*events) != 0 {
+		t.Fatalf("unexpected debug events %v", *events)
 	}
 }

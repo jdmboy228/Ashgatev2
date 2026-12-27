@@ -73,6 +73,32 @@ class StoreCharacterizationTest {
     }
 
     @Test
+    fun bulkUpdatesKeepFirstPositionLastValueAndCommittedCount() {
+        val exec = newExecutor()
+        try {
+            val backend = MemoryBackend()
+            val writer = StoreWriter(StoreSnapshot(), backend, exec)
+            assertEquals(0, writer.profileCount())
+            writer.putAll(listOf(StoreProfile("a", "old"), StoreProfile("b", "second")))
+            val result = writer.putAll(
+                listOf(
+                    StoreProfile("c", "first"), StoreProfile("a", "update"),
+                    StoreProfile("d", "fourth"), StoreProfile("a", "final"), StoreProfile("c", "third"),
+                ),
+                removeDuplicateId = "c",
+            )
+            assertEquals(2, result.added)
+            assertEquals(mapOf("a" to "old"), result.previous)
+            assertEquals(4, writer.profileCount())
+            assertEquals(listOf("a", "b", "c", "d"), backend.lastProfiles.map { it.id })
+            assertEquals(listOf("final", "second", "third", "fourth"), writer.profiles())
+            assertEquals("a", writer.selectedId())
+        } finally {
+            exec.shutdownNow()
+        }
+    }
+
+    @Test
     fun readsHandleEmptyNullAndMissingSelectedId() {
         val exec = newExecutor()
         try {

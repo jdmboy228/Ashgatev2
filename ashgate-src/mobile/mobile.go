@@ -77,8 +77,12 @@ var (
 	startMu sync.Mutex
 	// mu защищает только лёгкие поля состояния; блокирующие I/O и Close выполняются вне mu,
 	// чтобы Stop() никогда не ждал запуска Xray.
-	mu      sync.Mutex
-	running io.Closer
+	mu                sync.Mutex
+	running           io.Closer
+	freeOSMemoryDelay = 15 * time.Second
+	freeOSMemory      = debug.FreeOSMemory
+	freeTimer         *time.Timer
+	startEpoch        uint64
 	// runningConnID is the id of the session behind running. Stop takes it
 	// under mu together with running, so a Stop that finds no instance cannot
 	// clear the id of a newer Start that is still in progress.
@@ -281,6 +285,8 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 // StartGen starts a session unless Kotlin has already stopped its generation.
 func StartGen(profileJSON string, tunFD int, assetDir, reason string, attempt int, clientGen int64) error {
 	mu.Lock()
+	startEpoch++
+	cancelFreeLocked()
 	stopped := clientGen > 0 && clientGen <= maxStoppedClientGen
 	mu.Unlock()
 	if stopped {
@@ -320,6 +326,7 @@ func StartGen(profileJSON string, tunFD int, assetDir, reason string, attempt in
 		bootCancel()
 		return errors.New("Подключение отменено")
 	}
+	cancelFreeLocked()
 	activeClientGen = clientGen
 	// prevGen is the generation of the session this Start replaces (if any);
 	// myGen is the new attempt. Capturing both lets the old session's sampler
@@ -363,7 +370,6 @@ func StartGen(profileJSON string, tunFD int, assetDir, reason string, attempt in
 	if prev != nil {
 		emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", map[string]any{"reason": "replaced"}, prevConnID)
 		closeSession(prev, done)
-		debug.FreeOSMemory()
 	} else if done != nil {
 		select {
 		case <-done:
@@ -600,6 +606,31 @@ func closeSession(r io.Closer, done chan struct{}) {
 	_ = r.Close()
 }
 
+func cancelFreeLocked() {
+	if freeTimer != nil {
+		freeTimer.Stop()
+		freeTimer = nil
+	}
+}
+
+func scheduleFreeLocked() {
+	cancelFreeLocked()
+	var timer *time.Timer
+	timer = time.AfterFunc(freeOSMemoryDelay, func() {
+		mu.Lock()
+		// Stop may have raced a callback already waiting for mu.
+		if freeTimer != timer {
+			mu.Unlock()
+			return
+		}
+		freeTimer = nil
+		free := freeOSMemory
+		mu.Unlock()
+		free()
+	})
+	freeTimer = timer
+}
+
 func stopThrough(limit int64, bounded bool) {
 	mu.Lock()
 	if bounded {
@@ -615,6 +646,7 @@ func stopThrough(limit int64, bounded bool) {
 	// The session this Stop is ending owns the current generation; the
 	// increment below only invalidates in-progress Starts. Capturing the value
 	// first lets the sampler/aggregator stop only what belongs to this session.
+	epoch := startEpoch
 	stoppedGen := gen
 	gen++
 	r := running
@@ -666,5 +698,10 @@ func stopThrough(limit int64, bounded bool) {
 	perf.detachFor(stoppedGen)
 	closeSession(r, done)
 	noise.endSession(stoppedGen)
-	debug.FreeOSMemory()
+	mu.Lock()
+	// A Start during Close owns the next session, even before publication.
+	if startEpoch == epoch && running == nil && cancelBoot == nil && closingDone == done {
+		scheduleFreeLocked()
+	}
+	mu.Unlock()
 }

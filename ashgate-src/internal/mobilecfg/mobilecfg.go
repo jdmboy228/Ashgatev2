@@ -113,6 +113,10 @@ func FromLink(link string) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
+	return profileFromEntry(subs.Entry{Link: link, Name: p.Name, Address: p.Address, Params: p.Params})
+}
+
+func profileFromEntry(p subs.Entry) (Profile, error) {
 	if err := checkLink(p.Params); err != nil {
 		return Profile{}, err
 	}
@@ -124,18 +128,34 @@ func FromLink(link string) (Profile, error) {
 	if name == "" {
 		name = host
 	}
-	return Profile{Name: name, Kind: KindVLESS, Link: link, Host: host, Port: port}, nil
+	return Profile{Name: name, Kind: KindVLESS, Link: p.Link, Host: host, Port: port}, nil
 }
+
+const (
+	maxSubscriptionBytes    = 1 << 20
+	maxSubscriptionProfiles = 512
+)
 
 // FromSubscription reads a 3x-ui subscription body (base64 or plain text)
 // and keeps its XHTTP servers, in the subscription's order.
 func FromSubscription(body []byte) ([]Profile, error) {
-	entries, _ := subs.Parse(body)
+	if len(body) > maxSubscriptionBytes {
+		return nil, errors.New("Размер подписки превышает 1 МиБ")
+	}
 	var out []Profile
-	for _, e := range entries {
-		if p, err := FromLink(e.Link); err == nil {
+	var overflow bool
+	subs.Walk(body, func(e subs.Entry) bool {
+		if p, err := profileFromEntry(e); err == nil {
+			if len(out) == maxSubscriptionProfiles {
+				overflow = true
+				return false
+			}
 			out = append(out, p)
 		}
+		return true
+	})
+	if overflow {
+		return nil, errors.New("В подписке больше 512 серверов XHTTP")
 	}
 	if len(out) == 0 {
 		return nil, errors.New("В подписке нет серверов VLESS через XHTTP")

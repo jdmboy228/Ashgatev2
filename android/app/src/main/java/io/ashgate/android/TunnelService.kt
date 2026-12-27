@@ -416,6 +416,7 @@ class TunnelService : VpnService() {
 
     /** True once the system started or restarted the tunnel without the user on screen, so a failure notifies. */
     private var expectedUp = false
+    private var foregroundActive = false
 
     override fun onCreate() {
         super.onCreate()
@@ -584,6 +585,7 @@ class TunnelService : VpnService() {
             current
         }
         onWorker {
+            foregroundActive = false
             cancelRestart()
             cancelHealthCheck()
             cancelBlockedRetry()
@@ -721,7 +723,9 @@ class TunnelService : VpnService() {
         setCoreConnId(cid)
         set(State.STARTING, reason = reason)
         // Переводим сервис в foreground сразу, не дожидаясь Mobile.start (Verify может занять до ~19 с).
-        foreground(NoteMode.STARTING)
+        if (!foreground(NoteMode.STARTING) && !foregroundActive) {
+            return fail(seq, getString(R.string.vpn_down), TunnelLogRules.START_FAILED, opId)
+        }
         val physNet = physicalNetworkContext()
         AppLog.i(
             LogComponent.TUNNEL,
@@ -879,7 +883,9 @@ class TunnelService : VpnService() {
         val cid = AppLog.newConnectionId()
         setCoreConnId(cid)
         set(State.STARTING, reason = reason)
-        foreground(NoteMode.STARTING)
+        if (!foreground(NoteMode.STARTING) && !foregroundActive) {
+            return fail(seq, getString(R.string.vpn_down), TunnelLogRules.START_FAILED, opId)
+        }
         val physNet = physicalNetworkContext()
         AppLog.i(
             LogComponent.TUNNEL,
@@ -1678,6 +1684,7 @@ class TunnelService : VpnService() {
             opId = opId,
         )
         set(State.OFF, reason, code, level)
+        foregroundActive = false
         stopForeground(STOP_FOREGROUND_REMOVE)
         // foreground() cancels only the "down" note; the battery hint belongs to
         // the session that just ended.
@@ -2736,7 +2743,7 @@ class TunnelService : VpnService() {
 
     private enum class NoteMode { STARTING, ON, BLOCKED }
 
-    private fun foreground(mode: NoteMode, profileName: String? = null) {
+    private fun foreground(mode: NoteMode, profileName: String? = null): Boolean = try {
         getSystemService(NotificationManager::class.java).cancel(NOTE_DOWN)
         val builder = notificationBuilder("tunnel", R.string.channel, NotificationManager.IMPORTANCE_LOW)
         val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
@@ -2770,20 +2777,25 @@ class TunnelService : VpnService() {
         val notification = builder
             .addAction(Notification.Action.Builder(null, getString(R.string.disconnect), off).build())
             .build()
-        try {
-            if (Build.VERSION.SDK_INT >= 34) {
-                startForeground(NOTE_TUNNEL, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
-            } else {
-                startForeground(NOTE_TUNNEL, notification)
-            }
-        } catch (e: Exception) {
-            // Активный VpnService продолжает работу; в записи остаётся тип исключения.
+        if (Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTE_TUNNEL, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SYSTEM_EXEMPTED)
+        } else {
+            startForeground(NOTE_TUNNEL, notification)
+        }
+        foregroundActive = true
+        true
+    } catch (e: Exception) {
+        if (foregroundActive) {
             AppLog.w(
-                LogComponent.SERVICE,
-                LogEvents.SYS_PRIVILEGE_DENIED,
-                "startForeground failed",
+                LogComponent.SERVICE, LogEvents.SYS_PRIVILEGE_DENIED, "foreground notification update failed",
+                throwable = e, rateLimitKey = "foreground_update",
+            )
+        } else {
+            AppLog.e(
+                LogComponent.SERVICE, LogEvents.SYS_PRIVILEGE_DENIED, "foreground promotion failed",
                 throwable = e,
             )
         }
+        false
     }
 }

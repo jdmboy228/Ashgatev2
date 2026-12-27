@@ -50,6 +50,7 @@ type Resolver struct {
 	mu      sync.Mutex
 	writeMu sync.Mutex
 	servers []string
+	stagger time.Duration
 	cache   map[string]entry
 	file    string
 	loaded  bool
@@ -74,7 +75,8 @@ func CacheFile(configPath string) string {
 // New returns a resolver with the default servers and no cache file.
 func New() *Resolver {
 	return &Resolver{
-		cache: map[string]entry{},
+		cache:   map[string]entry{},
+		stagger: 150 * time.Millisecond,
 		client: &http.Client{Transport: &http.Transport{
 			Proxy:               nil,
 			ForceAttemptHTTP2:   true,
@@ -141,8 +143,14 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 		err error
 	}
 	ch := make(chan attempt, len(servers))
-	for _, doh := range servers {
-		go func(doh string) {
+	var errs []string
+	var timer *time.Timer
+	var next <-chan time.Time
+	launched := 0
+	launchNext := func() {
+		doh := servers[launched]
+		launched++
+		go func() {
 			var res attempt
 			res.doh = doh
 			// Registered after Recover so a panic still delivers an attempt
@@ -150,13 +158,29 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 			defer func() { ch <- res }()
 			defer logging.Recover(raceCtx, "dns.bootstrap_race")
 			res.ips, res.ttl, res.err = r.ask(raceCtx, doh, host)
-		}(doh)
+		}()
+		if launched < len(servers) {
+			if timer == nil {
+				timer = time.NewTimer(r.stagger)
+			} else {
+				timer.Reset(r.stagger)
+			}
+			next = timer.C
+		} else {
+			next = nil
+		}
 	}
-
-	var errs []string
+	if len(servers) > 0 {
+		launchNext()
+	}
+	if timer != nil {
+		defer timer.Stop()
+	}
 raceLoop:
-	for range servers {
+	for len(errs) < len(servers) {
 		select {
+		case <-next:
+			launchNext()
 		case win := <-ch:
 			if win.err == nil && len(win.ips) > 0 {
 				cancel()
@@ -168,6 +192,10 @@ raceLoop:
 				errs = append(errs, win.err.Error())
 			} else {
 				errs = append(errs, fmt.Sprintf("%s: нет адресов", host))
+			}
+			// Don't wait out the stagger if every in-flight resolver failed.
+			if len(errs) == launched && launched < len(servers) {
+				launchNext()
 			}
 		case <-raceCtx.Done():
 			errs = append(errs, raceCtx.Err().Error())

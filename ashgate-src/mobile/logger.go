@@ -8,6 +8,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 
@@ -36,6 +37,7 @@ var (
 	// logSink is read on every event, so it lives in an atomic pointer.
 	logSink  atomic.Pointer[LogSink]
 	logLevel atomic.Int32
+	levelMu  sync.Mutex // Serialize changes to both the mobile and Xray thresholds.
 
 	// logConnID is the Kotlin connection id every core event belongs to; empty
 	// when no session runs. Stop takes it before closing Xray, so a DNS record
@@ -43,7 +45,7 @@ var (
 	logConnID atomic.Pointer[string]
 )
 
-func init() { logLevel.Store(levelInfo) }
+func init() { SetLogLevel("INFO") }
 
 // SetLogger installs sink as the receiver of the core's log events. Passing
 // nil removes it and stops the observer inside the core, so no event is even
@@ -101,16 +103,11 @@ func takeLogConnID() string {
 // INFO, WARN (or WARNING) or ERROR, case-insensitive. VERBOSE is an alias of
 // DEBUG; anything else means INFO.
 func SetLogLevel(level string) {
-	switch normalizeLevel(level) {
-	case "DEBUG":
-		logLevel.Store(levelDebug)
-	case "WARN":
-		logLevel.Store(levelWarn)
-	case "ERROR":
-		logLevel.Store(levelError)
-	default:
-		logLevel.Store(levelInfo)
-	}
+	rank := levelRank(level)
+	levelMu.Lock()
+	defer levelMu.Unlock()
+	logLevel.Store(rank)
+	vless.SetDebugLogging(rank == levelDebug)
 }
 
 // normalizeLevel maps any accepted spelling to one of the four schema levels.

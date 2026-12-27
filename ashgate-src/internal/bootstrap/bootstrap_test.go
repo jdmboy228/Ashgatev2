@@ -442,3 +442,18 @@ func TestLookupRaceBoundedByCallerContextAndIgnoresEarlyFailures(t *testing.T) {
 		t.Fatalf("caller timeout took %s, want < 1s", elapsed)
 	}
 }
+
+func TestFastPrimaryAvoidsSecondaryQueries(t *testing.T) {
+	var primary, secondary atomic.Int32
+	var down atomic.Bool
+	r := New()
+	r.stagger = time.Second
+	backup := fakeDoH(t, &secondary, &down)
+	r.SetServers([]string{fakeDoH(t, &primary, &down), backup, backup, backup})
+	if ips, err := r.LookupIP(context.Background(), "vps.example.net"); err != nil || len(ips) == 0 {
+		t.Fatalf("lookup: %v %v", ips, err)
+	}
+	if primary.Load() != 2 || secondary.Load() != 0 {
+		t.Fatalf("queries primary=%d secondary=%d", primary.Load(), secondary.Load())
+	}
+}

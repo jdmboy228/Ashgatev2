@@ -89,6 +89,8 @@ object Store {
         return wiped.getAndSet(false)
     }
 
+    fun hasProfiles(ctx: Context): Boolean = openIfNeeded(ctx).profileCount() > 0
+
     fun profiles(ctx: Context): MutableList<JSONObject> {
         val raw = openIfNeeded(ctx).confirmed().profiles
         return MutableList(raw.size) { JSONObject(raw[it].json) }
@@ -100,15 +102,15 @@ object Store {
     }
 
     /** Adds or replaces several profiles in one encrypted write. */
-    fun putAll(ctx: Context, incoming: List<JSONObject>, removeDuplicateId: String? = null) {
-        if (incoming.isEmpty()) return
+    fun putAll(ctx: Context, incoming: List<JSONObject>, removeDuplicateId: String? = null): Set<String> {
+        if (incoming.isEmpty()) return emptySet()
         val w = openIfNeeded(ctx)
         val entries = incoming.map { profile ->
             if (!profile.has("id")) profile.put("id", UUID.randomUUID().toString())
             StoreProfile(profile.getString("id"), profile.toString())
         }
         try {
-            w.putAll(entries, removeDuplicateId) { res ->
+            val result = w.putAll(entries, removeDuplicateId) { res ->
                 AppLog.d(
                     LogComponent.CONFIG,
                     LogEvents.CONFIG_SAVE_END,
@@ -129,6 +131,14 @@ object Store {
                         result = "ok",
                     )
                 }
+            }
+            // Compare only final values, outside the writer lock. Last repeated id wins.
+            return ProfileInput.changedIds(result.previous, entries.associate { it.id to it.json }) { json ->
+                val p = JSONObject(json)
+                ProfileInput.connection(
+                    p.optString("kind"), p.optString("link"), p.optString("host"),
+                    p.optInt("port"), p.optString("user"), p.optString("pass"),
+                )
             }
         } catch (e: Exception) {
             AppLog.e(

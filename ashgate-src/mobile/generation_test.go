@@ -158,3 +158,61 @@ func TestStartWaitsForConcurrentClose(t *testing.T) {
 		t.Fatal("start did not resume")
 	}
 }
+
+func TestStopScavengeCancelledByRestart(t *testing.T) {
+	raw := generationProfile(t)
+	startCore = func([]byte) (io.Closer, error) { return &sessionStub{}, nil }
+	calls := make(chan struct{}, 3)
+	mu.Lock()
+	cancelFreeLocked()
+	delay, free := freeOSMemoryDelay, freeOSMemory
+	freeOSMemoryDelay = time.Hour
+	freeOSMemory = func() { calls <- struct{}{} }
+	mu.Unlock()
+	t.Cleanup(func() {
+		mu.Lock()
+		cancelFreeLocked()
+		freeOSMemoryDelay, freeOSMemory = delay, free
+		mu.Unlock()
+	})
+	start := func() {
+		t.Helper()
+		if err := Start(raw, 42, "", "test", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start()
+	Stop()
+	mu.Lock()
+	pending := freeTimer
+	mu.Unlock()
+	if pending == nil {
+		t.Fatal("Stop did not schedule scavenging")
+	}
+	start()
+	mu.Lock()
+	cancelled := freeTimer == nil && !pending.Stop()
+	freeOSMemoryDelay = 10 * time.Millisecond
+	mu.Unlock()
+	if !cancelled {
+		t.Fatal("restart did not cancel scavenging")
+	}
+	Stop()
+	Stop()
+	select {
+	case <-calls:
+	case <-time.After(time.Second):
+		t.Fatal("no scavenge after sustained Stop")
+	}
+	select {
+	case <-calls:
+		t.Fatal("duplicate scavenge")
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func TestParseSubscriptionSizeLimit(t *testing.T) {
+	if got, err := ParseSubscription(make([]byte, (1<<20)+1)); err == nil || got != "" {
+		t.Fatal("oversized subscription accepted")
+	}
+}

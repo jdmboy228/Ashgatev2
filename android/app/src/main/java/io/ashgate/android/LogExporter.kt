@@ -11,6 +11,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -24,8 +25,7 @@ import java.util.zip.ZipOutputStream
  *
  * The whole export is one `diag.export` operation, flushed before the summary
  * is read, so its `.start` record also appears inside the archive. It goes to
- * the cache, is shared through [LogExportProvider] and is replaced on every
- * export.
+ * the cache and is shared through [LogExportProvider] after publication.
  */
 object LogExporter {
     /** Suffix of the provider authority: `${applicationId}.logexport`. */
@@ -42,7 +42,7 @@ object LogExporter {
     /** Anything outside this set is replaced in a file name. */
     private val UNSAFE = Regex("[^A-Za-z0-9._-]")
 
-    /** The cache directory the provider serves; only `.zip` files belong in it. */
+    /** The cache directory the provider serves; only completed `.zip` files are readable. */
     fun exportDir(ctx: Context): File = File(ctx.applicationContext.cacheDir, CACHE_DIR)
 
     /** The app and device block shared by `summary.md` and `system.json`. */
@@ -99,6 +99,7 @@ object LogExporter {
      * The archive always carries `summary.md`, `system.json` and the `logs/`
      * directory, even before the first log line exists.
      */
+    @Synchronized
     fun exportZip(ctx: Context, opId: String? = null): File {
         val app = ctx.applicationContext
         val op = AppLog.startOp(
@@ -115,17 +116,21 @@ object LogExporter {
             if (!dir.isDirectory && !dir.mkdirs() && !dir.isDirectory) {
                 throw IOException("cannot create " + dir)
             }
+            val cutoff = System.currentTimeMillis() - 24 * 60 * 60 * 1000L
             dir.listFiles()?.forEach { old ->
-                if (old.isFile && old.name.endsWith(ZIP_SUFFIX, ignoreCase = true)) old.delete()
+                if (old.isFile && old.name.startsWith("ashgate-logs-") &&
+                    old.name.endsWith(ZIP_SUFFIX) && old.lastModified() in 1L until cutoff
+                ) old.delete()
             }
             val meta = buildMeta(app)
             val logs = AppLog.store()?.listFilesOldestFirst() ?: emptyList()
             val summary = LogSummary.generate(logs, meta)
 
             val target = File(dir, archiveName())
-            file = target
+            val temp = File(dir, target.name + ".tmp")
+            file = temp
             var copied = 0
-            ZipOutputStream(BufferedOutputStream(FileOutputStream(target))).use { zip ->
+            ZipOutputStream(BufferedOutputStream(FileOutputStream(temp))).use { zip ->
                 zip.putNextEntry(ZipEntry(SUMMARY_ENTRY))
                 zip.write(summary.markdown.toByteArray(Charsets.UTF_8))
                 zip.closeEntry()
@@ -151,6 +156,7 @@ object LogExporter {
                     }
                 }
             }
+            if (!temp.renameTo(target)) throw IOException("cannot publish log archive")
             op.end(
                 fields = mapOf(
                     "out" to target.name,
@@ -173,10 +179,10 @@ object LogExporter {
         .appendPath(file.name)
         .build()
 
-    /** `ashgate-logs-<runId>-<yyyyMMdd-HHmmss>.zip`, only safe ASCII characters. */
+    /** `ashgate-logs-<runId>-<yyyyMMdd-HHmmss>-<uuid>.zip`, only safe ASCII characters. */
     private fun archiveName(): String {
         val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-        return safeName("ashgate-logs-" + AppLog.runId + "-" + stamp) + ZIP_SUFFIX
+        return safeName("ashgate-logs-" + AppLog.runId + "-" + stamp + "-" + UUID.randomUUID()) + ZIP_SUFFIX
     }
 
     private fun safeName(raw: String): String {

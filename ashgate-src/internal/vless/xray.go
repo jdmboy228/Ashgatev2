@@ -68,7 +68,13 @@ import (
 // instance is a running Xray core.
 type instance = core.Instance
 
+var debugLogEnabled atomic.Bool
+
+// SetDebugLogging controls DEBUG observer events and XHTTP XMUX diagnostics.
+func SetDebugLogging(enabled bool) { debugLogEnabled.Store(enabled) }
+
 func init() {
+	SetDebugLogging(true) // Desktop captures XMUX rotations by default.
 	// Xray's console logger is created per instance. Swap that creator for a
 	// ring buffer so dial failures can be turned into Russian log lines.
 	_ = applog.RegisterHandlerCreator(applog.LogType_Console, func(applog.LogType, applog.HandlerCreatorOptions) (xraylog.Handler, error) {
@@ -82,7 +88,7 @@ type logHook struct{}
 // рутинные Info-сообщения на каждое соединение отбрасываются в Handle до захвата logMu.
 // При активном XHTTP-соединении включается Severity_Debug для перехвата XMUX-ротаций.
 func (logHook) Severity() xraylog.Severity {
-	if xhttpActiveCount.Load() > 0 {
+	if xhttpActiveCount.Load() > 0 && debugLogEnabled.Load() {
 		return xraylog.Severity_Debug
 	}
 	return xraylog.Severity_Info
@@ -101,7 +107,7 @@ func (logHook) Handle(msg xraylog.Message) {
 		return
 	case *xraylog.GeneralMessage:
 		if m.Severity == xraylog.Severity_Debug {
-			if xhttpActiveCount.Load() > 0 {
+			if xhttpActiveCount.Load() > 0 && debugLogEnabled.Load() {
 				observeXmuxDebug(msg.String())
 			}
 			return
@@ -237,7 +243,7 @@ func (r *rateLimiter) allow(i int) (suppressed int, ok bool) {
 
 // observeAccess emits where a connection went without its destination payload.
 func observeAccess(m *xraylog.AccessMessage) {
-	if m == nil {
+	if m == nil || !debugLogEnabled.Load() {
 		return
 	}
 	obs := getLogObserver()
@@ -288,6 +294,9 @@ func observeDNS(l *xraylog.DNSLog) {
 		if ru := activeRUGuard(); ru != nil {
 			ru.noteDNS(l)
 		}
+	}
+	if !debugLogEnabled.Load() && (l.Error == nil || isEmptyDNSAnswer(l.Error)) {
+		return
 	}
 	obs := getLogObserver()
 	if obs == nil {
@@ -370,6 +379,9 @@ func isCanceledText(s string) bool {
 // errors, warnings and diagnostic info. Transport-level failures are VPN
 // events, everything else is NET.
 func observeGeneral(sev xraylog.Severity, s string) {
+	if sev > xraylog.Severity_Warning && !debugLogEnabled.Load() {
+		return
+	}
 	obs := getLogObserver()
 	if obs == nil {
 		return
@@ -941,14 +953,14 @@ type ruGuard struct {
 	proxyTxBytes    atomic.Int64
 	proxyRxBytes    atomic.Int64
 	cache           *rubypass.ResolvedIPCache
-	directDomains   []string
+	directDomains   *rubypass.DomainMatcher
 	allowDirectIPv6 bool
 	matchRUCIDRs    bool
 	rl              *logging.RateLimiter
 
 	desktopMode      bool
 	protectPublished bool
-	excludeDomains   []string
+	excludeDomains   *rubypass.DomainMatcher
 	excludePrefixes  []netip.Prefix
 }
 
@@ -962,13 +974,13 @@ func newDesktopRUGuard(cc ClientConfig) *ruGuard {
 		matchRUCIDRs:     true,
 		allowDirectIPv6:  true,
 		protectPublished: cc.Routing.ProtectPublished,
-		excludeDomains:   append([]string(nil), cc.Routing.ExcludeDomains...),
+		excludeDomains:   rubypass.NewDomainMatcher(cc.Routing.ExcludeDomains),
 		excludePrefixes:  excludePrefixes,
 	}
 }
 
 func (g *ruGuard) isDesktopExcluded(domain string, addr netip.Addr) bool {
-	if domain != "" && rubypass.MatchDomain(domain, g.excludeDomains) {
+	if domain != "" && g.excludeDomains.Match(domain) {
 		return true
 	}
 	if addr.IsValid() && len(g.excludePrefixes) > 0 {
@@ -992,7 +1004,7 @@ func newRUGuard(raw []byte) *ruGuard {
 	directDomains, allowDirectIPv6 := parseRUGuardConfig(raw)
 	return &ruGuard{
 		cache:           rubypass.NewResolvedIPCache(),
-		directDomains:   directDomains,
+		directDomains:   rubypass.NewDomainMatcher(directDomains),
 		allowDirectIPv6: allowDirectIPv6,
 		rl:              logging.NewRateLimiter(30*time.Second, 256),
 	}
@@ -1048,7 +1060,7 @@ func parseRUGuardConfig(raw []byte) (directDomains []string, allowDirectIPv6 boo
 }
 
 func (g *ruGuard) isDirectDomain(domain string) bool {
-	return len(g.directDomains) > 0 && rubypass.MatchDomain(domain, g.directDomains)
+	return g.directDomains.Match(domain)
 }
 
 // noteDNS records A/AAAA addresses from Xray's DNSLog into ResolvedIPCache.
@@ -1150,12 +1162,13 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 
 	isRUDom := domain != "" && (rubypass.IsRussianDomain(domain) || g.isDirectDomain(domain))
 
+	isRUIP := addr.IsValid() && rubypass.ContainsAddr(addr)
 	// 1. Reroute RU CIDRs (when compact JSON omitted them) and non-CIDR RU IPs
 	// learned from DNS (when no non-RU domain is sniffed).
 	if inboundTag != tagDNSIn &&
 		dest.Port != 853 &&
 		addr.IsValid() {
-		rerouteRU := (g.matchRUCIDRs && rubypass.ContainsAddr(addr)) ||
+		rerouteRU := (g.matchRUCIDRs && isRUIP) ||
 			(addr.IsGlobalUnicast() && !addr.IsPrivate() &&
 				(domain == "" || isRUDom) &&
 				g.cache != nil && g.cache.IsDirectRU(addr))
@@ -1179,7 +1192,6 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 	if dest.Port == 853 && !isRUDom {
 		return nil, false
 	}
-	isRUIP := addr.IsValid() && rubypass.ContainsAddr(addr)
 	if !isRUDom && !isRUIP {
 		return nil, false
 	}
@@ -1328,8 +1340,8 @@ func (o *guardedGenericOutbound) Dispatch(ctx context.Context, link *transport.L
 type ruObserver struct {
 	proxyName        string
 	protectPublished bool
-	directDomains    []string
-	excludeDomains   []string
+	directDomains    *rubypass.DomainMatcher
+	excludeDomains   *rubypass.DomainMatcher
 	excludePrefixes  []netip.Prefix
 	onRUTraffic      func(RUTrafficEvent)
 }
@@ -1346,15 +1358,15 @@ func newRUObserver(cc ClientConfig) *ruObserver {
 	return &ruObserver{
 		proxyName:        proxyName,
 		protectPublished: cc.Routing.ProtectPublished,
-		directDomains:    append([]string(nil), cc.Routing.Direct...),
-		excludeDomains:   append([]string(nil), cc.Routing.ExcludeDomains...),
+		directDomains:    rubypass.NewDomainMatcher(cc.Routing.Direct),
+		excludeDomains:   rubypass.NewDomainMatcher(cc.Routing.ExcludeDomains),
 		excludePrefixes:  excludePrefixes,
 		onRUTraffic:      cc.Routing.OnRUTraffic,
 	}
 }
 
 func (o *ruObserver) isExcluded(domain string, ip net.IP) bool {
-	if domain != "" && rubypass.MatchDomain(domain, o.excludeDomains) {
+	if domain != "" && o.excludeDomains.Match(domain) {
 		return true
 	}
 	if ip != nil && len(o.excludePrefixes) > 0 {
@@ -1413,7 +1425,7 @@ func (o *ruObserver) observe(ctx context.Context, outTag string) {
 	}
 	if outTag == tagDirect {
 		ev.ViaProxy = false
-		if isRUDom && (!isRUIP || rubypass.MatchDomain(domain, o.directDomains)) {
+		if isRUDom && (!isRUIP || o.directDomains.Match(domain)) {
 			ev.Reason = "ru_domain"
 		} else {
 			ev.Reason = "ru_ip"

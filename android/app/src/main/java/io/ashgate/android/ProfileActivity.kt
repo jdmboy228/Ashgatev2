@@ -415,6 +415,7 @@ class ProfileActivity : Activity() {
                     form[4],
                     id,
                     parentOp = op,
+                    isCancelled = { closed },
                 )
             } catch (e: Exception) {
                 thrown = e

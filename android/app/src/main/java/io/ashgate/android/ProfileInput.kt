@@ -238,6 +238,22 @@ object ProfileInput {
         return savedForFirst.firstOrNull { it !in used }
     }
 
+    /** The fragment is a display label. Preserve query parameters and credential case exactly. */
+    internal fun connection(
+        kind: String, link: String, host: String, port: Int, user: String, pass: String,
+    ): List<String> = listOf(
+        kind.ifEmpty { "vless" }, link.trim().substringBefore('#'), host, port.toString(), user, pass,
+    )
+
+    internal fun changedIds(
+        previous: Map<String, String>, incoming: Map<String, String>, connectionOf: (String) -> List<String>,
+    ): Set<String> = buildSet {
+        for ((id, json) in incoming) {
+            val old = previous[id]
+            if (old == null || (old != json && connectionOf(old) != connectionOf(json))) add(id)
+        }
+    }
+
     /** Persist the whole edit before deciding whether a running tunnel needs the new profile. */
     internal fun saveAndReconnect(
         existing: Map<String, List<String>>,

@@ -486,7 +486,7 @@ class MainActivity : Activity() {
             message != null -> message
             !Store.isOpen -> return
             state != State.OFF -> RuPlural.pick(resources.getStringArray(R.array.sub_on), n).format(n)
-            Store.profiles(this).isEmpty() -> getString(R.string.no_profiles)
+            !Store.hasProfiles(this) -> getString(R.string.no_profiles)
             else -> RuPlural.pick(resources.getStringArray(R.array.sub_off), n).format(n)
         }
         swap(sub, text, getColor(if (message != null) R.color.ag_error else R.color.ag_text2), animate)

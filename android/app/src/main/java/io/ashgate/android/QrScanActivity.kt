@@ -21,8 +21,10 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Range
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -30,7 +32,6 @@ import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import com.google.zxing.qrcode.QRCodeReader
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 
 /**
@@ -45,11 +46,11 @@ class QrScanActivity : Activity() {
         private const val REQ_CAMERA = 41
         private const val REQ_PICK = 42
         private const val STATE_ASKED = "asked"
-        private const val MAX_ANALYSIS_W = 1280
-        private const val MAX_ANALYSIS_H = 960
+        private const val MAX_ANALYSIS_W = 960
+        private const val MAX_ANALYSIS_H = 720
         private const val MAX_PREVIEW_W = 1920
         private const val MAX_IMAGE_SIDE = 1600
-        private const val COOLDOWN_MS = 1500L
+        private const val ABSENT_FRAMES = 4
         /** Минимальный интервал между декодированиями кадров камеры (~8 fps вместо 30 fps). */
         private const val ANALYZE_INTERVAL_MS = 120L
         private const val INVERT_EVERY_N = 6
@@ -63,7 +64,10 @@ class QrScanActivity : Activity() {
     private lateinit var grant: TextView
     private lateinit var torch: ImageButton
 
-    private val cameraLock = Any()
+    // Camera ownership and import decisions stay on the main looper.
+    private val callbacks = Handler(Looper.getMainLooper())
+    @Volatile private var cameraGen = 0L
+    @Volatile private var closed = false
     private var camThread: HandlerThread? = null
     private var handler: Handler? = null
     private var device: CameraDevice? = null
@@ -71,31 +75,23 @@ class QrScanActivity : Activity() {
     private var reader: ImageReader? = null
     private var previewSurface: Surface? = null
     private var request: CaptureRequest.Builder? = null
-    private var active = false
-    /** Идёт асинхронный openCamera(): teardown() не гасит camThread до прихода колбэка. */
-    private var opening = false
-    private var quitAfterOpen = false
+    private var openingGen: Long? = null
     private var torchOn = false
     private var previewSize = android.util.Size(0, 0)
     private var sensorOrientation = 90
 
-    private val analyzing = AtomicBoolean(false)
-    private val importing = AtomicBoolean(false)
+    private var importing = false
+    @Volatile private var failedPayload: String? = null
+    private var absentFrames = 0
 
-    /** Переиспользуемые буферы анализа (используются только из camThread под analyzing). */
-    private var yBuf = ByteArray(0)
-    private var packedBuf = ByteArray(0)
-    private val qrReader = QRCodeReader()
-    private var lastAnalyzeAt = 0L
-
-    @Volatile
-    private var frameCount = 0
-
-    @Volatile
-    private var lastBad: String? = null
-
-    @Volatile
-    private var lastBadAt = 0L
+    // Confined to one ImageReader's handler, even while an old decode drains.
+    private class Decoder {
+        var yBuf = ByteArray(0)
+        var packedBuf = ByteArray(0)
+        val qrReader = QRCodeReader()
+        var lastAnalyzeMs = 0L
+        var frameCount = 0
+    }
 
     private var resumed = false
     private var asked = false
@@ -137,6 +133,13 @@ class QrScanActivity : Activity() {
         }
         torch.visibility = View.GONE
         torch.onClick { toggleTorch() }
+        val retry = View.OnClickListener {
+            failedPayload = null
+            absentFrames = 0
+            errorView.visibility = View.GONE
+        }
+        preview.setOnClickListener(retry)
+        errorView.setOnClickListener(retry)
 
         preview.surfaceTextureListener = object : TextureView.SurfaceTextureListener {
             override fun onSurfaceTextureAvailable(st: SurfaceTexture, w: Int, h: Int) {
@@ -162,7 +165,7 @@ class QrScanActivity : Activity() {
     override fun onResume() {
         super.onResume()
         resumed = true
-        if (!::preview.isInitialized) return
+        if (!::preview.isInitialized || importing) return
         try {
             if (!packageManager.hasSystemFeature(PackageManager.FEATURE_CAMERA_ANY)) {
                 showStatus(R.string.qr_camera_unavailable, false)
@@ -195,6 +198,7 @@ class QrScanActivity : Activity() {
     override fun onDestroy() {
         resumed = false
         stopCamera()
+        closed = true
         super.onDestroy()
     }
 
@@ -243,204 +247,144 @@ class QrScanActivity : Activity() {
 
     @SuppressLint("MissingPermission")
     private fun startCamera() {
-        if (isFinishing || isDestroyed || !hasPermission()) return
-        synchronized(cameraLock) {
-            if (active || opening) return
-            try {
-                val mgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
-                val ids = mgr.cameraIdList
-                if (ids.isEmpty()) {
-                    showStatus(R.string.qr_camera_unavailable, false)
-                    return
-                }
-                val id = ids.firstOrNull {
-                    mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
-                        CameraCharacteristics.LENS_FACING_BACK
-                } ?: ids[0]
-                val ch = mgr.getCameraCharacteristics(id)
-                val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
-                if (map == null) {
-                    showStatus(R.string.qr_camera_unavailable, false)
-                    return
-                }
-                sensorOrientation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
-                val viewLong = maxOf(preview.width, preview.height).toFloat()
-                val viewShort = minOf(preview.width, preview.height).toFloat().coerceAtLeast(1f)
-                val viewRatio = viewLong / viewShort
-                val pSizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
-                    .filter { it.width <= MAX_PREVIEW_W && it.height <= 1440 }
-                val pChoice = best(pSizes, viewRatio) ?: map.getOutputSizes(SurfaceTexture::class.java)?.firstOrNull()
-                val allYuv = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
-                val aSizes = allYuv.filter { it.width <= MAX_ANALYSIS_W && it.height <= MAX_ANALYSIS_H }
-                val aChoice = (pChoice?.let { best(aSizes, it.width.toFloat() / it.height) }
-                    ?: aSizes.firstOrNull()
-                    ?: allYuv.minByOrNull { it.width.toLong() * it.height.toLong() })
-                if (pChoice == null || aChoice == null) {
-                    showStatus(R.string.qr_camera_unavailable, false)
-                    return
-                }
-                previewSize = pChoice
-                val flash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
-                val afModes = ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
-                val continuousAf = afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-
-                val st = preview.surfaceTexture ?: return
-                st.setDefaultBufferSize(pChoice.width, pChoice.height)
-                configureTransform()
-                val t = HandlerThread("qr-camera").also { it.start() }
-                val h = Handler(t.looper)
-                camThread = t
-                handler = h
-                val r = ImageReader.newInstance(aChoice.width, aChoice.height, ImageFormat.YUV_420_888, 2)
-                reader = r
-                r.setOnImageAvailableListener({ ir -> analyze(ir) }, h)
-                previewSurface = Surface(st)
-                active = true
-                opening = true
-                quitAfterOpen = false
-                mgr.openCamera(
-                    id,
-                    object : CameraDevice.StateCallback() {
-                        override fun onOpened(camera: CameraDevice) {
-                            var threadToQuit: HandlerThread? = null
-                            val keep = synchronized(cameraLock) {
-                                opening = false
-                                if (active && device == null && reader === r) {
-                                    device = camera
-                                    true
-                                } else {
-                                    if (quitAfterOpen && camThread === t) {
-                                        threadToQuit = t
-                                        camThread = null
-                                        handler = null
-                                        quitAfterOpen = false
-                                    }
-                                    false
-                                }
-                            }
-                            if (!keep) {
-                                try { camera.close() } catch (_: Throwable) {}
-                                try { threadToQuit?.quitSafely() } catch (_: Throwable) {}
-                                return
-                            }
-                            AppLog.d(LogComponent.DIAG, LogEvents.LOG_MESSAGE, "camera opened")
-                            createSession(camera, continuousAf, flash)
-                        }
-
-                        override fun onDisconnected(camera: CameraDevice) {
-                            AppLog.w(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera disconnected")
-                            var threadToQuit: HandlerThread? = null
-                            synchronized(cameraLock) {
-                                opening = false
-                                if (quitAfterOpen && camThread === t) {
-                                    threadToQuit = t
-                                    camThread = null
-                                    handler = null
-                                    quitAfterOpen = false
-                                }
-                            }
-                            try { camera.close() } catch (_: Throwable) {}
-                            try { threadToQuit?.quitSafely() } catch (_: Throwable) {}
-                            runOnUiThread { stopCamera() }
-                        }
-
-                        override fun onError(camera: CameraDevice, error: Int) {
-                            AppLog.e(
-                                LogComponent.DIAG,
-                                LogEvents.SYS_CAMERA_ERROR,
-                                "camera error",
-                                mapOf("error_code" to error),
-                            )
-                            var threadToQuit: HandlerThread? = null
-                            synchronized(cameraLock) {
-                                opening = false
-                                if (quitAfterOpen && camThread === t) {
-                                    threadToQuit = t
-                                    camThread = null
-                                    handler = null
-                                    quitAfterOpen = false
-                                }
-                            }
-                            try { camera.close() } catch (_: Throwable) {}
-                            try { threadToQuit?.quitSafely() } catch (_: Throwable) {}
-                            runOnUiThread {
-                                stopCamera()
-                                if (!isFinishing && !isDestroyed) showStatus(R.string.qr_camera_unavailable, false)
-                            }
-                        }
-
-                        override fun onClosed(camera: CameraDevice) {
-                            synchronized(cameraLock) { if (device === camera) device = null }
-                        }
-                    },
-                    h,
-                )
-            } catch (e: Throwable) {
-                // CameraAccessException, SecurityException, IllegalArgumentException, anything the HAL throws.
-                AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera start failed", throwable = e)
-                opening = false
-                teardown()
+        if (!resumed || importing || isFinishing || isDestroyed || !preview.isAvailable ||
+            !hasPermission() || openingGen != null || camThread != null
+        ) return
+        val gen = ++cameraGen
+        try {
+            val mgr = getSystemService(Context.CAMERA_SERVICE) as CameraManager
+            val ids = mgr.cameraIdList
+            if (ids.isEmpty()) {
                 showStatus(R.string.qr_camera_unavailable, false)
+                return
             }
+            val id = ids.firstOrNull {
+                mgr.getCameraCharacteristics(it).get(CameraCharacteristics.LENS_FACING) ==
+                    CameraCharacteristics.LENS_FACING_BACK
+            } ?: ids[0]
+            val ch = mgr.getCameraCharacteristics(id)
+            val map = ch.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
+            if (map == null) {
+                showStatus(R.string.qr_camera_unavailable, false)
+                return
+            }
+            sensorOrientation = ch.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 90
+            val viewLong = maxOf(preview.width, preview.height).toFloat()
+            val viewShort = minOf(preview.width, preview.height).toFloat().coerceAtLeast(1f)
+            val viewRatio = viewLong / viewShort
+            val pSizes = map.getOutputSizes(SurfaceTexture::class.java).orEmpty()
+                .filter { it.width <= MAX_PREVIEW_W && it.height <= 1440 }
+            val pChoice = best(pSizes, viewRatio) ?: map.getOutputSizes(SurfaceTexture::class.java)?.firstOrNull()
+            val allYuv = map.getOutputSizes(ImageFormat.YUV_420_888).orEmpty()
+            val aSizes = allYuv.filter { it.width <= MAX_ANALYSIS_W && it.height <= MAX_ANALYSIS_H }
+            val aChoice = (pChoice?.let { best(aSizes, it.width.toFloat() / it.height) }
+                ?: aSizes.firstOrNull()
+                ?: allYuv.minByOrNull { it.width.toLong() * it.height.toLong() })
+            if (pChoice == null || aChoice == null) {
+                showStatus(R.string.qr_camera_unavailable, false)
+                return
+            }
+            previewSize = pChoice
+            val flash = ch.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true
+            val afModes = ch.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: IntArray(0)
+            val continuousAf = afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
+
+            val st = preview.surfaceTexture ?: return
+            st.setDefaultBufferSize(pChoice.width, pChoice.height)
+            configureTransform()
+            val t = HandlerThread("qr-camera").also { it.start() }
+            val h = Handler(t.looper)
+            camThread = t
+            handler = h
+            val r = ImageReader.newInstance(aChoice.width, aChoice.height, ImageFormat.YUV_420_888, 2)
+            reader = r
+            val decoder = Decoder()
+            r.setOnImageAvailableListener({ ir -> decoder.analyze(ir, gen) }, h)
+            previewSurface = Surface(st)
+            val fps = ch.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+                ?.filter { it.upper <= 20 && it.lower <= 15 }
+                ?.maxWithOrNull(compareBy<Range<Int>> { it.lower }.thenBy { it.upper })
+            openingGen = gen
+            mgr.openCamera(id, object : CameraDevice.StateCallback() {
+                private fun accept(camera: CameraDevice): Boolean {
+                    val pending = openingGen == gen
+                    if (pending) openingGen = null
+                    if (gen == cameraGen) return true
+                    runCatching { camera.close() }
+                    // A resume may have been waiting for this outstanding open.
+                    if (pending) startCamera()
+                    return false
+                }
+
+                override fun onOpened(camera: CameraDevice) {
+                    if (!accept(camera)) return
+                    device = camera
+                    AppLog.d(LogComponent.DIAG, LogEvents.LOG_MESSAGE, "camera opened")
+                    createSession(gen, camera, continuousAf, flash, fps)
+                }
+
+                override fun onDisconnected(camera: CameraDevice) {
+                    if (!accept(camera)) return
+                    device = camera
+                    cameraFailure("camera disconnected")
+                }
+
+                override fun onError(camera: CameraDevice, error: Int) {
+                    if (!accept(camera)) return
+                    device = camera
+                    cameraFailure("camera error $error")
+                }
+            }, callbacks)
+        } catch (e: Throwable) {
+            openingGen = null
+            cameraFailure("camera start failed", e)
         }
     }
 
-    private fun createSession(camera: CameraDevice, continuousAf: Boolean, flash: Boolean) {
-        try {
-            synchronized(cameraLock) {
-                val r = reader
-                val p = previewSurface
-                if (!active || device !== camera || r == null || p == null) return
-                val b = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
-                b.addTarget(p)
-                b.addTarget(r.surface)
-                if (continuousAf) {
-                    b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
-                }
-                if (torchOn && flash) b.set(CaptureRequest.FLASH_MODE, CaptureRequest.FLASH_MODE_TORCH)
-                request = b
-                camera.createCaptureSession(
-                    listOf(p, r.surface),
-                    object : CameraCaptureSession.StateCallback() {
-                        override fun onConfigured(s: CameraCaptureSession) {
-                            synchronized(cameraLock) {
-                                if (!active || device !== camera) {
-                                    s.close()
-                                    return
-                                }
-                                try {
-                                    s.setRepeatingRequest(b.build(), null, handler)
-                                    session = s
-                                } catch (_: Throwable) {
-                                    s.close()
-                                    return
-                                }
-                            }
-                            runOnUiThread {
-                                if (isFinishing || isDestroyed) return@runOnUiThread
-                                torch.visibility = if (flash) View.VISIBLE else View.GONE
-                                updateTorchIcon()
-                            }
-                        }
+    private fun cameraFailure(message: String, cause: Throwable? = null) {
+        AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, message, throwable = cause)
+        stopCamera()
+        if (!isFinishing && !isDestroyed) showStatus(R.string.qr_camera_unavailable, false)
+    }
 
-                        override fun onConfigureFailed(s: CameraCaptureSession) {
-                            AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera configure failed")
-                            s.close()
-                            runOnUiThread {
-                                stopCamera()
-                                if (!isFinishing && !isDestroyed) showStatus(R.string.qr_camera_unavailable, false)
-                            }
-                        }
-                    },
-                    handler,
-                )
+    private fun createSession(
+        gen: Long, camera: CameraDevice, continuousAf: Boolean, flash: Boolean, fps: Range<Int>?,
+    ) {
+        try {
+            val p = checkNotNull(previewSurface)
+            val analysis = checkNotNull(reader).surface
+            val b = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+            b.addTarget(p)
+            b.addTarget(analysis)
+            if (continuousAf) {
+                b.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_PICTURE)
             }
+            if (fps != null) b.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fps)
+            request = b
+            camera.createCaptureSession(listOf(p, analysis), object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (gen != cameraGen) {
+                        runCatching { s.close() }
+                        return
+                    }
+                    session = s
+                    try {
+                        s.setRepeatingRequest(b.build(), null, callbacks)
+                        status.visibility = View.GONE
+                        torch.visibility = if (flash) View.VISIBLE else View.GONE
+                        updateTorchIcon()
+                    } catch (e: Throwable) {
+                        cameraFailure("camera capture failed", e)
+                    }
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    runCatching { s.close() }
+                    if (gen == cameraGen) cameraFailure("camera configure failed")
+                }
+            }, callbacks)
         } catch (e: Throwable) {
-            AppLog.e(LogComponent.DIAG, LogEvents.SYS_CAMERA_ERROR, "camera session failed", throwable = e)
-            runOnUiThread {
-                stopCamera()
-                if (!isFinishing && !isDestroyed) showStatus(R.string.qr_camera_unavailable, false)
-            }
+            cameraFailure("camera session failed", e)
         }
     }
 
@@ -486,18 +430,15 @@ class QrScanActivity : Activity() {
 
     private fun toggleTorch() {
         val old = torchOn
-        synchronized(cameraLock) {
-            val b = request ?: return
-            val s = session ?: return
-            torchOn = !torchOn
-            try {
-                b.set(
-                    CaptureRequest.FLASH_MODE,
-                    if (torchOn) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF,
-                )
-                s.setRepeatingRequest(b.build(), null, handler)
-            } catch (_: Throwable) {
-                torchOn = false
+        val b = request ?: return
+        val s = session ?: return
+        try {
+            b.set(CaptureRequest.FLASH_MODE, if (!old) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+            s.setRepeatingRequest(b.build(), null, callbacks)
+            torchOn = !old
+        } catch (_: Throwable) {
+            runCatching {
+                b.set(CaptureRequest.FLASH_MODE, if (old) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
             }
         }
         if (old != torchOn) {
@@ -514,49 +455,38 @@ class QrScanActivity : Activity() {
     private fun updateTorchIcon() =
         torch.setImageResource(if (torchOn) R.drawable.ic_flash_on else R.drawable.ic_flash_off)
 
-    /** Закрывает все ресурсы камеры. Если openCamera() ещё в процессе, оставляет camThread живым до onOpened/onError. */
-    private fun teardown() {
-        synchronized(cameraLock) {
-            active = false
-            try { session?.close() } catch (_: Throwable) {}
-            session = null
-            try { device?.close() } catch (_: Throwable) {}
-            device = null
-            try { reader?.setOnImageAvailableListener(null, null) } catch (_: Throwable) {}
-            try { reader?.close() } catch (_: Throwable) {}
-            reader = null
-            try { previewSurface?.release() } catch (_: Throwable) {}
-            previewSurface = null
-            request = null
-            if (opening) {
-                quitAfterOpen = true
-            } else {
-                try { camThread?.quitSafely() } catch (_: Throwable) {}
-                camThread = null
-                handler = null
-                quitAfterOpen = false
-            }
-        }
-        analyzing.set(false)
-    }
-
     private fun stopCamera() {
-        teardown()
-        if (::torch.isInitialized) torch.visibility = View.GONE
+        cameraGen++
+        torchOn = false
+        if (::torch.isInitialized) {
+            updateTorchIcon()
+            torch.visibility = View.GONE
+        }
+        runCatching { session?.close() }
+        session = null
+        runCatching { device?.close() }
+        device = null
+        reader?.let { old ->
+            runCatching { old.setOnImageAvailableListener(null, null) }
+            // Never invalidate a plane buffer while the decoder is copying it.
+            if (handler?.post { runCatching { old.close() } } != true) runCatching { old.close() }
+        }
+        reader = null
+        runCatching { previewSurface?.release() }
+        previewSurface = null
+        request = null
+        camThread?.quitSafely()
+        camThread = null
+        handler = null
     }
 
-    // ---- Analysis ----
-
-    private fun analyze(ir: ImageReader) {
+    private fun Decoder.analyze(ir: ImageReader, gen: Long) {
+        if (gen != cameraGen) return
         val image = try { ir.acquireLatestImage() } catch (_: Throwable) { null } ?: return
-        var started = false
         try {
-            if (importing.get()) return
             val now = SystemClock.elapsedRealtime()
-            if (now - lastAnalyzeAt < ANALYZE_INTERVAL_MS) return
-            if (!analyzing.compareAndSet(false, true)) return
-            started = true
-            lastAnalyzeAt = now
+            if (now - lastAnalyzeMs < ANALYZE_INTERVAL_MS) return
+            lastAnalyzeMs = now
             val plane = image.planes[0]
             val buf = plane.buffer
             val len = buf.remaining()
@@ -572,41 +502,47 @@ class QrScanActivity : Activity() {
                 width = image.width,
                 height = image.height,
                 rowStride = plane.rowStride,
-                tryInverted = n % INVERT_EVERY_N == 0,
+                // Inverted codes must also be detectable on every absence check.
+                tryInverted = failedPayload != null || n % INVERT_EVERY_N == 0,
                 yDataLen = len,
                 packedBuf = packedBuf,
                 reader = qrReader,
-            ) ?: return
-            if (raw == lastBad && SystemClock.elapsedRealtime() - lastBadAt < COOLDOWN_MS) return
-            handleScannedText(raw)
+            )
+            callbacks.post { handleScannedText(raw, gen) }
         } catch (_: Throwable) {
-            // Битый кадр просто пропускаем.
+            // Ignore malformed frames.
         } finally {
             image.close()
-            if (started) analyzing.set(false)
         }
     }
 
-    // ---- Import ----
-
-    private fun handleScannedText(raw: String, alreadyLocked: Boolean = false) {
-        if (!alreadyLocked && !importing.compareAndSet(false, true)) return
-        // The scanned text itself is a secret: only its source and the result counts are logged.
-        val source = if (alreadyLocked) "gallery" else "camera"
+    private fun handleScannedText(raw: String?, gen: Long? = null) {
+        if (isFinishing || isDestroyed) return
+        if (gen != null) {
+            if (gen != cameraGen || !resumed || importing) return
+            if (raw == null) {
+                if (failedPayload != null && ++absentFrames >= ABSENT_FRAMES) failedPayload = null
+                return
+            }
+            absentFrames = 0
+            if (raw == failedPayload) return
+            failedPayload = null
+            importing = true
+            stopCamera()
+        }
+        if (raw == null) return
+        val source = if (gen == null) "gallery" else "camera"
         val op = AppLog.startOp(
             LogComponent.UI,
             "ui.qr.scan",
             "qr scan import",
             fields = mapOf("origin" to source),
         )
-        runOnUiThread {
-            if (isFinishing || isDestroyed) return@runOnUiThread
-            errorView.visibility = View.GONE
-            hint.setText(R.string.qr_importing)
-        }
+        errorView.visibility = View.GONE
+        hint.setText(R.string.qr_importing)
         thread {
             try {
-                val res = ProfileImporter.importQr(this, raw, parentOp = op)
+                val res = ProfileImporter.importQr(this, raw, parentOp = op, isCancelled = { closed })
                 op.end(fields = mapOf("count" to res.count))
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -625,11 +561,12 @@ class QrScanActivity : Activity() {
                 }
             } catch (e: Throwable) {
                 op.end(throwable = e, fields = mapOf("is_oom" to (e is OutOfMemoryError)))
-                lastBad = raw
-                lastBadAt = SystemClock.elapsedRealtime()
                 runOnUiThread {
-                    importing.set(false)
+                    importing = false
                     if (isFinishing || isDestroyed) return@runOnUiThread
+                    failedPayload = raw
+                    absentFrames = 0
+                    startCamera()
                     hint.setText(R.string.qr_scan_hint)
                     errorView.text = e.message ?: getString(R.string.qr_image_failed)
                     errorView.visibility = View.VISIBLE
@@ -641,7 +578,9 @@ class QrScanActivity : Activity() {
     // ---- Gallery ----
 
     private fun pickImage() {
-        if (importing.get()) return
+        if (importing) return
+        importing = true
+        stopCamera()
         try {
             startActivityForResult(
                 Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
@@ -654,6 +593,8 @@ class QrScanActivity : Activity() {
             try {
                 startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { type = "image/*" }, REQ_PICK)
             } catch (_: Throwable) {
+                importing = false
+                startCamera()
                 showError(getString(R.string.qr_image_failed))
             }
         }
@@ -668,9 +609,14 @@ class QrScanActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         val uri = data?.data
-        if (requestCode != REQ_PICK || resultCode != RESULT_OK || uri == null) return
-        // Захватываем importing ДО декодирования картинки, чтобы кадры камеры не перехватили импорт из галереи.
-        if (!importing.compareAndSet(false, true)) return
+        if (requestCode != REQ_PICK) return
+        if (resultCode != RESULT_OK || uri == null) {
+            importing = false
+            startCamera()
+            return
+        }
+        importing = true
+        stopCamera()
         errorView.visibility = View.GONE
         hint.setText(R.string.qr_importing)
         thread {
@@ -692,10 +638,11 @@ class QrScanActivity : Activity() {
             }
             if (raw != null) {
                 AppLog.d(LogComponent.UI, LogEvents.LOG_MESSAGE, "gallery image decoded")
-                handleScannedText(raw, alreadyLocked = true)
+                runOnUiThread { handleScannedText(raw) }
             } else {
                 runOnUiThread {
-                    importing.set(false)
+                    importing = false
+                    startCamera()
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     hint.setText(R.string.qr_scan_hint)
                     showError(getString(if (failed) R.string.qr_image_failed else R.string.qr_not_found_image))

@@ -551,10 +551,12 @@ object AppLog {
         minLevel: LogLevel? = null,
         exactLevel: LogLevel? = null,
         component: String? = null,
+        isCancelled: () -> Boolean = { false },
     ): List<LogRecord> {
         val store = logStore ?: return emptyList()
+        if (isCancelled()) return emptyList()
         flushSync(1000L)
-        return store.readRecent(maxLines, minLevel, exactLevel, component)
+        return store.readRecent(maxLines, minLevel, exactLevel, component, isCancelled)
     }
 
     /** Deletes all log files and starts a fresh file with a `log.clear.end` record. */

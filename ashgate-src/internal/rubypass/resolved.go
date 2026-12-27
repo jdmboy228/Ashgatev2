@@ -1,6 +1,7 @@
 package rubypass
 
 import (
+	"container/heap"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -27,12 +28,36 @@ type ruAnswer struct {
 }
 
 type resolvedIPEntry struct {
+	addr         netip.Addr
+	index        int
+	expires      time.Time           // Latest expiry across all grants and conflicts.
 	ru           map[string]ruAnswer // Empty scope is shared system DNS.
 	nonRUDomain  string
 	nonRUExpires time.Time
 }
 
-func (ent resolvedIPEntry) latestExpiry() time.Time {
+type expiryHeap []*resolvedIPEntry
+
+func (h expiryHeap) Len() int           { return len(h) }
+func (h expiryHeap) Less(i, j int) bool { return h[i].expires.Before(h[j].expires) }
+func (h expiryHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index, h[j].index = i, j
+}
+func (h *expiryHeap) Push(x any) {
+	ent := x.(*resolvedIPEntry)
+	ent.index = len(*h)
+	*h = append(*h, ent)
+}
+func (h *expiryHeap) Pop() any {
+	last := len(*h) - 1
+	ent := (*h)[last]
+	(*h)[last] = nil
+	*h = (*h)[:last]
+	return ent
+}
+
+func (ent *resolvedIPEntry) latestExpiry() time.Time {
 	latest := ent.nonRUExpires
 	for _, answer := range ent.ru {
 		if answer.expires.After(latest) {
@@ -42,7 +67,7 @@ func (ent resolvedIPEntry) latestExpiry() time.Time {
 	return latest
 }
 
-func (ent resolvedIPEntry) pruneRU(now time.Time) {
+func (ent *resolvedIPEntry) pruneRU(now time.Time) {
 	for scope, answer := range ent.ru {
 		if now.After(answer.expires) {
 			delete(ent.ru, scope)
@@ -76,8 +101,9 @@ type ResolvedIPCache struct {
 	zeroTTL    time.Duration
 	maxTTL     time.Duration
 
-	mu      sync.Mutex
-	entries map[netip.Addr]resolvedIPEntry
+	mu       sync.Mutex
+	entries  map[netip.Addr]*resolvedIPEntry
+	expiries expiryHeap
 }
 
 // NewResolvedIPCache returns an initialized ResolvedIPCache with the default
@@ -119,7 +145,7 @@ func NewResolvedIPCacheWithOptions(opts ResolvedIPCacheOptions) *ResolvedIPCache
 		minTTL:     minTTL,
 		zeroTTL:    zeroTTL,
 		maxTTL:     maxTTL,
-		entries:    make(map[netip.Addr]resolvedIPEntry, 64),
+		entries:    make(map[netip.Addr]*resolvedIPEntry, 64),
 	}
 }
 
@@ -186,7 +212,7 @@ func (c *ResolvedIPCache) NoteScopedAt(addr netip.Addr, domain string, isRU bool
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.entries == nil {
-		c.entries = make(map[netip.Addr]resolvedIPEntry, 64)
+		c.entries = make(map[netip.Addr]*resolvedIPEntry, 64)
 	}
 	ent, exists := c.entries[addr]
 	if exists {
@@ -195,26 +221,12 @@ func (c *ResolvedIPCache) NoteScopedAt(addr netip.Addr, domain string, isRU bool
 			ent.nonRUDomain = ""
 			ent.nonRUExpires = time.Time{}
 		}
-	} else if len(c.entries) >= maxEntries {
-		for k, v := range c.entries {
-			if now.After(v.latestExpiry()) {
-				delete(c.entries, k)
-			}
-		}
+	} else {
 		if len(c.entries) >= maxEntries {
-			var oldestKey netip.Addr
-			var oldestTime time.Time
-			first := true
-			for k, v := range c.entries {
-				t := v.latestExpiry()
-				if first || t.Before(oldestTime) {
-					oldestKey, oldestTime, first = k, t, false
-				}
-			}
-			if !first {
-				delete(c.entries, oldestKey)
-			}
+			oldest := heap.Pop(&c.expiries).(*resolvedIPEntry)
+			delete(c.entries, oldest.addr)
 		}
+		ent = &resolvedIPEntry{addr: addr}
 	}
 
 	if isRU {
@@ -243,7 +255,13 @@ func (c *ResolvedIPCache) NoteScopedAt(addr netip.Addr, domain string, isRU bool
 			break
 		}
 	}
-	c.entries[addr] = ent
+	ent.expires = ent.latestExpiry()
+	if exists {
+		heap.Fix(&c.expiries, ent.index)
+	} else {
+		c.entries[addr] = ent
+		heap.Push(&c.expiries, ent)
+	}
 	return conflict, otherDomain
 }
 
@@ -278,6 +296,7 @@ func (c *ResolvedIPCache) LookupScopedAt(addr netip.Addr, now time.Time, scope s
 		return "", false
 	}
 	if len(ent.ru) == 0 {
+		heap.Remove(&c.expiries, ent.index)
 		delete(c.entries, addr)
 		return "", false
 	}
@@ -314,6 +333,7 @@ func (c *ResolvedIPCache) Clear() {
 	}
 	c.mu.Lock()
 	clear(c.entries)
+	c.expiries = nil
 	c.mu.Unlock()
 }
 

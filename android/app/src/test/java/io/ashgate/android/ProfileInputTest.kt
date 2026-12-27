@@ -8,6 +8,31 @@ import org.junit.Test
 // Fake servers only: documentation addresses and made-up ids.
 class ProfileInputTest {
     @Test
+    fun unchangedActiveImportSkipsReconnectButRoutingChangesDoNot() {
+        val original = "vless://id@server.example:443?type=xhttp#old"
+        var reconnects = 0
+        fun save(link: String): Set<String> = ProfileInput.saveAndReconnect(
+            mapOf("server" to listOf("active")), listOf("server"), null,
+            persist = { assigned, _ ->
+                ProfileInput.changedIds(
+                    mapOf("active" to original), mapOf(requireNotNull(assigned.single()) to link),
+                ) { ProfileInput.connection("vless", it, "", 0, "", "") }
+            },
+            activeSelection = { "active" },
+            reconnect = { reconnects++ },
+        )
+        assertEquals(emptySet<String>(), save(original))
+        assertEquals(emptySet<String>(), save(original.replace("#old", "#new")))
+        assertEquals(0, reconnects)
+        assertEquals(setOf("active"), save(original.replace("xhttp", "tcp")))
+        assertEquals(1, reconnects)
+        val proxy = ProfileInput.changedIds(mapOf("p" to "old"), mapOf("p" to "new")) {
+            ProfileInput.connection("socks5", "", "proxy.example", 1080, "user", it)
+        }
+        assertEquals(setOf("p"), proxy)
+    }
+
+    @Test
     fun failedParseCannotApproveAnEditedLink() {
         val state = ProfileLinkState(accepted = true)
         state.edited()

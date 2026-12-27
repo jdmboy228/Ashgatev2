@@ -685,3 +685,27 @@ func mobileXMux(doc map[string]any) map[string]any {
 	xs := stream["xhttpSettings"].(map[string]any)
 	return xs["extra"].(map[string]any)["xmux"].(map[string]any)
 }
+
+func TestSubscriptionLimitsAndLinkParity(t *testing.T) {
+	if _, err := FromSubscription([]byte(xhttpLink + strings.Repeat(" ", maxSubscriptionBytes))); err == nil {
+		t.Fatal("oversized subscription accepted")
+	}
+	body := strings.Repeat(xhttpLink+"\n", maxSubscriptionProfiles)
+	if got, err := FromSubscription([]byte(body)); err != nil || len(got) != maxSubscriptionProfiles {
+		t.Fatalf("at cap: %d %v", len(got), err)
+	}
+	if got, err := FromSubscription([]byte(body + xhttpLink)); err == nil || got != nil {
+		t.Fatal("excess profiles accepted")
+	}
+	links := []string{xhttpLink, rawLink, strings.Split(xhttpLink, "#")[0], strings.Replace(xhttpLink, "security=reality", "security=none", 1), strings.Replace(xhttpLink, "#", "&spx=%2Fsecret#", 1)}
+	var want []Profile
+	for _, link := range links {
+		if p, err := FromLink(link); err == nil {
+			want = append(want, p)
+		}
+	}
+	got, err := FromSubscription([]byte(strings.Join(links, "\n")))
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("subscription differed from FromLink: %v", err)
+	}
+}
