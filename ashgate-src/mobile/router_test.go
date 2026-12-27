@@ -38,7 +38,8 @@ func TestRouter(t *testing.T) {
 	}
 	t.Setenv("xray.location.asset", dir)
 
-	link, err := ParseLink(fakeLink)
+	// Vision copied from a TCP link must not change XHTTP's UDP behavior.
+	link, err := ParseLink(strings.Replace(fakeLink, "#Test", "&flow=xtls-rprx-vision#Test", 1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,6 +116,9 @@ func TestRouter(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
+				if bytes.Contains(raw, []byte("xtls-rprx-vision")) {
+					t.Fatal("XHTTP must omit Vision")
+				}
 				cfg, err := serial.LoadJSONConfig(bytes.NewReader(raw))
 				if err != nil {
 					t.Fatal(err)
@@ -135,6 +139,14 @@ func TestRouter(t *testing.T) {
 					{"RU domain over RU IPv6", mobilecfg.TagTun, xnet.Network_TCP, russianV6, 443, "ya.ru", ruV6Want},
 					{"RU domain over foreign IPv6", mobilecfg.TagTun, xnet.Network_TCP, "2606:4700:4700::1111", 443, "example.ru", ruV6Want},
 				}, common...)
+				for _, host := range []string{"twitch.tv", "gql.twitch.tv", "usher.ttvnw.net", "video.hls.ttvnw.net", "static-cdn.jtvnw.net", "dns.google", "cloudflare-dns.com"} {
+					for _, ip := range []string{"192.0.2.10", "2001:db8::10"} {
+						conns = append(conns,
+							conn{host + " HTTPS " + ip, mobilecfg.TagTun, xnet.Network_TCP, ip, 443, host, mobilecfg.TagProxy},
+							conn{host + " QUIC " + ip, mobilecfg.TagTun, xnet.Network_UDP, ip, 443, host, tc.udp},
+						)
+					}
+				}
 				for _, c := range conns {
 					target := xnet.Destination{Network: c.network, Address: xnet.ParseAddress(c.ip), Port: xnet.Port(c.port)}
 					out := &session.Outbound{Target: target}

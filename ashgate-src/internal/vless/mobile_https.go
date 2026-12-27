@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/netip"
 
+	"github.com/xtls/xray-core/common"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
 	"github.com/xtls/xray-core/core"
@@ -12,7 +13,57 @@ import (
 	"github.com/xtls/xray-core/features/routing"
 	routingsession "github.com/xtls/xray-core/features/routing/session"
 	"github.com/xtls/xray-core/transport"
+
+	"ashgate/internal/rubypass"
 )
+
+type mobileTwitch struct {
+	client dns.Client
+	router routing.Router
+}
+
+func (t *mobileTwitch) init(inst *core.Instance) {
+	t.client, _ = inst.GetFeature(dns.ClientType()).(dns.Client)
+	t.router, _ = inst.GetFeature(routing.RouterType()).(routing.Router)
+}
+
+// Browser DoH can supply AAAA for the playlist even when the page uses IPv4.
+// The TUN accepts TCP locally, before an IPv4-only exit can fail the dial.
+// Restore mobile DNS's IPv4 preference only after the original RU checks.
+func (t *mobileTwitch) preferIPv4(ctx context.Context, ob *session.Outbound) {
+	if t.client == nil || t.router == nil || ctx.Err() != nil || !ob.RouteTarget.IsValid() || !ob.RouteTarget.Address.Family().IsDomain() {
+		return
+	}
+	rc := &routingsession.Context{Inbound: session.InboundFromContext(ctx), Content: session.ContentFromContext(ctx)}
+	if !(ob.Target.Network == xnet.Network_TCP && rc.GetProtocol() == "tls" ||
+		ob.Target.Network == xnet.Network_UDP && rc.GetProtocol() == "quic") {
+		return
+	}
+	host := ob.RouteTarget.Address.Domain()
+	if !rubypass.MatchDomain(host, []string{"ttvnw.net", "twitch.tv", "jtvnw.net"}) {
+		return
+	}
+	ips, _, err := t.client.LookupIP(host, dns.IPOption{IPv4Enable: true})
+	if err != nil || ctx.Err() != nil {
+		return
+	}
+	for _, ip := range ips {
+		addr, ok := netip.AddrFromSlice(ip.To4())
+		if !ok || !addr.IsGlobalUnicast() || addr.IsPrivate() || rubypass.ContainsAddr(addr) {
+			continue
+		}
+		candidate := *ob
+		candidate.Target.Address = xnet.IPAddress(ip.To4())
+		rc.Outbound = &candidate
+		// No matching rule means the default proxy. Never switch to a
+		// direct or denied destination. Keep OriginalTarget for UDP replies.
+		route, err := t.router.PickRoute(rc)
+		if err == common.ErrNoClue || (err == nil && route.GetOutboundTag() == tagProxy) {
+			ob.Target = candidate.Target
+			return
+		}
+	}
+}
 
 // TagRUHTTPSv4 is selected only for sniffed RU HTTPS over unavailable IPv6.
 const TagRUHTTPSv4 = "ru-https-v4"

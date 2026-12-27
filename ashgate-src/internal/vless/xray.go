@@ -481,6 +481,9 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 				}
 			}
 			if ru != nil {
+				if ru.twitch != nil {
+					ru.twitch.init(inst)
+				}
 				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
 					directH := obm.GetHandler(tagDirect)
 					blockH := obm.GetHandler(tagBlock)
@@ -536,6 +539,9 @@ func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
 	isXHTTP := extractProxyNetwork(raw) == "xhttp"
 	ru := newRUGuard(raw)
 	ru.matchRUCIDRs = matchRUCIDRs
+	if matchRUCIDRs && isXHTTP {
+		ru.twitch = &mobileTwitch{}
+	}
 	inst, err := loadAndStartWithRU(raw, ru)
 	if err != nil {
 		if server != "" {
@@ -894,6 +900,7 @@ const (
 // rule with zero-alloc rubypass.ContainsAddr lookups, respecting target
 // inbounds and user exclusions.
 type ruGuard struct {
+	twitch          *mobileTwitch
 	cache           *rubypass.ResolvedIPCache
 	directDomains   []string
 	allowDirectIPv6 bool
@@ -1135,6 +1142,9 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 	}
 	isRUIP := addr.IsValid() && rubypass.ContainsAddr(addr)
 	if !isRUDom && !isRUIP {
+		if g.twitch != nil && inboundTag == "tun" && dest.Port == 443 && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
+			g.twitch.preferIPv4(ctx, ob)
+		}
 		return nil, false
 	}
 	g.logRUViaProxy(inboundTag, dest, domain, isRUDom)
