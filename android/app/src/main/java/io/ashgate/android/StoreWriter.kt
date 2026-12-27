@@ -100,6 +100,26 @@ internal class StoreWriter(
         )
     }
 
+    fun toggleApp(pkg: String, onResult: ((Boolean, Set<String>, Throwable?) -> Unit)? = null) =
+        updateApps(onResult) { apps -> AppSelection(apps).apply { toggle(pkg) }.chosen.toSet() }
+
+    fun removeApp(pkg: String, onResult: ((Boolean, Set<String>, Throwable?) -> Unit)? = null) =
+        updateApps(onResult) { apps -> apps - pkg }
+
+    // Replay the delta against the latest snapshot if an earlier commit fails.
+    private fun updateApps(
+        onResult: ((Boolean, Set<String>, Throwable?) -> Unit)?,
+        transform: (Set<String>) -> Set<String>,
+    ): Set<String> = submitWrite(
+        async = true,
+        prepare = { base ->
+            val apps = transform(base.apps)
+            base.copy(apps = apps) to apps.toSet()
+        },
+        persist = { next, _ -> backend.writeApps(next.apps) },
+        onResult = onResult,
+    )
+
     data class PutResult(
         val added: Int,
         val total: Int,

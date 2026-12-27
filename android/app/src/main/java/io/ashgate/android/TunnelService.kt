@@ -30,6 +30,7 @@ import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
@@ -52,6 +53,8 @@ class TunnelService : VpnService() {
 
     companion object {
         private const val DISCONNECT = "io.ashgate.android.DISCONNECT"
+        private const val ACTION_RELOAD_IF_UP = "io.ashgate.android.RELOAD_IF_UP"
+        private const val EXTRA_SEQ = "io.ashgate.android.COMMAND_SEQ"
         private const val RETRY = "io.ashgate.android.RETRY"
 
         /** Correlation id the UI passes in, so one tap and its tunnel records share an op_id. */
@@ -81,7 +84,7 @@ class TunnelService : VpnService() {
          */
         private val worker = Executors.newSingleThreadScheduledExecutor()
 
-        /** Отдельный поток для немедленного Mobile.stop() без блокировки UI-потока. */
+        /** Отдельный поток для немедленного Mobile.stopUpTo() без блокировки UI-потока. */
         private val aborter = Executors.newSingleThreadExecutor()
 
         /** The Go bridge is process-wide; it is connected once and never again. */
@@ -139,10 +142,10 @@ class TunnelService : VpnService() {
             }
         }
 
-        private fun abortCore() {
+        private fun abortCore(maxClientGen: Long) {
             aborter.execute {
                 try {
-                    Mobile.stop()
+                    Mobile.stopUpTo(maxClientGen)
                 } catch (e: Throwable) {
                     // A failed Stop is not a connection failure: the Go side owns
                     // tunnel.connect.failed for Start.
@@ -178,6 +181,12 @@ class TunnelService : VpnService() {
             } catch (_: Throwable) {
                 // The core is not bound in this process.
             }
+        }
+
+        private fun isCoreTunDead(): Boolean = try {
+            Mobile.isTunDead()
+        } catch (_: Throwable) {
+            false // Preview builds may lack the native bridge.
         }
 
         private fun setCoreInteractive(interactive: Boolean) {
@@ -220,6 +229,11 @@ class TunnelService : VpnService() {
 
         /** Атомарный счётчик команд, чтобы устаревшие запуски и проверки отбрасывались. */
         private val commandSeq = AtomicInteger(0)
+        private val commandLock = Any()
+        private val desiredUp = AtomicBoolean(false)
+        internal val isDesiredUp: Boolean get() = desiredUp.get()
+        private var pendingSeq: Int? = null
+        private var pendingReload = false
 
         /** The current active service instance; an older instance being destroyed must not touch global state. */
         @Volatile
@@ -242,18 +256,34 @@ class TunnelService : VpnService() {
          * records of this request with the tap that started it.
          */
         fun connect(ctx: Context, opId: String? = null, reason: String = TunnelLogRules.USER_CONNECT) {
-            val intent = Intent(ctx, TunnelService::class.java)
-            if (opId != null) intent.putExtra(EXTRA_OP_ID, opId)
-            intent.putExtra(TunnelLogRules.EXTRA_REASON, reason)
-            ctx.startService(intent)
+            dispatch(ctx, null, opId, reason)
         }
 
-        /** Asks the service to take the tunnel down; [opId] follows the request into its records. */
         fun disconnect(ctx: Context, opId: String? = null, reason: String = TunnelLogRules.USER_DISCONNECT) {
-            val intent = Intent(ctx, TunnelService::class.java).setAction(DISCONNECT)
-            if (opId != null) intent.putExtra(EXTRA_OP_ID, opId)
-            intent.putExtra(TunnelLogRules.EXTRA_REASON, reason)
-            ctx.startService(intent)
+            dispatch(ctx, DISCONNECT, opId, reason)
+        }
+
+        fun reloadIfConnected(ctx: Context, opId: String? = null, reason: String = TunnelLogRules.PROFILE_SWITCH) {
+            dispatch(ctx, ACTION_RELOAD_IF_UP, opId, reason)
+        }
+
+        // Reserve the generation before Android delivers the intent. A late delivery
+        // must never reverse a newer tap or revive a revoked session.
+        private fun dispatch(ctx: Context, action: String?, opId: String?, reason: String) {
+            synchronized(commandLock) {
+                // An undelivered start already reads the latest confirmed configuration.
+                if (action == ACTION_RELOAD_IF_UP && (!desiredUp.get() || pendingSeq != null)) return
+                val intent = Intent(ctx, TunnelService::class.java).setAction(action)
+                if (opId != null) intent.putExtra(EXTRA_OP_ID, opId)
+                intent.putExtra(TunnelLogRules.EXTRA_REASON, reason)
+                val seq = commandSeq.get() + 1
+                intent.putExtra(EXTRA_SEQ, seq)
+                if (ctx.startService(intent) == null) return
+                desiredUp.set(action != DISCONNECT)
+                commandSeq.set(seq)
+                pendingSeq = seq
+                pendingReload = action == ACTION_RELOAD_IF_UP
+            }
         }
 
         /**
@@ -299,6 +329,7 @@ class TunnelService : VpnService() {
     /** Only the worker owns the descriptor. The UI observes its presence. */
     @Volatile
     private var tun: ParcelFileDescriptor? = null
+    private var appliedApps: Set<String>? = null
 
     /**
      * Single-registration / unregister-once bookkeeping for the network
@@ -349,10 +380,15 @@ class TunnelService : VpnService() {
     private var activeServer: String = ""
 
     /** Выставляется ТОЛЬКО в onDestroy(): запланированные задачи этого инстанса больше не выполняются. */
+    @Volatile
     private var destroyed = false
 
-    /** The newest start request processed on [worker], so that stopping never drops one that just came. */
+    /** Includes superseded deliveries so stopSelf can retire the latest start id. */
+    @Volatile
     private var lastStartId = 0
+
+    /** Callbacks must not borrow a generation still waiting for intent delivery. */
+    private var workerSeq = 0
 
     /** True once the system started or restarted the tunnel without the user on screen, so a failure notifies. */
     private var expectedUp = false
@@ -403,23 +439,31 @@ class TunnelService : VpnService() {
                 mapOf("start_id" to startId, "is_sticky_restart" to true),
             )
         }
-        active = this
-        // Системный bind/start VpnService во время уже идущего старта или работы не должен сбрасывать туннель.
-        if (systemStart && (state == State.STARTING || state == State.ON)) {
-            onWorker {
-                lastStartId = startId
-                expectedUp = true
-            }
-            return START_STICKY
-        }
-        val seq = commandSeq.incrementAndGet()
-        if (disconnect || state == State.STARTING) {
-            // Прерываем возможный блокирующий Mobile.start на отдельном потоке, не вешая UI.
-            abortCore()
-        }
-        onWorker {
+        val seq = synchronized(commandLock) {
             lastStartId = startId
+            val requested = intent?.getIntExtra(EXTRA_SEQ, 0) ?: 0
+            if (requested != 0 && requested != pendingSeq) {
+                if (!desiredUp.get() && active == null) stopSelf(startId)
+                return START_NOT_STICKY
+            }
+            if (intent?.action == ACTION_RELOAD_IF_UP && !desiredUp.get()) return START_NOT_STICKY
+            if (systemStart && (pendingSeq != null || (active === this && !desiredUp.get()))) return START_STICKY
+            val alreadyActive = active === this
+            active = this
+            if (systemStart && alreadyActive && desiredUp.get() && (state == State.STARTING || state == State.ON)) {
+                onWorker { expectedUp = true }
+                return START_STICKY
+            }
+            pendingSeq = null
+            pendingReload = false
+            desiredUp.set(!disconnect)
+            if (requested != 0) requested else commandSeq.incrementAndGet()
+        }
+        if (disconnect || state == State.STARTING) abortCore(seq.toLong() - 1L)
+        onWorker {
             if (destroyed || active !== this) return@onWorker
+            if (!disconnect && (!desiredUp.get() || seq != commandSeq.get())) return@onWorker
+            workerSeq = seq
             if (systemStart) expectedUp = true
             when {
                 disconnect -> stop(null, seq, opId, connectReason)
@@ -436,14 +480,20 @@ class TunnelService : VpnService() {
 
     override fun onRevoke() {
         // Система уже забрала VPN-интерфейс: немедленно прерываем идущий Mobile.start/check.
-        val seq = commandSeq.incrementAndGet()
+        val seq = synchronized(commandLock) {
+            if (active !== this) return
+            desiredUp.set(false)
+            pendingSeq = null
+            pendingReload = false
+            commandSeq.incrementAndGet()
+        }
         AppLog.w(
             LogComponent.TUNNEL,
             LogEvents.TUNNEL_PERMISSION_REVOKE,
             "vpn permission revoked by system",
             mapOf("state" to state.name),
         )
-        abortCore()
+        abortCore(seq.toLong() - 1L)
         later { stop(getString(R.string.vpn_revoked), seq, logReason = TunnelLogRules.VPN_REVOKED) }
     }
 
@@ -491,21 +541,30 @@ class TunnelService : VpnService() {
     }
 
     override fun onDestroy() {
-        val isCurrent = active === this
-        if (isCurrent) {
-            commandSeq.incrementAndGet()
-            abortCore()
+        val isCurrent = synchronized(commandLock) {
+            destroyed = true
+            val current = active === this
+            if (current) {
+                active = null
+                // A reload cannot outlive this instance. An explicit new connect can.
+                if (pendingSeq == null || pendingReload) {
+                    pendingSeq = null
+                    pendingReload = false
+                    desiredUp.set(false)
+                    abortCore(commandSeq.getAndIncrement().toLong())
+                } else {
+                    abortCore(commandSeq.get().toLong() - 1L)
+                }
+            }
+            current
         }
         onWorker {
-            val shouldStopCore = !destroyed && (active === this || tun != null)
-            destroyed = true
-            if (active === this) active = null
             cancelRestart()
             cancelHealthCheck()
             cancelBlockedRetry()
             blockedPolicy.reset()
             unwatch()
-            close(stopCore = shouldStopCore)
+            closeTun()
             AppLog.i(
                 LogComponent.SERVICE,
                 LogEvents.SERVICE_STOP,
@@ -516,7 +575,7 @@ class TunnelService : VpnService() {
                     "reason" to TunnelLogRules.SERVICE_DESTROYED,
                 ),
             )
-            if (shouldStopCore) set(State.OFF, error, TunnelLogRules.SERVICE_DESTROYED)
+            if (isCurrent && active == null) set(State.OFF, error, TunnelLogRules.SERVICE_DESTROYED)
             // The service is going away: let the queue reach the disk before the process may die.
             if (isCurrent) AppLog.flushSync(500L)
         }
@@ -528,7 +587,7 @@ class TunnelService : VpnService() {
         restartFull = restartFull || full
         restartReason = reason
         if (restart != null) return
-        val seq = commandSeq.get()
+        val seq = workerSeq
         AppLog.d(
             LogComponent.TUNNEL,
             LogEvents.LOG_MESSAGE,
@@ -538,7 +597,7 @@ class TunnelService : VpnService() {
         restart = worker.schedule(
             Runnable {
                 restart = null
-                val rebuild = restartFull || tun == null
+                val rebuild = restartFull || tun == null || routingDirty()
                 val why = restartReason ?: reason
                 restartFull = false
                 restartReason = null
@@ -568,7 +627,7 @@ class TunnelService : VpnService() {
                 if (rebuild) {
                     start(seq, why, delayMs = RESTART_DELAY_MS)
                 } else {
-                    guarded(null) { restartXray(seq, why, delayMs = RESTART_DELAY_MS) }
+                    guarded(seq, null) { restartXray(seq, why, delayMs = RESTART_DELAY_MS) }
                 }
             },
             RESTART_DELAY_MS,
@@ -584,7 +643,7 @@ class TunnelService : VpnService() {
     }
 
     /** Разделяем сбой Keystore и прочие ошибки (например, отсутствие геоданных или битый JSON). */
-    private inline fun guarded(opId: String?, block: () -> Unit) {
+    private inline fun guarded(seq: Int, opId: String?, block: () -> Unit) {
         try {
             block()
         } catch (e: Store.Unavailable) {
@@ -595,7 +654,7 @@ class TunnelService : VpnService() {
                 throwable = e,
                 opId = opId,
             )
-            fail(getString(R.string.store_unavailable), TunnelLogRules.STORE_UNAVAILABLE, opId)
+            fail(seq, getString(R.string.store_unavailable), TunnelLogRules.STORE_UNAVAILABLE, opId)
         } catch (e: Exception) {
             AppLog.e(
                 LogComponent.DIAG,
@@ -604,7 +663,7 @@ class TunnelService : VpnService() {
                 throwable = e,
                 opId = opId,
             )
-            fail(e.message ?: e.javaClass.simpleName, TunnelLogRules.START_FAILED, opId)
+            fail(seq, e.message ?: e.javaClass.simpleName, TunnelLogRules.START_FAILED, opId)
         }
     }
 
@@ -617,11 +676,13 @@ class TunnelService : VpnService() {
         healthFailures = 0
         healthDeferrals = 0
         healthFirstDeferralAt = null
-        guarded(opId) { bringUp(seq, reason, attempt, delayMs, opId) }
+        guarded(seq, opId) { bringUp(seq, reason, attempt, delayMs, opId) }
     }
 
+    private fun routingDirty(): Boolean = appliedApps != Store.apps(this)
+
     private fun bringUp(seq: Int, reason: String, attempt: Int, delayMs: Long?, opId: String?) {
-        if (destroyed || active !== this || seq != commandSeq.get()) return
+        if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
         cancelBlockedRetry()
         // New id first, so even the STARTING record belongs to this connection.
         val cid = AppLog.newConnectionId()
@@ -647,7 +708,7 @@ class TunnelService : VpnService() {
             connId = cid,
         )
         val profile = Store.selected(this)
-            ?: return fail(getString(R.string.need_profile), TunnelLogRules.NEED_PROFILE, opId)
+            ?: return fail(seq, getString(R.string.need_profile), TunnelLogRules.NEED_PROFILE, opId)
         logProfile(profile, reason, attempt, cid, opId)
         val mtu = Mobile.Mtu.toInt()
         val builder = Builder()
@@ -662,7 +723,7 @@ class TunnelService : VpnService() {
         // false = наследовать meteredness реальной сети.
         if (Build.VERSION.SDK_INT >= 29) builder.setMetered(false)
         val selection = Store.apps(this)
-        var allowed = 0
+        val allowedPackages = mutableSetOf<String>()
         val applied = ArrayList<String>(selection.size)
         val missing = ArrayList<String>(0)
         for (pkg in selection) {
@@ -674,10 +735,10 @@ class TunnelService : VpnService() {
                 missing.add(pkg)
                 continue
             }
-            allowed++
+            allowedPackages.add(pkg)
             applied.add("$pkg(${applicationUid(pkg)})")
         }
-        if (allowed == 0) {
+        if (allowedPackages.isEmpty()) {
             AppLog.w(
                 LogComponent.ROUTING,
                 LogEvents.ROUTING_CONFIG_APPLY,
@@ -690,14 +751,14 @@ class TunnelService : VpnService() {
                 opId = opId,
                 connId = cid,
             )
-            return fail(getString(R.string.need_apps), TunnelLogRules.NEED_APPS, opId)
+            return fail(seq, getString(R.string.need_apps), TunnelLogRules.NEED_APPS, opId)
         }
         AppLog.i(
             LogComponent.ROUTING,
             LogEvents.ROUTING_CONFIG_APPLY,
             "vpn app rules applied",
             mapOf(
-                "allowed_count" to allowed,
+                "allowed_count" to allowedPackages.size,
                 "missing_count" to missing.size,
                 "apps" to applied.joinToString(","),
                 "missing" to missing.joinToString(","),
@@ -705,7 +766,7 @@ class TunnelService : VpnService() {
             opId = opId,
             connId = cid,
         )
-        if (destroyed || active !== this || seq != commandSeq.get()) return
+        if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
         var fd: ParcelFileDescriptor? = null
         try {
             fd = builder.establish()
@@ -720,7 +781,7 @@ class TunnelService : VpnService() {
                 connId = cid,
                 result = "error",
             )
-            return fail(e.message ?: e.javaClass.simpleName, TunnelLogRules.TUN_ESTABLISH_FAILED, opId)
+            return fail(seq, e.message ?: e.javaClass.simpleName, TunnelLogRules.TUN_ESTABLISH_FAILED, opId)
         }
         // null: разрешение на VPN отозвано, и старый интерфейс уже снят.
         if (fd == null) {
@@ -739,14 +800,22 @@ class TunnelService : VpnService() {
                 TunnelLogRules.NO_VPN_PERMISSION,
             )
         }
-        if (destroyed || active !== this || seq != commandSeq.get()) {
-            closeQuietly(fd)
-            return
-        }
+        // establish() already deactivated the old interface. Adopt its replacement
+        // even when a newer connect won the race, keeping that handover fail-closed.
         val old = tun
         tun = fd
-        listener?.invoke()
-        closeQuietly(old)
+        appliedApps = selection
+        try {
+            listener?.invoke()
+        } finally {
+            closeQuietly(old)
+        }
+        synchronized(commandLock) {
+            if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) {
+                if (destroyed || !desiredUp.get()) closeTun()
+                return
+            }
+        }
         AppLog.i(
             LogComponent.TUNNEL,
             LogEvents.TUNNEL_TUN_ESTABLISH,
@@ -767,7 +836,9 @@ class TunnelService : VpnService() {
         delayMs: Long? = null,
         opId: String? = null,
     ) {
-        if (destroyed || active !== this || seq != commandSeq.get()) return
+        if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
+        // Recheck here too: a commit may have landed after retry planning.
+        if (routingDirty()) return bringUp(seq, reason, attempt, delayMs, opId)
         // Never leave the service "ON" without Xray behind the interface:
         // callers either rebuild or turn a thrown error into BLOCKED.
         val fd = tun ?: throw IllegalStateException("tun interface is gone")
@@ -794,7 +865,7 @@ class TunnelService : VpnService() {
             connId = cid,
         )
         val profile = Store.selected(this)
-            ?: return fail(getString(R.string.need_profile), TunnelLogRules.NEED_PROFILE, opId)
+            ?: return fail(seq, getString(R.string.need_profile), TunnelLogRules.NEED_PROFILE, opId)
         logProfile(profile, reason, attempt, cid, opId)
         runXray(profile, fd, seq, reason, attempt, cid, opId)
     }
@@ -808,7 +879,7 @@ class TunnelService : VpnService() {
         connectionId: String,
         opId: String?,
     ) {
-        if (destroyed || active !== this || seq != commandSeq.get()) return
+        if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
         cancelHealthCheck()
         val physNet = physicalNetworkContext()
         val interactive = isInteractive()
@@ -823,14 +894,16 @@ class TunnelService : VpnService() {
             // Останавливает предыдущий Xray (если есть), запускает новый на этом fd
             // и проверяет стабильность соединения через прокси-сервер. Go уже
             // записал tunnel.connect.failed; здесь его не дублируем.
-            Mobile.start(profile.toString(), fd.fd.toLong(), geodata().path, reason, attempt.toLong())
+            val assetDir = geodata().path
+            if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
+            Mobile.startGen(profile.toString(), fd.fd.toLong(), assetDir, reason, attempt.toLong(), seq.toLong())
         } catch (e: Throwable) {
-            if (destroyed || active !== this || seq != commandSeq.get()) return
-            return fail(e.message ?: e.javaClass.simpleName, TunnelLogRules.START_FAILED, opId)
+            if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
+            return fail(seq, e.message ?: e.javaClass.simpleName, TunnelLogRules.START_FAILED, opId)
         }
         val durationMs = SystemClock.elapsedRealtime() - started
         if (destroyed || active !== this || seq != commandSeq.get()) {
-            Mobile.stop()
+            Mobile.stopUpTo(seq.toLong())
             return
         }
         blockedPolicy.reset()
@@ -1029,6 +1102,7 @@ class TunnelService : VpnService() {
                     false
                 }
                 val tunDead = tun == null
+                val coreDead = isCoreTunDead()
                 val tracker = netTracker
                 val snapshot = tracker?.snapshot()
                 val deferralAgeMs = healthFirstDeferralAt?.let {
@@ -1045,6 +1119,7 @@ class TunnelService : VpnService() {
                         inDoze = inDoze,
                         deferralAgeMs = deferralAgeMs,
                         tunDead = tunDead,
+                        coreDead = coreDead,
                     )
                 } else {
                     val known = snapshot?.known ?: false
@@ -1062,6 +1137,7 @@ class TunnelService : VpnService() {
                         },
                         inDoze = inDoze,
                         tunDead = tunDead,
+                        coreDead = coreDead,
                     )
                 }
                 val attempt = healthFailures + 1
@@ -1077,6 +1153,17 @@ class TunnelService : VpnService() {
                     deferralAgeMs = deferralAgeMs,
                     deferralLimitReached = healthPolicy.deferralLimitReached(context),
                 )
+                if (context.tunDead || context.coreDead) {
+                    checkFailed = true
+                    cancelRestart()
+                    val decision = healthPolicy.decide(context)
+                    if (decision.action == HealthDecision.Action.FULL_RESTART || routingDirty()) {
+                        start(seq, decision.reason, attempt)
+                    } else {
+                        guarded(seq, null) { restartXray(seq, decision.reason, attempt) }
+                    }
+                    return@Runnable
+                }
                 // The network monitor is already replacing Xray; probing the
                 // tunnel it is about to tear down would only add noise.
                 if (restart != null) {
@@ -1218,7 +1305,7 @@ class TunnelService : VpnService() {
                                         includeStack = false,
                                         result = "error",
                                     )
-                                    fail(re.message ?: re.javaClass.simpleName, TunnelLogRules.RESTART_FAILED)
+                                    fail(seq, re.message ?: re.javaClass.simpleName, TunnelLogRules.RESTART_FAILED)
                                 }
                             }
                         }
@@ -1286,6 +1373,7 @@ class TunnelService : VpnService() {
                     trackerAvailable = tracker != null,
                     physicalKnown = physicalKnown,
                     tunPresent = tun != null,
+                    routingDirty = routingDirty(),
                 )) {
                     is BlockedRetryPolicy.FireDecision.Defer -> {
                         AppLog.d(
@@ -1316,7 +1404,7 @@ class TunnelService : VpnService() {
                         if (decision.full) {
                             start(seq, TunnelLogRules.BLOCKED_RETRY, decision.attempt, decision.delayMs)
                         } else {
-                            guarded(null) {
+                            guarded(seq, null) {
                                 restartXray(seq, TunnelLogRules.BLOCKED_RETRY, decision.attempt, decision.delayMs)
                             }
                         }
@@ -1393,17 +1481,18 @@ class TunnelService : VpnService() {
      * Неудачный запуск или разрыв. Если TUN-интерфейс уже поднят, он остаётся без Xray
      * (fail-closed: выбранные приложения без сети, утечки нет), но планируется автоповтор.
      */
-    private fun fail(reason: String, logReason: String, opId: String? = null) {
+    private fun fail(seq: Int, reason: String, logReason: String, opId: String? = null) {
+        if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
         cancelHealthCheck()
-        val seq = commandSeq.get()
         val hasTun = tun != null
         val code = TunnelLogRules.reasonOrDefault(logReason, TunnelLogRules.START_FAILED)
         // The Go core owns the ERROR (tunnel.connect.failed); Kotlin only
         // records the state it enters, with the failure code, never the
         // exception text and never a Java stack.
         if (!hasTun) return stop(reason, seq, opId, code, LogLevel.WARN)
-        Mobile.stop()
+        Mobile.stopUpTo(seq.toLong())
         // Сначала обновляем состояние, чтобы UI показал причину независимо от дальнейших шагов.
+        if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
         set(State.BLOCKED, reason, code, LogLevel.WARN)
         watch()
         foreground(NoteMode.BLOCKED)
@@ -1417,6 +1506,10 @@ class TunnelService : VpnService() {
         logReason: String = TunnelLogRules.USER_DISCONNECT,
         level: LogLevel = LogLevel.INFO,
     ) {
+        if (seq != commandSeq.get() || active !== this) {
+            Mobile.stopUpTo(seq.toLong())
+            return
+        }
         // Only an ON tunnel was up; the interface may exist while STARTING or
         // BLOCKED, but that is not a connected session.
         val wasUp = TunnelLogRules.wasUp(state.name)
@@ -1432,10 +1525,15 @@ class TunnelService : VpnService() {
         cancelHealthCheck()
         cancelBlockedRetry()
         unwatch()
-        close(stopCore = true)
-        // Не трогаем глобальное состояние и не вызываем stopSelf, если в очереди уже есть более новая команда.
-        if (seq != commandSeq.get()) return
-        if (active === this) active = null
+        Mobile.stopUpTo(seq.toLong())
+        val stoppingId = synchronized(commandLock) {
+            // A newer start still needs this blocking TUN until establish succeeds.
+            if (seq != commandSeq.get() || active !== this) return
+            desiredUp.set(false)
+            closeTun()
+            active = null
+            lastStartId
+        }
         val code = TunnelLogRules.reasonOrDefault(logReason, TunnelLogRules.USER_DISCONNECT)
         // Before set(OFF): set() clears the connection id once the tunnel is off.
         AppLog.i(
@@ -1451,13 +1549,13 @@ class TunnelService : VpnService() {
         // the session that just ended.
         getSystemService(NotificationManager::class.java).cancel(NOTE_BATTERY)
         if (reason != null && notify) notifyDown()
-        stopSelf(lastStartId)
+        stopSelf(stoppingId)
     }
 
-    private fun close(stopCore: Boolean) {
-        if (stopCore) Mobile.stop()
+    private fun closeTun() {
         closeQuietly(tun)
         tun = null
+        appliedApps = null
     }
 
     private fun closeQuietly(fd: ParcelFileDescriptor?) {
@@ -1915,7 +2013,7 @@ class TunnelService : VpnService() {
                                 cancelBlockedRetry()
                                 restartSoon(full = false, reason = action.restartReason)
                             } else if (action.shouldScheduleRetry && blockedRetry == null) {
-                                scheduleBlockedRetry(commandSeq.get())
+                                scheduleBlockedRetry(workerSeq)
                             }
                         }
                     }
@@ -2125,7 +2223,7 @@ class TunnelService : VpnService() {
                 val pkg = intent.data?.schemeSpecificPart ?: return
                 val removed = intent.action == Intent.ACTION_PACKAGE_REMOVED
                 later {
-                    val savedApps = Store.apps(this@TunnelService)
+                    val savedApps = Store.pendingOrConfirmedApps(this@TunnelService)
                     if (pkg !in savedApps) return@later
                     AppLog.i(
                         LogComponent.ROUTING,
@@ -2138,23 +2236,22 @@ class TunnelService : VpnService() {
                         ),
                     )
                     if (removed) {
-                        val updated = savedApps - pkg
-                        Store.saveApps(this@TunnelService, updated)
-                        if (tun != null) {
-                            cancelRestart()
-                            if (updated.isEmpty()) {
-                                stop(
-                                    null,
-                                    commandSeq.incrementAndGet(),
-                                    logReason = TunnelLogRules.PACKAGE_REMOVED,
-                                )
-                            } else {
-                                start(commandSeq.get(), TunnelLogRules.PACKAGE_REMOVED)
+                        Store.removeApp(this@TunnelService, pkg) { ok, _, _ ->
+                            later {
+                                if (tun != null && desiredUp.get()) {
+                                    val seq = workerSeq
+                                    cancelRestart()
+                                    if (ok && Store.apps(this@TunnelService).isEmpty()) {
+                                        stop(null, seq, logReason = TunnelLogRules.PACKAGE_REMOVED)
+                                    } else {
+                                        start(seq, TunnelLogRules.PACKAGE_REMOVED)
+                                    }
+                                }
                             }
                         }
                     } else if (tun != null) {
                         cancelRestart()
-                        start(commandSeq.get(), TunnelLogRules.PACKAGE_ADDED)
+                        start(workerSeq, TunnelLogRules.PACKAGE_ADDED)
                     }
                 }
             }

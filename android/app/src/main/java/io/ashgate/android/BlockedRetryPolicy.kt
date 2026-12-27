@@ -85,6 +85,7 @@ internal class BlockedRetryPolicy(
         trackerAvailable: Boolean,
         physicalKnown: Boolean,
         tunPresent: Boolean,
+        routingDirty: Boolean = false,
     ): FireDecision {
         if (trackerAvailable && !physicalKnown) {
             deferredNoPhysical = true
@@ -99,7 +100,7 @@ internal class BlockedRetryPolicy(
         return FireDecision.Execute(
             attempt = attempt,
             delayMs = delayMs,
-            full = attempt > 2 || !tunPresent,
+            full = routingDirty || attempt > 2 || !tunPresent,
         )
     }
 

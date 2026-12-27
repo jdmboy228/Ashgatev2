@@ -356,13 +356,13 @@ type tcpConn struct {
 	closed    bool
 	stopAfter func() bool
 	reading   bool
-	rdl, wdl time.Time
-	rtimer   *time.Timer
-	writing  bool
-	wlate    bool
-	wtimer   *time.Timer
-	failed   error
-	once     sync.Once
+	rdl, wdl  time.Time
+	rtimer    *time.Timer
+	writing   bool
+	wlate     bool
+	wtimer    *time.Timer
+	failed    error
+	once      sync.Once
 }
 
 // SubmitError takes the outbound's failure (session.TrackedConnectionError)
@@ -664,11 +664,11 @@ const udpSendQueue = 128
 // process. The bridge's SOCKS5 inbound has no UDP ASSOCIATE, so no local
 // UDP port exists that another program could send to.
 type UDPSession struct {
-	d      *iudp.Dispatcher
-	ctx    context.Context
-	cancel context.CancelFunc
-	in     chan *pudp.Packet
-	out    chan *buf.Buffer
+	d         *iudp.Dispatcher
+	ctx       context.Context
+	cancel    context.CancelFunc
+	in        chan *pudp.Packet
+	out       chan *buf.Buffer
 	done      chan struct{}
 	once      sync.Once
 	afterMu   sync.Mutex
@@ -990,36 +990,36 @@ func (d gateDialer) Dial(ctx context.Context, src xnet.Address, dest xnet.Destin
 		defer cancel()
 	}
 	g := gateFor(dest)
-	if g == nil {
-		conn, err := d.base.Dial(ctx, src, dest, sockopt)
-		if err != nil {
-			if tr != nil && ctx.Err() == nil {
-				pushLog(err.Error())
-			}
+	if g != nil {
+		if err := g.acquire(ctx); err != nil {
 			return nil, err
 		}
-		if tr != nil {
-			return tr.track(conn)
-		}
-		return conn, nil
-	}
-	if err := g.acquire(ctx); err != nil {
-		return nil, err
 	}
 	conn, err := d.base.Dial(ctx, src, dest, sockopt)
 	if err != nil {
+		if conn != nil {
+			_ = conn.Close()
+		}
 		if tr != nil && ctx.Err() == nil {
 			pushLog(err.Error())
 		}
-		g.release(ctx.Err() == nil)
+		if g != nil {
+			g.release(ctx.Err() == nil)
+		}
 		return nil, err
 	}
 	if tr != nil {
+		// track closes the socket itself if teardown won the race.
 		conn, err = tr.track(conn)
 		if err != nil {
-			g.release(false)
+			if g != nil {
+				g.release(false)
+			}
 			return nil, err
 		}
+	}
+	if g == nil {
+		return conn, nil
 	}
 	gc := &gatedConn{Conn: conn, g: g}
 	gc.timer = time.AfterFunc(gateHold, func() {
@@ -1083,17 +1083,14 @@ func currentTracker() *runTracker {
 }
 
 func trackerForContext(ctx context.Context) *runTracker {
-	if tr := currentTracker(); tr != nil {
-		return tr
-	}
-	inst := core.FromContext(ctx)
-	if inst == nil {
-		return nil
-	}
 	trackerMu.Lock()
-	tr := instanceTrackers[inst]
-	trackerMu.Unlock()
-	return tr
+	defer trackerMu.Unlock()
+	if ctx != nil {
+		if tr := instanceTrackers[core.FromContext(ctx)]; tr != nil {
+			return tr
+		}
+	}
+	return activeTracker
 }
 
 func (tr *runTracker) wrapContext(ctx context.Context) (context.Context, context.CancelFunc) {

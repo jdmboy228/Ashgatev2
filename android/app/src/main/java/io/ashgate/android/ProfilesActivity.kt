@@ -10,7 +10,6 @@ import android.widget.BaseAdapter
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import io.ashgate.android.TunnelService.State
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
@@ -74,7 +73,7 @@ class ProfilesActivity : Activity() {
                         if (seq == selectSeq) pendingSelectedId = null
                         val oldId = selectedId
                         selectedId = id
-                        val reconnecting = TunnelService.state != State.OFF
+                        val reconnecting = TunnelService.isDesiredUp
                         AppLog.i(
                             LogComponent.UI,
                             LogEvents.UI_PROXY_CHANGE,
@@ -101,7 +100,7 @@ class ProfilesActivity : Activity() {
                             }
                         }
                         // A running tunnel moves to the new profile.
-                        if (reconnecting) TunnelService.connect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
+                        TunnelService.reloadIfConnected(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
                     }
                 }
             } catch (e: Exception) {

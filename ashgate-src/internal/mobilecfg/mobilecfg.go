@@ -233,21 +233,12 @@ var (
 var (
 	DoTPort                = "853"
 	RussianResolverDomains = []string{"domain:dns.yandex.net", "domain:dns.yandex.ru"}
-	RussianResolverIPs     = []string{
-		"77.88.8.0/24",
-		"2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff",
-		"2a02:6b8::feed:bad", "2a02:6b8:0:1::feed:bad",
-		"2a02:6b8::feed:a11", "2a02:6b8:0:1::feed:a11",
-	}
+	RussianResolverIPs     = vless.RussianResolverIPs
 )
 
 // LANRanges — частные, link-local, loopback, multicast и broadcast адреса.
 // Они имеют смысл только в локальной сети телефона и не должны идти в прокси.
-var LANRanges = []string{
-	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-	"127.0.0.0/8", "224.0.0.0/4", "255.255.255.255/32",
-	"fc00::/7", "fe80::/10", "::1/128", "ff00::/8",
-}
+var LANRanges = vless.LANRanges
 
 // MTU of the TUN. VpnService must be given the same value; 1400 fits
 // cellular, PPPoE and IPv6 mobile links without fragmenting UDP/QUIC.
@@ -314,6 +305,7 @@ func DirectDomains() []string {
 //  8. Russian IPv6 CIDRs (rubypass.V6CIDRs) go direct when allowDirectIPv6 is
 //     true, or block when false;
 //  9. addresses of the local network go direct;
+//
 // 10. an HTTP proxy cannot carry UDP, so the rest of UDP is dropped;
 // 11. everything else goes to the proxy.
 // ServerHost возвращает хост прокси-сервера, который нужно зарезолвить до старта Xray.
@@ -512,6 +504,8 @@ func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 		}
 		dialHost := host
 		params := parsed.Params
+		// Never pass link-controlled REALITY crawler parameters to Xray.
+		params.SpiderX = ""
 		if resolvedIP != "" && net.ParseIP(host) == nil {
 			dialHost = resolvedIP
 			// Сохраняем SNI/Host, которые Xray иначе вывел бы из адреса подключения.
@@ -527,6 +521,12 @@ func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 			return nil, err
 		}
 		if stream, ok := out["streamSettings"].(map[string]any); ok {
+			// Outbound normalizes an empty SpiderX to "/" for desktop.
+			// Xray defaults an omitted path to "/" with zero extra workers.
+			if reality, ok := stream["realitySettings"].(map[string]any); ok {
+				delete(reality, "spiderX")
+				delete(reality, "spiderY")
+			}
 			stream["sockopt"] = map[string]any{"tcpKeepAliveIdle": 300}
 		}
 		return out, nil

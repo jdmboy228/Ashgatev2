@@ -613,3 +613,29 @@ func TestXHTTPDefaultsAndOverrides(t *testing.T) {
 		t.Fatalf("missing xmux defaults in partial override: %v", xmux2)
 	}
 }
+
+func TestMobileRealitySpiderSettings(t *testing.T) {
+	link := strings.Split(xhttpLink, "#")[0]
+	p, err := FromLink(link + "&spx=" + url.QueryEscape("/path?p=999999&c=200&t=400&i=900&r=300"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := proxyOutbound(p, "203.0.113.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := out["streamSettings"].(map[string]any)
+	reality := stream["realitySettings"].(map[string]any)
+	if stream["security"] != "reality" || reality["publicKey"] != fakeKey || reality["shortId"] != "ab12" {
+		t.Fatal("REALITY authentication settings lost")
+	}
+	raw, err := json.Marshal(stream)
+	if err != nil || strings.Contains(strings.ToLower(string(raw)), "spider") {
+		t.Fatalf("crawler settings survived: %s (%v)", raw, err)
+	}
+	for _, extra := range []string{`{"spiderY":[999]}`, `{"realitySettings":{"spiderX":"/?c=999"}}`, `{"downloadSettings":{"security":"reality","realitySettings":{"spiderX":"/?c=999"}}}`} {
+		if _, err := FromLink(link + "&extra=" + url.QueryEscape(extra)); err == nil {
+			t.Errorf("accepted %s", extra)
+		}
+	}
+}

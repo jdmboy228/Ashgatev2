@@ -6,10 +6,9 @@ import android.security.keystore.KeyPermanentlyInvalidatedException
 import androidx.security.crypto.EncryptedSharedPreferences
 import androidx.security.crypto.MasterKeys
 import org.json.JSONArray
-import java.security.GeneralSecurityException
 import java.security.KeyStore
-import java.security.UnrecoverableKeyException
 import java.util.concurrent.atomic.AtomicBoolean
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 
@@ -82,35 +81,42 @@ internal object EncryptedStoreOpener {
         } catch (_: InterruptedException) {
         }
         tryOpen(ctx) { lastError = it }?.let { return it }
-        if (!fileIsLost(lastError)) {
-            AppLog.e(
-                LogComponent.CONFIG,
-                LogEvents.CONFIG_STORE_UNAVAILABLE,
-                "store unavailable",
-                throwable = lastError,
-                rateLimitKey = "store_unavailable",
+        if (fileIsLost(lastError)) {
+            return finalAttempt(
+                open = { open(ctx) },
+                confirmed = ::fileIsLost,
+                wipe = { wipeAndOpen(ctx, wiped) },
             )
-            throw Store.Unavailable()
         }
         AppLog.e(
             LogComponent.CONFIG,
-            LogEvents.CONFIG_STORE_WIPED,
-            "encrypted store lost, wiping",
+            LogEvents.CONFIG_STORE_UNAVAILABLE,
+            "store unavailable",
             throwable = lastError,
-            rateLimitKey = "store_wipe",
+            rateLimitKey = "store_unavailable",
         )
-        // Ключ либо окончательно потерян, либо рабочий ключ не может расшифровать повреждённый файл.
-        return tryOpen(ctx) { lastError = it } ?: wipeAndOpen(ctx, wiped)
+        throw Store.Unavailable()
     }
+
+    /** Recheck the final error before allowing a destructive recovery. */
+    internal fun <T> finalAttempt(open: () -> T, confirmed: (Exception) -> Boolean, wipe: () -> T): T =
+        try {
+            open()
+        } catch (e: Exception) {
+            if (!confirmed(e)) throw Store.Unavailable()
+            wipe()
+        }
 
     /** Ищет в цепочке причин подтверждённую ошибку расшифровки или битого keyset Tink. */
     internal fun isCryptoFileFailure(err: Throwable?): Boolean {
         var cur: Throwable? = err
         var depth = 0
         while (cur != null && depth++ < 16) {
-            if (cur is GeneralSecurityException || cur is SecurityException) return true
-            val name = cur.javaClass.name
-            if (name.contains("InvalidProtocolBuffer") || name.contains("AEAD")) return true
+            if (cur is AEADBadTagException || cur is KeyPermanentlyInvalidatedException) return true
+            when (cur.javaClass.name) {
+                "com.google.protobuf.InvalidProtocolBufferException",
+                "com.google.crypto.tink.shaded.protobuf.InvalidProtocolBufferException" -> return true
+            }
             cur = cur.cause
         }
         return false
@@ -123,21 +129,15 @@ internal object EncryptedStoreOpener {
         null
     }
 
-    /**
-     * Проверяет, потеряны ли зашифрованные данные безвозвратно:
-     * — ключ в Keystore отсутствует или окончательно инвалидирован;
-     * — либо ключ исправен, но само расшифровывание файла/keyset упало с крипто-ошибкой.
-     * Транзиентные сбои Keystore или ошибки парсинга не приводят к удалению профилей.
-     */
+    /** A missing key or ambiguous Keystore refusal alone never authorizes deletion. */
     private fun fileIsLost(lastError: Exception?): Boolean {
+        if (!isCryptoFileFailure(lastError)) return false
         try {
             val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
-            val key = store.getKey(MASTER_KEY, null) as SecretKey? ?: return true
+            val key = store.getKey(MASTER_KEY, null) as? SecretKey ?: return false
             Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }.doFinal(ByteArray(16))
-            return isCryptoFileFailure(lastError)
-        } catch (e: KeyPermanentlyInvalidatedException) {
             return true
-        } catch (e: UnrecoverableKeyException) {
+        } catch (e: KeyPermanentlyInvalidatedException) {
             return true
         } catch (e: Exception) {
             return false

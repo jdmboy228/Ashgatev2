@@ -17,7 +17,6 @@ import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import io.ashgate.android.TunnelService.State
 import java.util.Locale
 import java.util.concurrent.Executors
 import kotlin.concurrent.thread
@@ -27,12 +26,18 @@ class AppsActivity : Activity() {
     /** null до загрузки списка, чтобы ранний onPause() не принял начальные приложения за изменение. */
     private var before: Set<String>? = null
 
-    /** Last app set confirmed committed to Store; drives tunnel updates in onPause. */
-    private var committedApps: Set<String>? = null
+    private val displayed = mutableSetOf<String>()
+    private val syncApps: () -> Unit = {
+        runOnUiThread {
+            if (adapter != null && !isDestroyed) {
+                displayed.clear()
+                displayed.addAll(Store.pendingOrConfirmedApps(this))
+                adapter?.notifyDataSetChanged()
+            }
+        }
+    }
 
-    /** Pending async saveApps calls that have not yet finished on the store queue. */
     private var inFlightSaves = 0
-    private var saveSeq = 0L
     private var paused = false
 
     /** The text in the search box; kept until the list is loaded. */
@@ -104,7 +109,7 @@ class AppsActivity : Activity() {
                 runOnUiThread { if (!isFinishing && !isDestroyed) finish() }
                 return@thread
             }
-            val initial = Store.apps(this)
+            val initial = Store.pendingOrConfirmedApps(this)
             val selection = AppSelection(initial)
             val chosen = selection.chosen
             val found = try {
@@ -138,9 +143,8 @@ class AppsActivity : Activity() {
                 .sortedWith(compareBy({ it.pkg !in chosen }, { it.label.lowercase(Locale.ROOT) }))
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                before = initial
-                committedApps = initial
-                val displayed = initial.toMutableSet()
+                before = Store.apps(this)
+                displayed.addAll(Store.pendingOrConfirmedApps(this))
                 val rows = Adapter(apps, displayed)
                 rows.setQuery(query)
                 adapter = rows
@@ -150,9 +154,6 @@ class AppsActivity : Activity() {
                 list.animate().alpha(1f).setDuration(200).start()
                 list.setOnItemClickListener { _, row, position, _ ->
                     val app = rows.getItem(position) as? App ?: return@setOnItemClickListener
-                    selection.toggle(app.pkg)
-                    val target = chosen.toSet()
-                    val isOn = app.pkg in target
                     val uid = try {
                         app.info.activityInfo.applicationInfo.uid
                     } catch (_: Exception) {
@@ -160,16 +161,11 @@ class AppsActivity : Activity() {
                     }
                     val opId = AppLog.newId()
                     val appCtx = applicationContext
-                    val seq = ++saveSeq
                     inFlightSaves++
                     val handleFailure: (Throwable?) -> Unit = { err ->
                         runOnUiThread {
                             inFlightSaves = (inFlightSaves - 1).coerceAtLeast(0)
-                            val committed = committedApps ?: initial
-                            if (seq == saveSeq) {
-                                chosen.clear()
-                                chosen.addAll(committed)
-                            }
+                            syncApps()
                             val msg = if (err is Store.Unavailable) {
                                 R.string.store_unavailable
                             } else {
@@ -183,16 +179,14 @@ class AppsActivity : Activity() {
                         }
                     }
                     try {
-                        Store.saveApps(appCtx, target) { ok, err ->
+                        Store.toggleApp(appCtx, app.pkg) { ok, target, err ->
                             if (!ok) {
                                 handleFailure(err)
-                                return@saveApps
+                                return@toggleApp
                             }
                             runOnUiThread {
                                 inFlightSaves = (inFlightSaves - 1).coerceAtLeast(0)
-                                committedApps = target
-                                displayed.clear()
-                                displayed.addAll(target)
+                                val isOn = app.pkg in target
                                 AppLog.i(
                                     LogComponent.UI,
                                     LogEvents.UI_RULE_CHANGE,
@@ -215,12 +209,13 @@ class AppsActivity : Activity() {
                                 if (paused && inFlightSaves == 0) applyRoutingChanges(appCtx)
                             }
                         }
+                        syncApps()
                     } catch (e: Exception) {
                         AppLog.e(
                             LogComponent.CONFIG,
                             LogEvents.CONFIG_SAVE_END,
                             "apps save failed",
-                            mapOf("apps_count" to target.size),
+                            mapOf("apps_count" to displayed.size),
                             throwable = e,
                             result = "error",
                         )
@@ -277,19 +272,22 @@ class AppsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         paused = false
+        Store.appListeners.add(syncApps)
+        syncApps()
     }
 
     override fun onPause() {
         paused = true
+        Store.appListeners.remove(syncApps)
         super.onPause()
         if (inFlightSaves == 0) applyRoutingChanges(applicationContext)
     }
 
     private fun applyRoutingChanges(ctx: Context) {
         val initial = before ?: return
-        val now = committedApps ?: return
+        val now = Store.apps(ctx)
         if (now == initial) return
-        val tunnelOff = TunnelService.state == State.OFF
+        val tunnelOff = !TunnelService.isDesiredUp
         val action = when {
             tunnelOff -> "none"
             now.isEmpty() -> "disconnect"
@@ -314,7 +312,7 @@ class AppsActivity : Activity() {
             if (now.isEmpty()) {
                 TunnelService.disconnect(ctx, opId, TunnelLogRules.RULES_CHANGED)
             } else {
-                TunnelService.connect(ctx, opId, TunnelLogRules.RULES_CHANGED)
+                TunnelService.reloadIfConnected(ctx, opId, TunnelLogRules.RULES_CHANGED)
             }
         }
     }

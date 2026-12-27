@@ -42,6 +42,18 @@ class HealthCheckPolicyTest {
     )
 
     @Test
+    fun deadNativeReaderBypassesNetworkDeferralAndRestartsImmediately() {
+        for (msg in listOf("VLESS: локальный интерфейс TUN остановился", "tun остановился", "tun_dead")) {
+            assertEquals(FailureClass.TUN, policy.classifyFailure(Exception(msg)))
+        }
+        val ctx = context(coreDead = true, physicalKnown = false)
+        assertNull(policy.preflightDefer(ctx))
+        assertEquals(HealthDecision.Action.SOFT_RESTART, policy.decide(ctx).action)
+        assertEquals(0L, policy.decide(ctx).delayMs)
+        assertEquals(HealthDecision.Action.FULL_RESTART, policy.decide(ctx.copy(tunDead = true)).action)
+    }
+
+    @Test
     fun tunDeadRebuildsTheInterface() {
         val d = policy.decide(context(tunDead = true))
 

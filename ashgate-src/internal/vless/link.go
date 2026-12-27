@@ -75,6 +75,10 @@ func ParseLink(raw string) (Parsed, error) {
 		return Parsed{}, badLink("неверный порт")
 	}
 	q := u.Query()
+	spider := q.Get("spx")
+	if spider == "" {
+		spider = q.Get("spiderX")
+	}
 	p := Params{
 		UUID:         id,
 		Encryption:   strings.ToLower(strings.TrimSpace(q.Get("encryption"))),
@@ -85,7 +89,7 @@ func ParseLink(raw string) (Parsed, error) {
 		Fingerprint:  strings.TrimSpace(q.Get("fp")),
 		PublicKey:    strings.TrimSpace(first(q.Get("pbk"), q.Get("publicKey"))),
 		ShortID:      strings.TrimSpace(first(q.Get("sid"), q.Get("shortId"))),
-		SpiderX:      strings.TrimSpace(first(q.Get("spx"), q.Get("spiderX"))),
+		SpiderX:      spider,
 		Path:         strings.TrimSpace(q.Get("path")),
 		Host:         strings.TrimSpace(q.Get("host")),
 		ServiceName:  strings.TrimSpace(first(q.Get("serviceName"), q.Get("service"))),
@@ -203,6 +207,17 @@ func (p *Params) Normalize() error {
 			p.Fingerprint = "firefox"
 		default:
 			p.Fingerprint = fp
+		}
+	}
+	if p.SpiderX != "" {
+		if len(p.SpiderX) > 2048 || !strings.HasPrefix(p.SpiderX, "/") ||
+			strings.HasPrefix(p.SpiderX, "//") || strings.ContainsAny(p.SpiderX, "#\\") ||
+			strings.IndexFunc(p.SpiderX, unicode.IsControl) >= 0 {
+			return badLink("недопустимый путь REALITY spiderX")
+		}
+		u, err := url.Parse(p.SpiderX)
+		if err != nil || strings.IndexFunc(u.Path, unicode.IsControl) >= 0 {
+			return badLink("недопустимый путь REALITY spiderX")
 		}
 	}
 	if p.Security == "reality" {

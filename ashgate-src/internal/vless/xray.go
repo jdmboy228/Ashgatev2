@@ -481,8 +481,19 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 				}
 			}
 			if ru != nil {
+				directH := obm.GetHandler(tagDirect)
+				if !ru.desktopMode && directH != nil {
+					directH = &mobileDirectOutbound{directH, ru}
+					if err := obm.RemoveHandler(context.Background(), tagDirect); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+					if err := obm.AddHandler(context.Background(), directH); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+				}
 				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
-					directH := obm.GetHandler(tagDirect)
 					blockH := obm.GetHandler(tagBlock)
 					if ru.matchRUCIDRs && !ru.desktopMode && !ru.allowDirectIPv6 {
 						if err := installRUHTTPSv4(inst, obm, directH); err != nil {
@@ -526,6 +537,10 @@ func RunCompact(raw []byte) (io.Closer, error) {
 }
 
 func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
+	return runWithLoader(raw, matchRUCIDRs, loadAndStartWithRU)
+}
+
+func runWithLoader(raw []byte, matchRUCIDRs bool, load func([]byte, *ruGuard) (*instance, error)) (io.Closer, error) {
 	clearLog()
 	tr := newRunTracker()
 	setActiveTracker(tr)
@@ -536,8 +551,12 @@ func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
 	isXHTTP := extractProxyNetwork(raw) == "xhttp"
 	ru := newRUGuard(raw)
 	ru.matchRUCIDRs = matchRUCIDRs
-	inst, err := loadAndStartWithRU(raw, ru)
+	r := &runInstance{tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
+	// TUN can report a read failure before Instance.Start returns.
+	setActiveRun(r)
+	inst, err := load(raw, ru)
 	if err != nil {
+		clearActiveRun(r)
 		if server != "" {
 			gateRemove(server)
 		}
@@ -548,8 +567,7 @@ func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
 	if isXHTTP {
 		xhttpActiveCount.Add(1)
 	}
-	r := &runInstance{inst: inst, tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
-	setActiveRun(r)
+	r.inst = inst
 	// Capture GeneralMessage dial/handshake failures in the in-memory ring
 	// buffer even when the config's log section is "none" (nothing ever goes
 	// to stdout or logcat).
@@ -668,6 +686,9 @@ func Verify(c io.Closer) error {
 	if !ok || r == nil || r.inst == nil {
 		return errors.New("VLESS: локальный мост не запущен")
 	}
+	if r.TunDead() {
+		return ErrTunDead
+	}
 	const need = 2
 	const maxTries = 3
 	good := 0
@@ -681,8 +702,14 @@ func Verify(c io.Closer) error {
 			case <-time.After(ProbePause):
 			}
 		}
+		if r.TunDead() {
+			return ErrTunDead
+		}
 		start := time.Now()
 		err := probeOnce(r.tr.ctx, r.inst, try)
+		if r.TunDead() {
+			return ErrTunDead
+		}
 		if r.tr.ctx.Err() != nil {
 			return r.tr.ctx.Err()
 		}
@@ -716,8 +743,8 @@ func Check(c io.Closer) error {
 	if !ok || r == nil || r.inst == nil {
 		return errors.New("VLESS: локальный мост не запущен")
 	}
-	if r.tunDead.Load() {
-		return errors.New("VLESS: локальный интерфейс TUN остановился")
+	if r.TunDead() {
+		return ErrTunDead
 	}
 	var lastErr error
 	for try := 0; try < 2; try++ {
@@ -728,18 +755,18 @@ func Check(c io.Closer) error {
 			case <-time.After(ProbePause):
 			}
 		}
-		if r.tunDead.Load() {
-			return errors.New("VLESS: локальный интерфейс TUN остановился")
+		if r.TunDead() {
+			return ErrTunDead
 		}
 		start := time.Now()
 		err := probeOnce(r.tr.ctx, r.inst, try)
+		if r.TunDead() {
+			return ErrTunDead
+		}
 		if r.tr.ctx.Err() != nil {
 			return r.tr.ctx.Err()
 		}
 		if err == nil {
-			if r.tunDead.Load() {
-				return errors.New("VLESS: локальный интерфейс TUN остановился")
-			}
 			return nil
 		}
 		lastErr = TunnelError(start, err)
@@ -797,6 +824,11 @@ type runInstance struct {
 	tunDead atomic.Bool
 	once    sync.Once
 }
+
+// ErrTunDead indicates that the TUN reader stopped independently of the proxy.
+var ErrTunDead = errors.New("VLESS: локальный интерфейс TUN остановился")
+
+func (r *runInstance) TunDead() bool { return r.tunDead.Load() }
 
 func (r *runInstance) Close() error {
 	var err error
@@ -1200,7 +1232,7 @@ func dispatchWithRUGuard(ctx context.Context, link *transport.Link, proxyH, dire
 		reroute.Dispatch(ctx, link)
 		return
 	}
-	proxyH.Dispatch(ctx, link)
+	proxyH.Dispatch(ctx, ru.guardUDP(ctx, link, false))
 }
 
 func (o *guardedProxymanOutbound) Dispatch(ctx context.Context, link *transport.Link) {

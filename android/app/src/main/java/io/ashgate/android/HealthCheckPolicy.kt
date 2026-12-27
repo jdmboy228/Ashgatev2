@@ -267,7 +267,8 @@ class HealthCheckPolicy(
             val m = message.lowercase(Locale.ROOT)
             return when {
                 "отмен" in m || "cancel" in m -> FailureClass.CANCELLED
-                "не запущен" in m || "not running" in m -> FailureClass.TUN
+                "не запущен" in m || "not running" in m ||
+                    "tun остановился" in m || "tun_dead" in m -> FailureClass.TUN
                 "unauthor" in m || "forbidden" in m || "auth" in m ||
                     "авториз" in m || "аутентифик" in m ||
                     "401" in m || "403" in m || "invalid uuid" in m -> FailureClass.AUTH

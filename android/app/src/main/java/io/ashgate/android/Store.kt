@@ -4,6 +4,7 @@ import android.content.Context
 import android.os.Looper
 import org.json.JSONObject
 import java.util.UUID
+import java.util.concurrent.CopyOnWriteArraySet
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -211,6 +212,22 @@ object Store {
 
     /** Package names of the apps that go through the tunnel. */
     fun apps(ctx: Context): Set<String> = openIfNeeded(ctx).confirmed().apps
+
+    fun pendingOrConfirmedApps(ctx: Context): Set<String> = openIfNeeded(ctx).apps().toSet()
+
+    internal val appListeners = CopyOnWriteArraySet<() -> Unit>()
+
+    fun toggleApp(ctx: Context, pkg: String, onDone: (Boolean, Set<String>, Throwable?) -> Unit): Set<String> =
+        openIfNeeded(ctx).toggleApp(pkg) { ok, apps, error ->
+            appListeners.forEach { it() }
+            onDone(ok, apps, error)
+        }
+
+    fun removeApp(ctx: Context, pkg: String, onDone: (Boolean, Set<String>, Throwable?) -> Unit): Set<String> =
+        openIfNeeded(ctx).removeApp(pkg) { ok, apps, error ->
+            appListeners.forEach { it() }
+            onDone(ok, apps, error)
+        }
 
     fun saveApps(ctx: Context, apps: Set<String>, onResult: ((Boolean, Throwable?) -> Unit)? = null) {
         val w = openIfNeeded(ctx)

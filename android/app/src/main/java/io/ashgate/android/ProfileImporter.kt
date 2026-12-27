@@ -179,8 +179,8 @@ object ProfileImporter {
                 Store.putAll(ctx, found, duplicate)
                 found.map { it.getString("id") }.toSet()
             },
-            activeSelection = { if (TunnelService.state == TunnelService.State.OFF) null else Store.selectedId(ctx) },
-            reconnect = { TunnelService.connect(ctx, opId, TunnelLogRules.PROFILE_SWITCH) },
+            activeSelection = { Store.selectedId(ctx) },
+            reconnect = { TunnelService.reloadIfConnected(ctx, opId, TunnelLogRules.PROFILE_SWITCH) },
         )
         return ImportResult(found.size, found.first().optString("name"), changedIds)
     }

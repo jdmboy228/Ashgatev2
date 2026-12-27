@@ -2,6 +2,9 @@ package io.ashgate.android
 
 import java.io.IOException
 import java.security.GeneralSecurityException
+import javax.crypto.AEADBadTagException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -229,26 +232,69 @@ class StoreCharacterizationTest {
     }
 
     @Test
-    fun cryptoFileFailureClassificationMatchesCurrentContract() {
+    fun appDeltasSurviveRecreationAndRebaseAfterFailedWrites() {
+        for (failFirst in listOf(false, true)) {
+            val exec = newExecutor()
+            val release = CountDownLatch(1)
+            try {
+                exec.submit { release.await(5, TimeUnit.SECONDS) }
+                val initial = setOf("hidden", "removed")
+                val backend = MemoryBackend(failNext = failFirst)
+                val writer = StoreWriter(StoreSnapshot(apps = initial), backend, exec)
+                assertEquals(initial + "first", writer.toggleApp("first"))
+                assertEquals(initial, writer.confirmed().apps)
+                // A recreated activity sees the queued change before disk catches up.
+                assertEquals(initial + "first", writer.apps())
+                assertEquals(initial + "first" + "second", writer.toggleApp("second"))
+                assertEquals(setOf("hidden", "first", "second"), writer.removeApp("removed"))
+                release.countDown()
+                exec.submit {}.get(5, TimeUnit.SECONDS)
+                val expected = if (failFirst) setOf("hidden", "second") else setOf("hidden", "first", "second")
+                assertEquals(expected, writer.apps())
+                assertEquals(expected, writer.confirmed().apps)
+                assertEquals(expected, backend.lastApps)
+            } finally {
+                release.countDown()
+                exec.shutdownNow()
+            }
+        }
+    }
+
+    @Test
+    fun cryptoFileFailureRequiresSpecificEvidence() {
         fun classify(t: Throwable?): Boolean = EncryptedStoreOpener.isCryptoFileFailure(t)
 
         assertFalse(classify(null))
         assertFalse(classify(IOException("disk busy")))
         assertFalse(classify(IllegalStateException("transient")))
-        assertTrue(classify(GeneralSecurityException("decryption failed")))
-        assertTrue(classify(SecurityException("keystore denied")))
-        assertTrue(classify(RuntimeException("outer", GeneralSecurityException("inner"))))
-
-        class FakeInvalidProtocolBufferException : RuntimeException("corrupt protobuf")
-        class FakeAEADBadTagException : RuntimeException("bad tag")
-
-        assertTrue(classify(RuntimeException("wrap", FakeInvalidProtocolBufferException())))
-        assertTrue(classify(FakeAEADBadTagException()))
+        assertFalse(classify(GeneralSecurityException("decryption failed")))
+        assertFalse(classify(SecurityException("keystore denied")))
+        assertFalse(classify(RuntimeException("outer", GeneralSecurityException("inner"))))
+        assertFalse(classify(java.security.UnrecoverableKeyException()))
+        class FakeInvalidProtocolBufferException : RuntimeException()
+        assertFalse(classify(FakeInvalidProtocolBufferException()))
+        assertTrue(classify(AEADBadTagException()))
+        assertTrue(classify(SecurityException("wrapped", AEADBadTagException())))
 
         // Deep chain beyond 16 hops must terminate and return false.
-        var deep: Throwable = GeneralSecurityException("too deep")
+        var deep: Throwable = AEADBadTagException("too deep")
         repeat(20) { deep = RuntimeException("level-$it", deep) }
         assertFalse(classify(deep))
+    }
+
+    @Test
+    fun finalRetryMustIndependentlyConfirmLossBeforeWiping() {
+        var wipes = 0
+        fun retry(error: Exception?): String = EncryptedStoreOpener.finalAttempt(
+            open = { if (error != null) throw error else "opened" },
+            confirmed = { EncryptedStoreOpener.isCryptoFileFailure(it) },
+            wipe = { wipes++; "wiped" },
+        )
+        assertEquals("opened", retry(null))
+        assertTrue(runCatching { retry(SecurityException("busy")) }.exceptionOrNull() is Store.Unavailable)
+        assertEquals(0, wipes)
+        assertEquals("wiped", retry(AEADBadTagException()))
+        assertEquals(1, wipes)
     }
 
     @Test

@@ -8,6 +8,14 @@ import org.junit.Test
 
 class BlockedRetryPolicyTest {
     @Test
+    fun changedAllowlistForcesFullRebuildOnFirstRetry() {
+        val decision = BlockedRetryPolicy().onRetryFired(
+            1, 15_000L, trackerAvailable = true, physicalKnown = true, tunPresent = true, routingDirty = true,
+        )
+        assertEquals(BlockedRetryPolicy.FireDecision.Execute(1, 15_000L, full = true), decision)
+    }
+
+    @Test
     fun backoffSequenceAndFullRebuildThreshold() {
         val policy = BlockedRetryPolicy()
 
