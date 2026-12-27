@@ -53,12 +53,13 @@ type Meta struct {
 
 // Result is the classification of one packet.
 type Result struct {
-	Action   Action
-	Inbound  bool
-	IfIdx    uint32
-	SubIfIdx uint32
-	UDP      *UDPDatagram
-	sendRST  bool
+	Action      Action
+	Inbound     bool
+	IfIdx       uint32
+	SubIfIdx    uint32
+	UDP         *UDPDatagram
+	sendRST     bool
+	rejectHTTPS bool
 }
 
 // UDPDatagram is a proxied UDP payload. The capture loop passes it to ForwardUDP.
@@ -1002,6 +1003,14 @@ func (e *Engine) HandlePacket(pkt []byte, meta Meta, final bool) Result {
 	if ksFn != nil {
 		ksFn(ksPath)
 	}
+	if res.rejectHTTPS {
+		res.rejectHTTPS = false
+		if inj := e.injector(); inj != nil {
+			if reply := packet.RejectHTTPS(pkt); reply != nil {
+				_ = inj.InjectInbound(reply, meta.IfIdx, meta.SubIfIdx)
+			}
+		}
+	}
 	if res.sendRST {
 		res.sendRST = false
 		if inj := e.injector(); inj != nil {
@@ -1432,7 +1441,7 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 			e.rememberBlock(h)
 			e.dropFragment(h)
 			e.log(logbuf.Event{Process: display(proc), Path: proc.Path, PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "только TCP: UDP отброшен", Parent: parent})
-			return Result{Action: ActionDrop}, ksFn, ksPath
+			return Result{Action: ActionDrop, rejectHTTPS: h.Dst.Port == 443}, ksFn, ksPath
 		}
 		if dnsRedirected {
 			e.ruStats.noteProtected()
@@ -1471,7 +1480,7 @@ func (e *Engine) startTCP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 			e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "TCP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked",
 				Error: "IPv6-приёмник не открыт: IPv6-соединения программ с правилом отброшены, они пойдут по IPv4"})
 		}
-		return Result{Action: ActionDrop}
+		return Result{Action: ActionDrop, rejectHTTPS: h.Dst.Port == 443}
 	}
 	if h.Frag {
 		e.dropFragment(h)
@@ -1628,7 +1637,7 @@ func (e *Engine) startUDP(pkt []byte, h *packet.Header, meta Meta, proc rules.Pr
 		}
 		e.blockUDP.add(key)
 		e.log(logbuf.Event{Process: display(proc), PID: proc.PID, Proto: "UDP", Dest: h.Dst.String(), Via: p.Name, Status: "blocked", Error: "http proxy cannot carry this udp flow"})
-		return Result{Action: ActionDrop}
+		return Result{Action: ActionDrop, rejectHTTPS: h.Dst.Port == 443}
 	}
 	stat, sub := snap.flowStats(stat, proc, kind)
 	relay := h.Dst

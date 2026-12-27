@@ -420,6 +420,10 @@ func TestHTTPUDPBlockedAndDNS(t *testing.T) {
 		t.Fatal("repeat block")
 	}
 
+	if inj.count() != 1 || inj.packet(0)[9] != 1 {
+		t.Fatal("expected one local ICMP error for blocked QUIC")
+	}
+
 	query := []byte{0x12, 0x34, 0x01, 0x00}
 	dns, err := packet.BuildUDP(packet.V4(10, 0, 0, 4, 5353), packet.V4(192, 168, 1, 1, 53), query)
 	if err != nil {
@@ -438,13 +442,13 @@ func TestHTTPUDPBlockedAndDNS(t *testing.T) {
 		t.Fatal(err)
 	}
 	// DNS over CONNECT runs in the background.
-	for wait := time.Now().Add(3 * time.Second); inj.count() == 0 && time.Now().Before(wait); {
+	for wait := time.Now().Add(3 * time.Second); inj.count() == 1 && time.Now().Before(wait); {
 		time.Sleep(10 * time.Millisecond)
 	}
-	if inj.count() != 1 {
+	if inj.count() != 2 {
 		t.Fatalf("injected %d", inj.count())
 	}
-	raw := inj.packet(0)
+	raw := inj.packet(1)
 	var got packet.Header
 	if err := packet.Parse(raw, &got); err != nil {
 		t.Fatal(err)
