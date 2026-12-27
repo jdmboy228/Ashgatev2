@@ -5,7 +5,9 @@ import org.junit.Assert.assertSame
 import org.junit.Test
 
 class AppSearchFilterTest {
-    private data class Item(val label: String, val pkg: String)
+    private data class Item(val label: String, val pkg: String) {
+        val keys = AppSearchFilter.Keys(label, pkg)
+    }
 
     private val items = listOf(
         Item("Discord", "com.discord"),
@@ -14,7 +16,15 @@ class AppSearchFilterTest {
     )
 
     private fun filter(query: String) =
-        AppSearchFilter.filter(items, query, { it.label }, { it.pkg })
+        AppSearchFilter.filter(items, AppSearchFilter.normalize(query)) { it.keys }
+
+    @Test
+    fun equivalentQueriesUseTheSameNeedleAndNormalizedPackage() {
+        assertEquals(AppSearchFilter.normalize("  ExAMPLE  "), AppSearchFilter.normalize("example"))
+        val item = Item("Other", "Com.Example")
+        assertEquals("other", item.keys.labelLower)
+        assertEquals(listOf(item), AppSearchFilter.filter(listOf(item), "example") { it.keys })
+    }
 
     @Test
     fun emptyQueryKeepsEverything() {

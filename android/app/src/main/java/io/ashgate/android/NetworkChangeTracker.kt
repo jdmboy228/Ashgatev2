@@ -162,7 +162,10 @@ class NetworkChangeTracker(
     private val available = LinkedHashMap<String, NetEntry>()
 
     /** netId -> time of loss; suppresses late callbacks from a just-lost network. */
-    private val lostAt = HashMap<String, Long>()
+    private val lostAt = LinkedHashMap<String, Long>()
+
+    @Synchronized
+    internal fun tombstoneCount(): Int = lostAt.size
 
     /** Drops all state; called when the monitor is unregistered. */
     @Synchronized
@@ -208,6 +211,7 @@ class NetworkChangeTracker(
     ): Decision {
         val now = clock()
         if (vpn) return ignored()
+        pruneLost(now)
         lostAt.remove(netId)
         return if (selectBest) {
             setOnAvailable(now, netId, validated, ifname, addressSignature, transport)
@@ -226,14 +230,14 @@ class NetworkChangeTracker(
     ): Decision {
         val now = clock()
         if (vpn) return ignored()
+        pruneLost(now)
+        if (netId in lostAt) return decision(Kind.SAME)
         if (selectBest) return setOnCapabilities(now, netId, validated, transport)
         if (!seeded) return enter(now, netId, validated, "", "", transport)
         if (current.known && current.netId == netId) {
             return sameNetwork(now, validated, "", "", transport)
         }
-        if (tombstoned(netId, now)) return decision(Kind.SAME)
-        // A network whose onAvailable was dropped: adopt it only when it is
-        // validated, or when nothing is selected.
+        // Only onAvailable can replace an existing best-matching network.
         if (!current.known) return enter(now, netId, validated, "", "", transport)
         return decision(Kind.SAME)
     }
@@ -255,6 +259,8 @@ class NetworkChangeTracker(
     ): Decision {
         val now = clock()
         if (vpn) return ignored()
+        pruneLost(now)
+        if (netId in lostAt) return decision(Kind.SAME)
         if (selectBest) {
             return setOnLinkProperties(now, netId, ifname, addressSignature, validated, transport)
         }
@@ -262,7 +268,6 @@ class NetworkChangeTracker(
         if (current.known && current.netId == netId) {
             return sameNetwork(now, validated ?: current.validated, ifname, addressSignature, transport)
         }
-        if (tombstoned(netId, now)) return decision(Kind.SAME)
         if (!current.known) {
             return enter(now, netId, validated ?: false, ifname, addressSignature, transport)
         }
@@ -274,8 +279,11 @@ class NetworkChangeTracker(
     fun onLost(netId: String, vpn: Boolean = false): Decision {
         val now = clock()
         if (vpn) return decision(Kind.LOST_OTHER)
-        if (selectBest) return setOnLost(now, netId)
+        pruneLost(now)
+        lostAt.remove(netId)
         lostAt[netId] = now
+        if (lostAt.size > MAX_TOMBSTONES) lostAt.remove(lostAt.keys.first())
+        if (selectBest) return setOnLost(now, netId)
         if (seeded && current.known && current.netId == netId) {
             current = current.copy(known = false, sinceChangeMs = now)
             currentTransport = ""
@@ -451,7 +459,6 @@ class NetworkChangeTracker(
             if (transport.isNotEmpty()) entry.transport = transport
             return reselect(now, Kind.SAME)
         }
-        if (tombstoned(netId, now)) return decision(Kind.SAME)
         // The network's onAvailable was dropped: adopt it only when it is
         // validated, or when nothing is selected.
         if (!validated && current.known) return decision(Kind.SAME)
@@ -479,7 +486,6 @@ class NetworkChangeTracker(
             if (validated != null) entry.validated = validated
             return reselect(now, Kind.SAME)
         }
-        if (tombstoned(netId, now)) return decision(Kind.SAME)
         if (validated != true && current.known) return decision(Kind.SAME)
         available[netId] = NetEntry(netId, transport, validated ?: false, ifname, addressSignature)
         if (!seeded) {
@@ -491,7 +497,6 @@ class NetworkChangeTracker(
 
     private fun setOnLost(now: Long, netId: String): Decision {
         val entry = available.remove(netId)
-        lostAt[netId] = now
         if (entry == null) return decision(Kind.LOST_OTHER)
         val wasSelected = current.known && current.netId == netId
         // Removing a network that was not selected cannot change the selection.
@@ -605,13 +610,14 @@ class NetworkChangeTracker(
         else -> 3
     }
 
-    private fun tombstoned(netId: String, now: Long): Boolean {
-        val at = lostAt[netId] ?: return false
-        if (now - at >= tombstoneMs) {
-            lostAt.remove(netId)
-            return false
+    private fun pruneLost(now: Long) {
+        // Losses are in time order, including repeated losses of the same network.
+        if (lostAt.isEmpty()) return
+        val entries = lostAt.entries.iterator()
+        while (entries.hasNext()) {
+            if (now - entries.next().value < tombstoneMs) break
+            entries.remove()
         }
-        return true
     }
 
     // -----------------------------------------------------------------------
@@ -670,6 +676,8 @@ class NetworkChangeTracker(
     )
 
     companion object {
+        private const val MAX_TOMBSTONES = 64
+
         /** The physical network changed and is validated (or a local IP changed). */
         const val REASON_NETWORK_CHANGE = "network_change"
 

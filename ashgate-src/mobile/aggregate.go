@@ -142,32 +142,25 @@ type aggregateEntry struct {
 }
 
 // aggregator collapses DEBUG vless.xray.log and routing.decision records into
-// one summary per key per window. The 30-second ticker starts with the first
-// buffered event and is stopped (and the buffer flushed) by Stop, so an idle
-// process keeps no goroutine.
+// one summary per key per window. Only a nonempty window has a timer.
 type aggregator struct {
 	window  time.Duration
 	maxKeys int
 
+	// flushMu serializes delivery so shutdown waits for an in-flight summary.
+	// record only needs dataMu and never waits on the sink.
+	flushMu sync.Mutex
 	dataMu  sync.Mutex
 	keys    map[string]*aggregateEntry
 	order   []string // insertion order, oldest first, for eviction
-	evicted int64    // suppressed EVENTS from keys dropped by the size cap
-	// paused is guarded by dataMu. record re-checks it under dataMu, so an
-	// event can never be inserted after a flush has already passed it.
-	paused bool
+	evicted int64    // suppressed events from keys dropped by the size cap
+	timer   *time.Timer
 
-	// enabled is the fast-path gate for record; on, installed, sessionGen and
-	// sessionActive are the authoritative copies guarded by runMu, so lifecycle
-	// transitions are serialized with ticker creation.
-	enabled       atomic.Bool
-	runMu         sync.Mutex
-	on            bool
+	enabled       atomic.Bool // fast path; recheck paused under dataMu
+	paused        bool
 	installed     bool
 	sessionActive bool
 	sessionGen    uint64
-	stop          chan struct{}
-	done          chan struct{}
 }
 
 func newAggregator(window time.Duration, maxKeys int) *aggregator {
@@ -185,85 +178,63 @@ var noise = newAggregator(aggregateWindow, aggregateMaxKeys)
 
 // install turns aggregation on when a sink is installed.
 func (a *aggregator) install() {
-	a.runMu.Lock()
+	a.dataMu.Lock()
 	a.installed = true
 	a.sessionActive = false
 	a.sessionGen = 0
-	a.on = true
-	a.enabled.Store(true)
-	a.runMu.Unlock()
-	a.dataMu.Lock()
 	a.paused = false
+	a.enabled.Store(true)
 	a.dataMu.Unlock()
 }
 
 // uninstall turns aggregation off for the last time (SetLogger(nil)). A later
 // Start cannot re-enable it without a new sink.
 func (a *aggregator) uninstall() {
-	a.runMu.Lock()
+	a.dataMu.Lock()
 	a.installed = false
 	a.sessionActive = false
 	a.sessionGen = 0
-	a.on = false
-	a.enabled.Store(false)
-	a.runMu.Unlock()
-	a.dataMu.Lock()
 	a.paused = true
+	a.enabled.Store(false)
 	a.dataMu.Unlock()
 }
 
 // beginSession re-arms aggregation for the session of generation gen. It is
 // called by a successful Start.
 func (a *aggregator) beginSession(gen uint64) {
-	a.runMu.Lock()
+	a.dataMu.Lock()
 	if !a.installed {
-		a.runMu.Unlock()
+		a.dataMu.Unlock()
 		return
 	}
 	a.sessionActive = true
 	a.sessionGen = gen
-	a.on = true
-	a.enabled.Store(true)
-	a.runMu.Unlock()
-	a.dataMu.Lock()
 	a.paused = false
+	a.enabled.Store(true)
 	a.dataMu.Unlock()
 }
 
-// endSession stops the ticker and flushes the buffer, but only for the session
+// endSession stops the timer and flushes the buffer, but only for the session
 // that this Stop is ending. If a newer session is already active, it leaves it
 // alone: an old Stop must not disable a new session's aggregation. Returns
 // whether it stopped anything.
 func (a *aggregator) endSession(gen uint64) bool {
-	a.runMu.Lock()
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	a.dataMu.Lock()
 	if !a.installed {
-		a.runMu.Unlock()
+		a.dataMu.Unlock()
 		return false
 	}
 	if a.sessionActive && a.sessionGen != gen {
 		// A newer Start has already taken over.
-		a.runMu.Unlock()
+		a.dataMu.Unlock()
 		return false
 	}
 	a.sessionActive = false
-	a.on = false
-	a.enabled.Store(false)
-	stop, done := a.stop, a.done
-	a.stop, a.done = nil, nil
-	a.runMu.Unlock()
-
-	// Pause under dataMu before flushing: a record that has not yet inserted
-	// will see paused and pass through immediately instead of being stranded
-	// after this flush.
-	a.dataMu.Lock()
 	a.paused = true
-	a.dataMu.Unlock()
-
-	if stop != nil {
-		close(stop)
-		<-done
-	}
-	a.flush()
+	a.enabled.Store(false)
+	a.flushLocked()
 	return true
 }
 
@@ -312,8 +283,24 @@ func (a *aggregator) record(level, component, event, message string, fields map[
 	}
 	e.count += delta
 	e.last = now
+	if a.timer == nil {
+		// The callback reads timer under dataMu, after assignment. A stopped
+		// callback already queued must never drain a later window.
+		var timer *time.Timer
+		timer = time.AfterFunc(a.window, func() {
+			defer func() { _ = recover() }()
+			a.flushMu.Lock()
+			defer a.flushMu.Unlock()
+			a.dataMu.Lock()
+			if a.timer != timer {
+				a.dataMu.Unlock()
+				return
+			}
+			a.flushLocked()
+		})
+		a.timer = timer
+	}
 	a.dataMu.Unlock()
-	a.ensureTicker()
 	return true
 }
 
@@ -332,62 +319,24 @@ func (a *aggregator) evictOldestLocked() {
 	}
 }
 
-func (a *aggregator) ensureTicker() {
-	a.runMu.Lock()
-	if !a.on || a.stop != nil {
-		a.runMu.Unlock()
-		return
-	}
-	stop := make(chan struct{})
-	done := make(chan struct{})
-	a.stop = stop
-	a.done = done
-	a.runMu.Unlock()
-	go a.loop(stop, done)
-}
-
-func (a *aggregator) loop(stop, done chan struct{}) {
-	defer close(done)
-	defer func() { _ = recover() }()
-	ticker := time.NewTicker(a.window)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-stop:
-			return
-		case <-ticker.C:
-			a.flush()
-		}
-	}
-}
-
-// stopAndFlush stops the ticker (waiting for an in-flight flush) and writes the
-// summaries of everything buffered, regardless of session generation. It is
-// used at shutdown (SetLogger(nil)) and by tests. The wait happens outside
-// runMu so a concurrent emitLog that starts a new ticker is never blocked.
+// stopAndFlush drains the current window regardless of session generation.
 func (a *aggregator) stopAndFlush() {
 	if a == nil {
 		return
 	}
-	a.runMu.Lock()
-	stop, done := a.stop, a.done
-	a.stop, a.done = nil, nil
-	a.runMu.Unlock()
-	if stop != nil {
-		close(stop)
-		<-done
-	}
-	a.flush()
+	a.flushMu.Lock()
+	defer a.flushMu.Unlock()
+	a.dataMu.Lock()
+	a.flushLocked()
 }
 
-// flush swaps the buffer out under the lock and emits one summary per key.
-// Records are delivered outside the lock, so a slow or panicking sink never
-// stalls the network goroutine.
-func (a *aggregator) flush() {
-	if a == nil {
-		return
+// flushLocked takes both locks held and releases dataMu before delivery.
+// The caller retains flushMu until all summaries have been delivered.
+func (a *aggregator) flushLocked() {
+	if a.timer != nil {
+		a.timer.Stop()
+		a.timer = nil
 	}
-	a.dataMu.Lock()
 	if len(a.keys) == 0 && a.evicted == 0 {
 		a.dataMu.Unlock()
 		return

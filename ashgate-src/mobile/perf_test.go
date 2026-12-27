@@ -56,11 +56,12 @@ func TestEmitPerfSnapshot(t *testing.T) {
 // when no sink is attached or log level is above WARN.
 func TestEmitPerfSnapshotLevelsAndSkip(t *testing.T) {
 	resetLogger(t)
-	oldReader := readPerfStats
-	t.Cleanup(func() { readPerfStats = oldReader })
+	oldReader, oldMetrics := readPerfStats, readPerfMetrics
+	t.Cleanup(func() { readPerfStats, readPerfMetrics = oldReader, oldMetrics })
 
-	reads := 0
+	reads, probes := 0, 0
 	currentStats := perfStats{goroutines: 25, heapAlloc: 8 << 20, heapSys: 16 << 20, totalAlloc: 32 << 20, numGC: 3}
+	readPerfMetrics = func() perfStats { probes++; return currentStats }
 	readPerfStats = func() perfStats {
 		reads++
 		return currentStats
@@ -70,8 +71,8 @@ func TestEmitPerfSnapshotLevelsAndSkip(t *testing.T) {
 	SetLogger(nil)
 	SetLogLevel("DEBUG")
 	emitPerfSnapshot()
-	if reads != 0 {
-		t.Fatalf("reads with nil sink = %d, want 0", reads)
+	if reads != 0 || probes != 0 {
+		t.Fatalf("reads/probes with nil sink = %d/%d, want 0/0", reads, probes)
 	}
 
 	sink := &captureSink{}
@@ -80,8 +81,8 @@ func TestEmitPerfSnapshotLevelsAndSkip(t *testing.T) {
 	// ERROR level: never reads stats (neither DEBUG nor WARN can pass).
 	SetLogLevel("ERROR")
 	emitPerfSnapshot()
-	if reads != 0 {
-		t.Fatalf("reads at ERROR = %d, want 0", reads)
+	if reads != 0 || probes != 0 {
+		t.Fatalf("reads/probes at ERROR = %d/%d, want 0/0", reads, probes)
 	}
 
 	// INFO level with normal stats: nothing emitted.
@@ -103,8 +104,16 @@ func TestEmitPerfSnapshotLevelsAndSkip(t *testing.T) {
 	if got := len(sink.events()); got != 0 {
 		t.Fatalf("below-threshold at INFO emitted %d records, want 0", got)
 	}
+	SetLogLevel("WARN")
+	emitPerfSnapshot()
+	if reads != 0 || probes != 3 || len(sink.events()) != 0 {
+		t.Fatalf("normal INFO/WARN reads/probes = %d/%d, want 0/3 and no events", reads, probes)
+	}
 	SetLogLevel("DEBUG")
 	emitPerfSnapshot()
+	if reads != 1 || probes != 3 {
+		t.Fatalf("after DEBUG reads/probes = %d/%d, want 1/3", reads, probes)
+	}
 	events := sink.events()
 	if len(events) != 1 || events[0].level != "DEBUG" {
 		t.Fatalf("below-threshold at DEBUG = %+v, want 1 DEBUG record", events)
@@ -118,8 +127,8 @@ func TestEmitPerfSnapshotLevelsAndSkip(t *testing.T) {
 // they remain visible even at default INFO/WARN log levels.
 func TestEmitPerfSnapshotAnomalies(t *testing.T) {
 	resetLogger(t)
-	oldReader := readPerfStats
-	t.Cleanup(func() { readPerfStats = oldReader })
+	oldReader, oldMetrics := readPerfStats, readPerfMetrics
+	t.Cleanup(func() { readPerfStats, readPerfMetrics = oldReader, oldMetrics })
 
 	cases := []struct {
 		name  string
@@ -143,6 +152,7 @@ func TestEmitPerfSnapshotAnomalies(t *testing.T) {
 			sink := &captureSink{}
 			SetLogger(sink)
 			SetLogLevel(tc.level)
+			readPerfMetrics = func() perfStats { return perfStats{goroutines: tc.stats.goroutines, heapAlloc: tc.stats.heapAlloc} }
 			readPerfStats = func() perfStats { return tc.stats }
 
 			emitPerfSnapshot()
@@ -156,6 +166,9 @@ func TestEmitPerfSnapshotAnomalies(t *testing.T) {
 				t.Fatalf("rec = %+v, want WARN perf perf.snapshot", rec)
 			}
 			m := decodeCtx(t, rec.ctx)
+			if m["heap_sys_bytes"] != float64(tc.stats.heapSys) {
+				t.Fatalf("missing full anomaly stats: %v", m)
+			}
 			if m["anomaly"] != "high_resources" {
 				t.Fatalf("anomaly = %v, want high_resources (%v)", m["anomaly"], m)
 			}
@@ -402,5 +415,14 @@ func TestSetInteractiveGlobalSampler(t *testing.T) {
 	SetInteractive(true)
 	if got := perf.currentInterval(); got != defaultPerfInterval {
 		t.Fatalf("restored global interval = %v, want %v", got, defaultPerfInterval)
+	}
+}
+
+func TestPerfMetricsAndHeapThreshold(t *testing.T) {
+	if perfAnomalyHeapAllocBytes != 72<<20 {
+		t.Fatalf("heap threshold = %d, want 72 MiB", perfAnomalyHeapAllocBytes)
+	}
+	if sample := defaultReadPerfMetrics(); sample.goroutines < 1 || sample.heapAlloc == 0 {
+		t.Fatalf("invalid runtime metrics: %+v", sample)
 	}
 }

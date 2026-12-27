@@ -3,10 +3,13 @@ package bootstrap
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync"
 	"sync/atomic"
@@ -455,5 +458,48 @@ func TestFastPrimaryAvoidsSecondaryQueries(t *testing.T) {
 	}
 	if primary.Load() != 2 || secondary.Load() != 0 {
 		t.Fatalf("queries primary=%d secondary=%d", primary.Load(), secondary.Load())
+	}
+}
+
+func TestStorePrunesBeyondStaleWindow(t *testing.T) {
+	r := New()
+	now := time.Unix(1700000000, 0)
+	r.now = func() time.Time { return now }
+	ips := []net.IP{net.ParseIP("203.0.113.7")}
+	r.store("expired.example", ips, minTTL)
+	now = now.Add(time.Second)
+	r.store("fallback.example", ips, minTTL)
+	now = now.Add(staleFor - time.Second)
+	r.store("new.example", ips, minTTL)
+	if len(r.cache) != 2 || r.cache["fallback.example"].IPs == nil || r.cache["new.example"].IPs == nil {
+		t.Fatalf("unexpected cache at stale boundary: %v", r.cache)
+	}
+}
+
+func TestStoreCapsCacheBeforePersistence(t *testing.T) {
+	r := New()
+	now := time.Unix(1700000000, 0)
+	r.now = func() time.Time { return now }
+	ips := []net.IP{net.ParseIP("203.0.113.7")}
+	for i := 0; i < maxCacheEntries; i++ {
+		r.store(fmt.Sprintf("%d.example", i), ips, minTTL)
+		now = now.Add(time.Second)
+	}
+	r.cache["expired.example"] = entry{IPs: ips, At: now.Add(-staleFor)}
+	file := filepath.Join(t.TempDir(), "cache.json")
+	r.SetFile(file)
+	r.store("new.example", ips, minTTL)
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved map[string]entry
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	for name, cache := range map[string]map[string]entry{"memory": r.cache, "disk": saved} {
+		if len(cache) != maxCacheEntries || cache["expired.example"].IPs != nil || cache["0.example"].IPs != nil || cache["1.example"].IPs == nil || cache["new.example"].IPs == nil {
+			t.Fatalf("%s cache did not retain the newest %d entries", name, maxCacheEntries)
+		}
 	}
 }

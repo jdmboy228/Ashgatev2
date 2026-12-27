@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"runtime"
+	"runtime/metrics"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,7 +15,7 @@ const (
 	idlePerfInterval    = 15 * time.Minute
 
 	perfAnomalyGoroutines     = 500
-	perfAnomalyHeapAllocBytes = 128 * 1024 * 1024 // 128 MiB
+	perfAnomalyHeapAllocBytes = mobileMemoryLimitBytes * 9 / 10 // 72 MiB
 )
 
 type perfStats struct {
@@ -25,7 +26,25 @@ type perfStats struct {
 	numGC      uint64
 }
 
+func (s perfStats) anomalous() bool {
+	return s.goroutines >= perfAnomalyGoroutines || s.heapAlloc >= perfAnomalyHeapAllocBytes
+}
+
 var readPerfStats = defaultReadPerfStats
+var readPerfMetrics = defaultReadPerfMetrics
+
+// Screen suppressed snapshots without the stop-the-world ReadMemStats call.
+func defaultReadPerfMetrics() perfStats {
+	samples := []metrics.Sample{
+		{Name: "/sched/goroutines:goroutines"},
+		{Name: "/memory/classes/heap/objects:bytes"},
+	}
+	metrics.Read(samples)
+	return perfStats{
+		goroutines: int(samples[0].Value.Uint64()),
+		heapAlloc:  samples[1].Value.Uint64(),
+	}
+}
 
 func defaultReadPerfStats() perfStats {
 	var ms runtime.MemStats
@@ -241,17 +260,24 @@ func (p *perfSampler) stopSampler() {
 // emitPerfSnapshot writes one perf.snapshot with the runtime counters the Go
 // core can see on Android. Normal snapshots are emitted at DEBUG so they stay
 // out of default INFO logs, while resource anomalies (goroutines >= 500 or
-// heap_alloc_bytes >= 128 MiB) are emitted at WARN with anomaly="high_resources".
+// heap_alloc_bytes >= 72 MiB) are emitted at WARN with anomaly="high_resources".
 // The desktop fields active_tcp/active_udp are omitted on purpose: there is no
 // in-process connection table here.
 func emitPerfSnapshot() {
 	if loadSink() == nil || logLevel.Load() > levelWarn {
 		return
 	}
-	stats := readPerfStats()
-	anomaly := stats.goroutines >= perfAnomalyGoroutines || stats.heapAlloc >= perfAnomalyHeapAllocBytes
-	if !anomaly && logLevel.Load() > levelDebug {
-		return
+	var stats perfStats
+	if logLevel.Load() > levelDebug {
+		sample := readPerfMetrics()
+		if !sample.anomalous() {
+			return
+		}
+		stats = readPerfStats()
+		// Retain the triggering counters even if a GC completed between reads.
+		stats.goroutines, stats.heapAlloc = sample.goroutines, sample.heapAlloc
+	} else {
+		stats = readPerfStats()
 	}
 	level := "DEBUG"
 	fields := map[string]any{
@@ -261,7 +287,7 @@ func emitPerfSnapshot() {
 		"total_alloc_bytes": stats.totalAlloc,
 		"num_gc":            stats.numGC,
 	}
-	if anomaly {
+	if stats.anomalous() {
 		level = "WARN"
 		fields["anomaly"] = "high_resources"
 	}

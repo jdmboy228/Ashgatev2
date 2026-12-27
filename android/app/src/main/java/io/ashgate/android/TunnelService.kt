@@ -202,12 +202,8 @@ class TunnelService : VpnService() {
             -1L
         }
 
-        private fun setCoreInteractive(interactive: Boolean) {
-            try {
-                Mobile.setInteractive(interactive)
-            } catch (_: Throwable) {
-                // The core is not bound in this process.
-            }
+        private fun setCoreInteractive() {
+            AshgateApp.syncCoreInteractive()
         }
 
         private fun onWorker(block: () -> Unit) {
@@ -920,7 +916,6 @@ class TunnelService : VpnService() {
         if (destroyed || active !== this || seq != commandSeq.get() || !desiredUp.get()) return
         cancelHealthCheck()
         val physNet = physicalNetworkContext()
-        val interactive = isInteractive()
         val started = SystemClock.elapsedRealtime()
         try {
             // Передаём флаг наличия глобального IPv6 и контекст физической сети до запуска Xray,
@@ -928,7 +923,7 @@ class TunnelService : VpnService() {
             // а tunnel.connect.start / tunnel.connect.failed содержали transport и validated.
             setCorePhysicalIpv6(physNet.hasIpv6)
             setCorePhysicalNetwork(physNet.transport, physNet.validated)
-            setCoreInteractive(interactive)
+            setCoreInteractive()
             // Останавливает предыдущий Xray (если есть), запускает новый на этом fd
             // и проверяет стабильность соединения через прокси-сервер. Go уже
             // записал tunnel.connect.failed; здесь его не дублируем.
@@ -1160,7 +1155,7 @@ class TunnelService : VpnService() {
     private fun scheduleHealthCheck(seq: Int, delayMs: Long? = null) {
         cancelHealthCheck()
         val interactive = isInteractive()
-        setCoreInteractive(interactive)
+        setCoreInteractive()
         val delay = delayMs ?: nextHealthDelayMs(interactive)
         healthDueAtMs = SystemClock.elapsedRealtime() + delay
         healthScheduledDelayMs = delay

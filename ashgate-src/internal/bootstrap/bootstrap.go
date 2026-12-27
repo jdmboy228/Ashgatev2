@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +43,8 @@ const (
 	maxTTL         = 24 * time.Hour
 	// staleFor is how long a cached answer still serves when every
 	// resolver fails, so a server known yesterday is still reachable.
-	staleFor = 30 * 24 * time.Hour
+	staleFor        = 30 * 24 * time.Hour
+	maxCacheEntries = 128
 )
 
 // Resolver looks up host names over DoH and caches the answers.
@@ -386,17 +388,49 @@ func (r *Resolver) store(host string, ips []net.IP, ttl time.Duration) {
 	defer r.writeMu.Unlock()
 	r.mu.Lock()
 	r.cache[host] = entry{IPs: ips, Until: now.Add(ttl), At: now}
+	r.pruneLocked(now)
 	file := r.file
+	if file == "" {
+		r.mu.Unlock()
+		return
+	}
 	raw, err := json.Marshal(r.cache)
 	r.mu.Unlock()
-	if file == "" || err != nil {
+	if err != nil {
 		return
 	}
 	_ = atomicfile.Write(file, raw)
 }
 
-// loadLocked reads the cache file once. Expired entries stay: they are
-// the fallback when every resolver fails.
+// pruneLocked keeps TTL-expired answers available for fallback until staleFor.
+// The caller holds r.mu.
+func (r *Resolver) pruneLocked(now time.Time) {
+	for host, answer := range r.cache {
+		if now.Sub(answer.At) >= staleFor {
+			delete(r.cache, host)
+		}
+	}
+	excess := len(r.cache) - maxCacheEntries
+	if excess <= 0 {
+		return
+	}
+	hosts := make([]string, 0, len(r.cache))
+	for host := range r.cache {
+		hosts = append(hosts, host)
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		a, b := r.cache[hosts[i]].At, r.cache[hosts[j]].At
+		if a.Equal(b) {
+			return hosts[i] < hosts[j]
+		}
+		return a.Before(b)
+	})
+	for _, host := range hosts[:excess] {
+		delete(r.cache, host)
+	}
+}
+
+// loadLocked reads the cache file once and bounds legacy caches.
 func (r *Resolver) loadLocked() {
 	if r.loaded || r.file == "" {
 		return
@@ -415,6 +449,7 @@ func (r *Resolver) loadLocked() {
 			r.cache[k] = v
 		}
 	}
+	r.pruneLocked(r.now())
 }
 
 // Dial connects to addr ("host:port") from this process, finding a host
