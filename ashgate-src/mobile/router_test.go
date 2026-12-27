@@ -139,7 +139,7 @@ func TestRouter(t *testing.T) {
 					{"RU domain over RU IPv6", mobilecfg.TagTun, xnet.Network_TCP, russianV6, 443, "ya.ru", ruV6Want},
 					{"RU domain over foreign IPv6", mobilecfg.TagTun, xnet.Network_TCP, "2606:4700:4700::1111", 443, "example.ru", ruV6Want},
 				}, common...)
-				for _, host := range []string{"twitch.tv", "gql.twitch.tv", "usher.ttvnw.net", "video.hls.ttvnw.net", "static-cdn.jtvnw.net", "dns.google", "cloudflare-dns.com"} {
+				for _, host := range []string{"twitch.tv", "gql.twitch.tv", "usher.ttvnw.net", "video.hls.ttvnw.net", "static-cdn.jtvnw.net", "static.twitchcdn.net", "dns.google", "cloudflare-dns.com"} {
 					for _, ip := range []string{"192.0.2.10", "2001:db8::10"} {
 						conns = append(conns,
 							conn{host + " HTTPS " + ip, mobilecfg.TagTun, xnet.Network_TCP, ip, 443, host, mobilecfg.TagProxy},

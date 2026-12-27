@@ -15,6 +15,7 @@ func TestRUGuardMobileTwitchIPv6(t *testing.T) {
 		"log":{"loglevel":"none"},
 		"dns":{"queryStrategy":"UseIPv4","hosts":{
 			"usher.ttvnw.net":"192.0.2.10", "video.hls.ttvnw.net":"192.0.2.11",
+			"static.twitchcdn.net":"192.0.2.14",
 			"blocked.ttvnw.net":"192.0.2.12", "private.ttvnw.net":"10.0.0.1",
 			"ru.ttvnw.net":"87.250.250.242", "evilttvnw.net":"192.0.2.13"
 		}},
@@ -33,6 +34,7 @@ func TestRUGuardMobileTwitchIPv6(t *testing.T) {
 	guard := run.(*runInstance).ru
 	for _, tc := range []struct{ host, proto, want string }{
 		{"usher.ttvnw.net", "tls", "192.0.2.10"},
+		{"static.twitchcdn.net", "tls", "192.0.2.14"},
 		{"video.hls.ttvnw.net", "quic", "192.0.2.11"},
 		{"usher.ttvnw.net", "http", ""},
 		{"evilttvnw.net", "tls", ""},

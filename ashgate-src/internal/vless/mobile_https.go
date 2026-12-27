@@ -40,7 +40,7 @@ func (t *mobileTwitch) preferIPv4(ctx context.Context, ob *session.Outbound) {
 		return
 	}
 	host := ob.RouteTarget.Address.Domain()
-	if !rubypass.MatchDomain(host, []string{"ttvnw.net", "twitch.tv", "jtvnw.net"}) {
+	if !rubypass.MatchDomain(host, []string{"ttvnw.net", "twitch.tv", "jtvnw.net", "static.twitchcdn.net"}) {
 		return
 	}
 	ips, _, err := t.client.LookupIP(host, dns.IPOption{IPv4Enable: true})
