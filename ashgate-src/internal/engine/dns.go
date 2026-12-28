@@ -362,7 +362,7 @@ func (e *Engine) blockRUEncryptedDNS(h *packet.Header, proc rules.Process, snap 
 	}
 	e.rememberBlock(h)
 	e.dropFragment(h)
-	return Result{Action: ActionDrop}
+	return Result{Action: ActionDrop, rejectTransport: true}
 }
 
 // systemEncryptedDNS sends the Windows DNS client's DoT and DoH through
