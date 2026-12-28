@@ -7,7 +7,6 @@ import (
 	"io"
 	"net"
 	"net/http"
-	"strconv"
 	"strings"
 )
 
@@ -103,9 +102,4 @@ func dnsTCP(c net.Conn) {
 	binary.BigEndian.PutUint16(nbuf[:], uint16(len(q)))
 	_, _ = c.Write(nbuf[:])
 	_, _ = c.Write(q)
-}
-
-// HostPort is a small helper for tests that print endpoints.
-func HostPort(host string, port int) string {
-	return net.JoinHostPort(host, strconv.Itoa(port))
 }

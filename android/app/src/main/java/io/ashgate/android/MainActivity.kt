@@ -26,7 +26,6 @@ class MainActivity : Activity() {
     private lateinit var glow: View
     private lateinit var dot: View
     private lateinit var status: TextView
-    private lateinit var vpnDetails: TextView
     private lateinit var title: TextView
     private lateinit var sub: TextView
     private lateinit var profile: TextView
@@ -66,8 +65,6 @@ class MainActivity : Activity() {
         glow = findViewById(R.id.glow)
         dot = findViewById(R.id.dot)
         status = findViewById(R.id.status)
-        vpnDetails = findViewById(R.id.vpn_details)
-        Fonts.set(Fonts.medium(this), vpnDetails)
         title = findViewById(R.id.title)
         sub = findViewById(R.id.sub)
         profile = findViewById(R.id.profile)
@@ -422,37 +419,11 @@ class MainActivity : Activity() {
         findViewById<TextView>(R.id.logs_level)?.text = AppLog.minLevel.shortName
     }
 
-    private fun showVpnDetails(details: VpnStatus) {
-        val proxy = when (details.proxy) {
-            ProxyStatus.STOPPED -> R.string.proxy_stopped
-            ProxyStatus.STARTING -> R.string.proxy_starting
-            ProxyStatus.RUNNING -> R.string.proxy_running
-            ProxyStatus.CHECK_FAILED -> R.string.proxy_unverified
-        }
-        val alwaysOn = when (details.alwaysOn) {
-            true -> R.string.always_on_enabled
-            false -> R.string.always_on_disabled
-            null -> R.string.always_on_unknown
-        }
-        val lockdown = when (details.lockdown) {
-            Lockdown.ENABLED -> R.string.lockdown_enabled
-            Lockdown.DISABLED -> R.string.lockdown_disabled
-            Lockdown.UNKNOWN -> R.string.lockdown_unknown
-        }
-        vpnDetails.text = getString(
-            R.string.vpn_summary,
-            getString(if (details.interfaceUp) R.string.vpn_up else R.string.vpn_down),
-            getString(proxy), getString(alwaysOn), getString(lockdown),
-        )
-    }
-
     private fun showState(animate: Boolean) {
         if (!visible) return
         val state = TunnelService.state
         val details = TunnelService.statusForUi(state)
         val failed = details.proxy == ProxyStatus.CHECK_FAILED
-        vpnDetails.visibility = if (state == State.OFF) View.GONE else View.VISIBLE
-        if (state != State.OFF) showVpnDetails(details)
         val word = getString(
             when (state) {
                 State.OFF -> if (TunnelService.revoked) R.string.state_revoked else R.string.state_off

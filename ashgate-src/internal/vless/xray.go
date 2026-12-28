@@ -451,10 +451,6 @@ func loadAndStartWithRU(raw []byte, ru *ruGuard) (*instance, error) {
 	return loadAndStartWith(raw, ru, nil)
 }
 
-func loadAndStartWithObserver(raw []byte, obs *ruObserver) (*instance, error) {
-	return loadAndStartWith(raw, nil, obs)
-}
-
 // xrayInitMu serializes core.New / xraylog.RegisterHandler because upstream
 // xray-core mutates package globals (internet.InitSystemDialer, applog handler)
 // without internal locking during instance initialization.
@@ -494,6 +490,9 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 				}
 			}
 			if ru != nil {
+				if ru.twitch != nil {
+					ru.twitch.init(inst)
+				}
 				directH := obm.GetHandler(tagDirect)
 				if !ru.desktopMode && directH != nil {
 					directH = &mobileDirectOutbound{directH, ru}
@@ -564,6 +563,9 @@ func runWithLoader(raw []byte, matchRUCIDRs bool, load func([]byte, *ruGuard) (*
 	isXHTTP := extractProxyNetwork(raw) == "xhttp"
 	ru := newRUGuard(raw)
 	ru.matchRUCIDRs = matchRUCIDRs
+	if matchRUCIDRs && isXHTTP {
+		ru.twitch = &mobileTwitch{}
+	}
 	r := &runInstance{tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
 	// TUN can report a read failure before Instance.Start returns.
 	setActiveRun(r)
@@ -952,6 +954,7 @@ const (
 type ruGuard struct {
 	proxyTxBytes    atomic.Int64
 	proxyRxBytes    atomic.Int64
+	twitch          *mobileTwitch
 	cache           *rubypass.ResolvedIPCache
 	directDomains   *rubypass.DomainMatcher
 	allowDirectIPv6 bool
@@ -1193,6 +1196,9 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 		return nil, false
 	}
 	if !isRUDom && !isRUIP {
+		if g.twitch != nil && inboundTag == "tun" && dest.Port == 443 && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
+			g.twitch.preferIPv4(ctx, ob)
+		}
 		return nil, false
 	}
 	g.logRUViaProxy(inboundTag, dest, domain, isRUDom)
@@ -1252,6 +1258,9 @@ type guardedProxymanOutbound struct {
 // Allocate wrappers once per link. The actual byte accounting only needs
 // the existing buffer lengths and an atomic add.
 func (g *ruGuard) countProxyTraffic(link *transport.Link) *transport.Link {
+	if link == nil {
+		return nil
+	}
 	counted := *link
 	reader := proxyReader{link.Reader, &g.proxyTxBytes}
 	if tr, ok := link.Reader.(buf.TimeoutReader); ok {

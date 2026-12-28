@@ -118,3 +118,34 @@ func BenchmarkRewriteUDP1460(b *testing.B) {
 		}
 	}
 }
+
+func BenchmarkParse(b *testing.B) {
+	tcp4, _ := makeTCPPacket(b, 1460)
+	tcp6, _ := makeIPv6TCPPacket(b, 1440)
+	udp4, err := BuildUDP(V4(10, 0, 0, 9, 51234), V4(192, 0, 2, 1, 443), make([]byte, 1200))
+	if err != nil {
+		b.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name    string
+		pkt     []byte
+		payload int
+	}{
+		{"IPv4TCP", tcp4, 1460},
+		{"IPv6TCP", tcp6, 1440},
+		{"IPv4UDP", udp4, 1200},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			var h Header
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := Parse(tc.pkt, &h); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if h.PayloadLen != tc.payload || h.Dst.Port != 443 {
+				b.Fatalf("unexpected header: %+v", h)
+			}
+		})
+	}
+}

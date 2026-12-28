@@ -198,7 +198,7 @@ func TestRUGuardWrapOutboundRerouteAndObserver(t *testing.T) {
 	}
 
 	// 2. Cached RU IPv4 WITH sniffed non-RU domain -> stays on proxyH, no WARN.
-	ctx, ob = makeDispatchCtx("tun", xnet.TCPDestination(xnet.ParseAddress("185.53.177.10"), 443), "example.com")
+	ctx, _ = makeDispatchCtx("tun", xnet.TCPDestination(xnet.ParseAddress("185.53.177.10"), 443), "example.com")
 	wrapped.Dispatch(ctx, link)
 	if proxyH.calls != 1 || directH.calls != 1 {
 		t.Fatalf("sniffed non-RU domain on cached IP: proxy=%d direct=%d", proxyH.calls, directH.calls)

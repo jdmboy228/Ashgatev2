@@ -30,7 +30,6 @@ var (
 
 	pIsIconic              = user32.NewProc("IsIconic")
 	pGetWindowRect         = user32.NewProc("GetWindowRect")
-	pSetWindowPos          = user32.NewProc("SetWindowPos")
 	pPostMessage           = user32.NewProc("PostMessageW")
 	pGetWindowText         = user32.NewProc("GetWindowTextW")
 	pGetProcessHandleCount = kernel32.NewProc("GetProcessHandleCount")
@@ -258,12 +257,6 @@ func MainWindow(pid uint32) (Window, bool) {
 		}
 	}
 	return Window{}, false
-}
-
-// Resize moves and sizes a window (physical pixels).
-func Resize(h windows.HWND, x, y, w, hgt int) {
-	const swpNoZOrder = 0x0004
-	pSetWindowPos.Call(uintptr(h), 0, uintptr(x), uintptr(y), uintptr(w), uintptr(hgt), swpNoZOrder)
 }
 
 // PostMessage posts msg to a window.

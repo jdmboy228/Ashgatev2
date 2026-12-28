@@ -155,10 +155,10 @@ func (u OtherUser) As(fn func() error) (profile bool, err error) {
 	pw, _ := windows.UTF16PtrFromString(u.Pass)
 	var tok windows.Token
 	const interactive, network, providerDefault = 2, 3, 0
-	r, _, e := pLogonUser.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(dom)), uintptr(unsafe.Pointer(pw)),
+	r, _, _ := pLogonUser.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(dom)), uintptr(unsafe.Pointer(pw)),
 		interactive, providerDefault, uintptr(unsafe.Pointer(&tok)))
 	if r == 0 {
-		r, _, e = pLogonUser.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(dom)), uintptr(unsafe.Pointer(pw)),
+		r, _, e := pLogonUser.Call(uintptr(unsafe.Pointer(name)), uintptr(unsafe.Pointer(dom)), uintptr(unsafe.Pointer(pw)),
 			network, providerDefault, uintptr(unsafe.Pointer(&tok)))
 		if r == 0 {
 			return false, fmt.Errorf("LogonUser %s: %v", u.Name, e)

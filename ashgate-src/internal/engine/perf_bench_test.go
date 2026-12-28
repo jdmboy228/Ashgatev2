@@ -172,3 +172,37 @@ func TestEngineMemorySoak(t *testing.T) {
 		t.Fatalf("suspected heap leak across soak rounds: %v", samples)
 	}
 }
+
+func BenchmarkHandlePacketCachedDirectTCP(b *testing.B) {
+	e, err := New(testConfig(), Options{
+		Resolver: fixedRes{p: rules.Process{PID: 4242, Name: "direct.exe"}, ok: true},
+		Alloc:    &seqAlloc{},
+		Dialer:   &fakeDial{},
+		SkipSelf: true,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Cleanup(e.Close)
+	src, dst := packet.V4(10, 0, 0, 9, 41001), packet.V4(93, 184, 216, 34, 443)
+	syn, err := packet.BuildTCP(src, dst, 0x02)
+	if err != nil {
+		b.Fatal(err)
+	}
+	if res := e.HandlePacket(syn, Meta{}, false); res.Action != ActionPass {
+		b.Fatalf("SYN action = %v", res.Action)
+	}
+	if _, ok := e.directTCP.get(tcpKey{Src: src, Dst: dst}); !ok {
+		b.Fatal("direct decision was not cached")
+	}
+	ack, err := packet.BuildTCP(src, dst, 0x10)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.ReportAllocs()
+	for b.Loop() {
+		if res := e.HandlePacket(ack, Meta{}, false); res.Action != ActionPass {
+			b.Fatalf("ACK action = %v", res.Action)
+		}
+	}
+}

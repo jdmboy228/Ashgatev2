@@ -359,7 +359,6 @@ table.table { min-width: 560px; }
 .prow:hover { background: var(--card-h); }
 .prow.sel { background: var(--card-h); border-color: var(--div); }
 .ptype { width: 32px; height: 32px; border-radius: 8px; background: var(--neutral); display: grid; place-items: center; color: var(--tx); }
-.ptype.k-vless { color: var(--acc); }
 .prow .stack .main { font-weight: 600; color: var(--tx); }
 .paddr { color: var(--tx2); min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .paddr .sub.warn { color: var(--warn); }
@@ -552,7 +551,7 @@ table.table { min-width: 560px; }
 .global-stats .up { color: var(--c-blue); white-space: nowrap; }
 .global-toggle {
   display: inline-flex; gap: 6px; align-items: center; color: var(--tx); font-size: 12px; font-variant-numeric: tabular-nums;
-  padding: 6px 10px; background: var(--ctl); border-radius: 8px; border: 1px solid var(--stroke-ctl); min-width: 136px;
+  border-radius: 8px; min-width: 136px;
 }
 .global-toggle svg { color: var(--acc-h); transition: transform 200ms ease; }
 .global-toggle[aria-expanded="true"] svg { transform: rotate(90deg); }
@@ -665,7 +664,6 @@ table.table { min-width: 560px; }
 .ap-sec { display: flex; flex-direction: column; gap: 8px; }
 .ap-sec-h { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
 .ap-sec-h .t { font-weight: 600; }
-.ap-sec-h .c { color: var(--tx3); }
 .ap-sec-h .g { font-size: 12px; color: var(--tx3); }
 .ap-list { display: flex; flex-direction: column; gap: 4px; }
 .ap-none { padding: 16px; border-radius: 14px; border: 1px dashed var(--div); color: var(--tx2); font-size: 12px; text-align: center; }
@@ -694,13 +692,13 @@ table.table { min-width: 560px; }
 .ap-ic, .ap-folder { position: relative; width: 32px; height: 32px; flex: none; }
 .ap-ic .appicon { width: 32px; height: 32px; }
 .appicon {
-  width: 28px; height: 28px; border-radius: 8px; background: var(--neutral); display: grid; place-items: center;
-  color: var(--tx); font-weight: 600; flex: none; position: relative; overflow: hidden; font-size: 13px;
+  width: 28px; height: 28px; border-radius: 8px; display: grid; place-items: center;
+  font-weight: 600; flex: none; position: relative; overflow: hidden; font-size: 13px;
 }
 .appicon img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 /* Only the 32 px tiles get a margin; smaller icons (dialogs, chips) use all their pixels. */
 .ap-ic .appicon img { padding: 3px; }
-.appicon.hasimg { color: transparent; background: transparent; }
+.appicon.hasimg { color: transparent; }
 .ap-dot {
   position: absolute; right: -3px; bottom: -3px; width: 10px; height: 10px; border-radius: 50%;
   background: var(--tx3); box-shadow: 0 0 0 2px var(--card); display: block;
@@ -714,7 +712,7 @@ table.table { min-width: 560px; }
 .ap-dot.err { background: var(--err); }
 .ap-dot.warn { background: var(--warn); }
 .ap-dot.info { background: var(--tx2); }
-.ap-folder { border-radius: 8px; background: var(--neutral); display: grid; place-items: center; color: var(--tx); }
+.ap-folder { border-radius: 8px; display: grid; place-items: center; }
 .ap-name { min-width: 0; flex: 1; display: flex; flex-direction: column; }
 .ap-name .nm { display: flex; align-items: center; gap: 8px; min-width: 0; font-weight: 600; color: var(--tx); overflow: hidden; }
 .ap-name .nm > span { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -724,7 +722,6 @@ table.table { min-width: 560px; }
 .ap-name em.ver { flex: 0 0 auto; font-style: normal; font-size: 11px; line-height: 16px; font-weight: 500; padding: 1px 7px; border-radius: 8px; color: var(--tx2); background: var(--neutral); border: 1px solid var(--stroke); cursor: help; }
 .ap-pathline .auto.link { background: none; border: 0; padding: 0; font: inherit; font-size: 12px; color: var(--acc); cursor: pointer; text-align: left; }
 .ap-pathline .auto.link:hover { text-decoration: underline; }
-.ap-dlg .help.ap-fam { margin-top: 8px; }
 .ap-name .sub { display: flex; align-items: center; gap: 6px; min-width: 0; margin-top: 2px; font-size: 12px; line-height: 16px; color: var(--tx3); }
 .ap-name .path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-family: "Cascadia Mono", "Cascadia Code", "JetBrains Mono", Consolas, monospace; }
 .ap-name .names { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
