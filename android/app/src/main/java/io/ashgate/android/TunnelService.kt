@@ -720,7 +720,7 @@ class TunnelService : VpnService() {
         set(State.STARTING, reason = reason)
         // Переводим сервис в foreground сразу, не дожидаясь Mobile.start (Verify может занять до ~19 с).
         if (!foreground(NoteMode.STARTING) && !foregroundActive) {
-            return fail(seq, getString(R.string.vpn_down), TunnelLogRules.START_FAILED, opId)
+            return fail(seq, getString(R.string.state_blocked), TunnelLogRules.START_FAILED, opId)
         }
         val physNet = physicalNetworkContext()
         AppLog.i(
@@ -880,7 +880,7 @@ class TunnelService : VpnService() {
         setCoreConnId(cid)
         set(State.STARTING, reason = reason)
         if (!foreground(NoteMode.STARTING) && !foregroundActive) {
-            return fail(seq, getString(R.string.vpn_down), TunnelLogRules.START_FAILED, opId)
+            return fail(seq, getString(R.string.state_blocked), TunnelLogRules.START_FAILED, opId)
         }
         val physNet = physicalNetworkContext()
         AppLog.i(
