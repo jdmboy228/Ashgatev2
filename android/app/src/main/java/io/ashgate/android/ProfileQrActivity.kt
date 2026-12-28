@@ -1,13 +1,11 @@
 package io.ashgate.android
 
 import android.app.Activity
-import android.net.Uri
 import android.os.Bundle
 import android.view.View
 import android.view.WindowManager
 import android.widget.ImageView
 import android.widget.TextView
-import org.json.JSONObject
 import kotlin.concurrent.thread
 
 /** Shows one profile as a QR code another phone can scan. The code carries secrets: no screenshots. */
@@ -69,7 +67,7 @@ class ProfileQrActivity : Activity() {
                     return@runOnUiThread
                 }
                 title.apply { text = profile.optString("name"); typeface = Fonts.extrabold(context) }
-                sub.apply { text = meta(profile); typeface = Fonts.mono(context) }
+                sub.apply { text = profileMeta(profile); typeface = Fonts.mono(context) }
                 if (bmp == null) {
                     findViewById<View>(R.id.qr_card).visibility = View.GONE
                     hint.visibility = View.GONE
@@ -81,12 +79,5 @@ class ProfileQrActivity : Activity() {
                 }
             }
         }
-    }
-
-    /** «VLESS · XHTTP · host» or «SOCKS5 · host:port»: never the uuid or the password. */
-    private fun meta(p: JSONObject): String = when (p.optString("kind")) {
-        "vless" -> "VLESS · XHTTP · " + p.optString("host").ifEmpty { Uri.parse(p.optString("link")).host ?: "" }
-        "socks5" -> "SOCKS5 · ${p.optString("host")}:${p.optInt("port")}"
-        else -> "HTTP · ${p.optString("host")}:${p.optInt("port")}"
     }
 }

@@ -428,14 +428,6 @@ object LogSanitizer {
     // Structured values
     // -----------------------------------------------------------------------
 
-    /**
-     * Sanitizes one structured log attribute using its key: sensitive keys
-     * become [REDACTED], address keys are masked with [maskServerAddr], other
-     * strings pass through [sanitizeText], and maps/iterables/arrays are
-     * walked recursively.
-     */
-    fun sanitizeValue(key: String, value: Any?): Any? = sanitizeValueDepth(key, value, 0)
-
     /** Sanitizes every value of a structured context map. */
     fun sanitizeContext(ctx: Map<String, Any?>): Map<String, Any?> {
         if (ctx.isEmpty()) return ctx

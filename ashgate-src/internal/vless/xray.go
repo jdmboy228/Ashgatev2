@@ -438,10 +438,6 @@ func loadAndStartWithRU(raw []byte, ru *ruGuard) (*instance, error) {
 	return loadAndStartWith(raw, ru, nil)
 }
 
-func loadAndStartWithObserver(raw []byte, obs *ruObserver) (*instance, error) {
-	return loadAndStartWith(raw, nil, obs)
-}
-
 // xrayInitMu serializes core.New / xraylog.RegisterHandler because upstream
 // xray-core mutates package globals (internet.InitSystemDialer, applog handler)
 // without internal locking during instance initialization.

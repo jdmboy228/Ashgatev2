@@ -23,7 +23,6 @@ var (
 	pIsZoomed        = user32.NewProc("IsZoomed")
 	pIsIconic        = user32.NewProc("IsIconic")
 	pIsWindowVisible = user32.NewProc("IsWindowVisible")
-	pSetTimer        = user32.NewProc("SetTimer")
 	pMessageBox      = user32.NewProc("MessageBoxW")
 	pFindWindow      = user32.NewProc("FindWindowW")
 	pPeekMessage     = user32.NewProc("PeekMessageW")
@@ -63,15 +62,15 @@ var (
 )
 
 const (
-	wmSetIcon = 0x0080
-	wmDrag    = 0x8002
-	wmMin     = 0x8003
-	wmMax     = 0x8004
-	wmShow    = 0x8005
+	wmSetIcon  = 0x0080
+	wmDrag     = 0x8002
+	wmMin      = 0x8003
+	wmMax      = 0x8004
+	wmShow     = 0x8005
 	wmQuitReq  = 0x8006 // ashgate quit (update.bat): exit like «Выход»
 	wmResize   = 0x8007 // resize from the page's top edge
 	wmQuitDone = 0x8008 // shutdown finished; terminate the window loop
-	trayMsg   = 0x8001
+	trayMsg    = 0x8001
 
 	swMinimize = 6
 	swMaximize = 3

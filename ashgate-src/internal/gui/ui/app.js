@@ -65,7 +65,7 @@ let logProto = "all";
 // directState caches that feed so its own generation check works.
 let logUnmatched = false;
 let directState = { procs: [], events: [], gen: 0 };
-let sel = { proxy: 0, rule: -1, log: "" };
+let sel = { proxy: 0, log: "" };
 let built = "";
 let lastBridge = "";
 let errorsOnly = false;

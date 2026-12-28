@@ -859,18 +859,7 @@ func (c *controller) healthCheck(name, trigger string) {
 	}
 }
 
-// checkBridge checks the active server through its bridge; one that is not
-// up has failed.
-func checkBridge(st vless.Status) failover.Result {
-	return checkBridgeCtx(context.Background(), st)
-}
-
-func checkBridgeCtx(ctx context.Context, st vless.Status) failover.Result {
-	res, _ := checkBridgeReasonCtx(ctx, st)
-	return res
-}
-
-// checkBridgeReasonCtx is checkBridgeCtx plus the reason the check failed,
+// checkBridgeReasonCtx checks the active bridge and returns the failure reason
 // for the failover.reconnect.attempt record. An empty bridge never reaches
 // the network.
 func checkBridgeReasonCtx(ctx context.Context, st vless.Status) (failover.Result, string) {
@@ -902,10 +891,8 @@ func hasRoute(addr string) bool {
 	return true
 }
 
-// probeServer checks a server that carries no traffic through a tunnel of
+// probeServerCtx checks a server that carries no traffic through a tunnel of
 // its own, made for this one check.
-func probeServer(e subs.Entry) bool { return probeServerCtx(context.Background(), e) }
-
 func probeServerCtx(parent context.Context, e subs.Entry) bool {
 	ctx, cancel := context.WithTimeout(parent, probeTimeout)
 	defer cancel()

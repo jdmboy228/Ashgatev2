@@ -151,17 +151,6 @@ func (c *ResolvedIPCache) now() time.Time {
 	return time.Now()
 }
 
-// ClampResolvedTTL clamps ttl to [ResolvedIPMinTTL, ResolvedIPMaxTTL].
-func ClampResolvedTTL(ttl time.Duration) time.Duration {
-	if ttl < ResolvedIPMinTTL {
-		return ResolvedIPMinTTL
-	}
-	if ttl > ResolvedIPMaxTTL {
-		return ResolvedIPMaxTTL
-	}
-	return ttl
-}
-
 // Note records that domain (isRU or non-RU) resolved to addr with ttl using the
 // cache's clock. It returns conflict=true and the conflicting domain name when
 // the opposite class is already active for addr within its TTL.

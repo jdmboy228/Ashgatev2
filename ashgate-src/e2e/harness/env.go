@@ -65,15 +65,6 @@ func LoadEnv(t testing.TB) *Env {
 	return envVal
 }
 
-// NeedLong skips t unless the long tests were asked for.
-func (e *Env) NeedLong(t testing.TB) {
-	t.Helper()
-	if !e.Long {
-		e.Note("skipped", t.Name()+": long test: nightly and workflow_dispatch only")
-		t.Skip("long test: nightly and workflow_dispatch only")
-	}
-}
-
 // Path joins elem under the artifact folder and creates its parent.
 func (e *Env) Path(elem ...string) string {
 	p := filepath.Join(append([]string{e.Out}, elem...)...)

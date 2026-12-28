@@ -223,7 +223,9 @@ func (c *capture) send(pkt []byte, addr *windivert.Address) {
 	if !c.batch.Add(pkt, addr) {
 		// Its IP length is not its size, so the driver could not cut it
 		// out of a batch. It goes alone, after the packets before it.
-		_ = c.out.send(pkt, addr)
+		// Only the single send needs an address that can escape.
+		single := *addr
+		_ = c.out.send(pkt, &single)
 	}
 }
 

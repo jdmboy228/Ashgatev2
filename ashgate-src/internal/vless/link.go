@@ -304,7 +304,6 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil {
 		return nil, badLink("поле extra должно быть JSON-объектом")
 	}
-	clean := make(map[string]json.RawMessage, len(obj))
 	for k, v := range obj {
 		v = bytes.TrimSpace(v)
 		if k == "h2Params" {
@@ -313,6 +312,7 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 		if (k == "downloadSettings" || k == "extra") && bytes.Equal(v, []byte("null")) {
 			// Real 3x-ui XHTTP exports often include "downloadSettings": null.
 			// Omit null no-ops while continuing to reject any non-null value.
+			delete(obj, k)
 			continue
 		}
 		if !allowedExtraKeys[k] {
@@ -320,6 +320,7 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 		}
 		if k == "xmux" {
 			if bytes.Equal(v, []byte("null")) {
+				delete(obj, k)
 				continue
 			}
 			cleanXmux, err := sanitizeXmux(v)
@@ -327,9 +328,10 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 				return nil, err
 			}
 			if len(cleanXmux) == 0 {
+				delete(obj, k)
 				continue
 			}
-			clean[k] = cleanXmux
+			obj[k] = cleanXmux
 			continue
 		}
 		if !bytes.Equal(v, []byte("null")) {
@@ -337,12 +339,12 @@ func sanitizeExtra(raw json.RawMessage, mode string) (json.RawMessage, error) {
 				return nil, err
 			}
 		}
-		clean[k] = v
+		obj[k] = v
 	}
-	if len(clean) == 0 {
+	if len(obj) == 0 {
 		return nil, nil
 	}
-	out, err := json.Marshal(clean)
+	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, badLink("поле extra не является JSON")
 	}
@@ -478,7 +480,6 @@ func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 	if err := json.Unmarshal(raw, &obj); err != nil || obj == nil {
 		return nil, badLink("поле extra.xmux должно быть JSON-объектом")
 	}
-	clean := make(map[string]json.RawMessage, len(obj))
 	var maxConnUpper, maxConcUpper int64
 	for k, v := range obj {
 		if !allowedXmuxKeys[k] {
@@ -486,6 +487,7 @@ func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 		}
 		v = bytes.TrimSpace(v)
 		if bytes.Equal(v, []byte("null")) {
+			delete(obj, k)
 			continue
 		}
 		if bounds, ok := xmuxRangeBounds[k]; ok {
@@ -505,15 +507,15 @@ func sanitizeXmux(raw json.RawMessage) (json.RawMessage, error) {
 				return nil, badLink("неверное значение extra.xmux.hKeepAlivePeriod")
 			}
 		}
-		clean[k] = v
+		obj[k] = v
 	}
 	if maxConnUpper > 0 && maxConcUpper > 0 {
 		return nil, badLink("в extra.xmux нельзя указывать maxConnections и maxConcurrency одновременно")
 	}
-	if len(clean) == 0 {
+	if len(obj) == 0 {
 		return nil, nil
 	}
-	out, err := json.Marshal(clean)
+	out, err := json.Marshal(obj)
 	if err != nil {
 		return nil, badLink("неверное значение extra.xmux")
 	}
@@ -591,6 +593,11 @@ func badLink(detail string) error {
 
 func normalizeUUID(s string) (string, error) {
 	s = strings.TrimSpace(strings.ToLower(s))
+	if len(s) == 36 && s[8] == '-' && s[13] == '-' && s[18] == '-' && s[23] == '-' &&
+		isHex(s[:8]) && isHex(s[9:13]) && isHex(s[14:18]) && isHex(s[19:23]) && isHex(s[24:]) {
+		// The username may be a substring of the entire link.
+		return strings.Clone(s), nil
+	}
 	hexOnly := strings.ReplaceAll(s, "-", "")
 	if len(hexOnly) != 32 || !isHex(hexOnly) {
 		return "", badLink("неверный UUID")

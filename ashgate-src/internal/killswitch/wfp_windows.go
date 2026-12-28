@@ -577,14 +577,15 @@ func canonicalAppIDSet(appIDs [][]byte) string {
 	for _, id := range sorted {
 		total += 4 + len(id)
 	}
-	buf := make([]byte, 0, total)
+	var buf strings.Builder
+	buf.Grow(total)
 	var lenBuf [4]byte
 	for _, id := range sorted {
 		binary.LittleEndian.PutUint32(lenBuf[:], uint32(len(id)))
-		buf = append(buf, lenBuf[:]...)
-		buf = append(buf, id...)
+		buf.Write(lenBuf[:])
+		buf.Write(id)
 	}
-	return string(buf)
+	return buf.String()
 }
 
 func canonicalTargetsKey(targets []appTarget) string {

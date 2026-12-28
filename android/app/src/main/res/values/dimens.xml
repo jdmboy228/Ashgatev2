@@ -7,7 +7,6 @@
     <dimen name="ag_appbar_h">56dp</dimen>
     <dimen name="ag_appbar_start">12dp</dimen>         <!-- 48dp touch target keeps the icon at x 24 -->
     <dimen name="ag_back_touch">48dp</dimen>
-    <dimen name="ag_back_icon">24dp</dimen>
 
     <!-- Главная кнопка -->
     <dimen name="ag_button_h">60dp</dimen>
@@ -24,8 +23,6 @@
     <dimen name="ag_dot_to_label">8dp</dimen>
     <dimen name="ag_status_to_title">14dp</dimen>
     <dimen name="ag_title_to_sub">10dp</dimen>
-    <dimen name="ag_glow_size">200dp</dimen>
-    <dimen name="ag_glow_blur">100dp</dimen>
 
     <!-- Главная: строки -->
     <dimen name="ag_main_row_h">60dp</dimen>
@@ -44,8 +41,6 @@
     <dimen name="ag_app_icon">32dp</dimen>
     <dimen name="ag_icon_to_name">16dp</dimen>
     <dimen name="ag_check_circle">24dp</dimen>
-    <dimen name="ag_check_ring">1.5dp</dimen>
-    <dimen name="ag_check_mark">18dp</dimen>
     <dimen name="ag_caption_row_h">40dp</dimen>
     <dimen name="ag_caption_top">20dp</dimen>
     <dimen name="ag_caption_bottom">6dp</dimen>

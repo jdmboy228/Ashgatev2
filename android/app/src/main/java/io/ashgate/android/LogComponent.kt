@@ -56,8 +56,5 @@ enum class LogComponent(val wireName: String) {
                 else -> null
             }
         }
-
-        /** True when [name] is a known component or legacy alias. */
-        fun isKnown(name: String?): Boolean = fromName(name) != null
     }
 }
