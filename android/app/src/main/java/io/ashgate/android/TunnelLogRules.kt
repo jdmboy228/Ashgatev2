@@ -25,7 +25,7 @@ package io.ashgate.android
  * - `profile_switch`, `rules_changed` — the user change that required stopping;
  * - `vpn_revoked`, `no_vpn_permission`, `package_removed`;
  * - a failure code: `start_failed`, `tun_establish_failed`, `restart_failed`,
- *   `need_profile`, `need_apps`, `store_unavailable`, `service_destroyed`.
+ *   `auth_failed`, `need_profile`, `need_apps`, `store_unavailable`, `service_destroyed`.
  *
  * The explicit intent reason always wins over the action-based heuristic.
  */
@@ -57,6 +57,7 @@ object TunnelLogRules {
     const val JUST_CHANGED = "just_changed"
     const val NOT_VALIDATED = "not_validated"
 
+    const val AUTH_FAILED = "auth_failed"
     const val START_FAILED = "start_failed"
     const val TUN_ESTABLISH_FAILED = "tun_establish_failed"
     const val RESTART_FAILED = "restart_failed"

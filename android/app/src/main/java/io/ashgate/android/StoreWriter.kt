@@ -49,6 +49,8 @@ internal class StoreWriter(
 
     fun confirmed(): StoreSnapshot = synchronized(stateLock) { committed }
 
+    fun profileCount(): Int = synchronized(stateLock) { committed.profiles.size }
+
     fun profiles(): List<String> = synchronized(stateLock) {
         snapshot.profiles.map { it.json }
     }
@@ -100,11 +102,33 @@ internal class StoreWriter(
         )
     }
 
+    fun toggleApp(pkg: String, onResult: ((Boolean, Set<String>, Throwable?) -> Unit)? = null) =
+        updateApps(onResult) { apps -> AppSelection(apps).apply { toggle(pkg) }.chosen.toSet() }
+
+    fun removeApp(pkg: String, onResult: ((Boolean, Set<String>, Throwable?) -> Unit)? = null) =
+        updateApps(onResult) { apps -> apps - pkg }
+
+    // Replay the delta against the latest snapshot if an earlier commit fails.
+    private fun updateApps(
+        onResult: ((Boolean, Set<String>, Throwable?) -> Unit)?,
+        transform: (Set<String>) -> Set<String>,
+    ): Set<String> = submitWrite(
+        async = true,
+        prepare = { base ->
+            val apps = transform(base.apps)
+            base.copy(apps = apps) to apps.toSet()
+        },
+        persist = { next, _ -> backend.writeApps(next.apps) },
+        onResult = onResult,
+    )
+
     data class PutResult(
         val added: Int,
         val total: Int,
         val autoSelectedId: String?,
         val oldSelected: String? = null,
+        // Exact pre-write values, including after a failed predecessor rebases this edit.
+        val previous: Map<String, String> = emptyMap(),
     )
 
     fun putAll(
@@ -159,9 +183,20 @@ internal class StoreWriter(
     ): Pair<StoreSnapshot, PutResult> {
         val list = base.profiles.toMutableList()
         val before = list.size
+        val positions = HashMap<String, Int>(before + incoming.size)
+        list.forEachIndexed { index, profile ->
+            if (profile.id !in positions) positions[profile.id] = index
+        }
+        val previous = HashMap<String, String>()
         for (profile in incoming) {
-            val at = list.indexOfFirst { it.id == profile.id }
-            if (at >= 0) list[at] = profile else list.add(profile)
+            val at = positions[profile.id]
+            if (at == null) {
+                positions[profile.id] = list.size
+                list.add(profile)
+            } else {
+                if (at < before) previous[profile.id] = base.profiles[at].json
+                list[at] = profile
+            }
         }
         val added = list.size - before
         // The first incoming profile keeps the edited id. A later row of a
@@ -171,7 +206,7 @@ internal class StoreWriter(
         val transfer = removed && base.selectedId == removeDuplicateId
         val autoSelectedId = if (base.selectedId == null || transfer) incoming.first().id else null
         val next = base.copy(profiles = list.toList(), selectedId = autoSelectedId ?: base.selectedId)
-        return next to PutResult(added, list.size, autoSelectedId, base.selectedId)
+        return next to PutResult(added, list.size, autoSelectedId, base.selectedId, previous)
     }
 
     private fun applyDelete(base: StoreSnapshot, id: String): Pair<StoreSnapshot, DeleteResult> {

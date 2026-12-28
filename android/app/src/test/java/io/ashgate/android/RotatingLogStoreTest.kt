@@ -1,5 +1,7 @@
 package io.ashgate.android
 
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.Calendar
 import java.util.GregorianCalendar
 import java.util.TimeZone
@@ -33,6 +35,45 @@ class RotatingLogStoreTest {
                 thread = "t",
             ),
         )
+
+    @Test
+    fun cancelledScanStopsDuringFiltering() {
+        val store = RotatingLogStore(tmp.root)
+        try {
+            repeat(80) { store.appendLine(line(LogLevel.INFO, "network", "row-$it")) }
+            var checks = 0
+            assertTrue(store.readRecent(exactLevel = LogLevel.ERROR, isCancelled = { ++checks >= 10 }).isEmpty())
+            assertTrue(checks in 10..12)
+            assertTrue(store.readRecent(isCancelled = { true }).isEmpty())
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun snapshotExcludesConcurrentAppendAndSurvivesRotation() {
+        val store = RotatingLogStore(tmp.root, maxFileBytes = 4096)
+        val writer = Executors.newSingleThreadExecutor()
+        try {
+            store.appendLine(line(LogLevel.INFO, "network", "before"))
+            var checks = 0
+            val snapshot = store.readRecent(isCancelled = {
+                if (++checks == 2) {
+                    // After snapshot creation, another thread must be free to write.
+                    writer.submit {
+                        store.appendLine(line(LogLevel.INFO, "network", "after"))
+                        store.appendLine(line(LogLevel.INFO, "network", "x".repeat(4096)))
+                    }.get(5, TimeUnit.SECONDS)
+                }
+                false
+            })
+            assertEquals(listOf("before"), snapshot.map { it.msg })
+            assertEquals(3, store.readRecent().size)
+        } finally {
+            writer.shutdownNow()
+            store.close()
+        }
+    }
 
     @Test
     fun rotatesAndKeepsAtMostMaxFiles() {

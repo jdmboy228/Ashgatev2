@@ -823,3 +823,63 @@ func TestTCPConnReadCloseRace(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func TestInstanceTrackerPrecedesActive(t *testing.T) {
+	global, local := newRunTracker(), newRunTracker()
+	inst := &instance{}
+	setActiveTracker(global)
+	trackerMu.Lock()
+	instanceTrackers[inst] = local
+	trackerMu.Unlock()
+	defer func() {
+		trackerMu.Lock()
+		delete(instanceTrackers, inst)
+		trackerMu.Unlock()
+		clearActiveTracker(global)
+		global.closeAll()
+		local.closeAll()
+	}()
+	ctx := context.WithValue(context.Background(), core.XrayKey(1), inst)
+	if trackerForContext(ctx) != local || trackerForContext(context.Background()) != global {
+		t.Fatal("wrong tracker selected")
+	}
+	local.closeAll()
+	a, b := net.Pipe()
+	defer b.Close()
+	if _, err := trackerForContext(ctx).track(a); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("track returned %v", err)
+	}
+	_ = b.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := b.Read(make([]byte, 1)); err != io.EOF {
+		t.Fatalf("rejected socket not closed: %v", err)
+	}
+}
+
+type partialDialer struct {
+	pipeDialer
+	conn net.Conn
+}
+
+func (d *partialDialer) Dial(context.Context, xnet.Address, xnet.Destination, *internet.SocketConfig) (net.Conn, error) {
+	return d.conn, io.ErrUnexpectedEOF
+}
+
+func TestGateDialerClosesPartialConnection(t *testing.T) {
+	dest := xnet.TCPDestination(xnet.ParseAddress("203.0.113.198"), 443)
+	for _, gated := range []bool{false, true} {
+		if gated {
+			gateAdd(dest.NetAddr())
+			defer gateRemove(dest.NetAddr())
+		}
+		a, b := net.Pipe()
+		defer b.Close()
+		d := gateDialer{base: &partialDialer{conn: a}}
+		if _, err := d.Dial(context.Background(), nil, dest, nil); err != io.ErrUnexpectedEOF {
+			t.Fatal(err)
+		}
+		_ = b.SetReadDeadline(time.Now().Add(time.Second))
+		if _, err := b.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("gated=%t: %v", gated, err)
+		}
+	}
+}

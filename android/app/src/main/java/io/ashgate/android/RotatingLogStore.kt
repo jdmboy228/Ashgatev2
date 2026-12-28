@@ -13,9 +13,8 @@ import java.io.RandomAccessFile
  * `<baseName>.1.<extension>` (newest) through `<baseName>.<maxFiles-1>.<extension>`
  * (oldest). At most [maxFiles] files are kept in total.
  *
- * Pure Kotlin: no `android.*` imports, so it runs in plain JVM tests. Every
- * entry point is serialized on one lock, which keeps rotation, reads and
- * [clear] consistent while the writer thread appends.
+ * The writer lock protects rotation and snapshot creation. Scans use
+ * independent handles so renames cannot change the files being read.
  */
 class RotatingLogStore(
     val dir: File,
@@ -157,26 +156,38 @@ class RotatingLogStore(
         minLevel: LogLevel? = null,
         exactLevel: LogLevel? = null,
         component: String? = null,
+        isCancelled: () -> Boolean = { false },
     ): List<LogRecord> {
-        if (maxLines <= 0) return emptyList()
-        synchronized(lock) {
-            flushLocked()
-            val result = ArrayList<LogRecord>(minOf(maxLines, 128))
-            val files = listFilesOldestFirstLocked().reversed()
-            for (file in files) {
-                forEachLineReverse(file) { line ->
-                    val record = LogFormatter.parseJsonLine(line)
-                    if (record == null ||
-                        !matches(record, minLevel, exactLevel, component)
-                    ) {
-                        return@forEachLineReverse true
+        if (maxLines <= 0 || isCancelled()) return emptyList()
+        val result = ArrayList<LogRecord>(minOf(maxLines, 128))
+        val files = mutableListOf<Pair<RandomAccessFile, Long>>()
+        try {
+            synchronized(lock) {
+                flushLocked()
+                for (file in listFilesOldestFirstLocked().asReversed()) {
+                    val length = file.length()
+                    try {
+                        files.add(RandomAccessFile(file, "r") to length)
+                    } catch (_: IOException) {
+                        // A missing archive need not prevent reading the others.
                     }
-                    result.add(record)
+                }
+            }
+            for ((file, length) in files) {
+                if (isCancelled()) return emptyList()
+                forEachLineReverse(file, length, isCancelled) { line ->
+                    if (isCancelled()) return@forEachLineReverse false
+                    val record = LogFormatter.parseJsonLine(line)
+                    if (record != null && matches(record, minLevel, exactLevel, component)) result.add(record)
                     result.size < maxLines
                 }
                 if (result.size >= maxLines) break
             }
-            return result
+            return if (isCancelled()) emptyList() else result
+        } finally {
+            for ((file, _) in files) {
+                try { file.close() } catch (_: IOException) {}
+            }
         }
     }
 
@@ -292,36 +303,37 @@ class RotatingLogStore(
     private fun archiveFile(index: Int): File = File(dir, "$baseName.$index.$extension")
 
     /**
-     * Calls [action] for each line of [file], last line first. Lines are read
+     * Calls [action] for each line of [raf], last line first. Lines are read
      * in byte chunks from the end, so a 5 MB file costs one chunk of memory;
      * UTF-8 never contains a 0x0A byte inside a multi-byte sequence, so
      * splitting on newlines is safe. Stops when [action] returns false.
      */
-    private fun forEachLineReverse(file: File, action: (String) -> Boolean) {
+    private fun forEachLineReverse(
+        raf: RandomAccessFile, length: Long, isCancelled: () -> Boolean, action: (String) -> Boolean,
+    ) {
         var pending = ByteArray(0)
         try {
-            RandomAccessFile(file, "r").use { raf ->
-                var position = raf.length()
-                while (position > 0) {
-                    val readLength = minOf(READ_CHUNK_BYTES.toLong(), position).toInt()
-                    position -= readLength
-                    val chunk = ByteArray(readLength)
-                    raf.seek(position)
-                    raf.readFully(chunk)
-                    val combined = ByteArray(readLength + pending.size)
-                    chunk.copyInto(combined, 0)
-                    pending.copyInto(combined, readLength)
-                    var end = combined.size
-                    var index = combined.size - 1
-                    while (index >= 0) {
-                        if (combined[index] == NEWLINE) {
-                            if (!emitLine(combined, index + 1, end, action)) return
-                            end = index
-                        }
-                        index--
+            var position = length
+            while (position > 0) {
+                if (isCancelled()) return
+                val readLength = minOf(READ_CHUNK_BYTES.toLong(), position).toInt()
+                position -= readLength
+                val chunk = ByteArray(readLength)
+                raf.seek(position)
+                raf.readFully(chunk)
+                val combined = ByteArray(readLength + pending.size)
+                chunk.copyInto(combined, 0)
+                pending.copyInto(combined, readLength)
+                var end = combined.size
+                var index = combined.size - 1
+                while (index >= 0) {
+                    if (combined[index] == NEWLINE) {
+                        if (!emitLine(combined, index + 1, end, action)) return
+                        end = index
                     }
-                    pending = combined.copyOfRange(0, end)
+                    index--
                 }
+                pending = combined.copyOfRange(0, end)
             }
         } catch (_: IOException) {
             return

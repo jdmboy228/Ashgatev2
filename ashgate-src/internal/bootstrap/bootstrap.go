@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -42,7 +43,8 @@ const (
 	maxTTL         = 24 * time.Hour
 	// staleFor is how long a cached answer still serves when every
 	// resolver fails, so a server known yesterday is still reachable.
-	staleFor = 30 * 24 * time.Hour
+	staleFor        = 30 * 24 * time.Hour
+	maxCacheEntries = 128
 )
 
 // Resolver looks up host names over DoH and caches the answers.
@@ -50,6 +52,7 @@ type Resolver struct {
 	mu      sync.Mutex
 	writeMu sync.Mutex
 	servers []string
+	stagger time.Duration
 	cache   map[string]entry
 	file    string
 	loaded  bool
@@ -74,7 +77,8 @@ func CacheFile(configPath string) string {
 // New returns a resolver with the default servers and no cache file.
 func New() *Resolver {
 	return &Resolver{
-		cache: map[string]entry{},
+		cache:   map[string]entry{},
+		stagger: 150 * time.Millisecond,
 		client: &http.Client{Transport: &http.Transport{
 			Proxy:               nil,
 			ForceAttemptHTTP2:   true,
@@ -141,8 +145,14 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 		err error
 	}
 	ch := make(chan attempt, len(servers))
-	for _, doh := range servers {
-		go func(doh string) {
+	var errs []string
+	var timer *time.Timer
+	var next <-chan time.Time
+	launched := 0
+	launchNext := func() {
+		doh := servers[launched]
+		launched++
+		go func() {
 			var res attempt
 			res.doh = doh
 			// Registered after Recover so a panic still delivers an attempt
@@ -150,13 +160,29 @@ func (r *Resolver) LookupIP(ctx context.Context, host string) ([]net.IP, error) 
 			defer func() { ch <- res }()
 			defer logging.Recover(raceCtx, "dns.bootstrap_race")
 			res.ips, res.ttl, res.err = r.ask(raceCtx, doh, host)
-		}(doh)
+		}()
+		if launched < len(servers) {
+			if timer == nil {
+				timer = time.NewTimer(r.stagger)
+			} else {
+				timer.Reset(r.stagger)
+			}
+			next = timer.C
+		} else {
+			next = nil
+		}
 	}
-
-	var errs []string
+	if len(servers) > 0 {
+		launchNext()
+	}
+	if timer != nil {
+		defer timer.Stop()
+	}
 raceLoop:
-	for range servers {
+	for len(errs) < len(servers) {
 		select {
+		case <-next:
+			launchNext()
 		case win := <-ch:
 			if win.err == nil && len(win.ips) > 0 {
 				cancel()
@@ -168,6 +194,10 @@ raceLoop:
 				errs = append(errs, win.err.Error())
 			} else {
 				errs = append(errs, fmt.Sprintf("%s: нет адресов", host))
+			}
+			// Don't wait out the stagger if every in-flight resolver failed.
+			if len(errs) == launched && launched < len(servers) {
+				launchNext()
 			}
 		case <-raceCtx.Done():
 			errs = append(errs, raceCtx.Err().Error())
@@ -358,17 +388,49 @@ func (r *Resolver) store(host string, ips []net.IP, ttl time.Duration) {
 	defer r.writeMu.Unlock()
 	r.mu.Lock()
 	r.cache[host] = entry{IPs: ips, Until: now.Add(ttl), At: now}
+	r.pruneLocked(now)
 	file := r.file
+	if file == "" {
+		r.mu.Unlock()
+		return
+	}
 	raw, err := json.Marshal(r.cache)
 	r.mu.Unlock()
-	if file == "" || err != nil {
+	if err != nil {
 		return
 	}
 	_ = atomicfile.Write(file, raw)
 }
 
-// loadLocked reads the cache file once. Expired entries stay: they are
-// the fallback when every resolver fails.
+// pruneLocked keeps TTL-expired answers available for fallback until staleFor.
+// The caller holds r.mu.
+func (r *Resolver) pruneLocked(now time.Time) {
+	for host, answer := range r.cache {
+		if now.Sub(answer.At) >= staleFor {
+			delete(r.cache, host)
+		}
+	}
+	excess := len(r.cache) - maxCacheEntries
+	if excess <= 0 {
+		return
+	}
+	hosts := make([]string, 0, len(r.cache))
+	for host := range r.cache {
+		hosts = append(hosts, host)
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		a, b := r.cache[hosts[i]].At, r.cache[hosts[j]].At
+		if a.Equal(b) {
+			return hosts[i] < hosts[j]
+		}
+		return a.Before(b)
+	})
+	for _, host := range hosts[:excess] {
+		delete(r.cache, host)
+	}
+}
+
+// loadLocked reads the cache file once and bounds legacy caches.
 func (r *Resolver) loadLocked() {
 	if r.loaded || r.file == "" {
 		return
@@ -387,6 +449,7 @@ func (r *Resolver) loadLocked() {
 			r.cache[k] = v
 		}
 	}
+	r.pruneLocked(r.now())
 }
 
 // Dial connects to addr ("host:port") from this process, finding a host

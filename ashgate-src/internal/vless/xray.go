@@ -20,6 +20,7 @@ import (
 	applog "github.com/xtls/xray-core/app/log"
 	proxyman_outbound "github.com/xtls/xray-core/app/proxyman/outbound"
 	"github.com/xtls/xray-core/common"
+	"github.com/xtls/xray-core/common/buf"
 	xraylog "github.com/xtls/xray-core/common/log"
 	xnet "github.com/xtls/xray-core/common/net"
 	"github.com/xtls/xray-core/common/session"
@@ -67,7 +68,13 @@ import (
 // instance is a running Xray core.
 type instance = core.Instance
 
+var debugLogEnabled atomic.Bool
+
+// SetDebugLogging controls DEBUG observer events and XHTTP XMUX diagnostics.
+func SetDebugLogging(enabled bool) { debugLogEnabled.Store(enabled) }
+
 func init() {
+	SetDebugLogging(true) // Desktop captures XMUX rotations by default.
 	// Xray's console logger is created per instance. Swap that creator for a
 	// ring buffer so dial failures can be turned into Russian log lines.
 	_ = applog.RegisterHandlerCreator(applog.LogType_Console, func(applog.LogType, applog.HandlerCreatorOptions) (xraylog.Handler, error) {
@@ -81,7 +88,7 @@ type logHook struct{}
 // рутинные Info-сообщения на каждое соединение отбрасываются в Handle до захвата logMu.
 // При активном XHTTP-соединении включается Severity_Debug для перехвата XMUX-ротаций.
 func (logHook) Severity() xraylog.Severity {
-	if xhttpActiveCount.Load() > 0 {
+	if xhttpActiveCount.Load() > 0 && debugLogEnabled.Load() {
 		return xraylog.Severity_Debug
 	}
 	return xraylog.Severity_Info
@@ -100,7 +107,7 @@ func (logHook) Handle(msg xraylog.Message) {
 		return
 	case *xraylog.GeneralMessage:
 		if m.Severity == xraylog.Severity_Debug {
-			if xhttpActiveCount.Load() > 0 {
+			if xhttpActiveCount.Load() > 0 && debugLogEnabled.Load() {
 				observeXmuxDebug(msg.String())
 			}
 			return
@@ -236,7 +243,7 @@ func (r *rateLimiter) allow(i int) (suppressed int, ok bool) {
 
 // observeAccess emits where a connection went without its destination payload.
 func observeAccess(m *xraylog.AccessMessage) {
-	if m == nil {
+	if m == nil || !debugLogEnabled.Load() {
 		return
 	}
 	obs := getLogObserver()
@@ -287,6 +294,9 @@ func observeDNS(l *xraylog.DNSLog) {
 		if ru := activeRUGuard(); ru != nil {
 			ru.noteDNS(l)
 		}
+	}
+	if !debugLogEnabled.Load() && (l.Error == nil || isEmptyDNSAnswer(l.Error)) {
+		return
 	}
 	obs := getLogObserver()
 	if obs == nil {
@@ -369,6 +379,9 @@ func isCanceledText(s string) bool {
 // errors, warnings and diagnostic info. Transport-level failures are VPN
 // events, everything else is NET.
 func observeGeneral(sev xraylog.Severity, s string) {
+	if sev > xraylog.Severity_Warning && !debugLogEnabled.Load() {
+		return
+	}
 	obs := getLogObserver()
 	if obs == nil {
 		return
@@ -480,8 +493,19 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 				if ru.twitch != nil {
 					ru.twitch.init(inst)
 				}
+				directH := obm.GetHandler(tagDirect)
+				if !ru.desktopMode && directH != nil {
+					directH = &mobileDirectOutbound{directH, ru}
+					if err := obm.RemoveHandler(context.Background(), tagDirect); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+					if err := obm.AddHandler(context.Background(), directH); err != nil {
+						_ = inst.Close()
+						return nil, err
+					}
+				}
 				if proxyH := obm.GetHandler(tagProxy); proxyH != nil {
-					directH := obm.GetHandler(tagDirect)
 					blockH := obm.GetHandler(tagBlock)
 					if ru.matchRUCIDRs && !ru.desktopMode && !ru.allowDirectIPv6 {
 						if err := installRUHTTPSv4(inst, obm, directH); err != nil {
@@ -525,6 +549,10 @@ func RunCompact(raw []byte) (io.Closer, error) {
 }
 
 func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
+	return runWithLoader(raw, matchRUCIDRs, loadAndStartWithRU)
+}
+
+func runWithLoader(raw []byte, matchRUCIDRs bool, load func([]byte, *ruGuard) (*instance, error)) (io.Closer, error) {
 	clearLog()
 	tr := newRunTracker()
 	setActiveTracker(tr)
@@ -538,8 +566,12 @@ func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
 	if matchRUCIDRs && isXHTTP {
 		ru.twitch = &mobileTwitch{}
 	}
-	inst, err := loadAndStartWithRU(raw, ru)
+	r := &runInstance{tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
+	// TUN can report a read failure before Instance.Start returns.
+	setActiveRun(r)
+	inst, err := load(raw, ru)
 	if err != nil {
+		clearActiveRun(r)
 		if server != "" {
 			gateRemove(server)
 		}
@@ -550,8 +582,7 @@ func runWithRU(raw []byte, matchRUCIDRs bool) (io.Closer, error) {
 	if isXHTTP {
 		xhttpActiveCount.Add(1)
 	}
-	r := &runInstance{inst: inst, tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
-	setActiveRun(r)
+	r.inst = inst
 	// Capture GeneralMessage dial/handshake failures in the in-memory ring
 	// buffer even when the config's log section is "none" (nothing ever goes
 	// to stdout or logcat).
@@ -670,6 +701,9 @@ func Verify(c io.Closer) error {
 	if !ok || r == nil || r.inst == nil {
 		return errors.New("VLESS: локальный мост не запущен")
 	}
+	if r.TunDead() {
+		return ErrTunDead
+	}
 	const need = 2
 	const maxTries = 3
 	good := 0
@@ -683,8 +717,14 @@ func Verify(c io.Closer) error {
 			case <-time.After(ProbePause):
 			}
 		}
+		if r.TunDead() {
+			return ErrTunDead
+		}
 		start := time.Now()
 		err := probeOnce(r.tr.ctx, r.inst, try)
+		if r.TunDead() {
+			return ErrTunDead
+		}
 		if r.tr.ctx.Err() != nil {
 			return r.tr.ctx.Err()
 		}
@@ -714,15 +754,23 @@ func Verify(c io.Closer) error {
 // Check probes a running instance to verify that the tunnel is still alive.
 // A single failure is retried once after ProbePause before reporting an error.
 func Check(c io.Closer) error {
+	return checkAttempts(c, 2)
+}
+
+// CheckOnce leaves retries to the mobile caller. probeOnce still falls back
+// to the alternate host on a server error.
+func CheckOnce(c io.Closer) error { return checkAttempts(c, 1) }
+
+func checkAttempts(c io.Closer, attempts int) error {
 	r, ok := c.(*runInstance)
 	if !ok || r == nil || r.inst == nil {
 		return errors.New("VLESS: локальный мост не запущен")
 	}
-	if r.tunDead.Load() {
-		return errors.New("VLESS: локальный интерфейс TUN остановился")
+	if r.TunDead() {
+		return ErrTunDead
 	}
 	var lastErr error
-	for try := 0; try < 2; try++ {
+	for try := 0; try < attempts; try++ {
 		if try > 0 {
 			select {
 			case <-r.tr.ctx.Done():
@@ -730,18 +778,18 @@ func Check(c io.Closer) error {
 			case <-time.After(ProbePause):
 			}
 		}
-		if r.tunDead.Load() {
-			return errors.New("VLESS: локальный интерфейс TUN остановился")
+		if r.TunDead() {
+			return ErrTunDead
 		}
 		start := time.Now()
 		err := probeOnce(r.tr.ctx, r.inst, try)
+		if r.TunDead() {
+			return ErrTunDead
+		}
 		if r.tr.ctx.Err() != nil {
 			return r.tr.ctx.Err()
 		}
 		if err == nil {
-			if r.tunDead.Load() {
-				return errors.New("VLESS: локальный интерфейс TUN остановился")
-			}
 			return nil
 		}
 		lastErr = TunnelError(start, err)
@@ -799,6 +847,14 @@ type runInstance struct {
 	tunDead atomic.Bool
 	once    sync.Once
 }
+
+// ErrTunDead indicates that the TUN reader stopped independently of the proxy.
+var ErrTunDead = errors.New("VLESS: локальный интерфейс TUN остановился")
+
+func (r *runInstance) ProxyTxBytes() int64 { return r.ru.proxyTxBytes.Load() }
+func (r *runInstance) ProxyRxBytes() int64 { return r.ru.proxyRxBytes.Load() }
+
+func (r *runInstance) TunDead() bool { return r.tunDead.Load() }
 
 func (r *runInstance) Close() error {
 	var err error
@@ -896,16 +952,18 @@ const (
 // rule with zero-alloc rubypass.ContainsAddr lookups, respecting target
 // inbounds and user exclusions.
 type ruGuard struct {
+	proxyTxBytes    atomic.Int64
+	proxyRxBytes    atomic.Int64
 	twitch          *mobileTwitch
 	cache           *rubypass.ResolvedIPCache
-	directDomains   []string
+	directDomains   *rubypass.DomainMatcher
 	allowDirectIPv6 bool
 	matchRUCIDRs    bool
 	rl              *logging.RateLimiter
 
 	desktopMode      bool
 	protectPublished bool
-	excludeDomains   []string
+	excludeDomains   *rubypass.DomainMatcher
 	excludePrefixes  []netip.Prefix
 }
 
@@ -919,13 +977,13 @@ func newDesktopRUGuard(cc ClientConfig) *ruGuard {
 		matchRUCIDRs:     true,
 		allowDirectIPv6:  true,
 		protectPublished: cc.Routing.ProtectPublished,
-		excludeDomains:   append([]string(nil), cc.Routing.ExcludeDomains...),
+		excludeDomains:   rubypass.NewDomainMatcher(cc.Routing.ExcludeDomains),
 		excludePrefixes:  excludePrefixes,
 	}
 }
 
 func (g *ruGuard) isDesktopExcluded(domain string, addr netip.Addr) bool {
-	if domain != "" && rubypass.MatchDomain(domain, g.excludeDomains) {
+	if domain != "" && g.excludeDomains.Match(domain) {
 		return true
 	}
 	if addr.IsValid() && len(g.excludePrefixes) > 0 {
@@ -949,7 +1007,7 @@ func newRUGuard(raw []byte) *ruGuard {
 	directDomains, allowDirectIPv6 := parseRUGuardConfig(raw)
 	return &ruGuard{
 		cache:           rubypass.NewResolvedIPCache(),
-		directDomains:   directDomains,
+		directDomains:   rubypass.NewDomainMatcher(directDomains),
 		allowDirectIPv6: allowDirectIPv6,
 		rl:              logging.NewRateLimiter(30*time.Second, 256),
 	}
@@ -1005,7 +1063,7 @@ func parseRUGuardConfig(raw []byte) (directDomains []string, allowDirectIPv6 boo
 }
 
 func (g *ruGuard) isDirectDomain(domain string) bool {
-	return len(g.directDomains) > 0 && rubypass.MatchDomain(domain, g.directDomains)
+	return g.directDomains.Match(domain)
 }
 
 // noteDNS records A/AAAA addresses from Xray's DNSLog into ResolvedIPCache.
@@ -1107,12 +1165,13 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 
 	isRUDom := domain != "" && (rubypass.IsRussianDomain(domain) || g.isDirectDomain(domain))
 
+	isRUIP := addr.IsValid() && rubypass.ContainsAddr(addr)
 	// 1. Reroute RU CIDRs (when compact JSON omitted them) and non-CIDR RU IPs
 	// learned from DNS (when no non-RU domain is sniffed).
 	if inboundTag != tagDNSIn &&
 		dest.Port != 853 &&
 		addr.IsValid() {
-		rerouteRU := (g.matchRUCIDRs && rubypass.ContainsAddr(addr)) ||
+		rerouteRU := (g.matchRUCIDRs && isRUIP) ||
 			(addr.IsGlobalUnicast() && !addr.IsPrivate() &&
 				(domain == "" || isRUDom) &&
 				g.cache != nil && g.cache.IsDirectRU(addr))
@@ -1136,7 +1195,6 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 	if dest.Port == 853 && !isRUDom {
 		return nil, false
 	}
-	isRUIP := addr.IsValid() && rubypass.ContainsAddr(addr)
 	if !isRUDom && !isRUIP {
 		if g.twitch != nil && inboundTag == "tun" && dest.Port == 443 && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
 			g.twitch.preferIPv4(ctx, ob)
@@ -1197,6 +1255,64 @@ type guardedProxymanOutbound struct {
 	ru      *ruGuard
 }
 
+// Allocate wrappers once per link. The actual byte accounting only needs
+// the existing buffer lengths and an atomic add.
+func (g *ruGuard) countProxyTraffic(link *transport.Link) *transport.Link {
+	if link == nil {
+		return nil
+	}
+	counted := *link
+	reader := proxyReader{link.Reader, &g.proxyTxBytes}
+	if tr, ok := link.Reader.(buf.TimeoutReader); ok {
+		counted.Reader = &proxyTimeoutReader{reader, tr}
+	} else {
+		counted.Reader = &reader
+	}
+	counted.Writer = &proxyWriter{link.Writer, &g.proxyRxBytes}
+	return &counted
+}
+
+type proxyReader struct {
+	buf.Reader
+	tx *atomic.Int64
+}
+
+func (r *proxyReader) Interrupt()   { _ = common.Interrupt(r.Reader) }
+func (r *proxyReader) Close() error { return common.Close(r.Reader) }
+func (r *proxyReader) ReadMultiBuffer() (buf.MultiBuffer, error) {
+	mb, err := r.Reader.ReadMultiBuffer()
+	r.tx.Add(int64(mb.Len()))
+	return mb, err
+}
+
+// VLESS can consume the first payload through a timed read.
+type proxyTimeoutReader struct {
+	proxyReader
+	timed buf.TimeoutReader
+}
+
+func (r *proxyTimeoutReader) ReadMultiBufferTimeout(d time.Duration) (buf.MultiBuffer, error) {
+	mb, err := r.timed.ReadMultiBufferTimeout(d)
+	r.tx.Add(int64(mb.Len()))
+	return mb, err
+}
+
+type proxyWriter struct {
+	buf.Writer
+	rx *atomic.Int64
+}
+
+func (w *proxyWriter) Interrupt()   { _ = common.Interrupt(w.Writer) }
+func (w *proxyWriter) Close() error { return common.Close(w.Writer) }
+func (w *proxyWriter) WriteMultiBuffer(mb buf.MultiBuffer) error {
+	n := mb.Len() // WriteMultiBuffer takes ownership.
+	err := w.Writer.WriteMultiBuffer(mb)
+	if err == nil {
+		w.rx.Add(int64(n))
+	}
+	return err
+}
+
 func dispatchWithRUGuard(ctx context.Context, link *transport.Link, proxyH, directH, blockH xoutbound.Handler, ru *ruGuard) {
 	if reroute, blockInline := ru.prepareDispatch(ctx, directH, blockH); blockInline {
 		common.Interrupt(link.Writer)
@@ -1205,6 +1321,12 @@ func dispatchWithRUGuard(ctx context.Context, link *transport.Link, proxyH, dire
 	} else if reroute != nil {
 		reroute.Dispatch(ctx, link)
 		return
+	}
+	// Count only accepted app payloads, after the UDP destination guard.
+	// DNS and health probes use dns-in and must never signal app activity.
+	link = ru.guardUDP(ctx, link, false)
+	if in := session.InboundFromContext(ctx); ru != nil && !ru.desktopMode && in != nil && in.Tag == "tun" {
+		link = ru.countProxyTraffic(link)
 	}
 	proxyH.Dispatch(ctx, link)
 }
@@ -1227,8 +1349,8 @@ func (o *guardedGenericOutbound) Dispatch(ctx context.Context, link *transport.L
 type ruObserver struct {
 	proxyName        string
 	protectPublished bool
-	directDomains    []string
-	excludeDomains   []string
+	directDomains    *rubypass.DomainMatcher
+	excludeDomains   *rubypass.DomainMatcher
 	excludePrefixes  []netip.Prefix
 	onRUTraffic      func(RUTrafficEvent)
 }
@@ -1245,15 +1367,15 @@ func newRUObserver(cc ClientConfig) *ruObserver {
 	return &ruObserver{
 		proxyName:        proxyName,
 		protectPublished: cc.Routing.ProtectPublished,
-		directDomains:    append([]string(nil), cc.Routing.Direct...),
-		excludeDomains:   append([]string(nil), cc.Routing.ExcludeDomains...),
+		directDomains:    rubypass.NewDomainMatcher(cc.Routing.Direct),
+		excludeDomains:   rubypass.NewDomainMatcher(cc.Routing.ExcludeDomains),
 		excludePrefixes:  excludePrefixes,
 		onRUTraffic:      cc.Routing.OnRUTraffic,
 	}
 }
 
 func (o *ruObserver) isExcluded(domain string, ip net.IP) bool {
-	if domain != "" && rubypass.MatchDomain(domain, o.excludeDomains) {
+	if domain != "" && o.excludeDomains.Match(domain) {
 		return true
 	}
 	if ip != nil && len(o.excludePrefixes) > 0 {
@@ -1312,7 +1434,7 @@ func (o *ruObserver) observe(ctx context.Context, outTag string) {
 	}
 	if outTag == tagDirect {
 		ev.ViaProxy = false
-		if isRUDom && (!isRUIP || rubypass.MatchDomain(domain, o.directDomains)) {
+		if isRUDom && (!isRUIP || o.directDomains.Match(domain)) {
 			ev.Reason = "ru_domain"
 		} else {
 			ev.Reason = "ru_ip"

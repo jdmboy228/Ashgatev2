@@ -15,6 +15,11 @@ import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.File
+import java.util.TimeZone
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.concurrent.thread
 
 /**
@@ -40,15 +45,24 @@ class LogsActivity : Activity() {
     private var levelFilter: LogLevel? = null
     private var componentFilter: LogComponent? = null
 
-    private var records: List<LogRecord> = emptyList()
+    private class LogRow(val record: LogRecord, timeZone: TimeZone) {
+        val time = LogDisplayFormatter.displayTime(record, timeZone)
+        val correlationId = record.connId ?: record.opId.orEmpty()
+        val details = LogDisplayFormatter.contextLine(record)
+    }
+
+    private var records: List<LogRow> = emptyList()
 
     /** Grows on every reload, so a slow earlier read cannot replace a newer one. */
-    private var generation = 0
+    private val reloadGen = AtomicLong()
+    @Volatile private var stopped = true
+    private val reloadExecutor = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, ArrayBlockingQueue<Runnable>(1),
+        ThreadPoolExecutor.DiscardOldestPolicy(),
+    )
+    private var exporting = false
 
     private val adapter = Adapter()
-
-    /** One rounded background per level, shared by the rows. */
-    private val badges = HashMap<LogLevel, GradientDrawable>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -71,7 +85,7 @@ class LogsActivity : Activity() {
         list.adapter = adapter
         list.emptyView = empty
         list.setOnItemClickListener { _, _, position, _ ->
-            records.getOrNull(position)?.let(::showDetails)
+            records.getOrNull(position)?.record?.let(::showDetails)
         }
 
         findViewById<View>(R.id.level).onClick { pickLevel() }
@@ -89,7 +103,20 @@ class LogsActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        stopped = false
         reload()
+    }
+
+    override fun onStop() {
+        stopped = true
+        reloadGen.incrementAndGet()
+        reloadExecutor.queue.clear()
+        super.onStop()
+    }
+
+    override fun onDestroy() {
+        reloadExecutor.shutdownNow()
+        super.onDestroy()
     }
 
     /** Reads the newest records that match the filters and updates the header. */
@@ -103,17 +130,28 @@ class LogsActivity : Activity() {
             R.string.logs_filter_component,
             componentFilter?.wireName ?: getString(R.string.logs_filter_all),
         )
-        val token = ++generation
+        if (stopped) return
+        val gen = reloadGen.incrementAndGet()
+        val cancelled = { gen != reloadGen.get() || stopped }
         val level = levelFilter
         val component = componentFilter
-        thread {
-            val loaded = AppLog.readRecent(MAX_RECORDS, exactLevel = level, component = component?.wireName)
+        reloadExecutor.execute {
+            if (cancelled()) return@execute
+            val loaded = AppLog.readRecent(
+                MAX_RECORDS, exactLevel = level, component = component?.wireName, isCancelled = cancelled,
+            )
+            if (cancelled()) return@execute
+            val timeZone = TimeZone.getDefault()
+            val rows = loaded.map {
+                if (cancelled()) return@execute
+                LogRow(it, timeZone)
+            }
             val size = AppLog.store()?.totalSizeBytes() ?: 0L
             runOnUiThread {
-                if (isFinishing || isDestroyed || token != generation) return@runOnUiThread
-                records = loaded
+                if (isFinishing || isDestroyed || cancelled()) return@runOnUiThread
+                records = rows
                 adapter.notifyDataSetChanged()
-                showStats(loaded.size, size)
+                showStats(rows.size, size)
             }
         }
     }
@@ -208,6 +246,10 @@ class LogsActivity : Activity() {
 
     /** Builds the archive off the main thread and opens the share sheet. */
     private fun export() {
+        if (exporting) return
+        exporting = true
+        val button = findViewById<View>(R.id.btn_export)
+        button.isEnabled = false
         val opId = AppLog.newId()
         AppLog.d(
             LogComponent.UI,
@@ -234,6 +276,11 @@ class LogsActivity : Activity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     Toast.makeText(this, R.string.logs_export_failed, Toast.LENGTH_LONG).show()
+                }
+            } finally {
+                runOnUiThread {
+                    exporting = false
+                    if (!isDestroyed) button.isEnabled = true
                 }
             }
         }
@@ -392,12 +439,23 @@ class LogsActivity : Activity() {
         },
     )
 
-    /** A faint tint of the level color behind its name. */
-    private fun badge(level: LogLevel): GradientDrawable = badges.getOrPut(level) {
-        val color = levelColor(level)
-        GradientDrawable().apply {
-            cornerRadius = 3f * resources.displayMetrics.density
-            setColor(Color.argb(32, Color.red(color), Color.green(color), Color.blue(color)))
+    private class ViewHolder(view: View) {
+        val divider = view.findViewById<View>(R.id.divider)
+        val time = view.findViewById<TextView>(R.id.time)
+        val level = view.findViewById<TextView>(R.id.level)
+        val category = view.findViewById<TextView>(R.id.category)
+        val cid = view.findViewById<TextView>(R.id.cid)
+        val message = view.findViewById<TextView>(R.id.message)
+        val details = view.findViewById<TextView>(R.id.ctx)
+        val badge = GradientDrawable().apply {
+            cornerRadius = 3f * view.resources.displayMetrics.density
+        }
+
+        init {
+            Fonts.set(Fonts.mono(view.context), time, cid, details)
+            Fonts.set(Fonts.monoSemibold(view.context), level, category)
+            message.typeface = Fonts.medium(view.context)
+            level.background = badge
         }
     }
 
@@ -409,39 +467,24 @@ class LogsActivity : Activity() {
         override fun getItemId(position: Int) = position.toLong()
 
         override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
-            val view = convertView ?: layoutInflater.inflate(R.layout.log_row, parent, false)
-            val record = records[position]
-            view.findViewById<View>(R.id.divider).visibility = if (position == 0) View.GONE else View.VISIBLE
-            view.findViewById<TextView>(R.id.time).apply {
-                text = LogDisplayFormatter.displayTime(record)
-                typeface = Fonts.mono(context)
+            val view = convertView ?: layoutInflater.inflate(R.layout.log_row, parent, false).also {
+                it.tag = ViewHolder(it)
             }
-            view.findViewById<TextView>(R.id.level).apply {
-                text = record.level.shortName
-                typeface = Fonts.monoSemibold(context)
-                setTextColor(levelColor(record.level))
-                background = badge(record.level)
-            }
-            view.findViewById<TextView>(R.id.category).apply {
-                text = record.component
-                typeface = Fonts.monoSemibold(context)
-            }
-            val correlationId = record.connId ?: record.opId ?: ""
-            view.findViewById<TextView>(R.id.cid).apply {
-                text = correlationId
-                visibility = if (correlationId.isNotEmpty()) View.VISIBLE else View.GONE
-                typeface = Fonts.mono(context)
-            }
-            view.findViewById<TextView>(R.id.message).apply {
-                text = record.msg
-                typeface = Fonts.medium(context)
-            }
-            val details = LogDisplayFormatter.contextLine(record)
-            view.findViewById<TextView>(R.id.ctx).apply {
-                text = details
-                visibility = if (details.isEmpty()) View.GONE else View.VISIBLE
-                typeface = Fonts.mono(context)
-            }
+            val holder = view.tag as ViewHolder
+            val row = records[position]
+            val record = row.record
+            holder.divider.visibility = if (position == 0) View.GONE else View.VISIBLE
+            holder.time.text = row.time
+            holder.level.text = record.level.shortName
+            val color = levelColor(record.level)
+            holder.level.setTextColor(color)
+            holder.badge.setColor(Color.argb(32, Color.red(color), Color.green(color), Color.blue(color)))
+            holder.category.text = record.component
+            holder.cid.text = row.correlationId
+            holder.cid.visibility = if (row.correlationId.isEmpty()) View.GONE else View.VISIBLE
+            holder.message.text = record.msg
+            holder.details.text = row.details
+            holder.details.visibility = if (row.details.isEmpty()) View.GONE else View.VISIBLE
             return view
         }
     }

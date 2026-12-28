@@ -10,7 +10,6 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.res.Configuration
-import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Debug
@@ -53,9 +52,11 @@ class AshgateApp : Application() {
         super.onCreate()
         AppLog.init(this)
         installCrashHandler()
-        logStartup()
-        logSystemState()
-        logPreviousProcessExit()
+        Thread({
+            logStartup()
+            logSystemState()
+            logPreviousProcessExit()
+        }, "ashgate-startup").start()
         registerActivityLifecycleCallbacks(LifecycleWatcher())
         registerPowerModeReceiver()
         startAnrWatchdog()
@@ -214,8 +215,11 @@ class AshgateApp : Application() {
             } catch (_: Throwable) {
                 false
             }
-            lastIdleMode = idle
-            lastPowerSaveMode = powerSave
+            Handler(Looper.getMainLooper()).post {
+                // A broadcast may already have supplied a newer value.
+                if (lastIdleMode == null) lastIdleMode = idle
+                if (lastPowerSaveMode == null) lastPowerSaveMode = powerSave
+            }
             val ignoringBattery = try {
                 pm?.isIgnoringBatteryOptimizations(packageName) ?: false
             } catch (_: Throwable) {
@@ -232,7 +236,6 @@ class AshgateApp : Application() {
                     "is_interactive" to (pm?.isInteractive ?: false),
                     "post_notifications" to notificationPermission(),
                     "camera" to hasPermission(Manifest.permission.CAMERA),
-                    "vpn_prepared" to vpnPrepared(),
                 ),
             )
         } catch (_: Throwable) {
@@ -247,12 +250,6 @@ class AshgateApp : Application() {
     private fun hasPermission(permission: String): Boolean = try {
         checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
     } catch (_: Throwable) {
-        false
-    }
-
-    private fun vpnPrepared(): Boolean = try {
-        VpnService.prepare(this) == null
-    } catch (_: Exception) {
         false
     }
 
@@ -336,7 +333,7 @@ class AshgateApp : Application() {
                 } else {
                     watchdogGate.setForeground(true)
                     AppLog.i(LogComponent.APP, LogEvents.APP_FOREGROUND, "app foreground")
-                    setCoreInteractive(isDeviceInteractive())
+                    updateForeground(true)
                 }
             }
         }
@@ -385,7 +382,7 @@ class AshgateApp : Application() {
                     watchdogGate.setForeground(false)
                     configChangePending = false
                     AppLog.i(LogComponent.APP, LogEvents.APP_BACKGROUND, "app background")
-                    setCoreInteractive(false)
+                    updateForeground(false)
                 }
             }
         }
@@ -437,7 +434,7 @@ class AshgateApp : Application() {
                                 )
                                 lastIdleMode = now
                             }
-                            setCoreInteractive(pm.isInteractive && !now)
+                            syncCoreInteractive()
                         }
 
                         PowerManager.ACTION_POWER_SAVE_MODE_CHANGED -> {
@@ -531,21 +528,6 @@ class AshgateApp : Application() {
         thread.start()
     }
 
-    private fun isDeviceInteractive(): Boolean = try {
-        val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-        (pm?.isInteractive ?: true) && !(pm?.isDeviceIdleMode ?: false)
-    } catch (_: Throwable) {
-        true
-    }
-
-    private fun setCoreInteractive(interactive: Boolean) {
-        try {
-            Mobile.setInteractive(interactive)
-        } catch (_: Throwable) {
-            // The core is not bound in this process.
-        }
-    }
-
     private fun memoryContext(extra: Pair<String, Any?>? = null): Map<String, Any?> {
         val runtime = Runtime.getRuntime()
         val map = LinkedHashMap<String, Any?>()
@@ -555,13 +537,33 @@ class AshgateApp : Application() {
         return map
     }
 
-    private companion object {
-        const val WATCHDOG_NAME = "ashgate-anr-watchdog"
-        const val WATCHDOG_IDLE_SLEEP_MS = 2000L
-        const val WATCHDOG_BLOCK_MS = 3000L
-        const val WATCHDOG_COOLDOWN_MS = 15_000L
-        const val MAX_STACK_FRAMES = 40
-        const val MIB = 1024L * 1024L
+    companion object {
+        @Volatile
+        var isUiForeground = false
+            private set
+
+        @Synchronized
+        private fun updateForeground(foreground: Boolean) {
+            isUiForeground = foreground
+            syncCoreInteractive()
+        }
+
+        // Serialize service refreshes with Activity transitions.
+        @Synchronized
+        internal fun syncCoreInteractive() {
+            try {
+                Mobile.setInteractive(isUiForeground)
+            } catch (_: Throwable) {
+                // Optional performance sampling hint.
+            }
+        }
+
+        private const val WATCHDOG_NAME = "ashgate-anr-watchdog"
+        private const val WATCHDOG_IDLE_SLEEP_MS = 2000L
+        private const val WATCHDOG_BLOCK_MS = 3000L
+        private const val WATCHDOG_COOLDOWN_MS = 15_000L
+        private const val MAX_STACK_FRAMES = 40
+        private const val MIB = 1024L * 1024L
     }
 }
 

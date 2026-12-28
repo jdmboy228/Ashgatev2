@@ -167,12 +167,14 @@ var builtinDomains = []string{
 }
 
 var builtinDomainsASCII []string
+var builtinMatcher = &DomainMatcher{suffixes: make(map[string]struct{}, len(builtinDomains))}
 
 func init() {
 	builtinDomainsASCII = make([]string, 0, len(builtinDomains))
 	for _, d := range builtinDomains {
 		if norm := normalizeDomainPattern(d); norm != "" {
 			builtinDomainsASCII = append(builtinDomainsASCII, norm)
+			builtinMatcher.suffixes[norm] = struct{}{}
 		}
 	}
 }
@@ -202,11 +204,38 @@ func BuiltinDomainsASCII() []string {
 // TLDs or domains by DNS label suffix (case-insensitive, trailing dot ignored,
 // Unicode IDNs converted to punycode).
 func IsRussianDomain(name string) bool {
-	norm := normalizeDomainName(name)
-	if norm == "" {
+	return builtinMatcher.Match(name)
+}
+
+// DomainMatcher is an immutable set of normalized DNS label suffixes.
+type DomainMatcher struct {
+	suffixes map[string]struct{}
+}
+
+// NewDomainMatcher compiles the same patterns as MatchDomain. Xray rule
+// prefixes are removed by parseRUGuardConfig before compilation.
+func NewDomainMatcher(patterns []string) *DomainMatcher {
+	m := &DomainMatcher{suffixes: make(map[string]struct{}, len(patterns))}
+	for _, raw := range patterns {
+		if pat := normalizeDomainPattern(raw); pat != "" {
+			m.suffixes[pat] = struct{}{}
+		}
+	}
+	return m
+}
+
+// Match tests the full name and each suffix starting after a label boundary.
+func (m *DomainMatcher) Match(domain string) bool {
+	if m == nil || len(m.suffixes) == 0 {
 		return false
 	}
-	return matchNormalizedDomain(norm, builtinDomainsASCII)
+	for name := normalizeDomainName(domain); name != ""; {
+		if _, ok := m.suffixes[name]; ok {
+			return true
+		}
+		_, name, _ = strings.Cut(name, ".")
+	}
+	return false
 }
 
 // MatchDomain reports whether name matches any domain in domains by exact
@@ -261,15 +290,6 @@ func SplitExcludes(excludes []string) (domains []string, prefixes []netip.Prefix
 		}
 	}
 	return domains, prefixes
-}
-
-func matchNormalizedDomain(norm string, asciiPatterns []string) bool {
-	for _, pat := range asciiPatterns {
-		if norm == pat || strings.HasSuffix(norm, "."+pat) {
-			return true
-		}
-	}
-	return false
 }
 
 func normalizeDomainName(name string) string {

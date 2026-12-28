@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"ashgate/internal/logging"
@@ -341,8 +342,8 @@ func TestAggregateFlushOnStopIsNotDuplicated(t *testing.T) {
 	}
 }
 
-// The ticker is stopped by Stop and no goroutine survives.
-func TestAggregateTickerStopsOnStop(t *testing.T) {
+// The timer is stopped by Stop and no goroutine survives.
+func TestAggregateTimerStopsOnStop(t *testing.T) {
 	resetLogger(t)
 	clearNoise(t)
 	sink := &captureSink{}
@@ -352,20 +353,20 @@ func TestAggregateTickerStopsOnStop(t *testing.T) {
 
 	emitLog("DEBUG", "vless", logging.EventVLESSXrayLog, "buffered", nil)
 
-	noise.runMu.Lock()
-	running := noise.stop != nil
-	noise.runMu.Unlock()
+	noise.dataMu.Lock()
+	running := noise.timer != nil
+	noise.dataMu.Unlock()
 	if !running {
-		t.Fatal("ticker did not start for an aggregated event")
+		t.Fatal("timer did not start for an aggregated event")
 	}
 
 	Stop()
 
-	noise.runMu.Lock()
-	stopped := noise.stop == nil && noise.done == nil
-	noise.runMu.Unlock()
+	noise.dataMu.Lock()
+	stopped := noise.timer == nil
+	noise.dataMu.Unlock()
 	if !stopped {
-		t.Fatal("ticker still running after Stop")
+		t.Fatal("timer still running after Stop")
 	}
 	if n := len(summariesOf(sink.events(), logging.EventVLESSXrayLog)); n != 1 {
 		t.Fatalf("summaries after Stop = %d, want 1", n)
@@ -388,9 +389,9 @@ func TestAggregateOldStopKeepsNewSession(t *testing.T) {
 	if noise.endSession(2) {
 		t.Fatal("endSession(2) acted after session 3 began")
 	}
-	noise.runMu.Lock()
-	on, active, gen := noise.on, noise.sessionActive, noise.sessionGen
-	noise.runMu.Unlock()
+	noise.dataMu.Lock()
+	on, active, gen := !noise.paused, noise.sessionActive, noise.sessionGen
+	noise.dataMu.Unlock()
 	if !on || !active || gen != 3 {
 		t.Fatalf("new session state: on=%v active=%v gen=%d, want true/true/3", on, active, gen)
 	}
@@ -407,7 +408,7 @@ func TestAggregateOldStopKeepsNewSession(t *testing.T) {
 }
 
 // A record that raced with pause must pass through immediately instead of
-// being inserted after the flush with no ticker ("stranded").
+// being inserted after the flush with no timer ("stranded").
 func TestAggregateRecordDuringPausePassesThrough(t *testing.T) {
 	resetLogger(t)
 	clearNoise(t)
@@ -527,4 +528,41 @@ func TestAggregateXrayCollapsesVolatileSessionAndSourcePort(t *testing.T) {
 	if !strings.Contains(aggKey, "10.111.222.1:*->") {
 		t.Fatalf("agg_key = %q, want ephemeral source port normalized to 10.111.222.1:*->", aggKey)
 	}
+}
+
+func TestAggregateTimerOnlyWhilePending(t *testing.T) {
+	resetLogger(t)
+	sink := &captureSink{}
+	SetLogger(sink)
+	SetLogLevel("DEBUG")
+	synctest.Test(t, func(t *testing.T) {
+		a := newAggregator(time.Second, 1)
+		a.install()
+		record := func(msg string) {
+			if !a.record("DEBUG", "vless", logging.EventVLESSXrayLog, msg, nil, "") {
+				t.Fatal("event was not buffered")
+			}
+		}
+		record("first")
+		time.Sleep(time.Second / 2)
+		record("second") // eviction must not extend the window
+		time.Sleep(time.Second / 2)
+		synctest.Wait()
+		if a.timer != nil || len(a.keys) != 0 || len(sink.events()) != 1 {
+			t.Fatal("elapsed window did not flush and disarm")
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		if a.timer != nil || len(sink.events()) != 1 {
+			t.Fatal("idle buffer rearmed or emitted another summary")
+		}
+		record("third")
+		if a.timer == nil {
+			t.Fatal("new window did not arm")
+		}
+		a.stopAndFlush()
+		if a.timer != nil || len(sink.events()) != 2 {
+			t.Fatal("explicit flush did not drain and disarm")
+		}
+	})
 }

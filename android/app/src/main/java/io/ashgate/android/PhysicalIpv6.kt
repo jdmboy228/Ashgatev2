@@ -1,5 +1,6 @@
 package io.ashgate.android
 
+import java.net.Inet4Address
 import java.net.Inet6Address
 import java.net.InetAddress
 
@@ -32,6 +33,20 @@ object PhysicalIpv6 {
 
     fun hasGlobalIpv6(addresses: Iterable<InetAddress?>): Boolean =
         addresses.any { isGlobalUnicastIpv6(it) }
+
+    /** IPv6 privacy addresses may rotate without changing the usable address families. */
+    fun routingSignature(
+        ifname: String,
+        addresses: List<InetAddress?>,
+        defaultRoutes: List<String> = emptyList(),
+    ): String {
+        val ipv4 = addresses.filterIsInstance<Inet4Address>()
+            .filterNot { it.isLoopbackAddress || it.isLinkLocalAddress || it.isAnyLocalAddress || it.isMulticastAddress }
+            .mapNotNull { it.hostAddress }
+            .sorted()
+        val ipv6 = hasGlobalIpv6(addresses)
+        return listOf(ifname, ipv4.joinToString(","), "ipv6=$ipv6", defaultRoutes.sorted().joinToString(",")).joinToString("|")
+    }
 
     private fun isZeroPrefix96(bytes: ByteArray): Boolean {
         for (i in 0 until 12) {

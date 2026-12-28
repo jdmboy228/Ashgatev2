@@ -1,11 +1,15 @@
 package io.ashgate.android
 
 import android.content.Context
+import android.os.SystemClock
 import io.ashgate.mobile.Mobile
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.InterruptedIOException
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.Timer
+import kotlin.concurrent.timerTask
 
 object ProfileImporter {
     data class ImportResult(val count: Int, val firstName: String, val changedIds: Set<String>)
@@ -15,11 +19,13 @@ object ProfileImporter {
      * operation (`ui.qr.scan`), so the download and the saves nest under it;
      * without one the import runs its own timed operation.
      */
-    fun importQr(ctx: Context, raw: String, parentOp: AppLog.LogOp? = null): ImportResult {
+    fun importQr(
+        ctx: Context, raw: String, parentOp: AppLog.LogOp? = null, isCancelled: () -> Boolean = { false },
+    ): ImportResult {
         if (parentOp == null) {
             val op = AppLog.startOp(LogComponent.UI, "ui.profile.import", "qr import")
             return try {
-                importQr(ctx, raw, op).also { op.end() }
+                importQr(ctx, raw, op, isCancelled).also { op.end() }
             } catch (e: Exception) {
                 op.end(throwable = e)
                 throw e
@@ -41,7 +47,7 @@ object ProfileImporter {
                 is QrPayload.InsecureSubscription -> throw Exception(ctx.getString(R.string.sub_insecure))
                 is QrPayload.VlessLink -> listOf(JSONObject(Mobile.parseLink(payload.link)))
                 is QrPayload.Subscription -> {
-                    val arr = JSONArray(Mobile.parseSubscription(download(ctx, payload.url, parentOp)))
+                    val arr = JSONArray(Mobile.parseSubscription(download(ctx, payload.url, parentOp, isCancelled)))
                     List(arr.length()) { arr.getJSONObject(it) }
                 }
                 is QrPayload.Proxy -> listOf(
@@ -52,6 +58,7 @@ object ProfileImporter {
                     ),
                 )
             }
+            if (isCancelled()) throw InterruptedIOException()
             val result = saveProfiles(ctx, found, null, parentOp.id)
             if (type == "subscription") logSubscriptionApplied(result, parentOp.id)
             return result
@@ -85,6 +92,7 @@ object ProfileImporter {
         pass: String,
         editedId: String?,
         parentOp: AppLog.LogOp? = null,
+        isCancelled: () -> Boolean = { false },
     ): ImportResult {
         val mode = if (editedId == null) "create" else "edit"
         if (parentOp == null) {
@@ -95,7 +103,7 @@ object ProfileImporter {
                 fields = mapOf("mode" to mode),
             )
             return try {
-                importForm(ctx, isVless, pasted, proxyKind, name, host, port, user, pass, editedId, op)
+                importForm(ctx, isVless, pasted, proxyKind, name, host, port, user, pass, editedId, op, isCancelled)
                     .also { op.end() }
             } catch (e: Exception) {
                 op.end(throwable = e)
@@ -119,13 +127,14 @@ object ProfileImporter {
                     }
                     ProfileInput.Kind.SUBSCRIPTION -> {
                         type = "subscription"
-                        val arr = JSONArray(Mobile.parseSubscription(download(ctx, pasted, parentOp)))
+                        val arr = JSONArray(Mobile.parseSubscription(download(ctx, pasted, parentOp, isCancelled)))
                         List(arr.length()) { arr.getJSONObject(it) }
                     }
                     ProfileInput.Kind.LINK -> listOf(JSONObject(Mobile.parseLink(pasted)))
                     else -> throw Exception(ctx.getString(R.string.invalid_proxy_link))
                 }
             }
+            if (isCancelled()) throw InterruptedIOException()
             val result = saveProfiles(ctx, found, editedId, parentOp.id)
             if (type == "subscription") logSubscriptionApplied(result, parentOp.id)
             return result
@@ -177,15 +186,18 @@ object ProfileImporter {
             persist = { assigned, duplicate ->
                 found.forEachIndexed { i, p -> assigned[i]?.let { p.put("id", it) } }
                 Store.putAll(ctx, found, duplicate)
-                found.map { it.getString("id") }.toSet()
             },
-            activeSelection = { if (TunnelService.state == TunnelService.State.OFF) null else Store.selectedId(ctx) },
-            reconnect = { TunnelService.connect(ctx, opId, TunnelLogRules.PROFILE_SWITCH) },
+            activeSelection = { Store.selectedId(ctx) },
+            reconnect = { TunnelService.reloadIfConnected(ctx, opId, TunnelLogRules.PROFILE_SWITCH) },
         )
         return ImportResult(found.size, found.first().optString("name"), changedIds)
     }
 
-    private fun download(ctx: Context, address: String, parentOp: AppLog.LogOp?): ByteArray {
+    private fun download(
+        ctx: Context, address: String, parentOp: AppLog.LogOp?, isCancelled: () -> Boolean = { false },
+    ): ByteArray {
+        val deadline = SystemClock.elapsedRealtime() + 25_000L
+        fun expired() = SystemClock.elapsedRealtime() >= deadline || isCancelled()
         // Only the masked host is logged: the path of a subscription URL is its token.
         val host = try {
             LogSanitizer.maskServerAddr(URL(address).host ?: "")
@@ -205,18 +217,31 @@ object ProfileImporter {
         )
         var statusCode = -1
         try {
-            val conn = URL(address).openConnection() as HttpURLConnection
+            val url = URL(address)
+            require(url.protocol.equals("https", ignoreCase = true))
+            if (expired()) throw InterruptedIOException()
+            val conn = url.openConnection() as HttpURLConnection
             conn.connectTimeout = 15_000
             conn.readTimeout = 15_000
             // Запрещаем авто-редиректы, чтобы токен подписки в URL не утёк на сторонний хост.
             conn.instanceFollowRedirects = false
+            // Interrupt blocked headers/reads too, even if the peer keeps the socket busy.
+            val watchdog = Timer("subscription-deadline", true)
             try {
+                watchdog.schedule(timerTask {
+                    if (expired()) {
+                        cancel()
+                        runCatching { conn.disconnect() }
+                    }
+                }, 100L, 100L)
                 statusCode = conn.responseCode
-                if (statusCode != 200) throw Exception()
-                val bytes = conn.inputStream.use { readAtMost(it, 1 shl 20) }
+                if (expired() || statusCode != 200) throw Exception()
+                val bytes = conn.inputStream.use { readAtMost(it, 1 shl 20, ::expired) }
+                if (expired()) throw InterruptedIOException()
                 subOp.end(fields = mapOf("status_code" to statusCode, "bytes" to bytes.size))
                 return bytes
             } finally {
+                watchdog.cancel()
                 conn.disconnect()
             }
         } catch (e: Exception) {
@@ -225,11 +250,12 @@ object ProfileImporter {
         }
     }
 
-    private fun readAtMost(input: java.io.InputStream, limit: Int): ByteArray {
+    private fun readAtMost(input: java.io.InputStream, limit: Int, expired: () -> Boolean): ByteArray {
         val out = java.io.ByteArrayOutputStream()
         val buf = ByteArray(8192)
         var zeroReads = 0
         while (out.size() <= limit) {
+            if (expired()) throw InterruptedIOException()
             val n = input.read(buf, 0, minOf(buf.size, limit + 1 - out.size()))
             if (n < 0) break
             if (n == 0) {

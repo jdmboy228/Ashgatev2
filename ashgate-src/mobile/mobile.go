@@ -77,8 +77,12 @@ var (
 	startMu sync.Mutex
 	// mu защищает только лёгкие поля состояния; блокирующие I/O и Close выполняются вне mu,
 	// чтобы Stop() никогда не ждал запуска Xray.
-	mu      sync.Mutex
-	running io.Closer
+	mu                sync.Mutex
+	running           io.Closer
+	freeOSMemoryDelay = 15 * time.Second
+	freeOSMemory      = debug.FreeOSMemory
+	freeTimer         *time.Timer
+	startEpoch        uint64
 	// runningConnID is the id of the session behind running. Stop takes it
 	// under mu together with running, so a Stop that finds no instance cannot
 	// clear the id of a newer Start that is still in progress.
@@ -86,15 +90,20 @@ var (
 	activeProfile mobilecfg.Profile
 	// logProfile — профиль текущей попытки Start: им маскируются секреты в логах,
 	// пока activeProfile ещё пуст (резолв адреса идёт до запуска ядра).
-	logProfile mobilecfg.Profile
-	gen        uint64
-	cancelBoot context.CancelFunc
+	logProfile          mobilecfg.Profile
+	gen                 uint64
+	maxStoppedClientGen int64
+	activeClientGen     int64
+
+	// A Stop can still own the previous TUN after it clears running.
+	closingDone chan struct{}
+	cancelBoot  context.CancelFunc
 
 	// Core entry points, variables so tests can inject a fake failure without
 	// starting Xray. Production code always uses the vless implementations.
 	startCore  = vless.RunCompact
 	verifyCore = vless.Verify
-	checkCore  = vless.Check
+	checkCore  = vless.CheckOnce
 
 	// physicalIPv6 tracks whether the active physical network has a global
 	// unicast IPv6 address, set by Kotlin via SetPhysicalIPv6 before Start.
@@ -270,6 +279,19 @@ func formatError(p mobilecfg.Profile, err error) error {
 // Start — единственный владелец записи tunnel.connect.failed: reason (действие
 // пользователя) и attempt (номер попытки) приходят из UI и попадают в неё.
 func Start(profileJSON string, fd int, assetDir, reason string, attempt int) error {
+	return StartGen(profileJSON, fd, assetDir, reason, attempt, 0)
+}
+
+// StartGen starts a session unless Kotlin has already stopped its generation.
+func StartGen(profileJSON string, tunFD int, assetDir, reason string, attempt int, clientGen int64) error {
+	mu.Lock()
+	startEpoch++
+	cancelFreeLocked()
+	stopped := clientGen > 0 && clientGen <= maxStoppedClientGen
+	mu.Unlock()
+	if stopped {
+		return errors.New("Подключение отменено")
+	}
 	started := time.Now()
 	var p mobilecfg.Profile
 	if err := json.Unmarshal([]byte(profileJSON), &p); err != nil {
@@ -298,6 +320,14 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 
 	bootCtx, bootCancel := context.WithCancel(context.Background())
 	mu.Lock()
+	// StopUpTo may have raced parsing or the wait for startMu.
+	if clientGen > 0 && clientGen <= maxStoppedClientGen {
+		mu.Unlock()
+		bootCancel()
+		return errors.New("Подключение отменено")
+	}
+	cancelFreeLocked()
+	activeClientGen = clientGen
 	// prevGen is the generation of the session this Start replaces (if any);
 	// myGen is the new attempt. Capturing both lets the old session's sampler
 	// and noise buffer be ended without touching a newer one.
@@ -305,6 +335,11 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	gen++
 	myGen := gen
 	prev := running
+	done := closingDone
+	if prev != nil {
+		done = make(chan struct{})
+		closingDone = done
+	}
 	prevConnID := runningConnID
 	running = nil
 	runningConnID = ""
@@ -325,14 +360,23 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		mu.Lock()
 		if gen == myGen {
 			cancelBoot = nil
+			if running == nil {
+				activeClientGen = 0
+			}
 		}
 		mu.Unlock()
 	}()
 
 	if prev != nil {
 		emitLogWithConn("INFO", "tunnel", logging.EventTunnelSessionStop, "tunnel session stop", map[string]any{"reason": "replaced"}, prevConnID)
-		_ = prev.Close()
-		debug.FreeOSMemory()
+		closeSession(prev, done)
+	} else if done != nil {
+		select {
+		case <-done:
+		case <-bootCtx.Done():
+			logTunnelCancelled(started)
+			return errors.New("Подключение отменено")
+		}
 	}
 	// The previous session's sampler and noise ticker must not outlive this
 	// attempt: if the new Start fails, neither may be left behind. A successful
@@ -373,7 +417,7 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	mu.Unlock()
 
 	os.Setenv("xray.location.asset", assetDir)
-	os.Setenv("xray.tun.fd", strconv.Itoa(fd))
+	os.Setenv("xray.tun.fd", strconv.Itoa(tunFD))
 	inst, err := startCore(raw)
 	if err != nil {
 		emitStartFailed(p, reason, attempt, started, err)
@@ -397,13 +441,17 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 		// чтобы параллельный Check не получил уже закрываемый инстанс.
 		mu.Lock()
 		cancelled := gen != myGen
-		if running == inst {
+		own := running == inst
+		if own {
 			running = nil
 			runningConnID = ""
 			activeProfile = mobilecfg.Profile{}
 		}
 		mu.Unlock()
-		_ = inst.Close()
+		// startMu serializes our own close. A concurrent Stop owns its close.
+		if own {
+			_ = inst.Close()
+		}
 		if cancelled || errors.Is(err, context.Canceled) {
 			logTunnelCancelled(started)
 			return errors.New("Подключение отменено")
@@ -415,7 +463,6 @@ func Start(profileJSON string, fd int, assetDir, reason string, attempt int) err
 	mu.Lock()
 	if gen != myGen || running != inst {
 		mu.Unlock()
-		_ = inst.Close()
 		logTunnelCancelled(started)
 		return errors.New("Подключение отменено")
 	}
@@ -521,17 +568,94 @@ func emitCheckEnd(opID string, p mobilecfg.Profile, started time.Time, result st
 
 // Stop останавливает Xray и прерывает любые текущие Start или Check.
 // Безопасен при вызове в остановленном состоянии и не блокируется на запуске Xray.
-func Stop() {
+func Stop() { stopThrough(0, false) }
+
+// StopUpTo cancels sessions through maxClientGen, including queued starts.
+func StopUpTo(maxClientGen int64) { stopThrough(maxClientGen, true) }
+
+// IsTunDead reports TUN read failure for the currently published session.
+func IsTunDead() bool {
 	mu.Lock()
+	defer mu.Unlock()
+	r, ok := running.(interface{ TunDead() bool })
+	return ok && r.TunDead()
+}
+
+// ProxyTxBytes returns app bytes sent through the current proxy, or zero when stopped.
+func ProxyTxBytes() int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if r, ok := running.(interface{ ProxyTxBytes() int64 }); ok {
+		return r.ProxyTxBytes()
+	}
+	return 0
+}
+
+// ProxyRxBytes returns app bytes received through the current proxy, or zero when stopped.
+func ProxyRxBytes() int64 {
+	mu.Lock()
+	defer mu.Unlock()
+	if r, ok := running.(interface{ ProxyRxBytes() int64 }); ok {
+		return r.ProxyRxBytes()
+	}
+	return 0
+}
+
+func closeSession(r io.Closer, done chan struct{}) {
+	defer close(done)
+	_ = r.Close()
+}
+
+func cancelFreeLocked() {
+	if freeTimer != nil {
+		freeTimer.Stop()
+		freeTimer = nil
+	}
+}
+
+func scheduleFreeLocked() {
+	cancelFreeLocked()
+	var timer *time.Timer
+	timer = time.AfterFunc(freeOSMemoryDelay, func() {
+		mu.Lock()
+		// Stop may have raced a callback already waiting for mu.
+		if freeTimer != timer {
+			mu.Unlock()
+			return
+		}
+		freeTimer = nil
+		free := freeOSMemory
+		mu.Unlock()
+		free()
+	})
+	freeTimer = timer
+}
+
+func stopThrough(limit int64, bounded bool) {
+	mu.Lock()
+	if bounded {
+		if limit > maxStoppedClientGen {
+			maxStoppedClientGen = limit
+		}
+		if activeClientGen > limit {
+			mu.Unlock()
+			return
+		}
+	}
+	activeClientGen = 0
 	// The session this Stop is ending owns the current generation; the
 	// increment below only invalidates in-progress Starts. Capturing the value
 	// first lets the sampler/aggregator stop only what belongs to this session.
+	epoch := startEpoch
 	stoppedGen := gen
 	gen++
 	r := running
 	running = nil
 	var connID string
+	var done chan struct{}
 	if r != nil {
+		done = make(chan struct{})
+		closingDone = done
 		// Take running and its id together: a concurrent Stop then sees
 		// r == nil and stays silent. Clearing the id under mu too means the
 		// aborter's Stop cannot wipe the id that a newer Start has already
@@ -572,7 +696,12 @@ func Stop() {
 	// generation too, so an old Stop cannot disable a new session). Flushing
 	// after Close captures the records Xray emits while shutting down.
 	perf.detachFor(stoppedGen)
-	_ = r.Close()
+	closeSession(r, done)
 	noise.endSession(stoppedGen)
-	debug.FreeOSMemory()
+	mu.Lock()
+	// A Start during Close owns the next session, even before publication.
+	if startEpoch == epoch && running == nil && cancelBoot == nil && closingDone == done {
+		scheduleFreeLocked()
+	}
+	mu.Unlock()
 }

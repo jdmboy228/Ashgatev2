@@ -13,7 +13,6 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.RadioGroup
 import android.widget.TextView
-import io.ashgate.android.TunnelService.State
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
@@ -416,6 +415,7 @@ class ProfileActivity : Activity() {
                     form[4],
                     id,
                     parentOp = op,
+                    isCancelled = { closed },
                 )
             } catch (e: Exception) {
                 thrown = e
@@ -439,12 +439,12 @@ class ProfileActivity : Activity() {
 
     /** A running tunnel picks up the changed profile, or stops when none are left. */
     private fun reconnect(opId: String? = null) {
-        if (TunnelService.state == State.OFF) return
+        if (!TunnelService.isDesiredUp) return
         val appCtx = applicationContext
         if (Store.selectedId(appCtx) == null) {
             TunnelService.disconnect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
         } else {
-            TunnelService.connect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
+            TunnelService.reloadIfConnected(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
         }
     }
 }

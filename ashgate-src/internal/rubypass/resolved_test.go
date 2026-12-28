@@ -291,3 +291,26 @@ func TestKS06SharedForeignCDNNotCacheable(t *testing.T) {
 		t.Fatalf("IsCacheableResolvedIP(%s) = false, want true for non-CIDR non-CDN IP", nonCDN)
 	}
 }
+
+func TestCapacityEvictsEarliestAfterRefresh(t *testing.T) {
+	now := time.Unix(1000, 0)
+	c := NewResolvedIPCacheWithOptions(ResolvedIPCacheOptions{MaxEntries: 2, Now: func() time.Time { return now }})
+	a := netip.MustParseAddr("192.0.2.1")
+	b, d := a.Next(), a.Next().Next()
+	c.Note(a, "a.ru", true, time.Minute)
+	c.Note(b, "b.ru", true, 2*time.Minute)
+	c.Note(a, "a.ru", true, 3*time.Minute)
+	c.Note(d, "d.ru", true, 4*time.Minute)
+	if c.Len() != 2 || len(c.expiries) != 2 || !c.IsDirectRU(a) || c.IsDirectRU(b) || !c.IsDirectRU(d) {
+		t.Fatal("refresh did not move the earliest expiry")
+	}
+	c.Note(a, "foreign.com", false, 6*time.Minute)
+	c.Note(b, "b.ru", true, 5*time.Minute)
+	if c.IsDirectRU(d) || c.IsDirectRU(a) || !c.IsDirectRU(b) {
+		t.Fatal("eviction ignored non-RU expiry")
+	}
+	now = now.Add(7 * time.Minute)
+	if c.IsDirectRU(a) || c.IsDirectRU(b) || len(c.expiries) != 0 {
+		t.Fatal("expired entries retained")
+	}
+}

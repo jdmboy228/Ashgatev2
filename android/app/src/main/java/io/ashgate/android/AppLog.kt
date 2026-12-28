@@ -349,6 +349,13 @@ object AppLog {
         ctxJson: String?,
     ) {
         val store = logStore ?: return
+        val incoming = LogLevel.fromName(level) ?: LogLevel.INFO
+        if (incoming.priority < minLevel.priority) return
+        // submit still checks offer in case another producer fills the queue.
+        if (queue.remainingCapacity() == 0) {
+            dropped.incrementAndGet()
+            return
+        }
         val extra = LinkedHashMap<String, Any?>(LogFormatter.parseSimpleJsonObject(ctxJson))
         val opId = (extra.remove("op_id") as? String)?.takeIf { it.isNotEmpty() }
         // The core writes conn_id on every event, empty once its session is
@@ -370,7 +377,7 @@ object AppLog {
             ?: component.trim().lowercase(Locale.ROOT).ifEmpty { LogComponent.APP.wireName }
         val line = try {
             buildLine(
-                level = LogLevel.fromName(level) ?: LogLevel.INFO,
+                level = incoming,
                 component = wire,
                 event = event.trim().ifEmpty { LogEvents.LOG_MESSAGE },
                 msg = message,
@@ -551,10 +558,12 @@ object AppLog {
         minLevel: LogLevel? = null,
         exactLevel: LogLevel? = null,
         component: String? = null,
+        isCancelled: () -> Boolean = { false },
     ): List<LogRecord> {
         val store = logStore ?: return emptyList()
+        if (isCancelled()) return emptyList()
         flushSync(1000L)
-        return store.readRecent(maxLines, minLevel, exactLevel, component)
+        return store.readRecent(maxLines, minLevel, exactLevel, component, isCancelled)
     }
 
     /** Deletes all log files and starts a fresh file with a `log.clear.end` record. */

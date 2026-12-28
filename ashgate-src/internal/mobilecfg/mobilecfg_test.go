@@ -1,6 +1,7 @@
 package mobilecfg
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -8,6 +9,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/xtls/xray-core/infra/conf/serial"
 
 	"ashgate/internal/rubypass"
 	"ashgate/internal/vless"
@@ -611,5 +614,98 @@ func TestXHTTPDefaultsAndOverrides(t *testing.T) {
 	}
 	if xmux2["cMaxReuseTimes"] != vless.DefaultXmuxCMaxReuseTimes || xmux2["hMaxReusableSecs"] != vless.DefaultXmuxHMaxReusableSecs {
 		t.Fatalf("missing xmux defaults in partial override: %v", xmux2)
+	}
+}
+
+func TestMobileRealitySpiderSettings(t *testing.T) {
+	link := strings.Split(xhttpLink, "#")[0]
+	p, err := FromLink(link + "&spx=" + url.QueryEscape("/path?p=999999&c=200&t=400&i=900&r=300"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := proxyOutbound(p, "203.0.113.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	stream := out["streamSettings"].(map[string]any)
+	reality := stream["realitySettings"].(map[string]any)
+	if stream["security"] != "reality" || reality["publicKey"] != fakeKey || reality["shortId"] != "ab12" {
+		t.Fatal("REALITY authentication settings lost")
+	}
+	raw, err := json.Marshal(stream)
+	if err != nil || strings.Contains(strings.ToLower(string(raw)), "spider") {
+		t.Fatalf("crawler settings survived: %s (%v)", raw, err)
+	}
+	for _, extra := range []string{`{"spiderY":[999]}`, `{"realitySettings":{"spiderX":"/?c=999"}}`, `{"downloadSettings":{"security":"reality","realitySettings":{"spiderX":"/?c=999"}}}`} {
+		if _, err := FromLink(link + "&extra=" + url.QueryEscape(extra)); err == nil {
+			t.Errorf("accepted %s", extra)
+		}
+	}
+}
+
+func TestMobileXHTTPKeepAlive(t *testing.T) {
+	for _, tc := range []struct {
+		extra string
+		want  float64
+	}{
+		{"", -1},
+		{`{"xmux":{"hKeepAlivePeriod":0}}`, 0},
+		{`{"xmux":{"hKeepAlivePeriod":123}}`, 123},
+	} {
+		link, _, _ := strings.Cut(xhttpLink, "#")
+		if tc.extra != "" {
+			link += "&extra=" + url.QueryEscape(tc.extra)
+		}
+		p, err := FromLink(link)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := XrayJSONCompact(p, "192.0.2.1", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// As in the mobile router tests, omit only the external geosite.dat dependency.
+		withoutGeosite := bytes.ReplaceAll(raw, []byte(`,"geosite:category-ru"`), nil)
+		if _, err := serial.LoadJSONConfig(bytes.NewReader(withoutGeosite)); err != nil {
+			t.Fatal(err)
+		}
+		var doc map[string]any
+		if err := json.Unmarshal(raw, &doc); err != nil {
+			t.Fatal(err)
+		}
+		if got := mobileXMux(doc)["hKeepAlivePeriod"]; got != tc.want {
+			t.Fatalf("period = %v, want %v", got, tc.want)
+		}
+	}
+}
+
+func mobileXMux(doc map[string]any) map[string]any {
+	proxy := doc["outbounds"].([]any)[0].(map[string]any)
+	stream := proxy["streamSettings"].(map[string]any)
+	xs := stream["xhttpSettings"].(map[string]any)
+	return xs["extra"].(map[string]any)["xmux"].(map[string]any)
+}
+
+func TestSubscriptionLimitsAndLinkParity(t *testing.T) {
+	if _, err := FromSubscription([]byte(xhttpLink + strings.Repeat(" ", maxSubscriptionBytes))); err == nil {
+		t.Fatal("oversized subscription accepted")
+	}
+	body := strings.Repeat(xhttpLink+"\n", maxSubscriptionProfiles)
+	if got, err := FromSubscription([]byte(body)); err != nil || len(got) != maxSubscriptionProfiles {
+		t.Fatalf("at cap: %d %v", len(got), err)
+	}
+	if got, err := FromSubscription([]byte(body + xhttpLink)); err == nil || got != nil {
+		t.Fatal("excess profiles accepted")
+	}
+	links := []string{xhttpLink, rawLink, strings.Split(xhttpLink, "#")[0], strings.Replace(xhttpLink, "security=reality", "security=none", 1), strings.Replace(xhttpLink, "#", "&spx=%2Fsecret#", 1)}
+	var want []Profile
+	for _, link := range links {
+		if p, err := FromLink(link); err == nil {
+			want = append(want, p)
+		}
+	}
+	got, err := FromSubscription([]byte(strings.Join(links, "\n")))
+	if err != nil || !reflect.DeepEqual(got, want) {
+		t.Fatalf("subscription differed from FromLink: %v", err)
 	}
 }

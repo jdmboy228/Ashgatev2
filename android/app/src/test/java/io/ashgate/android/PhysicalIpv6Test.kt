@@ -1,6 +1,7 @@
 package io.ashgate.android
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,6 +9,25 @@ import java.net.Inet6Address
 import java.net.InetAddress
 
 class PhysicalIpv6Test {
+    private fun signature(vararg hosts: String, gateway: String = "192.168.1.1") =
+        PhysicalIpv6.routingSignature("wlan0", hosts.map { InetAddress.getByName(it) }, listOf(gateway))
+
+    @Test
+    fun privacyRotationLinkLocalAndOrderingDoNotChangeRouting() {
+        val original = signature("192.168.1.10", "2001:db8::1", "fe80::1", "192.168.1.11")
+        val rotated = signature("192.168.1.11", "2001:db8::2", "169.254.1.1", "127.0.0.1", "192.168.1.10")
+        assertEquals(original, rotated)
+    }
+
+    @Test
+    fun familyAddressAndGatewayChangesAffectRouting() {
+        val original = signature("192.168.1.10")
+        assertNotEquals(original, signature("192.168.1.10", "2001:db8::1"))
+        assertNotEquals(original, signature("192.168.1.11"))
+        assertNotEquals(original, signature("192.168.1.10", gateway = "192.168.1.2"))
+        assertNotEquals(signature("2001:db8::1"), signature())
+    }
+
     @Test
     fun acceptsGlobalUnicastIpv6Only() {
         assertTrue(PhysicalIpv6.isGlobalUnicastIpv6(InetAddress.getByName("2001:db8::1")))
@@ -67,7 +87,7 @@ class PhysicalIpv6Test {
         val initial = tracker.onLinkPropertiesChanged(
             netId = "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|192.168.1.10/24",
+            addressSignature = signature("192.168.1.10"),
             validated = true,
             transport = "WIFI",
         )
@@ -79,7 +99,7 @@ class PhysicalIpv6Test {
         val gained = tracker.onLinkPropertiesChanged(
             netId = "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|192.168.1.10/24,2001:db8::1/64",
+            addressSignature = signature("192.168.1.10", "2001:db8::1"),
             validated = true,
             transport = "WIFI",
         )
@@ -92,7 +112,7 @@ class PhysicalIpv6Test {
         val lost = tracker.onLinkPropertiesChanged(
             netId = "net-1",
             ifname = "wlan0",
-            addressSignature = "wlan0|192.168.1.10/24",
+            addressSignature = signature("192.168.1.10"),
             validated = true,
             transport = "WIFI",
         )

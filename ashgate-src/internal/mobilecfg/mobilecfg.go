@@ -113,6 +113,10 @@ func FromLink(link string) (Profile, error) {
 	if err != nil {
 		return Profile{}, err
 	}
+	return profileFromEntry(subs.Entry{Link: link, Name: p.Name, Address: p.Address, Params: p.Params})
+}
+
+func profileFromEntry(p subs.Entry) (Profile, error) {
 	if err := checkLink(p.Params); err != nil {
 		return Profile{}, err
 	}
@@ -124,18 +128,34 @@ func FromLink(link string) (Profile, error) {
 	if name == "" {
 		name = host
 	}
-	return Profile{Name: name, Kind: KindVLESS, Link: link, Host: host, Port: port}, nil
+	return Profile{Name: name, Kind: KindVLESS, Link: p.Link, Host: host, Port: port}, nil
 }
+
+const (
+	maxSubscriptionBytes    = 1 << 20
+	maxSubscriptionProfiles = 512
+)
 
 // FromSubscription reads a 3x-ui subscription body (base64 or plain text)
 // and keeps its XHTTP servers, in the subscription's order.
 func FromSubscription(body []byte) ([]Profile, error) {
-	entries, _ := subs.Parse(body)
+	if len(body) > maxSubscriptionBytes {
+		return nil, errors.New("Размер подписки превышает 1 МиБ")
+	}
 	var out []Profile
-	for _, e := range entries {
-		if p, err := FromLink(e.Link); err == nil {
+	var overflow bool
+	subs.Walk(body, func(e subs.Entry) bool {
+		if p, err := profileFromEntry(e); err == nil {
+			if len(out) == maxSubscriptionProfiles {
+				overflow = true
+				return false
+			}
 			out = append(out, p)
 		}
+		return true
+	})
+	if overflow {
+		return nil, errors.New("В подписке больше 512 серверов XHTTP")
 	}
 	if len(out) == 0 {
 		return nil, errors.New("В подписке нет серверов VLESS через XHTTP")
@@ -233,21 +253,12 @@ var (
 var (
 	DoTPort                = "853"
 	RussianResolverDomains = []string{"domain:dns.yandex.net", "domain:dns.yandex.ru"}
-	RussianResolverIPs     = []string{
-		"77.88.8.0/24",
-		"2a02:6b8::feed:0ff", "2a02:6b8:0:1::feed:0ff",
-		"2a02:6b8::feed:bad", "2a02:6b8:0:1::feed:bad",
-		"2a02:6b8::feed:a11", "2a02:6b8:0:1::feed:a11",
-	}
+	RussianResolverIPs     = vless.RussianResolverIPs
 )
 
 // LANRanges — частные, link-local, loopback, multicast и broadcast адреса.
 // Они имеют смысл только в локальной сети телефона и не должны идти в прокси.
-var LANRanges = []string{
-	"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-	"127.0.0.0/8", "224.0.0.0/4", "255.255.255.255/32",
-	"fc00::/7", "fe80::/10", "::1/128", "ff00::/8",
-}
+var LANRanges = vless.LANRanges
 
 // MTU of the TUN. VpnService must be given the same value; 1400 fits
 // cellular, PPPoE and IPv6 mobile links without fragmenting UDP/QUIC.
@@ -314,6 +325,7 @@ func DirectDomains() []string {
 //  8. Russian IPv6 CIDRs (rubypass.V6CIDRs) go direct when allowDirectIPv6 is
 //     true, or block when false;
 //  9. addresses of the local network go direct;
+//
 // 10. an HTTP proxy cannot carry UDP, so the rest of UDP is dropped;
 // 11. everything else goes to the proxy.
 // ServerHost возвращает хост прокси-сервера, который нужно зарезолвить до старта Xray.
@@ -496,6 +508,33 @@ func xrayJSON(p Profile, resolvedIP string, allowDirectIPv6, compact bool) ([]by
 	return json.Marshal(doc)
 }
 
+// Xray treats zero as a request for periodic H2/H3 pings. Disable them
+// on mobile unless the profile explicitly chose a period (including zero).
+func mobileXHTTPKeepAlive(xs map[string]any) error {
+	extra, _ := xs["extra"].(map[string]any)
+	if raw, ok := xs["extra"].(json.RawMessage); ok && len(raw) != 0 {
+		if err := json.Unmarshal(raw, &extra); err != nil {
+			return err
+		}
+	}
+	if extra == nil {
+		extra = make(map[string]any)
+	}
+	xmux, _ := extra["xmux"].(map[string]any)
+	for k := range xmux {
+		if strings.EqualFold(k, "hKeepAlivePeriod") {
+			return nil
+		}
+	}
+	if xmux == nil {
+		xmux = make(map[string]any)
+	}
+	xmux["hKeepAlivePeriod"] = -1
+	extra["xmux"] = xmux
+	xs["extra"] = extra
+	return nil
+}
+
 func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 	switch p.Kind {
 	case KindVLESS:
@@ -512,6 +551,8 @@ func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 		}
 		dialHost := host
 		params := parsed.Params
+		// Never pass link-controlled REALITY crawler parameters to Xray.
+		params.SpiderX = ""
 		if resolvedIP != "" && net.ParseIP(host) == nil {
 			dialHost = resolvedIP
 			// Сохраняем SNI/Host, которые Xray иначе вывел бы из адреса подключения.
@@ -527,6 +568,17 @@ func proxyOutbound(p Profile, resolvedIP string) (map[string]any, error) {
 			return nil, err
 		}
 		if stream, ok := out["streamSettings"].(map[string]any); ok {
+			if xs, ok := stream["xhttpSettings"].(map[string]any); ok {
+				if err := mobileXHTTPKeepAlive(xs); err != nil {
+					return nil, err
+				}
+			}
+			// Outbound normalizes an empty SpiderX to "/" for desktop.
+			// Xray defaults an omitted path to "/" with zero extra workers.
+			if reality, ok := stream["realitySettings"].(map[string]any); ok {
+				delete(reality, "spiderX")
+				delete(reality, "spiderY")
+			}
 			stream["sockopt"] = map[string]any{"tcpKeepAliveIdle": 300}
 		}
 		return out, nil

@@ -8,6 +8,54 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NetworkChangeTrackerTest {
+    @Test
+    fun lateCallbacksCannotSeedALostNetworkBeforeFirstSelection() {
+        for (best in listOf(false, true)) {
+            val tracker = NetworkChangeTracker(selectBest = best, clock = { 0L })
+            tracker.onLost("lost")
+            assertFalse(tracker.onCapabilitiesChanged("lost", true).snapshot.known)
+            assertFalse(tracker.onLinkPropertiesChanged("lost", "wifi", "addr", validated = true).snapshot.known)
+            assertEquals(NetworkChangeTracker.Kind.SEEDED, tracker.onAvailable("lost", true).kind)
+            assertEquals(0, tracker.tombstoneCount())
+        }
+    }
+
+    @Test
+    fun lossesAreBoundedAndUnrelatedCallbacksPruneExpiredTombstones() {
+        for (best in listOf(false, true)) {
+            var time = 0L
+            val tracker = NetworkChangeTracker(selectBest = best, clock = { time })
+            repeat(1000) { tracker.onLost("lost-$it") }
+            assertEquals(64, tracker.tombstoneCount())
+            time = NetworkChangeTracker.DEFAULT_TOMBSTONE_MS - 1
+            // Refresh the oldest retained entry so it must move behind the expiring ones.
+            tracker.onLost("lost-936")
+            time++
+            tracker.onAvailable("fresh", true)
+            assertEquals(1, tracker.tombstoneCount())
+            time += NetworkChangeTracker.DEFAULT_TOMBSTONE_MS
+            tracker.onCapabilitiesChanged("fresh", true)
+            assertEquals(0, tracker.tombstoneCount())
+        }
+    }
+
+    @Test
+    fun blockedValidationSharesCooldownWithTrackerRestarts() {
+        var now = 0L
+        val tracker = NetworkChangeTracker(settleMs = 0L, cooldownMs = 5_000L, clock = { now })
+        tracker.onAvailable("a", true)
+        assertFalse(tracker.claimBlockedRestart("other"))
+        assertTrue(tracker.claimBlockedRestart("a"))
+        assertFalse(tracker.claimBlockedRestart("a"))
+        assertFalse(tracker.onAvailable("b", true).restart)
+        now = 5_000L
+        assertTrue(tracker.tick()?.restart == true)
+        tracker.takePendingRestart()
+        assertFalse(tracker.claimBlockedRestart("b"))
+        now = 10_000L
+        assertTrue(tracker.claimBlockedRestart("b"))
+    }
+
     private var now = 0L
 
     private fun tracker(

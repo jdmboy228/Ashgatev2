@@ -10,7 +10,6 @@ import android.widget.BaseAdapter
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import io.ashgate.android.TunnelService.State
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
@@ -74,7 +73,7 @@ class ProfilesActivity : Activity() {
                         if (seq == selectSeq) pendingSelectedId = null
                         val oldId = selectedId
                         selectedId = id
-                        val reconnecting = TunnelService.state != State.OFF
+                        val reconnecting = TunnelService.isDesiredUp
                         AppLog.i(
                             LogComponent.UI,
                             LogEvents.UI_PROXY_CHANGE,
@@ -101,7 +100,7 @@ class ProfilesActivity : Activity() {
                             }
                         }
                         // A running tunnel moves to the new profile.
-                        if (reconnecting) TunnelService.connect(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
+                        TunnelService.reloadIfConnected(appCtx, opId, TunnelLogRules.PROFILE_SWITCH)
                     }
                 }
             } catch (e: Exception) {
@@ -146,25 +145,23 @@ class ProfilesActivity : Activity() {
     private fun hostOf(p: JSONObject): String =
         p.optString("host").ifEmpty { Uri.parse(p.optString("link")).host ?: "" }
 
+    private var loadGen = 0L
+
     override fun onResume() {
         super.onResume()
-        if (Store.isOpen) {
-            profiles = Store.profiles(this)
-            selectedId = Store.selectedId(this)
-            adapter.notifyDataSetChanged()
-        } else {
-            // При холодном восстановлении открываем Keystore в фоновом потоке.
-            thread {
-                val usable = Store.usable(this)
-                val loaded = if (usable) Store.profiles(this) else emptyList()
-                val sel = if (usable) Store.selectedId(this) else null
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    if (!usable) return@runOnUiThread finish()
-                    profiles = loaded
-                    selectedId = sel
-                    adapter.notifyDataSetChanged()
-                }
+        val gen = ++loadGen
+        // Even a warm store needs to parse every subscription row.
+        list.isEnabled = false
+        thread {
+            val usable = Store.usable(this)
+            val loaded = if (usable) Store.profiles(this) else emptyList()
+            runOnUiThread {
+                if (gen != loadGen || isFinishing || isDestroyed) return@runOnUiThread
+                if (!usable) return@runOnUiThread finish()
+                profiles = loaded
+                selectedId = Store.selectedId(this)
+                adapter.notifyDataSetChanged()
+                list.isEnabled = true
             }
         }
     }

@@ -227,3 +227,20 @@ func TestSplitExcludesAndIsExcludedDomain(t *testing.T) {
 		t.Error("nil excludes should return false")
 	}
 }
+
+func TestDomainMatcherParity(t *testing.T) {
+	patterns := []string{" *.RU.com. ", ".пример.рф", "xn--p1ai", " . ", "", "..invalid", "Example.NET"}
+	for _, list := range [][]string{nil, patterns, {"пример.рф"}, BuiltinDomains()} {
+		m := NewDomainMatcher(list)
+		for _, name := range []string{"", ".", ".ru.com", "RU.COM.", " a.B.ru.com. ", "notru.com", "ru.com.evil", "пример.РФ.", "xn--e1afmkfd.xn--p1ai", "a.пример.рф", "непример.рф", "example.net", "x.example.NET.", "notexample.net", "a..ru.com", "vk.com", "192.0.2.1"} {
+			if got, want := m.Match(name), MatchDomain(name, list); got != want {
+				t.Fatalf("Match(%q) = %v, want %v", name, got, want)
+			}
+		}
+	}
+	m := NewDomainMatcher(patterns)
+	patterns[0] = "changed.com"
+	if !m.Match("ru.com") || m.Match("changed.com") {
+		t.Fatal("matcher retained caller slice")
+	}
+}

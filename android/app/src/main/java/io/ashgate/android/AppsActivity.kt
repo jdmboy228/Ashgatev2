@@ -6,6 +6,7 @@ import android.content.Intent
 import android.content.pm.ResolveInfo
 import android.graphics.drawable.Drawable
 import android.os.Bundle
+import android.os.LocaleList
 import android.text.Editable
 import android.text.TextWatcher
 import android.util.LruCache
@@ -17,9 +18,9 @@ import android.widget.ImageView
 import android.widget.ListView
 import android.widget.TextView
 import android.widget.Toast
-import io.ashgate.android.TunnelService.State
-import java.util.Locale
-import java.util.concurrent.Executors
+import java.util.concurrent.LinkedBlockingQueue
+import java.util.concurrent.ThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 /** The apps that go through the tunnel: every app with a launcher icon, with a check. */
@@ -27,12 +28,18 @@ class AppsActivity : Activity() {
     /** null до загрузки списка, чтобы ранний onPause() не принял начальные приложения за изменение. */
     private var before: Set<String>? = null
 
-    /** Last app set confirmed committed to Store; drives tunnel updates in onPause. */
-    private var committedApps: Set<String>? = null
+    private val displayed = mutableSetOf<String>()
+    private val syncApps: () -> Unit = {
+        runOnUiThread {
+            if (adapter != null && !isDestroyed) {
+                displayed.clear()
+                displayed.addAll(Store.pendingOrConfirmedApps(this))
+                adapter?.notifyDataSetChanged()
+            }
+        }
+    }
 
-    /** Pending async saveApps calls that have not yet finished on the store queue. */
     private var inFlightSaves = 0
-    private var saveSeq = 0L
     private var paused = false
 
     /** The text in the search box; kept until the list is loaded. */
@@ -41,14 +48,23 @@ class AppsActivity : Activity() {
     /** null до загрузки списка: поиск, набранный раньше, применится при его создании. */
     private var adapter: Adapter? = null
 
-    private class App(val pkg: String, val label: String, val info: ResolveInfo)
+    private class App(val pkg: String, val label: String, val info: ResolveInfo) {
+        val keys = AppSearchFilter.Keys(label, pkg)
+    }
 
     /** Icons are read for the rows on screen, one at a time; a few screens of them are kept. */
-    private val iconLoader = Executors.newSingleThreadExecutor()
+    private val iconLoader = ThreadPoolExecutor(
+        1, 1, 0L, TimeUnit.MILLISECONDS, LinkedBlockingQueue<Runnable>(),
+    )
+    private class IconRequest(val app: App)
+    private val pendingIcons = mutableMapOf<String, IconRequest>()
+    private val iconTargets = mutableMapOf<ImageView, IconRequest>()
+    private var started = false
     private val icons = LruCache<String, Drawable>(64)
 
     companion object {
-        private val labels = java.util.concurrent.ConcurrentHashMap<String, String>()
+        private var labels = LruCache<String, String>(512)
+        private var labelLocales = LocaleList.getDefault()
 
         @Volatile
         var cachedPackages: Set<String>? = null
@@ -64,13 +80,26 @@ class AppsActivity : Activity() {
         fun installedPackages(ctx: Context): Set<String> =
             cachedPackages ?: launcherApps(ctx).mapTo(HashSet()) { it.activityInfo.packageName }
 
+        @Synchronized
         fun invalidateCache() {
             cachedPackages = null
+            labels = LruCache(512)
         }
 
         fun labelOf(pm: android.content.pm.PackageManager, info: ResolveInfo): String {
             val pkg = info.activityInfo.packageName
-            return labels.getOrPut(pkg) { info.activityInfo.applicationInfo.loadLabel(pm).toString() }
+            val cache = synchronized(this) {
+                val locales = LocaleList.getDefault()
+                if (labelLocales != locales) {
+                    labels = LruCache(512)
+                    labelLocales = locales
+                }
+                labels
+            }
+            // PackageManager can block. An invalidation during the read retires this cache.
+            return cache.get(pkg) ?: info.activityInfo.applicationInfo.loadLabel(pm).toString().also {
+                cache.put(pkg, it)
+            }
         }
     }
 
@@ -104,7 +133,7 @@ class AppsActivity : Activity() {
                 runOnUiThread { if (!isFinishing && !isDestroyed) finish() }
                 return@thread
             }
-            val initial = Store.apps(this)
+            val initial = Store.pendingOrConfirmedApps(this)
             val selection = AppSelection(initial)
             val chosen = selection.chosen
             val found = try {
@@ -135,12 +164,11 @@ class AppsActivity : Activity() {
                     App(pkg, label, it)
                 }
                 // Сначала выбранные, затем по имени без зависимости от локали.
-                .sortedWith(compareBy({ it.pkg !in chosen }, { it.label.lowercase(Locale.ROOT) }))
+                .sortedWith(compareBy({ it.pkg !in chosen }, { it.keys.labelLower }))
             runOnUiThread {
                 if (isFinishing || isDestroyed) return@runOnUiThread
-                before = initial
-                committedApps = initial
-                val displayed = initial.toMutableSet()
+                before = Store.apps(this)
+                displayed.addAll(Store.pendingOrConfirmedApps(this))
                 val rows = Adapter(apps, displayed)
                 rows.setQuery(query)
                 adapter = rows
@@ -150,9 +178,6 @@ class AppsActivity : Activity() {
                 list.animate().alpha(1f).setDuration(200).start()
                 list.setOnItemClickListener { _, row, position, _ ->
                     val app = rows.getItem(position) as? App ?: return@setOnItemClickListener
-                    selection.toggle(app.pkg)
-                    val target = chosen.toSet()
-                    val isOn = app.pkg in target
                     val uid = try {
                         app.info.activityInfo.applicationInfo.uid
                     } catch (_: Exception) {
@@ -160,16 +185,11 @@ class AppsActivity : Activity() {
                     }
                     val opId = AppLog.newId()
                     val appCtx = applicationContext
-                    val seq = ++saveSeq
                     inFlightSaves++
                     val handleFailure: (Throwable?) -> Unit = { err ->
                         runOnUiThread {
                             inFlightSaves = (inFlightSaves - 1).coerceAtLeast(0)
-                            val committed = committedApps ?: initial
-                            if (seq == saveSeq) {
-                                chosen.clear()
-                                chosen.addAll(committed)
-                            }
+                            syncApps()
                             val msg = if (err is Store.Unavailable) {
                                 R.string.store_unavailable
                             } else {
@@ -183,16 +203,14 @@ class AppsActivity : Activity() {
                         }
                     }
                     try {
-                        Store.saveApps(appCtx, target) { ok, err ->
+                        Store.toggleApp(appCtx, app.pkg) { ok, target, err ->
                             if (!ok) {
                                 handleFailure(err)
-                                return@saveApps
+                                return@toggleApp
                             }
                             runOnUiThread {
                                 inFlightSaves = (inFlightSaves - 1).coerceAtLeast(0)
-                                committedApps = target
-                                displayed.clear()
-                                displayed.addAll(target)
+                                val isOn = app.pkg in target
                                 AppLog.i(
                                     LogComponent.UI,
                                     LogEvents.UI_RULE_CHANGE,
@@ -215,12 +233,13 @@ class AppsActivity : Activity() {
                                 if (paused && inFlightSaves == 0) applyRoutingChanges(appCtx)
                             }
                         }
+                        syncApps()
                     } catch (e: Exception) {
                         AppLog.e(
                             LogComponent.CONFIG,
                             LogEvents.CONFIG_SAVE_END,
                             "apps save failed",
-                            mapOf("apps_count" to target.size),
+                            mapOf("apps_count" to displayed.size),
                             throwable = e,
                             result = "error",
                         )
@@ -229,6 +248,20 @@ class AppsActivity : Activity() {
                 }
             }
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        started = true
+        // onResume calls syncApps to rebind rows whose icon loads were dropped.
+    }
+
+    override fun onStop() {
+        started = false
+        iconLoader.queue.clear()
+        pendingIcons.clear()
+        iconTargets.clear()
+        super.onStop()
     }
 
     override fun onDestroy() {
@@ -240,12 +273,16 @@ class AppsActivity : Activity() {
         view.tag = app.pkg
         val known = icons.get(app.pkg)
         view.setImageDrawable(known)
-        if (known != null || iconLoader.isShutdown) return
+        iconTargets.remove(view)
+        if (known != null || !started || iconLoader.isShutdown) return
+        val pending = pendingIcons[app.pkg]
+        val request = pending ?: IconRequest(app)
+        iconTargets[view] = request
+        if (pending != null) return
+        pendingIcons[app.pkg] = request
         iconLoader.execute {
-            // The row may have scrolled away and now show another app.
-            if (view.tag != app.pkg) return@execute
             val icon = try {
-                app.info.activityInfo.applicationInfo.loadIcon(packageManager)
+                request.app.info.activityInfo.applicationInfo.loadIcon(packageManager)
             } catch (e: Exception) {
                 AppLog.d(
                     LogComponent.UI,
@@ -255,12 +292,19 @@ class AppsActivity : Activity() {
                     throwable = e,
                     rateLimitKey = "app_icon",
                 )
-                return@execute
+                null
             }
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                icons.put(app.pkg, icon)
-                if (view.tag == app.pkg) view.setImageDrawable(icon)
+                if (pendingIcons[app.pkg] !== request) return@runOnUiThread
+                pendingIcons.remove(app.pkg)
+                if (icon != null) icons.put(app.pkg, icon)
+                val targets = iconTargets.entries.iterator()
+                while (targets.hasNext()) {
+                    val target = targets.next()
+                    if (target.value !== request) continue
+                    if (icon != null && !isFinishing && !isDestroyed) target.key.setImageDrawable(icon)
+                    targets.remove()
+                }
             }
         }
     }
@@ -277,19 +321,22 @@ class AppsActivity : Activity() {
     override fun onResume() {
         super.onResume()
         paused = false
+        Store.appListeners.add(syncApps)
+        syncApps()
     }
 
     override fun onPause() {
         paused = true
+        Store.appListeners.remove(syncApps)
         super.onPause()
         if (inFlightSaves == 0) applyRoutingChanges(applicationContext)
     }
 
     private fun applyRoutingChanges(ctx: Context) {
         val initial = before ?: return
-        val now = committedApps ?: return
+        val now = Store.apps(ctx)
         if (now == initial) return
-        val tunnelOff = TunnelService.state == State.OFF
+        val tunnelOff = !TunnelService.isDesiredUp
         val action = when {
             tunnelOff -> "none"
             now.isEmpty() -> "disconnect"
@@ -314,7 +361,7 @@ class AppsActivity : Activity() {
             if (now.isEmpty()) {
                 TunnelService.disconnect(ctx, opId, TunnelLogRules.RULES_CHANGED)
             } else {
-                TunnelService.connect(ctx, opId, TunnelLogRules.RULES_CHANGED)
+                TunnelService.reloadIfConnected(ctx, opId, TunnelLogRules.RULES_CHANGED)
             }
         }
     }
@@ -338,11 +385,15 @@ class AppsActivity : Activity() {
 
         /** Where the caption goes among [shown], or -1 for a search. */
         private var caption = fullCaption
+        private var needle = ""
 
         /** Shows only the apps matching [query]; a blank query shows all with the caption. */
         fun setQuery(query: String) {
-            shown = AppSearchFilter.filter(apps, query, { it.label }, { it.pkg })
-            caption = if (query.isBlank()) fullCaption else -1
+            val normalized = AppSearchFilter.normalize(query)
+            if (needle == normalized) return
+            needle = normalized
+            shown = AppSearchFilter.filter(apps, needle) { it.keys }
+            caption = if (needle.isEmpty()) fullCaption else -1
             notifyDataSetChanged()
         }
 

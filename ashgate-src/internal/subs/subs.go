@@ -54,7 +54,17 @@ func (e Entry) Label() string {
 // vless:// links, or that the link parser rejects, are skipped; the order
 // of the rest is kept.
 func Parse(body []byte) (entries []Entry, skipped int) {
-	for _, line := range strings.Split(decode(body), "\n") {
+	skipped = Walk(body, func(e Entry) bool {
+		entries = append(entries, e)
+		return true
+	})
+	return entries, skipped
+}
+
+// Walk parses entries in subscription order until yield returns false.
+// It returns the number of invalid lines encountered.
+func Walk(body []byte, yield func(Entry) bool) (skipped int) {
+	for line := range strings.SplitSeq(decode(body), "\n") {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
@@ -69,9 +79,11 @@ func Parse(body []byte) (entries []Entry, skipped int) {
 			skipped++
 			continue
 		}
-		entries = append(entries, Entry{Link: line, Name: p.Name, Address: p.Address, Params: p.Params})
+		if !yield(Entry{Link: line, Name: p.Name, Address: p.Address, Params: p.Params}) {
+			break
+		}
 	}
-	return entries, skipped
+	return skipped
 }
 
 func decode(body []byte) string {

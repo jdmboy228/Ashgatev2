@@ -42,6 +42,18 @@ class HealthCheckPolicyTest {
     )
 
     @Test
+    fun deadNativeReaderBypassesNetworkDeferralAndRestartsImmediately() {
+        for (msg in listOf("VLESS: локальный интерфейс TUN остановился", "tun остановился", "tun_dead")) {
+            assertEquals(FailureClass.TUN, policy.classifyFailure(Exception(msg)))
+        }
+        val ctx = context(coreDead = true, physicalKnown = false)
+        assertNull(policy.preflightDefer(ctx))
+        assertEquals(HealthDecision.Action.SOFT_RESTART, policy.decide(ctx).action)
+        assertEquals(0L, policy.decide(ctx).delayMs)
+        assertEquals(HealthDecision.Action.FULL_RESTART, policy.decide(ctx.copy(tunDead = true)).action)
+    }
+
+    @Test
     fun tunDeadRebuildsTheInterface() {
         val d = policy.decide(context(tunDead = true))
 
@@ -82,7 +94,7 @@ class HealthCheckPolicyTest {
 
     @Test
     fun justChangedWinsOverADozeLateCheck() {
-        val d = policy.decide(context(lateMs = 90_000L, settledMs = 1_000L, inDoze = true))
+        val d = policy.decide(context(lateMs = 90_000L, settledMs = 1_000L, inDoze = false))
 
         assertEquals(HealthDecision.Action.DEFER, d.action)
         assertEquals(HealthCheckPolicy.REASON_JUST_CHANGED, d.reason)
@@ -90,7 +102,7 @@ class HealthCheckPolicyTest {
 
     @Test
     fun dozeLateCheckSoftRestartsOnAValidatedNetwork() {
-        val d = policy.decide(context(lateMs = 61_000L, inDoze = true))
+        val d = policy.decide(context(lateMs = 61_000L, inDoze = false))
 
         assertEquals(HealthDecision.Action.SOFT_RESTART, d.action)
         assertEquals(HealthCheckPolicy.REASON_DOZE_RESUME, d.reason)
@@ -99,7 +111,7 @@ class HealthCheckPolicyTest {
 
     @Test
     fun dozeLateCheckDefersWhenTheNetworkIsNotValidated() {
-        val d = policy.decide(context(lateMs = 61_000L, physicalValidated = false, inDoze = true))
+        val d = policy.decide(context(lateMs = 61_000L, physicalValidated = false, inDoze = false))
 
         assertEquals(HealthDecision.Action.DEFER, d.action)
         assertEquals(HealthCheckPolicy.REASON_DOZE, d.reason)
@@ -107,8 +119,8 @@ class HealthCheckPolicyTest {
     }
 
     @Test
-    fun firstSecondAndThirdRetryStayOnTheSameTunnel() {
-        for (failures in 0..2) {
+    fun twoRetriesStayOnTheSameTunnel() {
+        for (failures in 0..1) {
             val d = policy.decide(context(failures = failures))
 
             assertEquals("retry ${failures + 1}", HealthDecision.Action.RETRY, d.action)
@@ -118,8 +130,8 @@ class HealthCheckPolicyTest {
     }
 
     @Test
-    fun fourthFailureSoftRestarts() {
-        val d = policy.decide(context(failures = 3))
+    fun thirdFailureSoftRestarts() {
+        val d = policy.decide(context(failures = 2))
 
         assertEquals(HealthDecision.Action.SOFT_RESTART, d.action)
         assertEquals(HealthCheckPolicy.REASON_HEALTH_CHECK, d.reason)
@@ -207,7 +219,7 @@ class HealthCheckPolicyTest {
     fun afterASuccessTheRetrySequenceStartsOver() {
         // The service resets its counters when a check succeeds; the policy
         // then sees failures = 0 and probes again instead of restarting.
-        assertEquals(HealthDecision.Action.SOFT_RESTART, policy.decide(context(failures = 3)).action)
+        assertEquals(HealthDecision.Action.SOFT_RESTART, policy.decide(context(failures = 2)).action)
 
         val afterSuccess = policy.decide(context(failures = 0))
 
@@ -232,12 +244,47 @@ class HealthCheckPolicyTest {
     @Test
     fun timingConstantsMatchTheAgreedBudget() {
         assertEquals(10_000L, HealthCheckPolicy.DEFAULT_SETTLE_MS)
-        assertEquals(3, HealthCheckPolicy.DEFAULT_MAX_RETRIES)
+        assertEquals(2, HealthCheckPolicy.DEFAULT_MAX_RETRIES)
         assertEquals(5_000L, HealthCheckPolicy.DEFAULT_RETRY_DELAY_MS)
         assertEquals(5_000L, HealthCheckPolicy.DEFAULT_DEFER_DELAY_MS)
         assertEquals(60_000L, HealthCheckPolicy.DEFAULT_DOZE_LATE_MS)
         assertEquals(6, HealthCheckPolicy.DEFAULT_DEFERRAL_COUNT_LIMIT)
         assertEquals(60_000L, HealthCheckPolicy.DEFAULT_DEFERRAL_AGE_LIMIT_MS)
+    }
+
+    @Test
+    fun dozeOverridesDeferralCapsButNeverLocalRecovery() {
+        val ctx = context(inDoze = true, failures = 2, deferrals = 6, deferralAgeMs = 90_000L, lateMs = 61_000L)
+        val defer = HealthDecision(HealthDecision.Action.DEFER, 5_000L, HealthCheckPolicy.REASON_IN_DOZE)
+        assertEquals(defer, policy.preflightDefer(ctx))
+        assertEquals(defer, policy.decide(ctx))
+        assertEquals(defer, policy.decide(ctx.copy(physicalKnown = false)))
+        assertNull(policy.preflightDefer(ctx.copy(coreDead = true)))
+        assertEquals(HealthDecision.Action.SOFT_RESTART, policy.decide(ctx.copy(coreDead = true)).action)
+        assertEquals(HealthDecision.Action.FULL_RESTART, policy.decide(ctx.copy(tunDead = true)).action)
+    }
+
+    @Test
+    fun passiveEvidenceOnlySkipsHealthyTrackedSessions() {
+        val idle = context().copy(trafficTrackingAvailable = true)
+        val active = idle.copy(proxyTxDelta = 12L, proxyRxDelta = 20L)
+        assertEquals(HealthCheckPolicy.REASON_IDLE, policy.passiveSkipReason(idle))
+        assertEquals(HealthCheckPolicy.REASON_TRAFFIC_OK, policy.passiveSkipReason(active))
+        assertEquals(HealthCheckPolicy.REASON_TRAFFIC_OK, policy.passiveSkipReason(active.copy(proxyTxDelta = 0L)))
+        assertNull(policy.passiveSkipReason(active.copy(proxyRxDelta = 0L)))
+        assertNull(policy.passiveSkipReason(context()))
+        for (ctx in listOf(idle, active)) {
+            assertNull(policy.passiveSkipReason(ctx.copy(previousCheckFailed = true)))
+            assertNull(policy.passiveSkipReason(ctx.copy(failures = 1)))
+            assertNull(policy.passiveSkipReason(ctx.copy(tunDead = true)))
+            assertNull(policy.passiveSkipReason(ctx.copy(coreDead = true)))
+            assertNull(policy.passiveSkipReason(ctx.copy(inDoze = true)))
+        }
+    }
+
+    @Test
+    fun cancelledRetriesCapAtThirtySeconds() {
+        assertEquals(listOf(2_000L, 5_000L, 15_000L, 30_000L, 30_000L), (1..5).map(policy::cancelledDelayMs))
     }
 
     // ---- Boundaries ----
@@ -359,6 +406,10 @@ class HealthCheckPolicyTest {
         assertEquals(FailureClass.CANCELLED, policy.classifyFailure(CancellationException("x")))
         assertEquals(FailureClass.CANCELLED, policy.classifyFailure(Exception("Подключение отменено")))
         assertEquals(FailureClass.AUTH, policy.classifyFailure(Exception("401 Unauthorized")))
+        assertEquals(FailureClass.TIMEOUT, policy.classifyFailure(Exception("dial host:40301 timeout")))
+        assertEquals(FailureClass.TIMEOUT, policy.classifyFailure(Exception("authentication timeout")))
+        assertEquals(FailureClass.AUTH, policy.classifyFailure(Exception("authentication failed")))
+        assertEquals(FailureClass.OTHER, policy.classifyFailure(Exception("unknown certificate authority")))
         assertEquals(FailureClass.TIMEOUT, policy.classifyFailure(Exception("VLESS: нет ответа от сервера (таймаут)")))
         assertEquals(FailureClass.OTHER, policy.classifyFailure(RuntimeException("boom")))
         assertEquals(FailureClass.OTHER, policy.classifyFailure(null))

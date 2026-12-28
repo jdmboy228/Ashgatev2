@@ -8,37 +8,81 @@ import org.junit.Test
 
 class BlockedRetryPolicyTest {
     @Test
-    fun backoffSequenceAndFullRebuildThreshold() {
+    fun changedAllowlistForcesFullRebuildOnFirstRetry() {
+        val decision = BlockedRetryPolicy().onRetryFired(
+            1, 15_000L, trackerAvailable = true, physicalKnown = true, tunPresent = true, routingDirty = true,
+        )
+        assertEquals(BlockedRetryPolicy.FireDecision.Execute(1, 15_000L, full = true), decision)
+    }
+
+    @Test
+    fun backoffCapsAtTenMinutesAndAlwaysReusesCleanTun() {
         val policy = BlockedRetryPolicy()
+        val delays = listOf(15_000L, 30_000L, 60_000L, 120_000L, 300_000L, 600_000L, 600_000L)
+        delays.forEachIndexed { index, delay ->
+            val plan = policy.nextSchedule()
+            assertEquals(index + 1, plan.attempt)
+            assertEquals(delay, plan.delayMs)
+            assertEquals(600_000L, plan.maxDelayMs)
+            val result = policy.onRetryFired(plan.attempt, delay, true, true, true)
+            assertEquals(BlockedRetryPolicy.FireDecision.Execute(index + 1, delay, full = false), result)
+        }
+    }
 
-        val p1 = policy.nextSchedule()
-        assertEquals(1, p1.attempt)
-        assertEquals(15_000L, p1.delayMs)
-        assertEquals(120_000L, p1.maxDelayMs)
-        val d1 = policy.onRetryFired(p1.attempt, p1.delayMs, trackerAvailable = true, physicalKnown = true, tunPresent = true)
-        assertEquals(BlockedRetryPolicy.FireDecision.Execute(1, 15_000L, full = false), d1)
+    @Test
+    fun jitterIsBoundedAndDeterministic() {
+        assertEquals(17_250L, BlockedRetryPolicy { it }.nextSchedule().delayMs)
+        assertEquals(12_750L, BlockedRetryPolicy { -it }.nextSchedule().delayMs)
+        val policy = BlockedRetryPolicy { it }
+        policy.onRetryFired(5, 300_000L, true, true, true)
+        assertEquals(600_000L, policy.nextSchedule().delayMs)
+    }
 
-        val p2 = policy.nextSchedule()
-        assertEquals(2, p2.attempt)
-        assertEquals(30_000L, p2.delayMs)
-        val d2 = policy.onRetryFired(p2.attempt, p2.delayMs, trackerAvailable = true, physicalKnown = true, tunPresent = true)
-        assertEquals(BlockedRetryPolicy.FireDecision.Execute(2, 30_000L, full = false), d2)
+    @Test
+    fun fatalPauseSurvivesTimersValidationAndSwitchUntilReset() {
+        val policy = BlockedRetryPolicy()
+        val tracker = NetworkChangeTracker(settleMs = 0L)
+        tracker.onAvailable("a", false)
+        policy.pauseFatal()
+        assertFalse(policy.onBlockedNetworkEvent(tracker.onCapabilitiesChanged("a", true)).shouldRestart)
+        policy.onBlockedNetworkEvent(tracker.onAvailable("b", true))
+        assertTrue(policy.pausedFatal)
+        assertTrue(policy.onRetryFired(1, 15_000L, true, true, true) is BlockedRetryPolicy.FireDecision.Defer)
+        assertEquals(0, policy.attemptCount)
+        policy.reset()
+        assertFalse(policy.pausedFatal)
+        assertTrue(policy.onRetryFired(1, 15_000L, true, true, true) is BlockedRetryPolicy.FireDecision.Execute)
+    }
 
-        val p3 = policy.nextSchedule()
-        assertEquals(3, p3.attempt)
-        assertEquals(60_000L, p3.delayMs)
-        val d3 = policy.onRetryFired(p3.attempt, p3.delayMs, trackerAvailable = true, physicalKnown = true, tunPresent = true)
-        assertEquals(BlockedRetryPolicy.FireDecision.Execute(3, 60_000L, full = true), d3)
+    @Test
+    fun validationFlapsRespectCooldownAndNewNetworkResetsBackoff() {
+        val policy = BlockedRetryPolicy()
+        val tracker = NetworkChangeTracker(settleMs = 0L, clock = { 0L })
+        policy.onBlockedNetworkEvent(tracker.onAvailable("a", false), 0L)
+        policy.onRetryFired(2, 30_000L, true, true, true)
+        fun validate(now: Long): Boolean {
+            tracker.onCapabilitiesChanged("a", false)
+            return policy.onBlockedNetworkEvent(tracker.onCapabilitiesChanged("a", true), now).shouldRestart
+        }
+        assertTrue(validate(0L))
+        assertFalse(validate(29_999L))
+        assertTrue(validate(30_000L))
+        assertEquals(2, policy.attemptCount)
+        val switched = tracker.onAvailable("b", true)
+        assertTrue(switched.restart)
+        policy.onBlockedNetworkEvent(switched, 31_000L)
+        assertEquals(0, policy.attemptCount)
+    }
 
-        val p4 = policy.nextSchedule()
-        assertEquals(4, p4.attempt)
-        assertEquals(120_000L, p4.delayMs)
-        val d4 = policy.onRetryFired(p4.attempt, p4.delayMs, trackerAvailable = true, physicalKnown = true, tunPresent = true)
-        assertEquals(BlockedRetryPolicy.FireDecision.Execute(4, 120_000L, full = true), d4)
-
-        val p5 = policy.nextSchedule()
-        assertEquals(5, p5.attempt)
-        assertEquals(120_000L, p5.delayMs)
+    @Test
+    fun changedSeedCanRestartButRepeatedSeedCannot() {
+        val policy = BlockedRetryPolicy()
+        policy.rememberNetwork("old")
+        policy.onRetryFired(2, 30_000L, true, true, true)
+        val seed = NetworkChangeTracker().onAvailable("new", true)
+        assertTrue(policy.onBlockedNetworkEvent(seed).shouldRestart)
+        assertEquals(0, policy.attemptCount)
+        assertFalse(policy.onBlockedNetworkEvent(seed).shouldRestart)
     }
 
     @Test
@@ -90,7 +134,7 @@ class BlockedRetryPolicyTest {
     }
 
     @Test
-    fun unvalidatedNetworkValidatingUnblocksOnceAndResetsBackoff() {
+    fun unvalidatedNetworkValidatingUnblocksOnceAndPreservesBackoff() {
         val policy = BlockedRetryPolicy()
         val tracker = NetworkChangeTracker(clock = { 0L })
 
@@ -107,7 +151,7 @@ class BlockedRetryPolicyTest {
         val action = policy.onBlockedNetworkEvent(validated)
         assertTrue(action.shouldRestart)
         assertEquals(TunnelLogRules.NETWORK_VALIDATED, action.restartReason)
-        assertEquals(0, policy.attemptCount)
+        assertEquals(1, policy.attemptCount)
 
         // Subsequent RSSI/bandwidth updates on the same validated network stay on backoff.
         val rssi = tracker.onCapabilitiesChanged("net-1", validated = true)
@@ -264,6 +308,7 @@ class BlockedRetryPolicyTest {
 
         // Second scenario: deferred offline, then unvalidated SEEDED arrives ->
         // schedule normal backoff retry (and VALIDATED can still unblock earlier).
+        policy.reset()
         val tracker2 = NetworkChangeTracker(clock = { 0L })
         val p2 = policy.nextSchedule()
         policy.onRetryFired(p2.attempt, p2.delayMs, trackerAvailable = true, physicalKnown = false, tunPresent = true)

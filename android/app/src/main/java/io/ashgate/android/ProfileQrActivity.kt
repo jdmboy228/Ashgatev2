@@ -19,7 +19,6 @@ class ProfileQrActivity : Activity() {
         // QR-код содержит UUID или пароль: скрываем из Recents и скриншотов.
         window.setFlags(WindowManager.LayoutParams.FLAG_SECURE, WindowManager.LayoutParams.FLAG_SECURE)
         setContentView(R.layout.activity_profile_qr)
-        window.attributes = window.attributes.apply { screenBrightness = 0.85f }
 
         val title = findViewById<TextView>(R.id.title)
         val sub = findViewById<TextView>(R.id.sub)
@@ -75,6 +74,7 @@ class ProfileQrActivity : Activity() {
                     error.visibility = View.VISIBLE
                 } else {
                     image.setImageBitmap(bmp)
+                    window.attributes = window.attributes.apply { screenBrightness = 0.85f }
                     image.contentDescription = getString(R.string.qr_share_desc)
                 }
             }

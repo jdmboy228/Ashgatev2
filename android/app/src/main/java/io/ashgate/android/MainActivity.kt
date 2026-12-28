@@ -56,7 +56,7 @@ class MainActivity : Activity() {
     private var loading = false
     private var afterLoad: (() -> Unit)? = null
 
-    private val onState: () -> Unit = { runOnUiThread { showState(animate = true) } }
+    private val onState: () -> Unit = { runOnUiThread { if (visible) showState(animate = true) } }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -149,8 +149,14 @@ class MainActivity : Activity() {
         handleVlessIntent(intent)
     }
 
+    private var linkGeneration = 0L
+    private var linkDialog: AlertDialog? = null
+
     private fun handleVlessIntent(intent: Intent?) {
         val rawLink = VlessIntent.extractLink(intent?.action, intent?.dataString) ?: return
+        val generation = ++linkGeneration
+        linkDialog?.dismiss()
+        linkDialog = null
         intent?.data = null
         val host = VlessIntent.displayHost(rawLink)
         AppLog.i(
@@ -174,7 +180,7 @@ class MainActivity : Activity() {
                     throwable = e,
                 )
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (generation != linkGeneration || isFinishing || isDestroyed) return@runOnUiThread
                     showVlessImportError(message)
                 }
                 return@thread
@@ -186,7 +192,7 @@ class MainActivity : Activity() {
                 if (h.isNotEmpty() && port > 0) "$h:$port" else h
             }
             runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
+                if (generation != linkGeneration || isFinishing || isDestroyed) return@runOnUiThread
                 showVlessImportConfirm(rawLink, name, displayHost)
             }
         }
@@ -199,7 +205,7 @@ class MainActivity : Activity() {
             "dialog opened",
             mapOf("dialog" to "vless_import", "server" to LogSanitizer.maskServerAddr(host)),
         )
-        AlertDialog.Builder(this)
+        linkDialog = AlertDialog.Builder(this)
             .setTitle(R.string.vless_import_title)
             .setMessage(getString(R.string.vless_import_message, name, host))
             .setNegativeButton(R.string.cancel) { _, _ ->
@@ -211,7 +217,8 @@ class MainActivity : Activity() {
                     result = "cancelled",
                 )
             }
-            .setPositiveButton(R.string.vless_import_confirm) { _, _ ->
+            .setPositiveButton(R.string.vless_import_confirm) { dialog, _ ->
+                if (linkDialog !== dialog) return@setPositiveButton
                 AppLog.i(
                     LogComponent.UI,
                     LogEvents.UI_DIALOG_CLOSE,
@@ -230,18 +237,21 @@ class MainActivity : Activity() {
                     result = "cancelled",
                 )
             }
+            .setOnDismissListener { if (linkDialog === it) linkDialog = null }
             .show()
     }
 
     private fun showVlessImportError(message: String) {
-        AlertDialog.Builder(this)
+        linkDialog = AlertDialog.Builder(this)
             .setTitle(R.string.vless_import_error_title)
             .setMessage(message)
             .setPositiveButton(android.R.string.ok, null)
+            .setOnDismissListener { if (linkDialog === it) linkDialog = null }
             .show()
     }
 
     private fun importVlessLink(rawLink: String) {
+        val generation = linkGeneration
         val op = AppLog.startOp(LogComponent.UI, "ui.profile.import", "vless intent import")
         thread {
             try {
@@ -249,7 +259,7 @@ class MainActivity : Activity() {
                     val msg = getString(R.string.store_unavailable)
                     op.end(result = "error")
                     runOnUiThread {
-                        if (isFinishing || isDestroyed) return@runOnUiThread
+                        if (generation != linkGeneration || isFinishing || isDestroyed) return@runOnUiThread
                         notice = msg
                         showState(animate = false)
                         showVlessImportError(msg)
@@ -263,8 +273,11 @@ class MainActivity : Activity() {
                     if (notice == getString(R.string.need_profile) && Store.selected(this) != null) {
                         notice = null
                     }
+                    // A confirmed import still updates the store if another link arrives.
+                    if (!visible) return@runOnUiThread
                     showRows()
                     showState(animate = false)
+                    if (generation != linkGeneration) return@runOnUiThread
                     Toast.makeText(this, getString(R.string.vless_import_done, res.firstName), Toast.LENGTH_SHORT).show()
                 }
             } catch (e: Exception) {
@@ -273,7 +286,7 @@ class MainActivity : Activity() {
                     e.message?.takeIf { it.isNotBlank() } ?: getString(R.string.qr_invalid),
                 )
                 runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (generation != linkGeneration || isFinishing || isDestroyed) return@runOnUiThread
                     showVlessImportError(msg)
                 }
             }
@@ -299,7 +312,6 @@ class MainActivity : Activity() {
         visible = true
         TunnelService.listener = onState
         showRows()
-        showLogLevel()
         loadInBackground()
     }
 
@@ -359,9 +371,10 @@ class MainActivity : Activity() {
                         notice = getString(R.string.store_wiped)
                     }
                 }
+                if (!visible) return@runOnUiThread
                 showRows()
                 showState(animate = false)
-                if (usable && visible) pending?.invoke()
+                if (usable) pending?.invoke()
             }
         }
     }
@@ -378,6 +391,12 @@ class MainActivity : Activity() {
         glow.animate().cancel()
         dot.alpha = 1f
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        linkDialog?.dismiss()
+        linkDialog = null
+        super.onDestroy()
     }
 
     private fun pickedAppsCount(): Int {
@@ -401,6 +420,7 @@ class MainActivity : Activity() {
     }
 
     private fun showState(animate: Boolean) {
+        if (!visible) return
         val state = TunnelService.state
         val details = TunnelService.statusForUi(state)
         val failed = details.proxy == ProxyStatus.CHECK_FAILED
@@ -457,7 +477,7 @@ class MainActivity : Activity() {
             message != null -> message
             !Store.isOpen -> return
             state != State.OFF -> RuPlural.pick(resources.getStringArray(R.array.sub_on), n).format(n)
-            Store.profiles(this).isEmpty() -> getString(R.string.no_profiles)
+            !Store.hasProfiles(this) -> getString(R.string.no_profiles)
             else -> RuPlural.pick(resources.getStringArray(R.array.sub_off), n).format(n)
         }
         swap(sub, text, getColor(if (message != null) R.color.ag_error else R.color.ag_text2), animate)
