@@ -178,6 +178,35 @@ func TestBatchBoundsBytes(t *testing.T) {
 	}
 }
 
+func TestBatchPacketAt(t *testing.T) {
+	a, b, c := udp4(t, 4), udp4(t, 12), udp4(t, 20)
+	var batch Batch
+	var addr Address
+	for _, p := range [][]byte{a, b, c} {
+		if !batch.Add(p, &addr) {
+			t.Fatal("Add refused")
+		}
+	}
+	cases := []struct {
+		sent int
+		want []byte
+	}{
+		{-1, a},
+		{0, a},
+		{len(a) - 1, a},
+		{len(a), b},
+		{len(a) + 5, b},
+		{len(a) + len(b), c},
+		{len(a) + len(b) + len(c), nil},
+	}
+	for _, tc := range cases {
+		got := batch.PacketAt(tc.sent)
+		if !bytes.Equal(got, tc.want) {
+			t.Fatalf("PacketAt(%d): got len=%d, want len=%d", tc.sent, len(got), len(tc.want))
+		}
+	}
+}
+
 func TestBatchSkip(t *testing.T) {
 	mk := func() (*Batch, [][]byte) {
 		var b Batch

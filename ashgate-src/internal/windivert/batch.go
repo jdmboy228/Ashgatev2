@@ -100,6 +100,26 @@ func (b *Batch) Reset() {
 	b.Addrs = b.Addrs[:0]
 }
 
+// PacketAt returns the packet in b at byte offset sent (the packet where a
+// partial SendBatch failed), or nil when sent is out of range. Call before Skip.
+func (b *Batch) PacketAt(sent int) []byte {
+	if sent < 0 {
+		sent = 0
+	}
+	off := 0
+	for n := 0; n < len(b.Addrs); n++ {
+		l := ipLen(b.Buf[off:])
+		if l == 0 || off+l > len(b.Buf) {
+			return nil
+		}
+		if sent < off+l {
+			return b.Buf[off : off+l]
+		}
+		off += l
+	}
+	return nil
+}
+
 // Skip drops from the front the packets that SendBatch has dealt with:
 // those sent whole, and the one the send stopped in. sent is the byte count
 // SendBatch returned with its error. The packets left are the ones never

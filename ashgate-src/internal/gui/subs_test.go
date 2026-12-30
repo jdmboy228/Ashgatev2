@@ -531,16 +531,21 @@ func TestRefusedSwitchesAfterTwoChecks(t *testing.T) {
 // The machine has no route to the server (Wi-Fi is reconnecting): a check
 // that fails then says nothing about the server, and nothing switches.
 func TestNoNetworkKeepsServer(t *testing.T) {
-	r := newFoRig(t, fastFo())
+	cfg := fastFo()
+	cfg.RecheckBase = 40 * time.Millisecond
+	cfg.RecheckMax = 160 * time.Millisecond
+	r := newFoRig(t, cfg)
 	r.set(failover.Frozen, false)
 	r.mu.Lock()
 	r.noRoute = true
 	r.mu.Unlock()
-	for i := 0; i < 3; i++ {
+	// Backoff waits: 40 ms after 1st check, 80 ms after 2nd, 160 ms after 3rd.
+	waits := []time.Duration{60 * time.Millisecond, 100 * time.Millisecond, 180 * time.Millisecond}
+	for _, wait := range waits {
 		now := time.Now()
 		r.ft.set(engine.RelayHealth{Dead: 1, LastDead: now, LastAsk: now})
 		r.tick(time.Now())
-		time.Sleep(260 * time.Millisecond)
+		time.Sleep(wait)
 	}
 	if checks, _ := r.counts(); checks != 3 || r.active() != 0 {
 		t.Fatalf("with no network: %d checks, active %d; want 3 checks and the same server", checks, r.active())
