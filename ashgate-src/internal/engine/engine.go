@@ -1205,7 +1205,12 @@ func (e *Engine) decide(pkt []byte, h *packet.Header, meta Meta, proc rules.Proc
 		return Result{Action: ActionPass}, nil, ""
 	}
 	dhcp := h.Proto == packet.ProtoUDP && ((h.Src.Port == 68 && h.Dst.Port == 67) || (h.Src.Port == 546 && h.Dst.Port == 547))
-	if snap.global != "" && !resolver && (e.proxyServer(h.Dst) || dhcp) {
+	if dhcp {
+		e.logDecision(h, proc, snap, rules.NoRule(""), "direct", "dhcp bypass")
+		e.rememberDirectExceptDNS(h, nil)
+		return Result{Action: ActionPass}, nil, ""
+	}
+	if snap.global != "" && !resolver && e.proxyServer(h.Dst) {
 		return Result{Action: ActionPass}, nil, ""
 	}
 	if !found {

@@ -167,6 +167,10 @@ type Group struct {
 	// okAt when that was.
 	gap  time.Duration
 	okAt time.Time
+	// noNetGap is the pause after the last check that saw no local route,
+	// noNetAt when that was.
+	noNetGap time.Duration
+	noNetAt  time.Time
 
 	failed  map[int]bool // entries that failed in this round
 	backoff Backoff      // every entry failed
@@ -203,6 +207,7 @@ func (g *Group) Reset(n, active int, now time.Time, switched bool, reason string
 	if switched {
 		g.Reason, g.SwitchedAt = reason, now
 		g.from, g.notBefore, g.roundAt, g.gap, g.wanted = now, time.Time{}, time.Time{}, 0, false
+		g.noNetGap, g.noNetAt = 0, time.Time{}
 	}
 	if g.Active != 0 {
 		g.probes.Reset()
@@ -304,11 +309,19 @@ func (g *Group) Check(now time.Time, r Result, lastGood time.Time, label func(in
 	case NoNetwork:
 		// Ask again when the network may be back; the server is not
 		// judged, and what went unanswered meanwhile is not held
-		// against it.
+		// against it. While the outage persists, back off from
+		// RecheckBase up to RecheckMax so checks and logs do not spam
+		// every 5 s.
 		g.verified = false
 		g.wanted, g.fails = false, 0
 		g.from = now
-		g.notBefore = now.Add(Jitter(g.cfg.RecheckBase, 0.2, g.rand()))
+		if g.noNetGap == 0 || now.Sub(g.noNetAt) >= 2*g.cfg.RecheckMax {
+			g.noNetGap = g.cfg.RecheckBase
+		} else if g.noNetGap *= 2; g.noNetGap > g.cfg.RecheckMax {
+			g.noNetGap = g.cfg.RecheckMax
+		}
+		g.noNetAt = now
+		g.notBefore = now.Add(Jitter(g.noNetGap, 0.2, g.rand()))
 		return false
 	case OK:
 		g.alive(now)
@@ -345,6 +358,7 @@ func (g *Group) alive(at time.Time) {
 		g.from = at
 	}
 	g.fails, g.wanted = 0, false
+	g.noNetGap, g.noNetAt = 0, time.Time{}
 	delete(g.failed, g.Active)
 	g.backoff.Reset()
 	g.roundAt = time.Time{}
@@ -360,6 +374,7 @@ func (g *Group) switchAway(now time.Time, why string, label func(int) string) bo
 	g.failed[g.Active] = true
 	g.fails, g.primaryOK, g.wanted = 0, 0, false
 	g.gap, g.okAt = 0, time.Time{}
+	g.noNetGap, g.noNetAt = 0, time.Time{}
 	g.from = now
 	g.notBefore = time.Time{}
 	if g.n < 2 {
@@ -460,6 +475,7 @@ func (g *Group) Probe(now time.Time, ok bool, label func(int) string) bool {
 	g.SwitchedAt, g.returnedAt, g.from = now, now, now
 	g.primaryOK, g.fails, g.wanted = 0, 0, false
 	g.gap, g.okAt, g.notBefore, g.roundAt = 0, time.Time{}, time.Time{}, time.Time{}
+	g.noNetGap, g.noNetAt = 0, time.Time{}
 	g.failed = map[int]bool{}
 	g.backoff.Reset()
 	return true

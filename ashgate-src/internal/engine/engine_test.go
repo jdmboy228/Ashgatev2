@@ -986,3 +986,57 @@ func TestCompileStripsVLESSSecretsFromSnapshot(t *testing.T) {
 		t.Fatalf("engine snapshot dropped SOCKS5 password")
 	}
 }
+
+func TestDHCPBypassedInStrictPerAppAndGlobalModes(t *testing.T) {
+	for _, global := range []string{"", "socks"} {
+		name := "per-app"
+		if global != "" {
+			name = "global"
+		}
+		t.Run(name, func(t *testing.T) {
+			c := testConfig()
+			c.BypassPrivate = false
+			c.GlobalProxy = global
+			// Unknown process (ok: false) + strict mode (enabled proxy rule).
+			e, _ := newEngine(t, c, fixedRes{ok: false}, &fakeDial{}, nil)
+			defer e.Close()
+
+			dhcpCases := []struct {
+				name     string
+				src, dst packet.Addr
+			}{
+				{"dhcpv4-broadcast", packet.V4(0, 0, 0, 0, 68), packet.V4(255, 255, 255, 255, 67)},
+				{"dhcpv4-unicast-lan", packet.V4(192, 168, 31, 26, 68), packet.V4(192, 168, 31, 1, 67)},
+				{"dhcpv4-unicast-isp", packet.V4(192, 168, 31, 26, 68), packet.V4(203, 0, 113, 1, 67)},
+				{"dhcpv6-multicast", packet.FromIP(net.ParseIP("fe80::1"), 546), packet.FromIP(net.ParseIP("ff02::1:2"), 547)},
+				{"dhcpv6-unicast", packet.FromIP(net.ParseIP("fe80::1"), 546), packet.FromIP(net.ParseIP("fe80::2"), 547)},
+			}
+			for _, tc := range dhcpCases {
+				pkt, err := packet.BuildUDP(tc.src, tc.dst, []byte("dhcp"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := e.HandlePacket(pkt, Meta{}, true).Action; got != ActionPass {
+					t.Fatalf("%s: got %v, want ActionPass", tc.name, got)
+				}
+			}
+
+			// Fail-closed must remain intact for unknown non-DHCP UDP packets.
+			for _, tc := range []struct {
+				name     string
+				src, dst packet.Addr
+			}{
+				{"unknown-udp-443", packet.V4(192, 168, 31, 26, 50000), packet.V4(1, 2, 3, 4, 443)},
+				{"unknown-non-68-to-67", packet.V4(192, 168, 31, 26, 50000), packet.V4(203, 0, 113, 1, 67)},
+			} {
+				pkt, err := packet.BuildUDP(tc.src, tc.dst, []byte("data"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := e.HandlePacket(pkt, Meta{}, true).Action; got != ActionDrop {
+					t.Fatalf("%s: got %v, want ActionDrop (fail-closed)", tc.name, got)
+				}
+			}
+		})
+	}
+}

@@ -13,7 +13,9 @@ func TestFlowFilterIncludesDeleted(t *testing.T) {
 
 func TestNetFilterOnePort(t *testing.T) {
 	got := netFilter(34010, 34010)
-	want := "outbound and !impostor and (tcp or udp) and (!loopback or (tcp and tcp.SrcPort == 34010))"
+	want := "outbound and !impostor and (!loopback or (tcp and tcp.SrcPort == 34010)) and " +
+		"((ip and ip.DstAddr < 224.0.0.0) or (ipv6 and ipv6.DstAddr < ff00::)) and " +
+		"(tcp or (udp and (udp.SrcPort != 68 or udp.DstPort != 67) and (udp.SrcPort != 546 or udp.DstPort != 547)))"
 	if got != want {
 		t.Fatalf("filter\n%s\nwant\n%s", got, want)
 	}
@@ -21,7 +23,9 @@ func TestNetFilterOnePort(t *testing.T) {
 
 func TestNetFilterTwoPorts(t *testing.T) {
 	got := netFilter(34010, 34011)
-	want := "outbound and !impostor and (tcp or udp) and (!loopback or (tcp and tcp.SrcPort == 34010) or (tcp and tcp.SrcPort == 34011))"
+	want := "outbound and !impostor and (!loopback or (tcp and tcp.SrcPort == 34010) or (tcp and tcp.SrcPort == 34011)) and " +
+		"((ip and ip.DstAddr < 224.0.0.0) or (ipv6 and ipv6.DstAddr < ff00::)) and " +
+		"(tcp or (udp and (udp.SrcPort != 68 or udp.DstPort != 67) and (udp.SrcPort != 546 or udp.DstPort != 547)))"
 	if got != want {
 		t.Fatalf("filter\n%s\nwant\n%s", got, want)
 	}

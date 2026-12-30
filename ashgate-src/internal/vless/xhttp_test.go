@@ -486,6 +486,8 @@ func TestParseAndObserveXmuxDebug(t *testing.T) {
 
 	// Verify logHook + LogObserver routing and Desktop logging.Init routing.
 	t.Run("logHook-observer-and-desktop-logger", func(t *testing.T) {
+		xmuxRotateRL.reset()
+		t.Cleanup(xmuxRotateRL.reset)
 		var obsLevel, obsComp, obsEvent, obsMsg string
 		var obsFields map[string]any
 		SetLogObserver(func(level, component, event, message string, fields map[string]any) {
@@ -536,6 +538,59 @@ func TestParseAndObserveXmuxDebug(t *testing.T) {
 		}
 		if !found {
 			t.Fatalf("desktop logger did not record %s: %+v", logging.EventVLESSXHTTPRotate, recs)
+		}
+	})
+
+	t.Run("rate-limit-suppresses-rotate-storm", func(t *testing.T) {
+		xmuxRotateRL.reset()
+		now := time.Date(2026, 12, 30, 22, 55, 0, 0, time.UTC)
+		origNow := xmuxRotateRL.now
+		xmuxRotateRL.now = func() time.Time { return now }
+		t.Cleanup(func() {
+			xmuxRotateRL.now = origNow
+			xmuxRotateRL.reset()
+		})
+
+		hookCalls := 0
+		setXHTTPRotateHook(func(string, map[string]any) { hookCalls++ })
+		t.Cleanup(func() { setXHTTPRotateHook(nil) })
+
+		var emitted []map[string]any
+		SetLogObserver(func(_, _, event, _ string, fields map[string]any) {
+			if event == logging.EventVLESSXHTTPRotate {
+				emitted = append(emitted, fields)
+			}
+		})
+		t.Cleanup(func() { SetLogObserver(nil) })
+
+		closedLine := "XMUX: removing xmuxClient, IsClosed() = true, Running = 0, leftUsage = 4, LeftRequests = 12, UnreusableAt = 0001-01-01 00:00:00 +0000 UTC"
+		scaleLine := "XMUX: creating xmuxClient because maxConcurrency was hit, xmuxClients = 2"
+
+		// Burst of 10 identical rotate|closed events in the same window -> only 1 emitted.
+		for i := 0; i < 10; i++ {
+			observeXmuxDebug(closedLine)
+		}
+		// Distinct key (scale|) is not suppressed by rotate|closed.
+		observeXmuxDebug(scaleLine)
+
+		if hookCalls != 11 {
+			t.Fatalf("hookCalls = %d, want 11", hookCalls)
+		}
+		if len(emitted) != 2 {
+			t.Fatalf("emitted %d records in window, want 2 (1 closed + 1 scale): %+v", len(emitted), emitted)
+		}
+		if _, hasSup := emitted[0]["suppressed"]; hasSup {
+			t.Fatalf("first emission unexpectedly had suppressed: %+v", emitted[0])
+		}
+
+		// After the window elapses, the next rotate|closed emits and reports the 9 suppressed entries.
+		now = now.Add(xmuxLogWindow)
+		observeXmuxDebug(closedLine)
+		if len(emitted) != 3 {
+			t.Fatalf("emitted %d records after window, want 3: %+v", len(emitted), emitted)
+		}
+		if emitted[2]["suppressed"] != int64(9) {
+			t.Fatalf("suppressed = %v, want 9: %+v", emitted[2]["suppressed"], emitted[2])
 		}
 	})
 }

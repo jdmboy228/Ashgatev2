@@ -75,23 +75,63 @@ func TestOwnCheckNeverSwitches(t *testing.T) {
 	}
 }
 
-// The machine itself has no network: the server is not judged, the check
-// comes again 5 s later, and what went unanswered meanwhile is forgotten.
+// The machine itself has no network: the server is not judged, repeated
+// checks back off from RecheckBase to RecheckMax (5 s, 10 s, … 1 min),
+// what went unanswered meanwhile is forgotten, and the backoff resets once
+// traffic answers or after two quiet RecheckMax intervals.
 func TestNoNetworkDoesNotSwitch(t *testing.T) {
 	g := New(2, t0, Defaults, fixed(0.5))
-	ev := Evidence{WaitingSince: at(10 * sec), LastDead: at(11 * sec)}
-	for i := 0; i < 20; i++ {
-		now := at(12*sec + time.Duration(i)*5*sec)
-		if check(t, g, now, Evidence{WaitingSince: now.Add(-3 * sec), LastDead: now}, NoNetwork) || g.Active != 0 {
+	now := at(12 * sec)
+	var gaps []time.Duration
+	last := now
+	for i := 0; i < 7; i++ {
+		for ; !g.Observe(now, Evidence{WaitingSince: now.Add(-3 * sec), LastDead: now}); now = now.Add(100 * time.Millisecond) {
+		}
+		g.Begin(now)
+		if g.Check(now, NoNetwork, time.Time{}, label) || g.Active != 0 {
 			t.Fatalf("switched with no network (round %d)", i)
 		}
-		if g.Observe(now.Add(4*sec), ev) {
-			t.Fatal("the next check came within 5 s")
-		}
 		// Evidence from before that check does not count afterwards.
-		if g.Observe(now.Add(5*sec), Evidence{WaitingSince: now.Add(-sec), LastDead: now.Add(-sec)}) {
+		if g.Observe(now.Add(2*time.Minute), Evidence{WaitingSince: now.Add(-sec), LastDead: now.Add(-sec)}) {
 			t.Fatal("traffic that failed while the network was down was held against the server")
 		}
+		if i > 0 {
+			gaps = append(gaps, now.Sub(last).Round(sec))
+		}
+		last = now
+	}
+	want := []time.Duration{5 * sec, 10 * sec, 20 * sec, 40 * sec, 60 * sec, 60 * sec}
+	for i := range want {
+		if gaps[i] != want[i] {
+			t.Fatalf("no-network pauses %v, want %v", gaps, want)
+		}
+	}
+
+	// Real traffic answering resets the NoNetwork backoff back to RecheckBase.
+	now = now.Add(61 * sec)
+	if g.Observe(now, Evidence{LastGood: now}) {
+		t.Fatal("a check while traffic is answered")
+	}
+	now = now.Add(sec)
+	if check(t, g, now, Evidence{LastDead: now}, NoNetwork) || g.Active != 0 {
+		t.Fatal("switched after recovery check saw NoNetwork")
+	}
+	if g.Observe(now.Add(4*sec), Evidence{LastDead: now.Add(4 * sec)}) {
+		t.Fatal("no pause after NoNetwork")
+	}
+	if !g.Observe(now.Add(5*sec), Evidence{LastDead: now.Add(5 * sec)}) {
+		t.Fatal("backoff did not reset to 5 s after alive()")
+	}
+
+	// Quiet period >= 2*RecheckMax also resets the backoff back to RecheckBase.
+	g.Begin(now.Add(5 * sec))
+	g.Check(now.Add(5*sec), NoNetwork, time.Time{}, label) // now at 10 s gap
+	later := now.Add(5*sec + 3*time.Minute)
+	if check(t, g, later, Evidence{LastDead: later}, NoNetwork) || g.Active != 0 {
+		t.Fatal("switched after quiet period NoNetwork")
+	}
+	if !g.Observe(later.Add(5*sec), Evidence{LastDead: later.Add(5 * sec)}) {
+		t.Fatal("backoff did not reset to 5 s after quiet period")
 	}
 }
 

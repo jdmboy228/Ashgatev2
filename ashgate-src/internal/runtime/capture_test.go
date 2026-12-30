@@ -2,13 +2,18 @@ package runtime
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 
 	"ashgate/internal/engine"
+	"ashgate/internal/logging"
 	"ashgate/internal/packet"
 	"ashgate/internal/windivert"
 )
@@ -307,6 +312,65 @@ func TestCaptureFlushStopsOnClosedHandle(t *testing.T) {
 		if out.calls != 1 {
 			t.Fatalf("errno %d: flush retried %d times, want 1", code, out.calls)
 		}
+	}
+}
+
+func TestCaptureLogsSendErrorsRateLimited(t *testing.T) {
+	dir := t.TempDir()
+	if err := logging.Init(logging.Options{Dir: dir, Level: slog.LevelDebug}); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = logging.Close() })
+
+	eng := &fakeEngine{decide: func(uint16, bool) engine.Result { return engine.Result{Action: engine.ActionPass} }}
+	// Batch failures on ports 2, 4, 5 share the same (err, proto, dst_port=443)
+	// key so only the first is logged within the rate-limit window, while all
+	// other packets still go through.
+	out := &failOut{bad: map[string]bool{"2": true, "4": true, "5": true}}
+	c, _ := newTestCapture(eng, out, nil)
+	c.handle(batchOf(t, 1, 2, 3, 4, 5, 6))
+
+	// Single-send failure (mislabelled packet that bypasses Batch.Add) with a
+	// different error logs once as batch=false; closed-handle errors are silent.
+	c.out = &errOut{err: syscall.Errno(1232)}
+	mis := batchOf(t, 7)
+	mis.pkts[0] = append(mis.pkts[0], 0)
+	c.handle(mis)
+	c.handle(mis) // suppressed by rate limiter
+
+	c.out = &errOut{err: syscall.Errno(232)}
+	c.handle(mis)
+	c.out = &errOut{err: syscall.Errno(6)}
+	c.handle(mis)
+
+	if err := logging.Close(); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "ashgate.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recs []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("bad log json %q: %v", line, err)
+		}
+		if m["event"] == logging.EventDriverError {
+			recs = append(recs, m)
+		}
+	}
+	if len(recs) != 2 {
+		t.Fatalf("got %d driver.error records, want 2 (1 batch + 1 single): %+v", len(recs), recs)
+	}
+	if recs[0]["level"] != "WARN" || recs[0]["component"] != "windivert" || recs[0]["proto"] != "UDP" || recs[0]["dst_port"] != float64(443) || recs[0]["batch"] != true {
+		t.Fatalf("unexpected batch send error record: %+v", recs[0])
+	}
+	if recs[1]["level"] != "WARN" || recs[1]["component"] != "windivert" || recs[1]["proto"] != "UDP" || recs[1]["dst_port"] != float64(443) || recs[1]["batch"] != false {
+		t.Fatalf("unexpected single send error record: %+v", recs[1])
 	}
 }
 

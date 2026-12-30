@@ -2,10 +2,13 @@ package runtime
 
 import (
 	"context"
+	"strconv"
 	"sync/atomic"
 	"time"
 
 	"ashgate/internal/engine"
+	"ashgate/internal/logging"
+	"ashgate/internal/packet"
 	"ashgate/internal/windivert"
 )
 
@@ -22,6 +25,10 @@ const (
 	// session's lifetime, so a bigger buffer is dropped and the reader
 	// allocates a fresh one.
 	maxRecycleBufCap = 512 << 10
+	// sendErrLogWindow and sendErrLogKeys bound WinDivert reinjection error
+	// logging so a sustained send failure never floods the log.
+	sendErrLogWindow = 30 * time.Second
+	sendErrLogKeys   = 64
 )
 
 // classifier is the engine as the capture loop uses it.
@@ -61,6 +68,7 @@ type capture struct {
 	now       func() time.Time
 	pending   []held
 	batch     windivert.Batch
+	sendErrRL *logging.RateLimiter
 	holdTicks atomic.Int64
 }
 
@@ -225,7 +233,9 @@ func (c *capture) send(pkt []byte, addr *windivert.Address) {
 		// out of a batch. It goes alone, after the packets before it.
 		// Only the single send needs an address that can escape.
 		single := *addr
-		_ = c.out.send(pkt, &single)
+		if err := c.out.send(pkt, &single); err != nil && !windivert.IsNoData(err) && !windivert.IsInvalidHandle(err) {
+			c.logSendError(pkt, err, false)
+		}
 	}
 }
 
@@ -243,6 +253,7 @@ func (c *capture) flush() {
 		if windivert.IsNoData(err) || windivert.IsInvalidHandle(err) {
 			break
 		}
+		c.logSendError(c.batch.PacketAt(sent), err, true)
 		c.batch.Skip(sent)
 	}
 	c.batch.Reset()
@@ -252,6 +263,38 @@ func (c *capture) flush() {
 	if cap(c.batch.Buf) > maxRecycleBufCap {
 		c.batch.Buf = nil
 	}
+}
+
+// logSendError records a WinDivert reinjection failure with rate limiting.
+// It does nothing when structured logging is disabled.
+func (c *capture) logSendError(pkt []byte, err error, batch bool) {
+	if logging.Default() == nil || err == nil {
+		return
+	}
+	if c.sendErrRL == nil {
+		c.sendErrRL = logging.NewRateLimiter(sendErrLogWindow, sendErrLogKeys)
+	}
+	proto := "IP"
+	var dstPort uint16
+	dest := ""
+	var h packet.Header
+	if len(pkt) > 0 && packet.Parse(pkt, &h) == nil {
+		switch h.Proto {
+		case packet.ProtoTCP:
+			proto = "TCP"
+		case packet.ProtoUDP:
+			proto = "UDP"
+		}
+		dstPort = h.Dst.Port
+		dest = h.Dst.String()
+	}
+	key := err.Error() + "|" + proto + "|" + strconv.FormatUint(uint64(dstPort), 10)
+	if !c.sendErrRL.Record(key) {
+		return
+	}
+	logging.Warn(context.Background(), "windivert", logging.EventDriverError,
+		"WinDivert packet reinjection failed",
+		"err", err, "proto", proto, "dst_port", dstPort, "dest", dest, "batch", batch)
 }
 
 func metaOf(a *windivert.Address) engine.Meta {

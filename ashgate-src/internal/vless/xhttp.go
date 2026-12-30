@@ -9,7 +9,9 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"ashgate/internal/logging"
 )
@@ -47,6 +49,62 @@ func isProbeContext(ctx context.Context) bool {
 var xhttpActiveCount atomic.Int32
 
 var xhttpRotateHook atomic.Pointer[func(msg string, fields map[string]any)]
+
+// xmuxLogWindow bounds repeated vless.xhttp.rotate log records per
+// (reason, trigger) key so an offline XHTTP dial storm cannot flood the log.
+const xmuxLogWindow = 10 * time.Second
+
+type xmuxLogSlot struct {
+	lastEmit   time.Time
+	suppressed int64
+}
+
+type xmuxLogLimiter struct {
+	mu     sync.Mutex
+	window time.Duration
+	now    func() time.Time
+	slots  map[string]*xmuxLogSlot
+}
+
+func newXmuxLogLimiter(window time.Duration) *xmuxLogLimiter {
+	return &xmuxLogLimiter{
+		window: window,
+		now:    time.Now,
+		slots:  make(map[string]*xmuxLogSlot, 8),
+	}
+}
+
+// allow reports whether a log entry for key should be emitted now, along with
+// the count of entries suppressed since the previous emission.
+func (l *xmuxLogLimiter) allow(key string) (emit bool, suppressed int64) {
+	now := l.now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	s := l.slots[key]
+	if s == nil {
+		if len(l.slots) >= 32 {
+			clear(l.slots)
+		}
+		l.slots[key] = &xmuxLogSlot{lastEmit: now}
+		return true, 0
+	}
+	if now.Sub(s.lastEmit) < l.window {
+		s.suppressed++
+		return false, 0
+	}
+	sup := s.suppressed
+	s.lastEmit = now
+	s.suppressed = 0
+	return true, sup
+}
+
+func (l *xmuxLogLimiter) reset() {
+	l.mu.Lock()
+	clear(l.slots)
+	l.mu.Unlock()
+}
+
+var xmuxRotateRL = newXmuxLogLimiter(xmuxLogWindow)
 
 func setXHTTPRotateHook(fn func(msg string, fields map[string]any)) {
 	if fn == nil {
@@ -201,6 +259,15 @@ func observeXmuxDebug(s string) {
 		}
 		(*h)(msg, cp)
 	}
+	reasonStr, _ := fields["reason"].(string)
+	triggerStr, _ := fields["trigger"].(string)
+	emit, suppressed := xmuxRotateRL.allow(reasonStr + "|" + triggerStr)
+	if !emit {
+		return
+	}
+	if suppressed > 0 {
+		fields["suppressed"] = suppressed
+	}
 	if obs := getLogObserver(); obs != nil {
 		callObserver(obs, "DEBUG", "vless", logging.EventVLESSXHTTPRotate, msg, fields)
 		return
@@ -217,6 +284,9 @@ func observeXmuxDebug(s string) {
 	}
 	if v, exists := fields["pool_size"]; exists {
 		attrs = append(attrs, "pool_size", v)
+	}
+	if v, exists := fields["suppressed"]; exists {
+		attrs = append(attrs, "suppressed", v)
 	}
 	logging.Debug(context.Background(), "vless", logging.EventVLESSXHTTPRotate, msg, attrs...)
 }

@@ -5,18 +5,23 @@ import (
 	"net"
 )
 
-// netFilter is the WinDivert filter of the network handle. It leaves out
-// loopback traffic except the relay's replies (TCP from a relay port). The
-// engine passes every packet to a loopback address unchanged
-// (destinationBypass), and the only loopback packets it rewrites are those
-// replies (tcpReturn). Leaving the rest out keeps local connections, such
-// as the VLESS SOCKS ports, from crossing user mode with every packet.
+// netFilter is the WinDivert filter of the network handle. It leaves out:
+//   - loopback traffic except the relay's replies (TCP from a relay port), so
+//     local connections such as VLESS SOCKS ports never cross user mode;
+//   - IPv4 multicast/limited broadcast (224.0.0.0/4 and 255.255.255.255) and
+//     IPv6 multicast (ff00::/8), which the engine always passes unchanged
+//     (destinationBypass) and which WinDivert/WFP cannot reliably reinject
+//     outbound (notably DHCP broadcast 255.255.255.255:67);
+//   - DHCPv4 (UDP 68 -> 67) and DHCPv6 (UDP 546 -> 547), so both broadcast and
+//     unicast lease discovery/renewal stay in the kernel path.
 func netFilter(relay4, relay6 uint16) string {
 	relay := fmt.Sprintf("(tcp and tcp.SrcPort == %d)", relay4)
 	if relay6 != relay4 {
 		relay += fmt.Sprintf(" or (tcp and tcp.SrcPort == %d)", relay6)
 	}
-	return "outbound and !impostor and (tcp or udp) and (!loopback or " + relay + ")"
+	return "outbound and !impostor and (!loopback or " + relay + ") and " +
+		"((ip and ip.DstAddr < 224.0.0.0) or (ipv6 and ipv6.DstAddr < ff00::)) and " +
+		"(tcp or (udp and (udp.SrcPort != 68 or udp.DstPort != 67) and (udp.SrcPort != 546 or udp.DstPort != 547)))"
 }
 
 // Block public traffic the TCP/UDP relay cannot represent. Keep local
