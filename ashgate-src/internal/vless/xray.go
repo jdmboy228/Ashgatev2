@@ -490,8 +490,8 @@ func loadAndStartWith(raw []byte, ru *ruGuard, obs *ruObserver) (*instance, erro
 				}
 			}
 			if ru != nil {
-				if ru.twitch != nil {
-					ru.twitch.init(inst)
+				if ru.preferV4 != nil {
+					ru.preferV4.init(inst)
 				}
 				directH := obm.GetHandler(tagDirect)
 				if !ru.desktopMode && directH != nil {
@@ -564,7 +564,7 @@ func runWithLoader(raw []byte, matchRUCIDRs bool, load func([]byte, *ruGuard) (*
 	ru := newRUGuard(raw)
 	ru.matchRUCIDRs = matchRUCIDRs
 	if matchRUCIDRs && isXHTTP {
-		ru.twitch = &mobileTwitch{}
+		ru.preferV4 = &mobilePreferIPv4{}
 	}
 	r := &runInstance{tr: tr, ru: ru, server: server, isXHTTP: isXHTTP}
 	// TUN can report a read failure before Instance.Start returns.
@@ -954,7 +954,7 @@ const (
 type ruGuard struct {
 	proxyTxBytes    atomic.Int64
 	proxyRxBytes    atomic.Int64
-	twitch          *mobileTwitch
+	preferV4        *mobilePreferIPv4
 	cache           *rubypass.ResolvedIPCache
 	directDomains   *rubypass.DomainMatcher
 	allowDirectIPv6 bool
@@ -1192,13 +1192,13 @@ func (g *ruGuard) prepareDispatch(ctx context.Context, directH, blockH xoutbound
 	}
 
 	// 2. Observer: report Russian domain or IP traffic still reaching TagProxy.
-	if dest.Port == 853 && !isRUDom {
+	if !isRUDom && !isRUIP {
+		if g.preferV4 != nil && inboundTag == "tun" && (dest.Port == 443 || dest.Port == 853) && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
+			g.preferV4.preferIPv4(ctx, ob)
+		}
 		return nil, false
 	}
-	if !isRUDom && !isRUIP {
-		if g.twitch != nil && inboundTag == "tun" && dest.Port == 443 && addr.Is6() && addr.IsGlobalUnicast() && !addr.IsPrivate() {
-			g.twitch.preferIPv4(ctx, ob)
-		}
+	if dest.Port == 853 && !isRUDom {
 		return nil, false
 	}
 	g.logRUViaProxy(inboundTag, dest, domain, isRUDom)
