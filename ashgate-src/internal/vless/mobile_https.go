@@ -17,20 +17,21 @@ import (
 	"ashgate/internal/rubypass"
 )
 
-type mobileTwitch struct {
+type mobilePreferIPv4 struct {
 	client dns.Client
 	router routing.Router
 }
 
-func (t *mobileTwitch) init(inst *core.Instance) {
+func (t *mobilePreferIPv4) init(inst *core.Instance) {
 	t.client, _ = inst.GetFeature(dns.ClientType()).(dns.Client)
 	t.router, _ = inst.GetFeature(routing.RouterType()).(routing.Router)
 }
 
-// Browser DoH can supply AAAA for the playlist even when the page uses IPv4.
-// The TUN accepts TCP locally, before an IPv4-only exit can fail the dial.
-// Restore mobile DNS's IPv4 preference only after the original RU checks.
-func (t *mobileTwitch) preferIPv4(ctx context.Context, ob *session.Outbound) {
+// Browser DoH and Android Private DNS can supply AAAA even when port 53 uses
+// UseIPv4. The TUN accepts TCP locally, before an IPv4-only exit can fail the
+// dial. Restore mobile DNS's IPv4 preference for sniffed proxied names only
+// after the original RU checks.
+func (t *mobilePreferIPv4) preferIPv4(ctx context.Context, ob *session.Outbound) {
 	if t.client == nil || t.router == nil || ctx.Err() != nil || !ob.RouteTarget.IsValid() || !ob.RouteTarget.Address.Family().IsDomain() {
 		return
 	}
@@ -40,7 +41,7 @@ func (t *mobileTwitch) preferIPv4(ctx context.Context, ob *session.Outbound) {
 		return
 	}
 	host := ob.RouteTarget.Address.Domain()
-	if !rubypass.MatchDomain(host, []string{"ttvnw.net", "twitch.tv", "jtvnw.net", "static.twitchcdn.net"}) {
+	if host == "" || rubypass.IsRussianDomain(host) {
 		return
 	}
 	ips, _, err := t.client.LookupIP(host, dns.IPOption{IPv4Enable: true})
